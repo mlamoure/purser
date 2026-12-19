@@ -16,6 +16,7 @@ import { Badge, Card, Table, Td, Th } from "../../components/ui";
 import { QueryState } from "../../components/QueryState";
 import { SplitCardBody } from "../../components/SplitCard";
 import { DetailCard } from "../../components/Tooltip";
+import { ScheduleIcon } from "../../components/register/RegisterRow";
 import { shortDay } from "./format";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
@@ -25,7 +26,7 @@ const SHOWN = 8;
 
 /** The eight newest pending and posted transactions across every account
  * (#826), each linking to its register at that row. A transfer is named
- * "Transfer to <account>", its payee or description under it (#1186). */
+ * "Transfer to <account>", its payee or memo under it (#1186). */
 export function RecentTransactions() {
   const names = usePathNames();
   const today = useLedgerToday();
@@ -95,11 +96,8 @@ export function RecentTransactions() {
                 // A split keeps its payee, as in the register.
                 const transferName = t.split_lines ? null : view.transfer;
                 const payee = transferName ?? (t.payee || t.description || "—");
-                // One line under it, as the card names any other row: the
-                // payee, else the description.
-                const under = transferName
-                  ? transferSecondLine({ payee: t.payee, description: t.payee ? null : t.description }, transferName)
-                  : null;
+                // One line under a transfer's name: its payee and memo.
+                const under = transferName ? transferSecondLine(t, transferName) : null;
                 const cat = category(t, view.transfer, !!transferName);
                 return (
                   <Pickable
@@ -110,6 +108,7 @@ export function RecentTransactions() {
                   <tr className="border-b border-border last:border-0">
                     <Td className="whitespace-nowrap pl-0 text-muted-foreground">{shortDay(t.date)}</Td>
                     <Td>
+                      <ScheduleIcon t={t} />
                       <TransactionPin threadId={pins?.get(t.id)?.id} payee={payee} />
                       {accountId ? (
                         <Link

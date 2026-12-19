@@ -57,7 +57,7 @@ describe("RecentTransactions", () => {
       // Read without an account: the outgoing account's row, the size positive.
       recent: [
         txRow({ id: "t2", payee: "Online payment", category_path: null, is_transfer: true, account_path: "assets.checking", transfer_account_path: "liabilities.card", amount: "350.0000" }),
-        txRow({ id: "t1", payee: null, description: "TRANSFER", category_path: null, is_transfer: true, account_path: "assets.checking", transfer_account_path: "assets.savings", amount: "200.0000" }),
+        txRow({ id: "t1", payee: null, memo: "TRANSFER", category_path: null, is_transfer: true, account_path: "assets.checking", transfer_account_path: "assets.savings", amount: "200.0000" }),
       ],
     });
     renderWithProviders(<RecentTransactions />);
@@ -122,6 +122,25 @@ describe("RecentTransactions", () => {
     expect(within(tip).queryByText(/^Click/)).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByText("Split into 2 lines")).not.toBeInTheDocument());
+  });
+
+  it("marks a row a schedule's occurrence settled with the schedule icon (#1485)", async () => {
+    routeOverview({
+      accounts,
+      categories,
+      recent: [
+        txRow({
+          id: "t1",
+          date: "2026-11-15",
+          payee: "Landlord",
+          schedule: { id: "s-1", name: "Rent", cadence: "monthly" },
+        }),
+      ],
+    });
+    renderWithProviders(<RecentTransactions />);
+    const icon = await screen.findByRole("link", { name: "Scheduled: Rent" });
+    expect(icon).toHaveAttribute("href", "/schedules?edit=s-1");
+    expect(icon.closest("tr")).toHaveTextContent("Landlord");
   });
 
   it("says there are no transactions yet on an empty instance", async () => {

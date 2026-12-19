@@ -322,7 +322,7 @@ export function MapFeedAccountForm({
 
       {mode === "create" && (
         <p className="text-xs text-muted-foreground">
-          The account type cannot be changed after mapping.
+          After mapping, the type can change only among checking, savings and cash.
         </p>
       )}
       {proposal?.action === "ignore" && (

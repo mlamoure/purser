@@ -24,7 +24,7 @@ import uuid
 from datetime import date as date_type
 from datetime import datetime
 from decimal import Decimal
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from mcp.types import CallToolResult
 from sqlalchemy.orm import Session
@@ -34,9 +34,11 @@ from purser.mcp import presentation
 from purser.mcp._registry import _principal, _run, _token_row, audited_tool
 from purser.mcp.tools_holdings import _allocation_items, _cents, _decimal, _plain
 from purser.mcp.toolschemas import (
+    AwardUpdateResult,
     CaptureAwardInput,
     CapturePositionInput,
     CaptureResult,
+    ClosedLotVoidResult,
     ListAwardsResult,
     ListLotsResult,
     LotAllocationInput,
@@ -117,8 +119,10 @@ async def list_lots(
     status, remaining, basis_per_share (null: unknown), and term_if_sold_today
     (long only after the one-year anniversary); linked_by is the buy event
     that records a captured lot's purchase (record_buy with lot), absent
-    while none does. status is open (default), closed, voided, reversed or
-    all. next_cursor pages."""
+    while none does. plan is the lot's label; plan_source says who named it:
+    person (set with correct_lot_basis plan=..., kept by later captures) or
+    capture (it came with the lot). status is open (default), closed,
+    voided, reversed or all. next_cursor pages."""
 
     def op(session: Session) -> CallToolResult:
         from purser import appsettings
@@ -148,6 +152,8 @@ async def list_lots(
             "open_lots": s.open_lots,
             "lots_quantity": _plain(s.lots_quantity),
             "unallocated": _plain(s.unallocated),
+            "over_count": _plain(s.over_count),
+            "count_source": s.count_source,
             "basis_unknown_quantity": _plain(s.basis_unknown_quantity),
             "cost_basis": _cents(s.cost_basis),
             "capture": (
@@ -187,6 +193,10 @@ async def list_lots(
                 "external_ref": _short(lot.external_ref),
                 "remaining_basis": _cents(view.remaining_basis),
             }
+            if lot.plan_set_by_person:
+                line["plan_source"] = "person"
+            elif lot.plan is not None:
+                line["plan_source"] = "capture"
             if view.award_vest_id is not None:
                 line["vest_linked"] = True
             if view.linked_by is not None:
@@ -250,8 +260,10 @@ async def list_awards(
     units, status), paged the same way — the vest_id is what
     update_award_vest takes. unvested_known false means the broker gave no
     vested count and the schedule does not account for every unit: the
-    figure is the scheduled units only, not the whole balance. capture says
-    when the broker's awards were last captured. next_cursor continues the
+    figure is the scheduled units only, not the whole balance. plan is the
+    award's name; plan_source says who named it: capture (the capture that
+    recorded it) or person (renamed in Purser; later captures keep it).
+    capture says when the broker's awards were last captured. next_cursor continues the
     same listing (same account, symbol and award)."""
 
     def op(session: Session) -> CallToolResult:
@@ -319,6 +331,11 @@ async def list_awards(
                 "due_unrecorded": v.due_unrecorded,
                 "grant_ref": _short(a.grant_ref),
                 "plan": _short(a.plan),
+                **(
+                    {"plan_source": "person" if a.plan_set_by_person else "capture"}
+                    if a.plan_set_by_person or a.plan is not None
+                    else {}
+                ),
             }
 
         # The per-symbol summary first, as many symbols as fit half the
@@ -472,6 +489,476 @@ async def realized_gains(
     return await _run(op)
 
 
+# tax_summary (#1346, decision 369): the no-section answer and each section
+# list whole rows while the answer stays within TAX_SUMMARY_MAX_CHARS
+# characters of JSON, at most TAX_SUMMARY_MAX_ROWS a list (DESIGN §10,
+# #738); the rest are counted, with the offset the next page starts at.
+TAX_SUMMARY_MAX_CHARS = 3000
+TAX_SUMMARY_MAX_ROWS = 20
+_TAX_NOTE = (
+    "Purser reports gains and terms, not tax owed. The broker's 1099-B is the filing record."
+)
+_SALE_AMOUNTS = ("proceeds", "cost_basis", "realized_gain", "wash_sale_adjustment")
+_HOLDING_AMOUNTS = (
+    "market_value",
+    "lots_cost_basis",
+    "lots_value",
+    "short_term_gain",
+    "long_term_gain",
+)
+_LOT_AMOUNTS = ("cost_basis", "value", "gain")
+
+
+def _money(value: Decimal | None) -> str | None:
+    return _cents(Decimal(value)) if value is not None else None
+
+
+def _lot_row(row: Any) -> dict[str, Any]:
+    lot = row.lot
+    return {
+        "symbol": row.symbol,
+        "account": row.account.path,
+        "acquired_on": lot.acquired_on.isoformat(),
+        "long_from": lot.long_from.isoformat(),
+        "term": lot.term,
+        "quantity": _plain(lot.quantity),
+        "cost_basis": _money(lot.cost_basis),
+        "value": _money(lot.value),
+        "gain": _money(lot.gain),
+    }
+
+
+def _feed_rows(feed: Any) -> list[dict[str, Any]]:
+    return [
+        {
+            "account": f.account.path,
+            "lots_as_of": f.lots_as_of.isoformat() if f.lots_as_of else None,
+        }
+        for f in feed
+    ]
+
+
+def _gains(t: Any) -> dict[str, Any]:
+    return {
+        "gain": _cents(Decimal(t.short_term_gain + t.long_term_gain)),
+        "short_term_gain": _cents(Decimal(t.short_term_gain)),
+        "long_term_gain": _cents(Decimal(t.long_term_gain)),
+        "lots": t.rows,
+    }
+
+
+def _fit(out: dict[str, Any], key: str, items: list[dict[str, Any]], offset: int = 0) -> None:
+    from purser.mcp import fitting
+
+    fitting.fit_items(
+        out,
+        out,
+        key,
+        items,
+        offset,
+        max_items=TAX_SUMMARY_MAX_ROWS,
+        max_chars=TAX_SUMMARY_MAX_CHARS,
+    )
+
+
+@audited_tool(
+    kind="read",
+    entity="lot",
+    scope="read",
+    emits=Emits(
+        amount=(
+            *(f"turning_long[].{f}" for f in _LOT_AMOUNTS),
+            *(f"rows[].{f}" for f in (*_SALE_AMOUNTS, *_HOLDING_AMOUNTS, *_LOT_AMOUNTS)),
+        )
+    ),
+)
+async def tax_summary(
+    year: int | None = None,
+    group: Literal["brokerage", "retirement", "other"] | None = None,
+    account: str | None = None,
+    section: Literal["sales", "unsold", "losses", "turning_long"] | None = None,
+    offset: int = 0,
+) -> CallToolResult:
+    """The tax picture of the taxable investment accounts, computed by
+    Purser (read scope): what was sold in a calendar year and what is not
+    sold yet, by term (short: held a year or less; long only after the
+    one-year anniversary). Purser reports gains and terms, not tax owed, and
+    detects no wash sale; the broker's 1099-B is the filing record.
+
+    Scope: every taxable investment account (default), an account group
+    (group) or one account (UUID or path). Accounts that are not taxable
+    are named in left_out. year: the calendar year of the sales and the
+    dividends (default this year); years lists the choices.
+
+    Without section: the tiles. sold: the year's gain by term
+    (unknown_term_gain: sales at the running average cost, with no term),
+    sales, without_gain (lots sold with no proceeds or cost, never counted
+    as 0) and without_term. not_sold and losses: today's lots' gain by
+    term, all of them and those worth less than cost. income: dividends and
+    interest, and uncategorized_rows (money that came in with no category,
+    not added). excluded: what the lots' figures leave out (holdings with
+    shares not in a lot or with lots beyond the account's count, holdings
+    with no lots, lots with no cost or no price). turning_long: lots turning
+    long-term within 90 days, soonest first. The tiles list as many of
+    turning_long and left_out as fit and count the rest (*_omitted): page
+    every lot with section="turning_long", and read the accounts left out
+    past the first few with list_accounts. feed_accounts: each taxable
+    account whose holdings come from its bank feed, with lots_as_of, the day
+    its lots were last imported from the broker (null: never): its sales
+    count only once the broker's closed lots are imported.
+
+    section="sales": the year's sales, one row per lot sold (by sale date),
+    with totals by term. section="unsold": by holding (by value), each with
+    its lots' basis, value and gain by term, and lots_without_gain.
+    section="losses": the lots worth less than cost, by lot, largest loss
+    first. section="turning_long": every lot turning long-term within 90
+    days, soonest first. Each list gives whole rows up to the answer's bound: *_omitted
+    counts the rest and *_next_offset is the offset to pass for the next
+    page. Every figure is Purser's; never add rows up yourself."""
+
+    def op(session: Session) -> CallToolResult:
+        from purser import ledger
+        from purser.investments import tax
+
+        if offset < 0:
+            raise ValueError("offset cannot be negative")
+        account_id = ledger.resolve_account(session, account).id if account is not None else None
+        scope = tax.scope(session, account_id=account_id, group=group)
+        chosen = year if year is not None else clock.ledger_today().year
+        out: dict[str, Any] = {"year": chosen}
+        if section == "sales":
+            found = tax.sales(session, scope, chosen)
+            out["section"] = "sales"
+            out["feed_accounts"] = _feed_rows(found.feed_accounts)
+            out["totals"] = {
+                term: {
+                    "rows": t.rows,
+                    "proceeds": _cents(Decimal(t.proceeds)),
+                    "cost_basis": _cents(Decimal(t.cost_basis)),
+                    "realized_gain": _cents(Decimal(t.realized_gain)),
+                    "wash_sale_adjustment": _cents(Decimal(t.wash_sale_adjustment)),
+                    "without_gain": t.without_gain,
+                }
+                for term, t in found.totals.items()
+            }
+            out["note"] = _TAX_NOTE
+            rows = [
+                {
+                    "symbol": r.symbol,
+                    "account": r.account.path,
+                    "acquired_on": r.acquired_on.isoformat() if r.acquired_on else None,
+                    "sold_on": r.disposed_on.isoformat(),
+                    "quantity": _plain(r.quantity),
+                    "term": r.term,
+                    "proceeds": _money(r.proceeds),
+                    "cost_basis": _money(r.cost_basis),
+                    "cost_source": r.cost_source,
+                    "realized_gain": _money(r.realized_gain),
+                    **(
+                        {"wash_sale_adjustment": _money(r.wash_sale_adjustment)}
+                        if r.wash_sale_adjustment
+                        else {}
+                    ),
+                }
+                for r in found.rows
+            ]
+            _fit(out, "rows", rows, offset)
+            headline = (
+                f"{len(found.rows)} lot(s) sold in {chosen}: short-term gain "
+                f"{out['totals']['short']['realized_gain']}, long-term "
+                f"{out['totals']['long']['realized_gain']}."
+            )
+            return presentation.three_tier(headline, out)
+        if section in ("unsold", "losses", "turning_long"):
+            unsold = tax.unsold(session, scope)
+            out = {"as_of": unsold.today.isoformat(), "section": section}
+            if section == "unsold":
+                counted = [lot for h in unsold.holdings for lot in h.lots]
+                out["totals"] = _gains(tax.unsold_totals(counted))
+                items = [
+                    {
+                        "symbol": h.symbol,
+                        "account": h.account.path,
+                        "quantity": _plain(h.quantity) if h.quantity is not None else None,
+                        "market_value": _money(h.market_value),
+                        "lots": len(h.lots),
+                        "lots_cost_basis": _money(h.lots_cost_basis),
+                        "lots_value": _money(h.lots_value),
+                        "short_term_gain": _money(h.short_term_gain),
+                        "long_term_gain": _money(h.long_term_gain),
+                        "not_in_lot": _plain(h.not_in_lot),
+                        "lots_without_gain": h.lots_without_gain,
+                        **({"over_count": _plain(h.over_count)} if h.over_count else {}),
+                    }
+                    for h in unsold.holdings
+                ]
+            elif section == "losses":
+                losses = unsold.losses()
+                out["totals"] = _gains(tax.unsold_totals(row.lot for row in losses))
+                items = [_lot_row(row) for row in losses]
+            else:
+                soon = unsold.turning_long()
+                out["totals"] = _gains(tax.unsold_totals(row.lot for row in soon))
+                items = [_lot_row(row) for row in soon]
+            out["note"] = _TAX_NOTE
+            _fit(out, "rows", items, offset)
+            headline = (
+                f"Not sold yet ({section}): short-term {out['totals']['short_term_gain']}, "
+                f"long-term {out['totals']['long_term_gain']} over {out['totals']['lots']} lot(s)."
+            )
+            return presentation.three_tier(headline, out)
+        found_summary = tax.summary(session, scope, chosen)
+        t = found_summary.sold.totals
+        ex = found_summary.excluded
+        out.update(
+            years=found_summary.years,
+            accounts=len(scope.covered),
+            sold={
+                "gain": _cents(Decimal(t["short"].realized_gain + t["long"].realized_gain)),
+                "short_term_gain": _cents(Decimal(t["short"].realized_gain)),
+                "long_term_gain": _cents(Decimal(t["long"].realized_gain)),
+                "unknown_term_gain": _cents(Decimal(t["unknown"].realized_gain)),
+                "sales": found_summary.sold.sales,
+                "without_gain": sum(x.without_gain for x in t.values()),
+                "without_term": t["unknown"].rows,
+            },
+            not_sold=_gains(found_summary.not_sold),
+            income={
+                "total": _cents(
+                    Decimal(found_summary.income.dividends + found_summary.income.interest)
+                ),
+                "dividends": _cents(Decimal(found_summary.income.dividends)),
+                "interest": _cents(Decimal(found_summary.income.interest)),
+                "uncategorized_rows": found_summary.income.uncategorized_rows,
+            },
+            losses=_gains(found_summary.losses),
+            excluded={
+                "not_in_lot": len(ex.not_in_lot),
+                "over_count": len(ex.over_count),
+                "without_lots": ex.without_lots,
+                "no_cost_lots": ex.no_cost_lots,
+                "no_price_lots": ex.no_price_lots,
+            },
+            feed_accounts=_feed_rows(found_summary.sold.feed_accounts),
+            note=_TAX_NOTE,
+        )
+        from purser.mcp import fitting
+
+        left_out = [
+            {"account": a.path, "name": a.name, "tax_treatment": a.tax_treatment}
+            for a in found_summary.scope.left_out
+        ]
+        # The lots turning long-term take room first; the accounts left out
+        # are fitted after them, their room held meanwhile.
+        fitting.reserve(out, "left_out", left_out)
+        _fit(out, "turning_long", [_lot_row(row) for row in found_summary.turning_long])
+        _fit(out, "left_out", left_out)
+        # The tiles take no offset: their lists show the first that fit and
+        # count the rest (removing keys only shortens the answer).
+        out.pop("turning_long_next_offset", None)
+        out.pop("left_out_next_offset", None)
+        headline = (
+            f"Taxable accounts, {chosen}: sold short-term {out['sold']['short_term_gain']}, "
+            f"long-term {out['sold']['long_term_gain']}; not sold yet short-term "
+            f"{out['not_sold']['short_term_gain']}, long-term "
+            f"{out['not_sold']['long_term_gain']}. Purser computes no tax."
+        )
+        return presentation.three_tier(headline, out)
+
+    return await _run(op)
+
+
+# sell_estimate (#1347, decision 371): the lot rows are fitted whole within
+# SELL_ESTIMATE_MAX_CHARS characters of JSON, at most SELL_ESTIMATE_MAX_ROWS
+# (DESIGN §10, #738); the totals always come whole.
+SELL_ESTIMATE_MAX_CHARS = 3000
+SELL_ESTIMATE_MAX_ROWS = 20
+_ESTIMATE_NOTE = (
+    "An estimate at the latest price: it records nothing. Purser estimates no tax; "
+    "the broker's 1099-B is the filing record."
+)
+_FEED_METHOD = "The broker's own lot method decides which shares the real sale uses."
+
+
+@audited_tool(
+    kind="read",
+    entity="lot",
+    scope="read",
+    emits=Emits(
+        description=("lots[].plan",),
+        amount=("lots[].cost_basis", "lots[].proceeds", "lots[].gain", "unallocated.proceeds"),
+    ),
+)
+async def sell_estimate(
+    account: str,
+    symbol: str,
+    quantity: str,
+    method: Literal["fifo", "lifo", "hifo"] | None = None,
+    lots: list[LotAllocationInput] | None = None,
+    offset: int = 0,
+) -> CallToolResult:
+    """What selling quantity shares of symbol on account today would draw,
+    computed by Purser at the latest close (read scope). It records
+    nothing: to compare methods, call it again with another method, never
+    add rows up yourself. Purser estimates no tax; the broker's 1099-B is
+    the filing record.
+
+    method: fifo (oldest lots first), lifo or hifo (highest basis per share
+    first); with neither method nor lots, the account's lot_method. A method
+    draws on lots only: when the holding has shares outside every lot
+    (not_in_lot, lots_only true) the estimate says so, and a sale recorded
+    in Purser names which shares it sells. When the lots hold fewer shares
+    than asked, the estimate covers them (beyond_lots is the rest). lots
+    [{lot, quantity}] names the pieces instead, adding up to quantity: lot
+    is a lot_id from list_lots, the broker's lot reference, or 'unallocated'
+    for shares outside every lot (they carry proceeds but no basis, gain or
+    term). On an account whose holdings come from the feed
+    (holdings_source "feed"), the broker's own lot method decides which
+    shares the real sale uses. from_tomorrow counts shares in lots captured
+    today, which a sale can draw on from tomorrow.
+
+    The answer: proceeds (the whole estimate's, no fees) at price; terms
+    short and long (held a year or less; long only after the one-year
+    anniversary), each the lot pieces whose gain is known (null with no close
+    yet: an unknown gain is never 0); no_basis_lots;
+    and the lots drawn, in draw order, with each lot's long_from. Lots are
+    listed whole up to the answer's bound: lots_omitted counts the rest and
+    lots_next_offset is the offset for the next page. Refusals name their
+    code: no_lots, over_count (the lots hold more than the account),
+    more_than_held, allocation, coverage, overdrawn, before_lot,
+    hifo_unknown_basis."""
+
+    def op(session: Session) -> CallToolResult:
+        from purser import ledger
+        from purser.holdings import service as holdings_service
+        from purser.investments import tax
+        from purser.ledger import LedgerError
+        from purser.mcp import fitting
+
+        if offset < 0:
+            raise ValueError("offset cannot be negative")
+        shares = _required(quantity, "quantity")
+        found_account = ledger.resolve_account(session, account)
+        position = holdings_service.open_position(
+            session, found_account.id, holdings_service.symbol_of(symbol)
+        )
+        if position is None:
+            raise LedgerError(f"no open {symbol} position on {account}")
+        if lots and method is not None:
+            raise LedgerError("allocation: give method or lots, not both")
+        try:
+            pairs = None
+            if lots:
+                chosen = holdings_service.resolve_allocation(
+                    session, position.id, method=None, items=_allocation_items(lots)
+                )
+                pairs = list(chosen.lots) if chosen is not None else None
+            found = tax.sell_estimate(session, position, quantity=shares, method=method, lots=pairs)
+        except holdings_service.LotRuleError as exc:
+            raise LedgerError(f"{exc.code}: {exc}") from exc
+        except LedgerError as exc:
+            # A lot reference that names no live lot of this position.
+            raise LedgerError(f"allocation: {exc}") from exc
+
+        def term(t: Any) -> dict[str, Any]:
+            return {
+                "quantity": _plain(t.quantity),
+                "proceeds": _cents(Decimal(t.proceeds)),
+                "cost_basis": _cents(Decimal(t.cost_basis)),
+                "gain": _cents(Decimal(t.gain)),
+            }
+
+        out: dict[str, Any] = {
+            "account": found.account.path,
+            "symbol": found.position.symbol,
+            "holdings_source": found.holdings_source,
+            "as_of": found.as_of.isoformat(),
+            "method": found.method,
+            "quantity": _plain(found.quantity),
+            "estimated": _plain(found.estimated),
+            "beyond_lots": _plain(found.beyond_lots),
+            "count": _plain(found.count),
+            "lot_shares": _plain(found.lot_shares),
+            "not_in_lot": _plain(found.not_in_lot),
+            "from_tomorrow": _plain(found.from_tomorrow),
+            "lots_only": found.lots_only,
+            "price": _plain(found.price) if found.price is not None else None,
+            "price_as_of": found.price_as_of.isoformat() if found.price_as_of else None,
+            "reason": found.reason,
+            "proceeds": _money(found.proceeds),
+            "cost_basis": _money(found.cost_basis),
+            "gain": _money(found.gain),
+            "terms": (
+                {"short": term(found.terms["short"]), "long": term(found.terms["long"])}
+                if found.terms is not None
+                else None
+            ),
+            "unallocated": (
+                {
+                    "quantity": _plain(found.unallocated.quantity),
+                    "proceeds": _money(found.unallocated.proceeds),
+                }
+                if found.unallocated is not None
+                else None
+            ),
+            "no_basis_lots": found.no_basis_lots,
+            "note": _ESTIMATE_NOTE
+            + (f" {_FEED_METHOD}" if found.holdings_source == "feed" else ""),
+        }
+        rows = [
+            {
+                "lot_id": str(p.lot_id),
+                "acquired_on": p.acquired_on.isoformat(),
+                "long_from": p.long_from.isoformat(),
+                "plan": p.plan,
+                "quantity": _plain(p.quantity),
+                "lot_quantity_left": _plain(p.lot_quantity_left),
+                "term": p.term,
+                "cost_basis": _money(p.cost_basis),
+                "proceeds": _money(p.proceeds),
+                "gain": _money(p.gain),
+            }
+            for p in found.lots
+        ]
+        fitting.fit_items(
+            out,
+            out,
+            "lots",
+            rows,
+            offset,
+            max_items=SELL_ESTIMATE_MAX_ROWS,
+            max_chars=SELL_ESTIMATE_MAX_CHARS,
+        )
+        how = "the lots named" if found.method == "specific" else f"{found.method} among its lots"
+        headline = f"Selling {out['estimated']} {out['symbol']} on {out['account']} by {how}: "
+        known = [p for p in found.lots if p.gain is not None]
+        if found.terms is None:
+            headline += "no close yet, so no proceeds or gain."
+        elif known:
+            headline += (
+                f"proceeds {out['proceeds']} at {out['price']} ({out['price_as_of']}); "
+                f"short-term gain {out['terms']['short']['gain']}, long-term gain "
+                f"{out['terms']['long']['gain']}."
+            )
+        else:
+            headline += (
+                f"proceeds {out['proceeds']} at {out['price']} ({out['price_as_of']}); "
+                "no gain is known."
+            )
+        if found.no_basis_lots:
+            lots_word = "lot" if found.no_basis_lots == 1 else "lots"
+            verb = "is" if found.no_basis_lots == 1 else "are"
+            headline += f" {found.no_basis_lots} {lots_word} with no cost basis {verb} left out."
+        if found.beyond_lots:
+            headline += f" Only {out['lot_shares']} shares are in lots that can be drawn on."
+        if found.lots_only:
+            headline += f" {out['not_in_lot']} shares are not in a lot."
+        headline += " An estimate: it records nothing and works out no tax."
+        return presentation.three_tier(headline, out)
+
+    return await _run(op)
+
+
 # --------------------------------------------------------------------------
 # Captures
 # --------------------------------------------------------------------------
@@ -570,7 +1057,8 @@ async def upsert_lots(
     skip_conflicts: bool = False,
 ) -> Annotated[CallToolResult, CaptureResult]:
     """Bulk, idempotent input of a broker's tax lots as of a day (write
-    scope) on a brokerage account whose holdings are entered in Purser. positions: [{symbol, lots:
+    scope) on a brokerage account, whether its holdings are entered in
+    Purser or come from the feed. positions: [{symbol, lots:
     [{acquired_on, quantity (shares REMAINING on as_of), external_ref (the
     broker's lot reference, when shown: the lot's identity), plan,
     ordinal (when lots of one date and plan have no reference: 1, 2, ...
@@ -587,9 +1075,29 @@ async def upsert_lots(
     nothing; commit with dry_run=false and expect_hash=plan_hash (refused
     with preview_stale if anything changed). Re-sending the exact same
     request is a no-op (retry); the same holdings read again later only
-    record freshness. New lots are adopted; a complete capture recounts
-    the position up to the broker's total. A row that matches no lot meets
-    a purchase recorded earlier halfway: the one lot a buy opened on its
+    record freshness. closed (per symbol, optional): the broker's closed
+    lots from its realized gains report, [{acquired_on, sold_on, quantity,
+    proceeds (omit when the shares left with no sale), cost_basis or
+    basis_per_share, external_ref/plan/ordinal naming the lot, occurrence
+    (1, 2... for identical sales), term, wash_sale_adjustment}]. Each is
+    recorded as a sale of the lot Purser held then, or as a closed lot of its
+    own; never stale, never a share count or cash (the feed has those);
+    send partial when only closed rows are listed. A sale already recorded
+    is skipped; one recorded with other figures is closed_differs (void it
+    with void_closed_lot, capture again); closed_exceeds_lot and
+    basis_differs are conflicts, and so is ambiguous_identity (give the lot's
+    ordinal or external_ref). Closed rows are taken on accounts whose
+    holdings come from the feed; an account whose holdings are entered in
+    Purser takes sales as record_sale events. When the open lot list you
+    have is older than one already captured, send the closed rows on their
+    own (an older open list is a stale conflict). New lots are adopted; a complete capture recounts
+    the position up to the broker's total. On an account whose holdings
+    come from the feed, the feed stays the share count: the capture never
+    recounts, its lots must fit in the feed's count on as_of (else
+    insufficient_unallocated: capture as of a day the feed's set includes
+    them), and shares the feed holds beyond the lots are not in a lot. A
+    row that matches no lot meets a purchase recorded earlier halfway: the
+    one lot a buy opened on its
     acquired_on with no reference and no plan, holding exactly its
     quantity, takes the row's reference and plan instead of a second lot
     being adopted. A buy recorded after the capture links the captured lot
@@ -630,6 +1138,25 @@ async def upsert_lots(
                             acquisition=r.get("acquisition") or "unknown",
                         )
                         for r in p["lots"]
+                    ),
+                    closed=tuple(
+                        captures.ClosedIn(
+                            acquired_on=_date(r["acquired_on"], "acquired_on"),
+                            sold_on=_date(r["sold_on"], "sold_on"),
+                            quantity=_required(r.get("quantity"), "quantity"),
+                            proceeds=_decimal(r.get("proceeds"), "proceeds"),
+                            cost_basis=_decimal(r.get("cost_basis"), "cost_basis"),
+                            basis_per_share=_decimal(r.get("basis_per_share"), "basis_per_share"),
+                            external_ref=r.get("external_ref"),
+                            plan=r.get("plan"),
+                            ordinal=r.get("ordinal"),
+                            occurrence=r.get("occurrence"),
+                            term=r.get("term"),
+                            wash_sale_adjustment=_decimal(
+                                r.get("wash_sale_adjustment"), "wash_sale_adjustment"
+                            ),
+                        )
+                        for r in p.get("closed") or ()
                     ),
                 )
                 for p in positions
@@ -844,7 +1371,9 @@ async def record_vest(
     some were sold before the capture) and fmv as its basis. Unlinked, a
     vest the captured list already shows is refused (coverage) when a
     complete capture dated later already counts its shares, and otherwise
-    adds them again.
+    adds them again. On an account whose holdings come from the feed, the
+    feed already holds the vest's shares: capture the lot list first and
+    pass lot; without it the vest (net shares above 0) is refused.
     Recording the same vest again with the same figures is a no-op
     (already_recorded); with other figures it is refused — reverse the vest
     event (reverse_position_event) first. dry_run=true writes nothing."""
@@ -1028,31 +1557,122 @@ async def void_lot(
 
 
 @audited_tool(kind="write", entity="lot", scope="write", emits=NOTHING)
+async def void_closed_lot(
+    disposition_id: str, note: str | None = None
+) -> Annotated[CallToolResult, ClosedLotVoidResult]:
+    """Void a closed lot a capture recorded wrongly (write scope): it counts
+    for nothing from now on and stays as read-only history, and the lot it
+    drew on has its shares back. Capture the closed lot again (a new
+    captured_at) to record it right. A sale recorded as an event is undone
+    with reverse_position_event instead."""
+
+    def op(session: Session) -> CallToolResult:
+        from purser.holdings import lots as lot_service
+
+        principal = _principal()
+        row = lot_service.void_closed(
+            session,
+            disposition_id=uuid.UUID(disposition_id),
+            note=note,
+            token=_token_row(session, principal),
+        )
+        payload = {
+            "disposition_id": str(row.id),
+            "position_id": str(row.position_id),
+            "lot_id": str(row.lot_id) if row.lot_id else None,
+            "sold_on": row.disposed_on.isoformat(),
+            "quantity": _plain(Decimal(row.quantity)),
+            "voided": True,
+        }
+        return presentation.three_tier(f"Closed lot {row.id} voided.", payload)
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="lot", scope="write", emits=NOTHING)
 async def correct_lot_basis(
     lot_id: str,
     basis_per_share: str | None = None,
     cost_basis: str | None = None,
     note: str | None = None,
+    plan: str | None = None,
 ) -> Annotated[CallToolResult, LotChangeResult]:
     """Set or correct a lot's basis (write scope): per share, total for the
     lot's quantity, or both agreeing; neither sets it back to unknown.
     Refused while a disposition drew on the lot (its basis came from it):
-    reverse those, correct, record them again."""
+    reverse those, correct, record them again.
+    This tool also sets a lot's NAME: plan is the lot's plan label, what the
+    person calls it ("" clears it). Send plan alone to rename a lot: the
+    basis stays as it is, and a rename is not refused when dispositions drew
+    on the lot. The name is the person's, so later captures keep it, and the
+    broker's next capture still matches the lot. To rename an award, use
+    update_award."""
 
     def op(session: Session) -> CallToolResult:
         from purser.holdings import lots as lot_service
 
         principal = _principal()
         target = uuid.UUID(lot_id)
-        lot_service.correct_basis(
+        token = _token_row(session, principal)
+        if plan is not None:
+            lot_service.name_lot(session, lot_id=target, plan=plan, note=note, token=token)
+        if plan is None or basis_per_share is not None or cost_basis is not None:
+            lot_service.correct_basis(
+                session,
+                lot_id=target,
+                basis_per_share=_decimal(basis_per_share, "basis_per_share"),
+                cost_basis=_decimal(cost_basis, "cost_basis"),
+                note=note,
+                token=token,
+            )
+            return _lot_answer(session, target, "basis corrected")
+        return _lot_answer(session, target, "named")
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="award", scope="write", emits=NOTHING)
+async def update_award(
+    award: str,
+    plan: str | None = None,
+    note: str | None = None,
+    account: str | None = None,
+) -> Annotated[CallToolResult, AwardUpdateResult]:
+    """Rename an award or set its note (write scope). plan is the award's
+    name, the title of its Vesting card ("" clears it): the name is the
+    person's, so later captures keep it (plan_source person). Rename only
+    when the person asks. award is an award_id from list_awards, or its
+    grant reference with account. note="" clears the note. The answer says
+    whether the award has a name (named) and who gave it (plan_source)."""
+
+    def op(session: Session) -> CallToolResult:
+        from purser.holdings import awards as award_service
+
+        if plan is None and note is None:
+            raise ValueError("nothing to change: pass plan or note")
+        principal = _principal()
+        target = award_service.resolve_award(session, award=award, account=account)
+        updated = award_service.update_award(
             session,
-            lot_id=target,
-            basis_per_share=_decimal(basis_per_share, "basis_per_share"),
-            cost_basis=_decimal(cost_basis, "cost_basis"),
+            award_id=target.id,
             note=note,
+            plan=plan,
+            plan_set=plan is not None,
             token=_token_row(session, principal),
         )
-        return _lot_answer(session, target, "basis corrected")
+        source = (
+            "person"
+            if updated.plan_set_by_person
+            else ("capture" if updated.plan is not None else None)
+        )
+        payload = {
+            "award_id": str(updated.id),
+            "symbol": updated.symbol,
+            # The name itself is what the caller sent: not repeated.
+            "named": updated.plan is not None,
+            "plan_source": source,
+        }
+        return presentation.three_tier(f"Award {updated.id} ({updated.symbol}) updated.", payload)
 
     return await _run(op)
 

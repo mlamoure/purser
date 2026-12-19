@@ -29,13 +29,15 @@ from sqlalchemy.orm import Session, aliased, selectinload
 from purser import balances, clock, crypto, hand_entries
 from purser.core import ledger as core
 from purser.core import search_query
-from purser.db import id_in
+from purser.db import id_in, id_not_in
 from purser.ledger.accounts import CATEGORY_TYPES, resolve_account
 from purser.ledger.errors import LedgerError, NotFoundError, check_path
 from purser.ledger.reporting import PostingAccountFilters, category_legs
-from purser.models import Account, Payee, Posting, Transaction
+from purser.lineage import chain_head_clause
+from purser.models import Account, Payee, Posting, Transaction, TransactionMemo
 
 if TYPE_CHECKING:
+    from purser import merges
     from purser.search.textcache import SearchText
 
 
@@ -76,7 +78,6 @@ def search_transactions(
     start: date_type | None = None,
     end: date_type | None = None,
     statuses: list[str] | None = None,
-    include_collapsed: bool = False,
     needs_review: bool | None = None,
     include_voided: bool = False,
     posting_accounts: PostingAccountFilters | None = None,
@@ -85,10 +86,11 @@ def search_transactions(
     today: date_type | None = None,
     snapshot_read: bool = False,
     text_store: SearchText | None = None,
-) -> tuple[list[Transaction], int]:
-    """Flat view by default: reversal chains collapsed, void hidden, and the
-    zero head of a live void hidden too (it moves nothing, decision 174)
-    unless ``include_voided`` (``include_collapsed`` shows every row).
+    with_total: bool = True,
+) -> tuple[list[Transaction], int | None]:
+    """Flat view: reversal chains collapsed, void hidden, and the zero head
+    of a live void hidden too (it moves nothing, decision 174) unless
+    ``include_voided``.
 
     ``q`` is the search grammar (``core.search_query``, decision 135): its
     structured clauses AND with the explicit parameters in SQL, and its text
@@ -130,20 +132,20 @@ def search_transactions(
     if all_activity:
         stmt = stmt.where(Transaction.date <= today)
 
-    if not include_collapsed:
-        # Corrections form a chain original <- reversal <- replacement via
-        # reverses_id; only the chain head (nothing points at it) is current.
-        reversed_ids = select(Transaction.reverses_id).where(Transaction.reverses_id.is_not(None))
-        stmt = stmt.where(
-            Transaction.id.not_in(reversed_ids),
-            Transaction.superseded_by.is_(None),
-            Transaction.is_reversal.is_(False),
-        )
-        if not include_voided:
-            from purser.voids import voided_clause
+    # Corrections form a chain original <- reversal <- replacement via
+    # reverses_id; only the chain head (nothing points at it) is current.
+    # NOT EXISTS, an index probe per row (lineage.chain_head_clause): a NOT
+    # IN hashed every reverses_id of the ledger on each read (#1433).
+    stmt = stmt.where(
+        chain_head_clause(),
+        Transaction.superseded_by.is_(None),
+        Transaction.is_reversal.is_(False),
+    )
+    if not include_voided:
+        from purser.voids import voided_clause
 
-            # A voided pending is a void row, which status already decides.
-            stmt = stmt.where(or_(Transaction.status == "void", ~voided_clause()))
+        # A voided pending is a void row, which status already decides.
+        stmt = stmt.where(or_(Transaction.status == "void", ~voided_clause()))
 
     if perspective is not None:
         stmt = stmt.where(
@@ -188,12 +190,22 @@ def search_transactions(
         # ONE predicate serves the register filter, the per-row needs_review
         # flag, the counts and the review batch — a view over the registers,
         # not a second row source (#248, decision 141). Its exact complement
-        # is needs_review=false, so with include_collapsed the superseded rows
-        # of a correction chain land there, never in true.
-        from purser.review import needs_review_clause
+        # is needs_review=false.
+        from purser.review import flagged_rows, needs_review_clause
 
-        flagged = needs_review_clause()
-        stmt = stmt.where(flagged if needs_review else not_(flagged))
+        if perspective is not None:
+            # A register's rows all have a posting on its account (above), so
+            # the set is built for that account alone, once, before the count
+            # and the page read it (#1433).
+            flagged_ids = list(session.scalars(flagged_rows(account_id=perspective.id)))
+            stmt = stmt.where(
+                id_in(Transaction.id, flagged_ids)
+                if needs_review
+                else id_not_in(Transaction.id, flagged_ids)
+            )
+        else:
+            flagged = needs_review_clause()
+            stmt = stmt.where(flagged if needs_review else not_(flagged))
 
     store = None
     if query is not None:
@@ -226,9 +238,15 @@ def search_transactions(
             # ordered set's text, match it, then load the page's rows.
             return _cold_page(session, ordered, query.text, limit, offset)
 
-    total = session.execute(
-        select(func.count()).select_from(stmt.order_by(None).subquery())
-    ).scalar_one()
+    # ``with_total=False`` (a register page that does not show the count,
+    # #1434) skips the COUNT: on a 50,000-row account it was most of the read.
+    total = (
+        session.execute(
+            select(func.count()).select_from(stmt.order_by(None).subquery())
+        ).scalar_one()
+        if with_total
+        else None
+    )
     rows = session.execute(ordered.options(*_EAGER).limit(limit).offset(offset)).scalars().all()
     return list(rows), total
 
@@ -299,8 +317,19 @@ def _status_clause(
     if "expected" not in stored:
         if HAND_ENTERED in wanted:
             clauses.append(hand_entries.hand_entry_clause())
-        elif UNMATCHED in wanted:
-            clauses.append(_actual_hand_entry_clause(today))
+        elif UNMATCHED in wanted and {"pending", "posted"} <= stored:
+            # The pending hand entries are listed already: what the actual
+            # hand entries add is the open ones (#1434; without the
+            # correlated leg count of ``_actual_hand_entry_clause``). Without
+            # both stored statuses the waiting set below lists every actual
+            # hand entry.
+            clauses.append(
+                and_(
+                    Transaction.status == "expected",
+                    hand_entries.hand_entry_clause(),
+                    Transaction.date <= today,
+                )
+            )
         if UPCOMING in wanted:
             clauses.append(
                 and_(
@@ -338,7 +367,9 @@ def _status_clause(
             account_id for (_, account_id), side in sides.items() if side.mark.status == "pending"
         }
         bases = {
-            a.id: register_basis(session, a, today) for a in synced if a.id in pending_accounts
+            a.id: register_basis(session, a, today, sides)
+            for a in synced
+            if a.id in pending_accounts
         }
         waiting.update(
             row_id
@@ -384,6 +415,7 @@ def unmatched_kinds(
     account_id: uuid.UUID | None,
     *,
     today: date_type | None = None,
+    page: "merges.PageReads | None" = None,
 ) -> dict[uuid.UUID, str]:
     """``{row id: why it is unmatched}`` (``UNMATCHED_KINDS``) for the
     ``rows`` of one page that ``status=unmatched`` selects, seen from
@@ -406,10 +438,12 @@ def unmatched_kinds(
 
     def may_wait(leg: Posting, split: Transaction) -> bool:
         """A leg still on a fed account the split's line books to (a settled
-        entry's leg left its account for the clearing account)."""
+        entry's leg left its account for the clearing account), never on a
+        loan or property (decision 406: nothing waits there)."""
         return (
             leg.account_id != split.split_account_id
             and merges.feed_connected(leg.account)
+            and hand_entries.sends_own_rows(leg.account)
             and (account_id is None or leg.account_id == account_id)
         )
 
@@ -433,19 +467,17 @@ def unmatched_kinds(
             )
         ).scalars()
     )
-    covers: dict[uuid.UUID, merges.Coverage] = {}
+    page = page if page is not None else merges.PageReads(session)
+    page.prefetch([t for t in splits if t.id not in corrected])
     for t in splits:
         if t.id in corrected:
             continue
-        for entry in merges.split_entries(session, t):
+        for entry in page.entries(t):
             if account_id is not None and entry.account.id != account_id:
                 continue
             if not merges.feed_connected(entry.account):
                 continue
-            cover = covers.get(entry.account.id)
-            if cover is None:
-                cover = covers[entry.account.id] = merges.coverage(session, entry.account)
-            if merges.is_waiting(entry, cover):
+            if merges.is_waiting(entry, page.coverage(entry.account)):
                 kinds[t.id] = UNMATCHED_SPLIT_ENTRY
                 break
     return kinds
@@ -599,6 +631,13 @@ def _cold_page(
             .where(Posting.__table__.c.transaction_id == Transaction.id, memo_enc.is_not(None))
             .scalar_subquery()
         )
+        # The row's own memo (decision 413), kept by its public identity.
+        row_memo_enc = type_coerce(TransactionMemo.__table__.c.memo_enc, LargeBinary)
+        columns.append(
+            select(row_memo_enc)
+            .where(TransactionMemo.__table__.c.stable_id == Transaction.stable_id)
+            .scalar_subquery()
+        )
     payee_enc: dict[uuid.UUID, bytes] = {}
     payee_names: dict[uuid.UUID, str] = {}
     if want_payee:
@@ -620,7 +659,11 @@ def _cold_page(
     hits = []
     probe = ordered.with_only_columns(*columns).execution_options(yield_per=_PROBE_BATCH)
     for row in session.execute(probe):
-        memos = [search_query.fold(crypto.decrypt(m)) for m in row[3] or ()] if want_memo else []
+        memos = (
+            [search_query.fold(crypto.decrypt(m)) for m in (*(row[3] or ()), row[4]) if m]
+            if want_memo
+            else []
+        )
         if search_query.text_matches(
             clauses,
             payee=payee_name(row[2]) if want_payee else "",

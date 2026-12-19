@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
 import { accountOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
-import type { SpendingGroup, SpendingSummary } from "./spending/summary";
+import { moneySign, negateMoney, percentOf, sumMoney } from "../lib/money";
+import type { SpendingChart, SpendingGroup, SpendingSummary } from "./spending/summary";
 import Spending from "./Spending";
 
 // The ledger day is 2026-11-17 (setup.ts DEFAULT_CLOCK): this month is
@@ -115,11 +116,78 @@ function answer(q: Query, overrides: Partial<Record<string, (q: Query) => Spendi
   }
 }
 
+type ChartQuery = Query & { previous_start?: string; previous_end?: string };
+
+/** A stand-in for the server's spending chart read (#1333), made from the
+ * same summaries: the shares, the rest and each change from the period
+ * before, as the server works them out. */
+function chartAnswer(q: ChartQuery, overrides: Parameters<typeof answer>[1]): SpendingChart {
+  const scope = { include_accounts: q.include_accounts, exclude_account_types: q.exclude_account_types };
+  const now = answer({ group_by: "category", rollup: true, start: q.start, end: q.end, limit: q.limit, ...scope }, overrides);
+  const income = negateMoney(answer({ category: "income", start: q.start, end: q.end, ...scope }, overrides).grand_total);
+  const before = q.previous_start
+    ? answer({ group_by: "category", rollup: true, start: q.previous_start, end: q.previous_end, ...scope }, overrides)
+    : null;
+  const incomeBefore = q.previous_start
+    ? negateMoney(answer({ category: "income", start: q.previous_start, end: q.previous_end, ...scope }, overrides).grand_total)
+    : null;
+  const less = (a: string, b: string) => sumMoney([a, negateMoney(b)]);
+  const left = less(income, now.grand_total);
+  const leftBefore = before && incomeBefore ? less(incomeBefore, before.grand_total) : null;
+  return {
+    start: q.start!,
+    end: q.end!,
+    previous_start: q.previous_start ?? null,
+    previous_end: q.previous_end ?? null,
+    total: now.grand_total,
+    group_count: now.group_count,
+    bars: now.groups.map((g) => {
+      const earlier = before ? (before.groups.find((b) => b.key === g.key)?.total ?? "0") : null;
+      return {
+        key: g.key,
+        name: g.name,
+        has_children: g.has_children,
+        total: g.total,
+        share_pct: percentOf(g.total, now.grand_total),
+        transaction_count: g.transaction_count,
+        previous: earlier,
+        change: earlier != null ? less(g.total, earlier) : null,
+      };
+    }),
+    everything_else: null,
+    tiles: {
+      spending: now.grand_total,
+      income,
+      left_over: left,
+      left_over_pct: moneySign(income) > 0 && moneySign(left) >= 0 ? percentOf(left, income) : null,
+      previous:
+        before && incomeBefore && leftBefore
+          ? {
+              spending: before.grand_total,
+              income: incomeBefore,
+              left_over: leftBefore,
+              spending_change: less(now.grand_total, before.grand_total),
+              income_change: less(income, incomeBefore),
+              left_over_change: less(left, leftBefore),
+            }
+          : null,
+    },
+    balance_adjustments: now.balance_adjustments ?? null,
+  };
+}
+
 function routeSummary(overrides: Parameters<typeof answer>[1] = {}) {
   mockApi({
     "GET /spending/summary": (init: CallInit) => ok(answer((init.params?.query ?? {}) as Query, overrides)),
+    "GET /charts/spending": (init: CallInit) => ok(chartAnswer((init.params?.query ?? {}) as ChartQuery, overrides)),
   });
 }
+
+/** The queries the page sent to the spending chart read. */
+const chartQueries = (): ChartQuery[] =>
+  apiMock.GET.mock.calls
+    .filter(([path]) => path === "/charts/spending")
+    .map(([, init]) => ((init as CallInit | undefined)?.params?.query ?? {}) as ChartQuery);
 
 /** The queries the page sent to GET /spending/summary. */
 const summaryQueries = (): Query[] =>
@@ -165,11 +233,10 @@ describe("Spending", () => {
     expect(within(left).getByText("+$2,612.20")).toHaveClass("text-success");
     expect(within(left).getByText("54% of income · $46.30 less than October")).toBeInTheDocument();
 
-    // Income is the same call with category=income, for both periods.
-    const queries = summaryQueries();
-    expect(queries).toContainEqual(expect.objectContaining({ category: "income", ...NOV }));
-    expect(queries).toContainEqual(expect.objectContaining({ category: "income", ...OCT }));
-    expect(queries.every((q) => !("withhold" in q))).toBe(true);
+    // One chart read for the tiles and the categories: this period and the one before.
+    const queries = chartQueries();
+    expect(queries).toContainEqual({ ...NOV, previous_start: OCT.start, previous_end: OCT.end, limit: 200 });
+    expect(new Set(queries.map((q) => JSON.stringify(q))).size).toBe(1);
   });
 
   it("names balance adjustments beside the tiles, never in them", async () => {
@@ -207,9 +274,7 @@ describe("Spending", () => {
     expect(search().get("period")).toBe("last-month");
     expect(subtitle()).toBe("October 2026");
     await waitFor(() =>
-      expect(summaryQueries()).toContainEqual(
-        expect.objectContaining({ group_by: "category", start: "2026-10-01", end: "2026-10-31" }),
-      ),
+      expect(chartQueries()).toContainEqual(expect.objectContaining({ start: "2026-10-01", end: "2026-10-31" })),
     );
     expect(await screen.findAllByText(/(as|than) September$/)).not.toHaveLength(0);
 
@@ -246,8 +311,8 @@ describe("Spending", () => {
     expect(await screen.findByRole("combobox", { name: "Period" })).toHaveValue("custom");
     expect(subtitle()).toBe("March 2026");
     expect(await screen.findAllByText(/(as|than) February$/)).not.toHaveLength(0);
-    expect(summaryQueries()).toContainEqual(
-      expect.objectContaining({ category: "income", start: "2026-02-01", end: "2026-02-28" }),
+    expect(chartQueries()).toContainEqual(
+      expect.objectContaining({ previous_start: "2026-02-01", previous_end: "2026-02-28" }),
     );
   });
 
@@ -259,6 +324,9 @@ describe("Spending", () => {
     expect(bars).toHaveLength(12);
     const november = within(chart).getByRole("button", { name: "November 2026: $2,187.80" });
     expect(november).toHaveAttribute("aria-current", "true");
+    // What a bar does is in its hover chip, not a sentence by the title (#1490).
+    expect(november).toHaveTextContent("Click to open");
+    expect(screen.queryByText("Select a month to open it")).toBeNull();
     expect(within(chart).getByRole("button", { name: "October 2026: $2,410.00" })).not.toHaveAttribute("aria-current");
     // The tallest month fills the plot; a month without spending is empty.
     expect(screen.getByTestId("bar-2026-10")).toHaveStyle({ height: "100%" });
@@ -311,8 +379,9 @@ describe("Spending", () => {
     const scope = { include_accounts: [card.id], exclude_account_types: ["brokerage"] };
     await waitFor(() => {
       expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, group_by: "month" }));
-      expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, ...NOV, category: "income" }));
-      expect(summaryQueries()).toContainEqual(expect.objectContaining({ ...scope, ...OCT, category: "income" }));
+      expect(chartQueries()).toContainEqual(
+        expect.objectContaining({ ...scope, ...NOV, previous_start: OCT.start, previous_end: OCT.end }),
+      );
     });
     await user.click(await screen.findByRole("button", { name: "Dining" }));
     const link = await screen.findByRole("link", { name: "View transactions for Restaurants" });
@@ -458,7 +527,7 @@ describe("Spending", () => {
   });
 
   it("reports a failed load", async () => {
-    mockApi({ "GET /spending/summary": fail(500, "database unavailable") });
+    mockApi({ "GET /spending/summary": fail(500, "database unavailable"), "GET /charts/spending": fail(500, "database unavailable") });
     renderPage();
     expect(await screen.findByText("Could not load income and spending: database unavailable")).toBeInTheDocument();
     expect(await screen.findByText("Could not load spending by category: database unavailable")).toBeInTheDocument();

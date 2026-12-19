@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import structlog.testing
 from fastapi import FastAPI, routing
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, select, text
@@ -511,6 +512,12 @@ UNAUTHENTICATED_ROUTES = {
     ("POST", "/auth/password/reset"),  # needs a reset code; none exists without a user
     ("GET", "/auth/oidc/login"),  # redirects to the configured provider
     ("GET", "/auth/oidc/callback"),  # needs the provider's signed id_token
+    # OAuth for native clients (#1330): metadata; a redirect to the sign-in
+    # page; codes and refresh tokens no one has before a user signs in.
+    ("GET", "/.well-known/oauth-authorization-server"),
+    ("GET", "/oauth/authorize"),
+    ("POST", "/oauth/token"),
+    ("POST", "/oauth/revoke"),
     ("GET", "/llms.txt"),
     ("GET", "/source"),
     ("GET", "/healthz"),
@@ -590,9 +597,7 @@ class TestAnnounce:
     def test_serve_announces_after_migrating_and_before_serving(
         self, no_code: None, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        import uvicorn
-
-        from purser import cli
+        from purser import cli, servers
 
         order: list[str] = []
         monkeypatch.setenv("PURSER_DISABLE_SCHEDULER", "1")
@@ -601,10 +606,13 @@ class TestAnnounce:
         purser.config.get_settings.cache_clear()
         # The command's own logging would bind to the runner's stdout.
         monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
-        monkeypatch.setattr(cli, "log", logging.getLogger("test-setup-code"))
+        # A structlog-shaped stand-in: the command logs with keywords
+        # (reason=...), which a stdlib logger rejects once an earlier test
+        # has turned INFO on.
+        monkeypatch.setattr(cli, "log", structlog.testing.CapturingLogger())
         monkeypatch.setattr(cli, "_run_migrations_checked", lambda: order.append("migrate"))
         monkeypatch.setattr(setup_code, "announce", lambda: order.append("announce"))
-        monkeypatch.setattr(uvicorn, "run", lambda *a, **k: order.append("serve"))
+        monkeypatch.setattr(servers, "run", lambda *a, **k: order.append("serve") or [])
         from purser.search import textcache
 
         monkeypatch.setattr(textcache, "start_background", lambda: None)
@@ -623,7 +631,10 @@ class TestAnnounce:
         from purser import cli
 
         monkeypatch.setattr(cli, "configure_logging", lambda _level: None)
-        monkeypatch.setattr(cli, "log", logging.getLogger("test-setup-code"))
+        # A structlog-shaped stand-in: the command logs with keywords
+        # (reason=...), which a stdlib logger rejects once an earlier test
+        # has turned INFO on.
+        monkeypatch.setattr(cli, "log", structlog.testing.CapturingLogger())
         monkeypatch.setattr(cli, "_run_migrations_checked", lambda: None)
 
         class Stop(Exception):

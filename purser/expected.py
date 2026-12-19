@@ -121,20 +121,35 @@ def reminded_clause(today: date_type) -> ColumnElement[bool]:
     return and_(Transaction.remind_on.is_not(None), Transaction.remind_on > today)
 
 
-def attention_of(tx: Transaction, today: date_type, *, proposed: bool) -> str | None:
+def attention_of(
+    tx: Transaction, today: date_type, *, proposed: bool, waiting: bool = False
+) -> str | None:
     """The Needs attention type that lists an open expected row on
     ``today``, or None: not late, held by a proposal (its review card lists
     it), or left out until a later ledger day. THE rule: the counts
     (``matching.late_expected_count``), the picture and the web app agree
-    through it."""
-    if (
-        tx.entry_terms is not None
-        or proposed
-        or not hand_entries.is_late(tx, today)
-        or reminded(tx, today)
-    ):
+    through it.
+
+    An occurrence its schedule entered (``entry_terms``, decision 250) is
+    an Unmatched entry once it has waited for its bank row
+    (``waiting``: ``due_entries.waiting_for_bank``) past the same window
+    as an entry recorded after the fact, the entry match window plus 2 days
+    (#1453, decision 398); one no bank row can come for (no bank feed) is
+    never listed."""
+    if proposed or reminded(tx, today):
+        return None
+    if tx.entry_terms is not None:
+        return UNMATCHED_ENTRY if waiting and entered_late(tx, today) else None
+    if not hand_entries.is_late(tx, today):
         return None
     return UNMATCHED_ENTRY if hand_entries.waits_for_the_bank(tx) else LATE_BILL
+
+
+def entered_late(tx: Transaction, today: date_type) -> bool:
+    """An entered occurrence dated further back than the entry match window
+    plus 2 days (``hand_entries.grace_days``): its bank row would have come
+    by now (#1453). ``matching.late_expected_count`` says it in SQL."""
+    return (today - tx.date).days > hand_entries.grace_days()
 
 
 def is_open(tx: Transaction) -> bool:
@@ -265,7 +280,10 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
     leg = matching.listed_leg(session, tx)
     others = [p for p in matching._real_legs(tx) if leg is None or p.id != leg.id]
     open_ = is_open(tx) and tx.entry_terms is None
-    proposed = open_ and (
+    can_match = matching.is_open(session, tx)
+    # An entered occurrence: only finding its bank row applies (#1453).
+    entered = can_match and tx.entry_terms is not None
+    proposed = (open_ or entered) and (
         session.execute(
             select(Match.id).where(Match.expected_id == tx.id, Match.state == "proposed")
         ).first()
@@ -275,7 +293,7 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
     return {
         "transaction_id": tx.id,
         "open": open_,
-        "can_match": matching.is_open(session, tx),
+        "can_match": can_match,
         "status": tx.status,
         "account_id": leg.account_id if leg else None,
         "account_name": leg.account.name if leg else None,
@@ -292,8 +310,18 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
         "recurring": schedule is not None and not one_time(schedule),
         "next_date": next_date(session, tx, schedule) if open_ else None,
         "hand_entry": hand_entries.is_hand_entry(tx),
-        "late": open_ and hand_entries.is_late(tx, today),
-        "attention": attention_of(tx, today, proposed=proposed) if open_ else None,
+        # As the unmatched report says it, entered occurrences included.
+        "late": (open_ or entered) and hand_entries.is_late(tx, today),
+        "attention": (
+            attention_of(
+                tx,
+                today,
+                proposed=proposed,
+                waiting=entered and tx.id in due_entries.waiting_for_bank(session, [tx]),
+            )
+            if open_ or entered
+            else None
+        ),
         "remind_on": tx.remind_on if open_ and reminded(tx, today) else None,
         "ledger_today": today,
         "resolution": resolution(session, tx),

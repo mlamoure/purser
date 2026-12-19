@@ -17,7 +17,10 @@ curl --fail --silent --show-error --location --retry 3 \
   --output "$scratch/trivy.tar.gz"
 echo "$checksum  $scratch/trivy.tar.gz" | sha256sum --check --status
 tar -xzf "$scratch/trivy.tar.gz" -C "$scratch" trivy
-"$scratch/trivy" image --download-db-only
+# The default source (mirror.gcr.io) can refuse a host outright (403), which
+# Trivy does not fall back from; then fetch the same database from ghcr.io.
+"$scratch/trivy" image --download-db-only \
+  || "$scratch/trivy" image --download-db-only --db-repository ghcr.io/aquasecurity/trivy-db:2
 # Keep the full report, including exceptions and lower severities, for review.
 "$scratch/trivy" image --skip-db-update --scanners vuln --ignorefile /dev/null \
   --format json --output "$reports/image.json" "$image"

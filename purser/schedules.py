@@ -33,7 +33,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import exists, or_, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, aliased, selectinload
 
 from purser import (
     appsettings,
@@ -43,6 +43,7 @@ from purser import (
     crypto,
     due_entries,
     events,
+    memos,
     occurrences,
     schedule_lines,
     voids,
@@ -929,6 +930,7 @@ def update_schedule(
     old_kind = amount_kind(schedule.amount_type, schedule.payment_amount)
     old_fixed = fixed_amount(schedule)
     old_name = schedule.name
+    old_memo = schedule.memo
     old_payee_name = _rule_payee_name(session, schedule)
     account = session.get(Account, schedule.account_id)
     assert account is not None
@@ -1132,6 +1134,13 @@ def update_schedule(
         old_name=old_name,
         old_payee_name=old_payee_name,
         actor_token_id=token.id,
+    )
+    # The occurrences' memos follow the schedule's while unchanged (decision 413).
+    memos.relabel(
+        session,
+        _live_instances(session, schedule, lock=False),
+        old=old_memo,
+        new=schedule.memo,
     )
     auto_confirmed = 0
     if rule_changed and schedule.status == "active":
@@ -2479,6 +2488,7 @@ def materialize_schedule(
                 schedule_id=schedule.id,
                 occurrence_date=due,
             )
+            memos.from_schedule(session, created_tx, schedule.memo)
             occurrences.ensure(session, created_tx)
             created += 1
             continue
@@ -2497,6 +2507,7 @@ def materialize_schedule(
             schedule_id=schedule.id,
             occurrence_date=due,
         )
+        memos.from_schedule(session, created_tx, schedule.memo)
         occurrences.ensure(session, created_tx)
         created += 1
     if enter_due and schedule.autopost_policy == "auto_post":
@@ -2849,6 +2860,29 @@ def _draft_and_evidence(
     return draft, evidence
 
 
+def _settled_by_schedules(session: Session, since: date_type) -> set[uuid.UUID]:
+    """The history rows a schedule's occurrence settled (#1458, decision
+    400): the bank row of each confirmed match to a schedule occurrence dated
+    ``since`` or later, followed to the row that carries it now. Settling a
+    split-line occurrence corrects the bank row into the schedule's split, so
+    the row detection reads is the correction's head."""
+    expected = aliased(Transaction)
+    posted = aliased(Transaction)
+    settled = list(
+        session.execute(
+            select(Match.posted_id)
+            .join(expected, expected.id == Match.expected_id)
+            .join(posted, posted.id == Match.posted_id)
+            .where(
+                Match.state == "confirmed",
+                expected.schedule_id.is_not(None),
+                posted.date >= since,
+            )
+        ).scalars()
+    )
+    return set(chain_heads(session, settled).values()) if settled else set()
+
+
 def detect_schedules(
     session: Session,
     *,
@@ -2861,7 +2895,8 @@ def detect_schedules(
     SUGGESTIONS (#233/#234) — never schedules. One-sided rows group by
     alias-resolved payee, merged transfers by the other real account (proposed
     once, on the payer's side). Re-running refreshes open rows; rejected
-    patterns and covered pairs are skipped by the fingerprint memory.
+    patterns and covered pairs are skipped by the fingerprint memory, and so
+    is a pattern one of whose rows a schedule's occurrence settled.
     ``counterparty`` narrows the scan to payments to that account (the
     liability-added hook), ``account_ref`` to one account."""
     from purser import suggestions as suggestions_service
@@ -2870,7 +2905,12 @@ def detect_schedules(
     only_account = (
         ledger_service.resolve_account(session, account_ref) if account_ref is not None else None
     )
-    rows = _history_rows(session, today - timedelta(days=DETECTION_LOOKBACK_DAYS))
+    since = today - timedelta(days=DETECTION_LOOKBACK_DAYS)
+    rows = _history_rows(session, since)
+    # A pattern a schedule already settles is that schedule's, whoever the
+    # rows name: a split-line schedule has no counterparty, and the bank's
+    # payee need not be the schedule's (#1458, decision 400).
+    settled = _settled_by_schedules(session, since)
     groups = _group_history(
         session,
         rows,
@@ -2879,6 +2919,8 @@ def detect_schedules(
     )
     touched: list[Suggestion] = []
     for (account_id, key), group in groups.items():
+        if any(o.transaction_id in settled for o in group.occurrences):
+            continue
         fingerprint = suggestions_service.schedule_fingerprint(account_id, key)
         if suggestions_service.is_suppressed(
             session,
@@ -3004,6 +3046,8 @@ def _line_items(
     projected: bool,
     transaction_id: uuid.UUID | None = None,
     label: str | None = None,
+    occurrence_date: date_type | None = None,
+    payee: str | None = None,
 ) -> list[core_forecasting.ExpectedItem]:
     """What a planned occurrence of ``schedule`` books on ``account``
     through its ``[Account]`` lines (decision 308): each line's amount
@@ -3018,6 +3062,8 @@ def _line_items(
             projected=projected,
             basis=core_forecasting.BASIS_FIXED,
             schedule_id=schedule.id,
+            occurrence_date=occurrence_date,
+            payee=payee,
         )
         for line in schedule.lines
         if line.account_id == account.id and line.amount != 0
@@ -3085,7 +3131,16 @@ def _projected_items(
             if rule_amount == 0:
                 continue
             if not own_side:
-                items.extend(_line_items(schedule, account, slot, projected=True))
+                items.extend(
+                    _line_items(
+                        schedule,
+                        account,
+                        slot,
+                        projected=True,
+                        occurrence_date=slot,
+                        payee=schedule.payee.name if schedule.payee else None,
+                    )
+                )
                 continue
             amount = -rule_amount if counterparty_side else rule_amount
             basis = instance_basis(
@@ -3110,6 +3165,8 @@ def _projected_items(
                     basis=basis,
                     range=band,
                     schedule_id=schedule.id,
+                    occurrence_date=slot,
+                    payee=schedule.payee.name if schedule.payee else None,
                 )
             )
     return items, len(schedules)
@@ -3245,6 +3302,8 @@ def forecast_items(
                 basis=basis,
                 range=band,
                 schedule_id=tx.schedule_id,
+                occurrence_date=tx.occurrence_date,
+                payee=tx.payee.name if tx.payee else None,
             )
         )
     # A planned occurrence on another account books its [Account] lines
@@ -3274,6 +3333,8 @@ def forecast_items(
                 projected=False,
                 transaction_id=tx.id,
                 label=tx.description or (tx.payee.name if tx.payee else None),
+                occurrence_date=tx.occurrence_date,
+                payee=tx.payee.name if tx.payee else None,
             )
         )
     instances = len(items)
@@ -3294,11 +3355,13 @@ def forecast_items(
 
 
 def forecast_account(
-    session: Session, *, account_ref: str, horizon_days: int = 30
+    session: Session, *, account_ref: str, horizon_days: int = 30, today: date_type | None = None
 ) -> dict[str, Any]:
+    """``today``: the ledger day a caller already read (a chart read reads
+    it once for history and forecast); the ledger day otherwise."""
     validate_horizon(horizon_days)
     account = ledger_service.resolve_account(session, account_ref)
-    today = clock.ledger_today()
+    today = today or clock.ledger_today()
     # Start where the register headline says the account is (decision 50):
     # the LIVE postings basis plus the holdings overlay. The basis
     # stays live rather than balance_asof(today) on purpose — a future-dated
@@ -3383,7 +3446,7 @@ def shortfall_scan_job() -> None:
             if limit is not None:
                 threshold_kind = "credit_limit"
                 threshold = limit
-                first = next((d.date for d in forecast.days if d.balance < -limit), None)
+                first = core_forecasting.first_below(forecast.days, -limit)
                 key_prefix = "credit_limit:"
             else:
                 threshold_kind = "minimum_balance"

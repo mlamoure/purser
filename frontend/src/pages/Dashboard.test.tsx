@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import { apiMock, mockApi, ok, fail } from "../test/api";
-import { accountOut } from "../test/fixtures";
+import { accountOut, netWorthChartOut } from "../test/fixtures";
 import { connectionOut, routeOverview } from "../test/overview";
 import { renderWithProviders } from "../test/render";
 import { meQuery } from "../lib/me";
@@ -86,7 +86,7 @@ describe("Dashboard accounts", () => {
   it("shows liabilities with the same sign as the liability rows (#540)", async () => {
     quietDashboard();
     mockApi({
-      "GET /networth": ok({ net_worth: "1120.00", assets: "1500.00", liabilities: "380.00" }),
+      "GET /charts/net-worth": ok(netWorthChartOut({ net_worth: "1120.00", assets: "1500.00", liabilities: "-380.00" })),
       "GET /accounts": ok([
         accountOut({
           id: "a-cc",

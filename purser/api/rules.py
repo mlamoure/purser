@@ -23,6 +23,7 @@ from purser.core import rules as core_rules
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import SECURITIES_PATH
+from purser.live.topics import LEDGER, live
 from purser.models import Rule
 
 # Strict: a window is a whole number of days, so 5.5, "5" and true are all
@@ -313,6 +314,7 @@ def _render_action(rule: Rule, paths: _Accounts) -> str:
     "",
     dependencies=[disclose(Emits(payee=True, rule_text=True, amount=("[].amount_exact",)))],
 )
+@live(LEDGER)
 def list_rules(
     session: DbSession,
     _: ReadToken,
@@ -548,6 +550,7 @@ class RuleLinkOut(BaseModel):
 
 
 @router.get("/{rule_id}/links", dependencies=[disclose(Emits(amount=("[].amount",)))])
+@live(LEDGER)
 def rule_links(
     rule_id: uuid.UUID,
     _: ReadToken,

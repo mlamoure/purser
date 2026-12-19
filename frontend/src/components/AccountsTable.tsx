@@ -8,14 +8,18 @@ import { api, errorDetail } from "../lib/api";
 import { formatMoney, sumMoney } from "../lib/money";
 import {
   ACCOUNT_GROUPS,
+  INVESTMENT_GROUPS,
+  INVESTMENT_GROUP_LABELS,
   OTHER_ACCOUNT_GROUP,
   accountGroupOf,
-  accountTypeLabel,
   type AccountGroupKey,
 } from "../lib/labels";
+import { providerName } from "../lib/feedProviders";
 import { cn } from "../lib/utils";
 import { Badge, Table, Td, Th } from "./ui";
-import { AccountIcon, assetKindLabel } from "./AccountIcon";
+import { LastSynced } from "./AccountFields";
+import { TypeIcon } from "./AccountIcon";
+import { connectionsQuery } from "./SyncNow";
 
 type AccountOut = components["schemas"]["AccountOut"];
 
@@ -44,25 +48,8 @@ export function useAccounts({ showHidden = false, showClosed = false } = {}) {
 
 export const NO_ACCOUNTS = "No accounts yet — connect a feed or create accounts via the API.";
 
-/** An account's type in words, "Asset · Vehicle" for a property account,
- * with its hidden/closed badges (#541). */
-function AccountTypeBadges({ account: a }: { account: AccountOut }) {
-  return (
-    <span className="flex flex-wrap items-center gap-1">
-      <Badge>
-        {a.type === "property"
-          ? `${accountTypeLabel(a.type)} · ${assetKindLabel(a.asset?.kind)}`
-          : accountTypeLabel(a.type)}
-      </Badge>
-      {a.hidden_at && <Badge>hidden</Badge>}
-      {a.closed_at && <Badge variant="amber">closed</Badge>}
-    </span>
-  );
-}
 
-export type AccountGroup = {
-  key: AccountGroupKey;
-  label: string;
+type Rows = {
   rows: AccountOut[];
   /** The exact sum of the rows' balances, or null when they mix currencies
    * (adding dollars to euros would be a number nobody holds). */
@@ -70,22 +57,53 @@ export type AccountGroup = {
   currency: string;
 };
 
+/** Investment accounts under one of their groups (#1343). */
+export type AccountSubgroup = Rows & { key: string; label: string };
+
+export type AccountGroup = Rows & {
+  key: AccountGroupKey;
+  label: string;
+  /** Investments only, when its accounts span more than one group:
+   * Brokerage, Retirement, Other, in that order, each with its subtotal. */
+  subgroups?: AccountSubgroup[];
+};
+
+function rowsOf(members: AccountOut[]): Rows {
+  const currencies = new Set(members.map((a) => a.currency.trim().toUpperCase()));
+  return {
+    rows: members,
+    subtotal: currencies.size <= 1 ? sumMoney(members.map((a) => a.balance)) : null,
+    currency: members[0]?.currency ?? "USD",
+  };
+}
+
+/** Investment accounts by their group (decision 336), empty groups dropped;
+ * undefined when they all sit in one, which then needs no sub-heading. */
+function investmentSubgroups(members: AccountOut[]): AccountSubgroup[] | undefined {
+  const groups = INVESTMENT_GROUPS.map((key) => ({
+    key,
+    label: INVESTMENT_GROUP_LABELS[key],
+    ...rowsOf(members.filter((a) => (a.investment_group ?? "brokerage") === key)),
+  })).filter((g) => g.rows.length > 0);
+  return groups.length > 1 ? groups : undefined;
+}
+
 /** Rows into the Dashboard's groups (#593), in display order, empty groups
  * dropped. Every row lands in exactly one group, keeping the API's order
- * inside it. */
+ * inside it; Investments' rows follow its sub-groups' order when it has
+ * them. */
 export function groupAccounts(rows: AccountOut[]): AccountGroup[] {
   const defs = [...ACCOUNT_GROUPS, OTHER_ACCOUNT_GROUP];
   return defs
     .map((def) => {
       const members = rows.filter((a) => accountGroupOf(a.type) === def.key);
-      const currencies = new Set(members.map((a) => a.currency.trim().toUpperCase()));
-      const currency = members[0]?.currency ?? "USD";
+      const subgroups = def.key === "investments" ? investmentSubgroups(members) : undefined;
       return {
         key: def.key,
         label: def.label,
-        rows: members,
-        subtotal: currencies.size <= 1 ? sumMoney(members.map((a) => a.balance)) : null,
-        currency,
+        ...rowsOf(subgroups ? subgroups.flatMap((g) => g.rows) : members),
+        subtotal: rowsOf(members).subtotal,
+        ...(subgroups ? { subgroups } : {}),
       };
     })
     .filter((g) => g.rows.length > 0);
@@ -144,8 +162,11 @@ export function useCollapsedGroups(storageKey: string) {
  * Two variants share the groups and the rendering (#617):
  * - `summary` (the Dashboard): name and balance, a secured asset's equity
  *   under its name.
- * - `detailed` (the Accounts page): adds the Type column with the hidden and
- *   closed badges, and the storage path as a quiet second line (#541).
+ * - `detailed` (the Accounts page): adds the hidden and closed badges, the
+ *   storage path as a quiet second line (#541), and where the transactions
+ *   come from in the two fields the account page uses, Synced through and
+ *   Last synced (#1489).
+ * The type icon names the type on hover in both (#1489): no Type column. 
  * Each variant remembers its collapsed groups under its own storage key. */
 export function GroupedAccountsTable({
   rows,
@@ -156,14 +177,58 @@ export function GroupedAccountsTable({
 }) {
   const detailed = variant === "detailed";
   const [collapsed, toggle] = useCollapsedGroups(COLLAPSED_GROUPS_KEYS[variant]);
+  const connections = useQuery({ ...connectionsQuery, enabled: detailed && rows.some((a) => a.connection_id) });
+  const lastFetch = (a: AccountOut) => connections.data?.find((c) => c.id === a.connection_id);
   const groups = groupAccounts(rows);
+  const renderRow = (a: AccountOut) => (
+    <Pickable key={a.id} anchor={{ kind: "account", account_id: a.id }} label={`Account · ${a.name}`}>
+    <tr className="hover:bg-muted/50">
+      <Td>
+        <span className="flex flex-wrap items-center gap-2 pl-2">
+          <span className="flex text-muted-foreground">
+            <TypeIcon type={a.type} kind={a.asset?.kind} />
+          </span>
+          <Link to={`/accounts/${a.id}`} className="min-w-0 break-words font-semibold hover:underline">
+            {a.name}
+          </Link>
+          {detailed && a.hidden_at && <Badge>hidden</Badge>}
+          {detailed && a.closed_at && <Badge variant="amber">closed</Badge>}
+        </span>
+        {detailed ? (
+          <div className="pl-8 font-mono text-xs text-muted-foreground">{a.path}</div>
+        ) : (
+          a.secured_loan_ids.length > 0 &&
+          a.equity != null && (
+            <div className="pl-8 text-xs text-muted-foreground">
+              Equity {formatMoney(a.equity, { currency: a.currency })}
+            </div>
+          )
+        )}
+      </Td>
+      {detailed && (
+        <>
+          <Td className="text-sm">{a.feed_provider ? providerName(a.feed_provider) : "Entered by hand"}</Td>
+          <Td className="text-sm">
+            {a.connection_id && connections.data && <LastSynced at={lastFetch(a)?.last_fetch_at} />}
+          </Td>
+        </>
+      )}
+      <Td className="whitespace-nowrap text-right tabular-nums">{formatMoney(a.balance, { currency: a.currency })}</Td>
+    </tr>
+    </Pickable>
+  );
 
   return (
     <Table>
       <thead>
         <tr>
           <Th>Account</Th>
-          {detailed && <Th>Type</Th>}
+          {detailed && (
+            <>
+              <Th>Synced through</Th>
+              <Th>Last synced</Th>
+            </>
+          )}
           <Th className="text-right">Balance</Th>
         </tr>
       </thead>
@@ -172,7 +237,7 @@ export function GroupedAccountsTable({
         return (
           <tbody key={g.key} aria-label={g.label}>
             <tr className="bg-muted/40">
-              <Td className="py-1.5" colSpan={detailed ? 2 : undefined}>
+              <Td className="py-1.5" colSpan={detailed ? 3 : undefined}>
                 <button
                   type="button"
                   aria-expanded={open}
@@ -187,43 +252,24 @@ export function GroupedAccountsTable({
                   <span className="font-normal normal-case tracking-normal">· {g.rows.length}</span>
                 </button>
               </Td>
-              <Td className="py-1.5 text-right text-xs font-semibold text-muted-foreground">
+              <Td className="py-1.5 text-right text-xs font-semibold tabular-nums text-foreground">
                 {g.subtotal == null ? "Mixed currencies" : formatMoney(g.subtotal, { currency: g.currency })}
               </Td>
             </tr>
             {open &&
-              g.rows.map((a) => (
-                <Pickable key={a.id} anchor={{ kind: "account", account_id: a.id }} label={`Account · ${a.name}`}>
-                <tr className="hover:bg-muted/50">
-                  <Td>
-                    <span className="flex items-center gap-2 pl-2">
-                      <span className="text-muted-foreground">
-                        <AccountIcon type={a.type} kind={a.asset?.kind} />
-                      </span>
-                      <Link to={`/accounts/${a.id}`} className="font-medium hover:underline">
-                        {a.name}
-                      </Link>
-                    </span>
-                    {detailed ? (
-                      <div className="pl-8 font-mono text-xs text-muted-foreground">{a.path}</div>
-                    ) : (
-                      a.secured_loan_ids.length > 0 &&
-                      a.equity != null && (
-                        <div className="pl-8 text-xs text-muted-foreground">
-                          Equity {formatMoney(a.equity, { currency: a.currency })}
-                        </div>
-                      )
-                    )}
-                  </Td>
-                  {detailed && (
-                    <Td>
-                      <AccountTypeBadges account={a} />
-                    </Td>
-                  )}
-                  <Td className="text-right">{formatMoney(a.balance, { currency: a.currency })}</Td>
-                </tr>
-                </Pickable>
-              ))}
+              (g.subgroups
+                ? g.subgroups.flatMap((sub) => [
+                    <tr key={`sub-${sub.key}`}>
+                      <Th scope="rowgroup" className="py-1 pl-6 text-xs font-medium normal-case text-muted-foreground" colSpan={detailed ? 3 : undefined}>
+                        {sub.label}
+                      </Th>
+                      <Td className="py-1 text-right text-xs tabular-nums text-muted-foreground">
+                        {sub.subtotal == null ? "Mixed currencies" : formatMoney(sub.subtotal, { currency: sub.currency })}
+                      </Td>
+                    </tr>,
+                    ...sub.rows.map(renderRow),
+                  ])
+                : g.rows.map(renderRow))}
           </tbody>
         );
       })}

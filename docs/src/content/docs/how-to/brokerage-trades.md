@@ -121,8 +121,17 @@ adjustment (invested cash)** in the register, dated the broker's balance
 date. Afterwards the account's balance, and net worth, equal what the broker
 reported. The entry is a securities trade too: never spending or income.
 
-It is on by default for every brokerage account whose holdings come from the
-feed, and it never fires on data it cannot trust:
+A sync's holdings and the broker's balance date count on your household's
+day (the `timezone` setting), so an evening sync is that evening's, even when
+it is already the next day in UTC.
+
+Purser adjusts cash by default for brokerage accounts with holdings from
+the feed. It skips the adjustment in these cases:
+
+- the holdings include unvested units;
+- the broker reports a cash amount that disagrees with the balance minus
+  the value of the holdings;
+- the account uses a different currency from `equity.securities`;
 
 - the balance has no date, is dated after the holdings, or is older than the
   feed-stale threshold (`feed_stale_days`, see

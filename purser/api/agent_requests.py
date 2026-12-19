@@ -9,7 +9,7 @@ from pydantic import AwareDatetime
 
 from purser import privacy
 from purser.admin.auth import ReadToken, SessionToken, require_read
-from purser.agent_ui import changes, requests, settings
+from purser.agent_ui import changes, prompts, requests, settings
 from purser.agent_ui.errors import RequestError
 from purser.agent_ui.schemas import (
     ActivityIn,
@@ -27,12 +27,14 @@ from purser.agent_ui.schemas import (
     RequestOut,
     RequestStatus,
     SeenIn,
+    StartingQuestions,
     StatusOut,
     Summary,
 )
 from purser.api.disclosure import disclose
 from purser.config import get_settings
 from purser.db import DbSession, consistent_read
+from purser.live.topics import AGENT_REQUESTS, CLOCK, SETTINGS, TOKENS, WRITES, live, not_live
 from purser.models import ApiToken
 
 router = APIRouter(prefix="/agent-requests", tags=["agent requests"])
@@ -74,6 +76,7 @@ def create(body: CreateIn, token: SessionToken, session: DbSession) -> RequestOu
 
 
 @router.get("", dependencies=[_WITHHOLD], response_model=list[PanelItem | CompactItem])
+@live(AGENT_REQUESTS)
 def list_requests(
     request: Request,
     token: ReadToken,
@@ -84,7 +87,8 @@ def list_requests(
     for_pins: Annotated[
         bool,
         Query(
-            description="For sign-ins, transaction threads eligible for a row pin, newest first."
+            description="For sign-ins, transaction and holding threads eligible for a row "
+            "pin, newest first."
         ),
     ] = False,
     before_id: Annotated[
@@ -95,7 +99,9 @@ def list_requests(
         Query(description="For the sign-in thread list, whether the cursor was queued or claimed."),
     ] = None,
 ) -> list[CompactItem]:
-    _hear(session, token)
+    # A /live re-run the server starts is not the agent calling (#1331).
+    if request.scope.get("purser.live") != "push":
+        _hear(session, token)
     return requests.list_items(
         session,
         status=status,
@@ -111,9 +117,19 @@ def list_requests(
 
 
 @router.get("/summary", dependencies=[_NO_DISCLOSURE])
+@live(AGENT_REQUESTS, SETTINGS, TOKENS, CLOCK)
 def summary(_token: ReadToken, session: DbSession) -> Summary:
     consistent_read(session)
     return requests.summary(session)
+
+
+@router.get("/questions", dependencies=[_NO_DISCLOSURE])
+@live()
+def starting_questions(_token: ReadToken) -> dict[str, StartingQuestions]:
+    """Starting questions per pickable kind and mode, shipped with Purser
+    beside the prompt templates (decision 331): text the person can send or
+    edit. A kind with none is left out."""
+    return prompts.starting_questions()
 
 
 @router.post("/clear")
@@ -124,6 +140,7 @@ def clear(token: SessionToken, session: DbSession) -> ClearOut:
 
 
 @router.get("/{id}", dependencies=[_WITHHOLD])
+@live(AGENT_REQUESTS)
 def get(id: UUID, request: Request, _token: ReadToken, session: DbSession) -> RequestOut:
     consistent_read(session)
     return requests.get_request(session, id, withheld=_withheld(request))
@@ -162,6 +179,7 @@ def release(id: UUID, body: ReleaseIn, token: AgentToken, session: DbSession) ->
 
 
 @router.get("/{id}/changes", dependencies=[_WITHHOLD], response_model=PanelChangesOut | ChangesOut)
+@live(*WRITES)
 def get_changes(id: UUID, request: Request, token: ReadToken, session: DbSession) -> ChangesOut:
     consistent_read(session)
     return changes.get(
@@ -195,6 +213,7 @@ class AgentUiConfigOut(settings.SettingsOut):
 
 
 @presentation_router.get("/config/agent-ui", dependencies=[_NO_DISCLOSURE])
+@live(SETTINGS)
 def presentation(_token: SessionToken, session: DbSession) -> AgentUiConfigOut:
     return AgentUiConfigOut(
         **settings.presentation(session).model_dump(),
@@ -208,6 +227,7 @@ def presentation(_token: SessionToken, session: DbSession) -> AgentUiConfigOut:
     response_class=Response,
     responses={200: {"content": {"image/svg+xml": {"schema": {"type": "string"}}}}},
 )
+@not_live("file download")
 def icon(_token: SessionToken, session: DbSession) -> Response:
     svg = settings.icon(session)
     if svg is None:

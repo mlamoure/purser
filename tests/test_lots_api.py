@@ -139,15 +139,11 @@ def test_allocated_sale_and_realized_gains(admin_client: TestClient, broker: str
     writer = _headers(admin_client, ["read", "write"])
     _commit(admin_client, broker, _body("ACME", ROWS), writer)
     position = admin_client.get(f"/accounts/{broker}/positions").json()[0]
+    # A transfer out still names its lots; a sale of shares all in lots
+    # draws by the account's method (decision 370), tested below.
     refused = admin_client.post(
         f"/positions/{position['id']}/events",
-        json={
-            "kind": "sell",
-            "occurred_on": today().isoformat(),
-            "quantity": "2",
-            "price": "150",
-            "proceeds_to": "none",
-        },
+        json={"kind": "transfer_out", "occurred_on": today().isoformat(), "quantity": "2"},
         headers=writer,
     )
     assert refused.status_code == 422
@@ -567,7 +563,9 @@ def test_closed_lots_from_an_earlier_position_page_in_acquisition_order(admin_cl
     }
     _response(admin_client.patch(f"/accounts/{broker}", json={"holdings_source": "feed"}))
     stale = _response(admin_client.get(f"/accounts/{broker}/holdings/summary"))
-    assert stale["lines"][0]["source"] == "manual" and stale["lines"][0]["open_lots"] is None
+    # Switched to the feed, the account keeps its lots and the line shows
+    # them (#1324, decision 364).
+    assert stale["lines"][0]["source"] == "manual" and stale["lines"][0]["open_lots"] == 1
 
 
 def test_award_only_summary_is_outside_owned_totals_and_sums_same_day_ordinal_vests(
@@ -657,3 +655,54 @@ def test_lot_opened_by_a_direct_vest_shows_the_recorded_vest(admin_client, broke
     )
     assert limited["vest"].get("price") is None
     assert Decimal(limited["vest"]["delivered"]) == 6
+
+
+def test_a_description_symbol_has_no_position(admin_client, broker):
+    """A feed holding named by a description (a plan fund) is no ticker, so
+    no position can have it: asking for its positions lists none (#1324),
+    and the holding page shows the feed's line."""
+    path = f"/accounts/{broker}/positions"
+    for params in (
+        {"symbol": "TARGET 2045 TRUST"},
+        {"symbol": "TARGET 2045 TRUST", "include_closed": True},
+    ):
+        assert _response(admin_client.get(path, params=params)) == []
+
+
+def test_a_sale_names_no_lots_when_every_share_is_in_one(
+    admin_client: TestClient, broker: str
+) -> None:
+    """Decision 370: the account's method (first in by default) draws a sale
+    sent with neither `lot_method` nor `lots`; with shares outside every lot
+    the sale must still name them."""
+    writer = _headers(admin_client, ["read", "write"])
+    _commit(admin_client, broker, _body("ACME", ROWS), writer)
+    position = admin_client.get(f"/accounts/{broker}/positions").json()[0]
+    sale = {
+        "kind": "sell",
+        "occurred_on": today().isoformat(),
+        "quantity": "2",
+        "price": "150",
+        "proceeds_to": "none",
+    }
+    sold = admin_client.post(f"/positions/{position['id']}/events", json=sale, headers=writer)
+    assert sold.status_code == 201, sold.text
+    gains = admin_client.get(
+        f"/accounts/{broker}/realized-gains", params={"year": today().year}, headers=writer
+    ).json()
+    assert gains["long"]["cost_basis"] == "202.5000"  # LOT-A, the oldest
+    bought = admin_client.post(
+        f"/positions/{position['id']}/events",
+        json={
+            "kind": "buy",
+            "occurred_on": today().isoformat(),
+            "quantity": "1",
+            "price": "140",
+            "unallocated": True,
+        },
+        headers=writer,
+    )
+    assert bought.status_code == 201, bought.text
+    refused = admin_client.post(f"/positions/{position['id']}/events", json=sale, headers=writer)
+    assert refused.status_code == 422
+    assert refused.json()["detail"]["code"] == "allocation_required"

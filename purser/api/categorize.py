@@ -11,6 +11,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.db import DbSession
 from purser.ledger import LedgerError
+from purser.live.topics import CLOCK, LEDGER, SETTINGS, live
 
 router = APIRouter(prefix="/categorize", tags=["categorize"])
 
@@ -44,6 +45,7 @@ class CategorizeStatus(BaseModel):
 
 
 @router.get("/status", dependencies=[disclose(NOTHING)])
+@live(LEDGER, SETTINGS, CLOCK)
 def status(token: ReadToken, session: DbSession) -> CategorizeStatus:
     """Provider configuration (never the key) and where the automatic pass
     stands today: the daily limit, how many transactions it has sent, and how

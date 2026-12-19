@@ -8,6 +8,8 @@ import { AgentProvider, useAgentPageFilters, useAgentUi } from "./AgentProvider"
 import { createMockAgentUi } from "./testClient";
 import { Pickable } from "./Pickable";
 import { pickItems } from "./PickLayer";
+import { figureAnchor, performanceFilters } from "./performanceAnchors";
+import { startingQuestions, type Anchor } from "./types";
 
 beforeEach(() => {
   mockApi({
@@ -324,5 +326,137 @@ describe("picking and sending", () => {
     await user.click(screen.getByRole("link", { name: "Go to Spending" }));
     await user.click(page);
     expect(screen.getByRole("textbox")).toHaveValue("");
+  });
+});
+
+describe("starting questions (#1344 E, decision 331)", () => {
+  const gain = figureAnchor("your_gain", { group: "retirement" }, { period: "3y", benchmarks: [] });
+
+  function FigurePage() {
+    useAgentPageFilters(performanceFilters({
+      scope: { group: "retirement" }, view: { period: "3y", benchmarks: [], end: "2026-06-30" }, extra: { tab: "performance" },
+    }));
+    return (
+      <Pickable anchor={gain} label="Your gain · +$40.00">
+        <div>Your gain</div>
+      </Pickable>
+    );
+  }
+
+  it("offers the picked kind's questions in its mode, to send or edit, with the view", async () => {
+    const client = createMockAgentUi({ state: "connected" });
+    const send = vi.spyOn(client, "send");
+    const { user } = renderWithProviders(
+      <AgentProvider isAdmin client={client}><FigurePage /></AgentProvider>,
+      { route: "/investments?tab=performance" },
+    );
+    await user.click(await screen.findByRole("button", { name: "Ask Agent" }));
+    await user.click(screen.getByText("Your gain"));
+    const composer = await screen.findByRole("dialog", { name: "Ask Agent" });
+    const offered = await within(composer).findByRole("list", { name: "Starting questions" });
+    expect(within(offered).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "How is this figure worked out?", "Which holdings helped most and which hurt?",
+    ]);
+    await user.click(within(offered).getByRole("button", { name: "How is this figure worked out?" }));
+    const text = within(composer).getByRole("textbox", { name: "Your message" });
+    expect(text).toHaveValue("How is this figure worked out?");
+    expect(text).toHaveFocus();
+    // The figure kind has none for a change.
+    await user.click(within(composer).getByRole("button", { name: "Have it change something" }));
+    expect(within(composer).queryByRole("list", { name: "Starting questions" })).not.toBeInTheDocument();
+    await user.click(within(screen.getByRole("group", { name: "Request mode" })).getByRole("button", { name: "Ask" }));
+    await user.type(text, " Briefly.");
+    await user.keyboard("{Control>}{Enter}{/Control}");
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0][0]).toEqual({
+      mode: "question",
+      text: "How is this figure worked out? Briefly.",
+      anchors: [{ kind: "figure", figure: "your_gain", group: "retirement", period: "3y", benchmark: [] }],
+      view: {
+        route: "/investments",
+        filters: { tab: "performance", group: "retirement", period: "3y", as_of: "2026-06-30", benchmark: ["none"] },
+      },
+    });
+  });
+
+  it("offers none for several items when there is no set for several", () => {
+    const questions = { figure: { question: ["Example?"], change: [] } };
+    const item = (anchor: Anchor) => ({ anchor, label: anchor.kind });
+    expect(startingQuestions(questions, { mode: "question", items: [item(gain)] })).toEqual(["Example?"]);
+    expect(startingQuestions(questions, { mode: "question", items: [item(gain), item(checking)] })).toEqual([]);
+    expect(startingQuestions(undefined, { mode: "question", items: [item(gain)] })).toEqual([]);
+  });
+});
+
+describe("several items in one request (#1341 2c)", () => {
+  it("adds another item from the popover, keeping the mode and the words, and sends them together", async () => {
+    const { user, send } = demo({ state: "connected" });
+    await user.click(await screen.findByRole("button", { name: "Have Agent change…" }));
+    await user.click(screen.getByText("Grove Market"));
+    let composer = await screen.findByRole("dialog", { name: "Have Agent change something" });
+    await user.type(within(composer).getByRole("textbox", { name: "Your message" }), "Compare these two.");
+    await user.click(within(composer).getByRole("button", { name: "+ add another item" }));
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Click another item to add it to your request.");
+    await user.click(screen.getByText("Checking"));
+    composer = await screen.findByRole("dialog", { name: "Have Agent change something" });
+    const picked = within(composer).getByRole("list", { name: "Picked items" });
+    expect(within(picked).getAllByRole("listitem").map((item) => item.textContent))
+      .toEqual(["Transaction · Grove Market", "Account · Checking"]);
+    expect(within(composer).getByRole("textbox", { name: "Your message" })).toHaveValue("Compare these two.");
+    // Two items: the questions for several, in the request's mode (none for a change).
+    expect(within(composer).queryByRole("list", { name: "Starting questions" })).not.toBeInTheDocument();
+    await user.click(within(composer).getByRole("button", { name: "Ask" }));
+    const offered = await within(composer).findByRole("list", { name: "Starting questions" });
+    expect(within(offered).getAllByRole("button").map((b) => b.textContent))
+      .toEqual(["Compare these.", "Which did better over the period, and why?"]);
+    await user.click(within(composer).getByRole("button", { name: "Have it change something" }));
+    await user.click(within(composer).getByRole("button", { name: /^Send to Agent/ }));
+    await waitFor(() => expect(send).toHaveBeenCalledOnce());
+    expect(send.mock.calls[0][0]).toMatchObject({ mode: "change", text: "Compare these two.", anchors: [transaction, checking] });
+  });
+
+  it("goes back to the request as it was when the extra pick is cancelled", async () => {
+    const { user } = demo({ state: "connected" });
+    await user.click(await screen.findByRole("button", { name: "Ask Agent" }));
+    await user.click(screen.getByText("Food"));
+    await user.click(within(await screen.findByRole("dialog", { name: "Ask Agent" })).getByRole("button", { name: "+ add another item" }));
+    await user.keyboard("{Escape}");
+    const composer = await screen.findByRole("dialog", { name: "Ask Agent" });
+    expect(within(within(composer).getByRole("list", { name: "Picked items" })).getAllByRole("listitem")).toHaveLength(1);
+  });
+});
+
+describe("starting questions by variant (#1341 2c)", () => {
+  const item = (anchor: Anchor) => ({ anchor, label: anchor.kind });
+  const questions = {
+    chart: { question: ["Any chart?"], change: [] },
+    "chart.investment_performance": { question: ["Growth?"], change: [] },
+    lot: { question: ["This lot?"], change: [] },
+    "lot.not_in_a_lot": { question: ["Which purchases?"], change: [] },
+    "lot.over_count": { question: ["Which sale?"], change: [] },
+    many: { question: ["Compare these."], change: [] },
+  };
+  const spending: Anchor = { kind: "chart", chart: "spending", range: "1y" };
+  const growth: Anchor = { kind: "chart", chart: "investment_performance", range: "1y" };
+  const lot: Anchor = { kind: "lot", account_id: "a", symbol: "QHOLD", lot_id: "l" };
+  const rest: Anchor = { kind: "lot", account_id: "a", symbol: "QHOLD" };
+
+  it("offers a chart's or the shares in no lot's own, else the kind's, and for several items their own", () => {
+    const ask = (...anchors: Anchor[]) => startingQuestions(questions, { mode: "question", items: anchors.map(item) });
+    expect(ask(spending)).toEqual(["Any chart?"]);
+    expect(ask(growth)).toEqual(["Growth?"]);
+    expect(ask(lot)).toEqual(["This lot?"]);
+    expect(ask(rest)).toEqual(["Which purchases?"]);
+    // More than one item, of any kinds: the questions for several.
+    expect(ask(spending, growth)).toEqual(["Compare these."]);
+    expect(ask(lot, rest)).toEqual(["Compare these."]);
+    expect(ask(lot, spending)).toEqual(["Compare these."]);
+    expect(startingQuestions(questions, { mode: "change", items: [item(lot), item(rest)] })).toEqual([]);
+  });
+
+  it("offers the questions an item names when its anchor alone does not tell them (#1324)", () => {
+    const overCount = { ...item(rest), questions: "lot.over_count" };
+    expect(startingQuestions(questions, { mode: "question", items: [overCount] })).toEqual(["Which sale?"]);
   });
 });

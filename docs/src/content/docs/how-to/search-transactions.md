@@ -10,7 +10,13 @@ account** box, with your search). Its search box, the one above every register, 
 MCP tool `search_transactions` all read the same syntax. Every part of a search must match; there is no `OR`
 (run two searches instead).
 
-**Add transaction** records a manual transaction in an account you choose.
+**Add transaction** records a manual transaction in an account you choose,
+with an optional **Memo**: your own note, the line under the payee on every
+list of transactions. A row's **bank text** (the text the bank or the imported
+file gave it) is not shown on the row; it is in the row's **History**. Change a
+memo from the row's **Edit transaction…**: it makes no correction, even on a
+posted row. Agents set it with `set_memo` or `memo=` on `create_transaction` /
+`update_transaction`, and over the API with `PUT /transactions/{id}/memo`.
 On a synced account, it counts from its date and appears under **Not cleared**
 until the bank's row matches it. The status filter offers **All activity**,
 **Posted only**, **Pending only**, **Not cleared** and **Upcoming**.
@@ -21,7 +27,7 @@ See [Register views](../../explanation/matching/#register-views).
 
 | Search | Finds |
 | --- | --- |
-| `coffee` | rows whose payee, description or memo contains "coffee" |
+| `coffee` | rows whose payee, bank text or memo contains "coffee" |
 | `star` | "Starbucks" too: a word matches anywhere inside the text, as you type |
 | `whole foods` | rows containing both words, in any field and any order |
 | `"whole foods"` | the exact phrase, in one field |
@@ -42,7 +48,7 @@ works on words of 3 to 32 letters without digits, alone or after a field
 When a search of a single word finds nothing, Purser may answer "Did you mean
 …?" with the query rewritten to a word one typo away that does occur in your
 transactions. Agents receive it as `did_you_mean`, except when they withhold
-payees or descriptions, because the suggestion is a word from your own text.
+payees or descriptions (bank text and memos), because the suggestion is a word from your own text.
 
 A search can be up to 1,000 characters and 40 terms long; a longer one is
 refused with a message saying so.
@@ -52,8 +58,8 @@ refused with a message saying so.
 | Search | Finds |
 | --- | --- |
 | `payee:costco` | the payee only |
-| `desc:"card purchase"` | the description only (`description:` works too) |
-| `memo:lunch` | the posting memos only |
+| `desc:"card purchase"` | the bank text only (`description:` works too) |
+| `memo:lunch` | the memos only: the row's own and its split lines' |
 | `account:checking` | rows on an account whose name or path contains "checking" |
 | `category:dining` | rows in a category whose name or path contains "dining", subcategories included |
 
@@ -61,7 +67,7 @@ Put a minus in front of any of them to exclude instead: `-payee:costco`,
 `-category:groceries`.
 
 A word with a colon that is not one of these fields is ordinary text, because
-bank descriptions often contain colons (`REF:12345`). A field name one letter
+bank text often contains colons (`REF:12345`). A field name one letter
 off, such as `paye:`, is answered with an error that names the fields; put it
 in quotes (`"paye:x"`) to search the text itself.
 

@@ -44,12 +44,17 @@ export function OccurrenceCertainty({ value }: { value?: Certainty | null }) {
   </details>;
 }
 
-export function OccurrenceEvidence({ transactionId, slot, onSaved }: {
+/** The evidence form for one occurrence's amount or date certainty. Bills &
+ * income opens it from an occurrence's ⋯ menu, under the row (#1498), with
+ * `onCancel` and `firstRef`; the forecast's details list keeps it behind its
+ * "Update evidence" disclosure (`OccurrenceEvidence`). */
+export function EvidenceForm({ transactionId, slot, onSaved, onCancel, firstRef }: {
   transactionId?: string;
   slot?: components["schemas"]["SlotOut"];
   onSaved: () => void;
+  onCancel?: () => void;
+  firstRef?: (el: HTMLElement | null) => void;
 }) {
-  const [open, setOpen] = useState(false);
   const [dimension, setDimension] = useState<"amount" | "date">("amount");
   const [state, setState] = useState<Evidence["state"]>("estimated");
   const [source, setSource] = useState<Evidence["source"]>("user");
@@ -71,25 +76,39 @@ export function OccurrenceEvidence({ transactionId, slot, onSaved }: {
     },
     onSuccess: onSaved,
   });
+  return <div className="mt-2 flex flex-col gap-2 text-xs">
+    <Label>Dimension<select ref={firstRef} className={selectClass} aria-label="Evidence dimension" value={dimension} onChange={e => { setDimension(e.target.value as "amount" | "date"); setValue(""); }}>
+      <option value="amount">Amount</option><option value="date">Date</option>
+    </select></Label>
+    <Label>Certainty<select className={selectClass} aria-label="Evidence certainty" value={state} onChange={e => setState(e.target.value as Evidence["state"])}>
+      <option value="estimated">Estimated</option><option value="confirmed">Confirmed by evidence</option>
+    </select></Label>
+    <Label>Source<select className={selectClass} aria-label="Evidence source" value={source} onChange={e => setSource(e.target.value as Evidence["source"])}>
+      {["history", "statement", "payroll", "invoice", "approval", "user", "agent", "other"].map(s => <option key={s} value={s}>{s}</option>)}
+    </select></Label>
+    <Label>As of<Input type="date" aria-label="Evidence as of" value={asOf} onChange={e => setAsOf(e.target.value)} /></Label>
+    <Label>Evidence<Input aria-label="Evidence note" maxLength={500} value={note} onChange={e => setNote(e.target.value)} /></Label>
+    {!slot && <Label>Value (leave blank to keep current)<Input aria-label="Evidence value" type={dimension === "date" ? "date" : "text"} value={value} onChange={e => setValue(e.target.value)} /></Label>}
+    <p>{slot && "The forecast amount and date stay unchanged. "}Only this dimension of this occurrence changes. Confirmation does not post a transaction.</p>
+    <div className="flex gap-2">
+      <Button size="sm" disabled={!asOf || !note.trim() || save.isPending} onClick={() => save.mutate()}>Save evidence</Button>
+      {onCancel && <Button size="sm" variant="ghost" onClick={onCancel}>Cancel</Button>}
+    </div>
+    {save.error && <ErrorText>{save.error.message}</ErrorText>}
+    {save.isSuccess && <p role="status">Evidence saved.</p>}
+  </div>;
+}
+
+/** The evidence form behind an "Update evidence" disclosure (the forecast's
+ * upcoming details on an account page). */
+export function OccurrenceEvidence({ transactionId, slot, onSaved }: {
+  transactionId?: string;
+  slot?: components["schemas"]["SlotOut"];
+  onSaved: () => void;
+}) {
+  const [open, setOpen] = useState(false);
   return <details className="mt-1 text-xs" onToggle={e => setOpen(e.currentTarget.open)}>
     <summary className="cursor-pointer underline">Update evidence</summary>
-    {open && <div className="mt-2 flex flex-col gap-2">
-      <Label>Dimension<select className={selectClass} aria-label="Evidence dimension" value={dimension} onChange={e => { setDimension(e.target.value as "amount" | "date"); setValue(""); }}>
-        <option value="amount">Amount</option><option value="date">Date</option>
-      </select></Label>
-      <Label>Certainty<select className={selectClass} aria-label="Evidence certainty" value={state} onChange={e => setState(e.target.value as Evidence["state"])}>
-        <option value="estimated">Estimated</option><option value="confirmed">Confirmed by evidence</option>
-      </select></Label>
-      <Label>Source<select className={selectClass} aria-label="Evidence source" value={source} onChange={e => setSource(e.target.value as Evidence["source"])}>
-        {["history", "statement", "payroll", "invoice", "approval", "user", "agent", "other"].map(s => <option key={s} value={s}>{s}</option>)}
-      </select></Label>
-      <Label>As of<Input type="date" aria-label="Evidence as of" value={asOf} onChange={e => setAsOf(e.target.value)} /></Label>
-      <Label>Evidence<Input aria-label="Evidence note" maxLength={500} value={note} onChange={e => setNote(e.target.value)} /></Label>
-      {!slot && <Label>Value (leave blank to keep current)<Input aria-label="Evidence value" type={dimension === "date" ? "date" : "text"} value={value} onChange={e => setValue(e.target.value)} /></Label>}
-      <p>{slot && "The forecast amount and date stay unchanged. "}Only this dimension of this occurrence changes. Confirmation does not post a transaction.</p>
-      <Button size="sm" disabled={!asOf || !note.trim() || save.isPending} onClick={() => save.mutate()}>Save evidence</Button>
-      {save.error && <ErrorText>{save.error.message}</ErrorText>}
-      {save.isSuccess && <p role="status">Evidence saved.</p>}
-    </div>}
+    {open && <EvidenceForm transactionId={transactionId} slot={slot} onSaved={onSaved} />}
   </details>;
 }

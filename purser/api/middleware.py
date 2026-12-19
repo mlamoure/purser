@@ -46,20 +46,41 @@ _READ_POSTS = frozenset(
         "/import/quicken/preview",
         "/import/quicken/investments/preview",
         "/transactions/present",
+        "/positions/{position_id}/sell-estimate",
     }
 )
 
 _BODY_CAP = 256 * 1024  # responses are token-budgeted; anything bigger, skip rows count
 
 
-def _row_count(body: bytes) -> int | None:
+# What ``_parse`` returns for a body that is not JSON.
+_NOT_JSON = object()
+
+
+def _parse(body: bytes) -> Any:
+    """The body parsed once for the whole call row (#1435): its sharing
+    summary, its privacy record and its row count all read this, where each
+    parsed the body again before."""
+    try:
+        return json.loads(body)
+    except (ValueError, UnicodeDecodeError):
+        return _NOT_JSON
+
+
+def _summary_source(body: bytes, parsed: Any) -> Any:
+    """What ``sharing.summarize`` and ``sharing.payload`` take for this body:
+    the parsed value, which they read exactly as they read the JSON bytes,
+    or the bytes themselves when they did not parse or parsed to a string
+    (a string passed to them is parsed again, as text)."""
+    if parsed is _NOT_JSON or isinstance(parsed, str):
+        return body
+    return parsed
+
+
+def _row_count(body: bytes, parsed: Any) -> int | None:
     """Best-effort result-size signal: a top-level array's length, or the
     length of a single array member of a top-level object (list envelopes)."""
-    if not body or len(body) > _BODY_CAP:
-        return None
-    try:
-        parsed = json.loads(body)
-    except (ValueError, UnicodeDecodeError):
+    if not body or len(body) > _BODY_CAP or parsed is _NOT_JSON:
         return None
     if isinstance(parsed, list):
         return len(parsed)
@@ -71,7 +92,7 @@ def _row_count(body: bytes) -> int | None:
 
 
 def _privacy_record(
-    state: MutableMapping[str, Any], summary: dict[str, Any], body: bytes, outcome: str
+    state: MutableMapping[str, Any], summary: dict[str, Any], body: Any, outcome: str
 ) -> dict[str, Any]:
     """The call row's privacy record (#613), the same shape MCP writes: what
     the request asked to withhold, what the response withheld, and which
@@ -107,6 +128,10 @@ class AuditMiddleware:
             await self.app(scope, receive, send)
             return
         request_id = uuid.uuid4()
+        # A /live subscription's read (#1331): its call row waits until the
+        # hub actually sends the body, so a re-run whose answer did not change
+        # discloses nothing and records nothing.
+        live = scope.get("purser.live") is not None
         reset = audit.current_request_id.set(request_id)
         # What the route's own rendered text returned or left out (#981);
         # the route runs in a worker thread with a copy of this context, so it
@@ -126,6 +151,25 @@ class AuditMiddleware:
             actor = state.get("audit_actor")
             if actor is None:
                 return None
+            ms = int((time.monotonic() - started) * 1000)
+            body = b"".join(chunks)
+            # Parsing and walking the body is CPU work that grows with the
+            # response: it runs in the worker thread that writes the row,
+            # never on the event loop, where it held up every other request
+            # of the process while it ran (#1435).
+            return await anyio.to_thread.run_sync(
+                lambda: record(state, actor, body, ms, status_code, strict, oversized)
+            )
+
+        def record(
+            state: MutableMapping[str, Any],
+            actor: Any,
+            body: bytes,
+            ms: int,
+            status_code: int,
+            strict: bool,
+            oversized: bool,
+        ) -> uuid.UUID | None:
             route = scope.get("route")
             template = getattr(route, "path_format", None) or path
             method = scope["method"]
@@ -138,8 +182,9 @@ class AuditMiddleware:
             ids = [v for v in path_params.values() if _as_uuid(v) is not None]
             raw_query = state.get("audit_query_string") or scope.get("query_string", b"")
             query = dict(parse_qsl(raw_query.decode("latin-1")))
-            body = b"".join(chunks)
-            summary = sharing.summarize(body, requested={**query, **path_params})
+            parsed = _parse(body)
+            source = _summary_source(body, parsed)
+            summary = sharing.summarize(source, requested={**query, **path_params})
             if status_code < 400:
                 sharing.note_observed(summary, notes.observed)
             if oversized:
@@ -165,10 +210,10 @@ class AuditMiddleware:
                 "method": method,
                 "path": template,
                 "status": status_code,
-                "ms": int((time.monotonic() - started) * 1000),
+                "ms": ms,
                 "identity": state.get("audit_identity"),
                 "sharing": summary,
-                "privacy": _privacy_record(state, summary, body, outcome),
+                "privacy": _privacy_record(state, summary, source, outcome),
             }
             if query:
                 detail["query"] = audit.clip_values(query)
@@ -183,28 +228,27 @@ class AuditMiddleware:
                     if strict
                     else "Response exceeded capture limit; field inventory unavailable."
                 )
-            rows = _row_count(body) if kind == audit.KIND_READ else None
+            rows = _row_count(body, parsed) if kind == audit.KIND_READ else None
             if rows is not None:
                 detail["rows"] = rows
-            return await anyio.to_thread.run_sync(
-                lambda: audit.record_call(
-                    actor_token_id=actor,
-                    kind=kind,
-                    action=f"{method} {template}",
-                    entity_type=audit.entity_for_path(template),
-                    entity_id=_as_uuid(ids[0]) if len(ids) == 1 else None,
-                    request_id=request_id,
-                    detail=detail,
-                    channel="rest",
-                    outcome=outcome,
-                    strict=strict,
-                )
+            return audit.record_call(
+                actor_token_id=actor,
+                kind=kind,
+                action=f"{method} {template}",
+                entity_type=audit.entity_for_path(template),
+                entity_id=_as_uuid(ids[0]) if len(ids) == 1 else None,
+                request_id=request_id,
+                detail=detail,
+                channel="websocket" if live else "rest",
+                outcome=outcome,
+                strict=strict,
             )
 
         async def send_wrapper(message: MutableMapping[str, Any]) -> None:
             nonlocal response_start, captured, complete
             who = scope.get("state", {}).get("audit_identity") or {}
-            strict = who.get("kind") == "api"
+            api_call = who.get("kind") == "api"
+            strict = api_call and not live
             if message["type"] == "http.response.start":
                 response_start = message
                 if not strict:
@@ -225,6 +269,23 @@ class AuditMiddleware:
                 return
             complete = True
             code = response_start["status"] if response_start else 500
+            if live:
+                oversized = captured > sharing.MAX_BODY
+
+                async def deferred() -> None:
+                    # An agent token's row is durable before the body leaves
+                    # (strict), as on REST; the hub sends only after this.
+                    event = await capture(code, strict=api_call, oversized=oversized)
+                    if api_call and oversized:
+                        # REST answers 413 here; the socket withholds it too.
+                        await anyio.to_thread.run_sync(audit.record_receipt, event, "interrupted")
+                        raise audit.CaptureUnavailable(
+                            "Response exceeds audit capture limit; narrow the request."
+                        )
+                    await anyio.to_thread.run_sync(audit.record_receipt, event)
+
+                scope["purser.live_audit"] = deferred
+                return
             if strict and code == 503 and scope.get("state", {}).get("audit_pool_busy"):
                 # Every database connection was taken (#941): the answer is the
                 # prompt 503 "busy", and a strict call row would wait on the same

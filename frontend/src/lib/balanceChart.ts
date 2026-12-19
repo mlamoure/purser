@@ -6,7 +6,7 @@
  * may become a number. */
 
 import { formatDate } from "./dates";
-import { compareMoney, negateMoney } from "./money";
+import { compareMoney } from "./money";
 import { plotCoordinate } from "./plot";
 
 export type ChartPoint = { date: string; balance: string };
@@ -42,10 +42,6 @@ export function dayNumber(isoDate: string): number {
  * a mortgage paid down reads as a line falling toward zero. */
 export const isLiabilityType = (type: string | null | undefined) =>
   type === "loan" || type === "credit_card";
-
-/** The value a point plots: the ledger balance, or what is owed. */
-export const shownValue = (balance: string, owed: boolean) =>
-  owed ? negateMoney(balance) : balance;
 
 /** A smooth path through `pts` that never overshoots (Fritsch–Carlson
  * monotone cubic): between two equal balances the curve stays flat, so a
@@ -156,6 +152,48 @@ export function chartGeometry(
   return { xy, line, area, lo, hi, y, x: (isoDate) => xOfDay(dayNumber(isoDate)), baseline };
 }
 
+/** About how far apart the value axis' steps sit, the least they may, and
+ * how near the high's or the low's gridline a step may come before its label
+ * would crowd theirs (#1369). */
+const STEP_ROOM = 55;
+const STEP_MIN = 40;
+const STEP_CLEAR = 14;
+
+/** `units` × 10^`power` as an exact decimal string (power ≥ 0). */
+function scaled(units: number, power: number): string {
+  return units === 0 ? "0" : `${units}${"0".repeat(power)}`;
+}
+
+/** The value axis' intermediate gridlines (#1369): round values (1, 2 or 5
+ * times a power of ten, in whole units) strictly between `lo` and `hi`, as
+ * exact decimal strings, about one per 55 px of the `pixels` between their
+ * gridlines (never closer than 40), without a step whose label would crowd
+ * the high's or the low's. The step size and positions are geometry
+ * (plotCoordinate); each value is built from integers, so its label is exact. */
+export function axisSteps(lo: string, hi: string, pixels: number): string[] {
+  const low = plotCoordinate(lo);
+  const high = plotCoordinate(hi);
+  const perPixel = (high - low) / pixels;
+  if (!(perPixel > 0) || !Number.isFinite(perPixel)) return [];
+  const power = Math.floor(Math.log10(perPixel * STEP_ROOM));
+  let best: { mantissa: number; power: number; score: number } | null = null;
+  for (let p = Math.max(0, power - 1); p <= Math.max(0, power + 1); p++) {
+    for (const mantissa of [1, 2, 5]) {
+      const apart = (mantissa * 10 ** p) / perPixel;
+      const score = Math.abs(Math.log(apart / STEP_ROOM));
+      if (apart >= STEP_MIN && (!best || score < best.score)) best = { mantissa, power: p, score };
+    }
+  }
+  if (!best) return [];
+  const step = best.mantissa * 10 ** best.power;
+  const steps: string[] = [];
+  for (let k = Math.ceil(low / step); k * step <= high; k++) {
+    const above = (k * step - low) / perPixel;
+    if (above >= STEP_CLEAR && pixels - above >= STEP_CLEAR) steps.push(scaled(k * best.mantissa, best.power));
+  }
+  return steps;
+}
+
 /** A labelled tick on the date axis. */
 export type AxisTick = { date: string; label: string };
 
@@ -213,4 +251,39 @@ export function nearestIndex(xy: [number, number][], px: number): number {
   // today's events, #1144): the pointer reads the later.
   while (at + 1 < xy.length && xy[at + 1][0] === xy[at][0]) at++;
   return at;
+}
+
+/** How near, in pixels, the pointer must come to a scheduled day for the
+ * chart to snap to it (#1442): half the 24 px target of its mark. */
+export const SNAP_PX = 12;
+
+/** The point the pointer at `px` reads (#1442): the nearest scheduled day
+ * when one is within `SNAP_PX`, else the nearest point. `scheduled` holds
+ * indexes into `xy`. */
+export function snapIndex(xy: [number, number][], px: number, scheduled: readonly number[]): number {
+  let snapped = -1;
+  let best = SNAP_PX;
+  for (const i of scheduled) {
+    const at = xy[i];
+    if (!at) continue;
+    const off = Math.abs(at[0] - px);
+    // Within SNAP_PX inclusive; on a tie the later day, as nearestIndex
+    // reads the later of two points on one x.
+    if (off < best || (off === best && i > snapped)) {
+      best = off;
+      snapped = i;
+    }
+  }
+  return snapped >= 0 ? snapped : nearestIndex(xy, px);
+}
+
+/** The scheduled day `[` (`-1`) or `]` (`+1`) moves to from `current` (#1442):
+ * the previous or next one, the first or last from nowhere (`current` -1),
+ * staying put at either end. -1 when there are none. */
+export function scheduledStep(scheduled: readonly number[], current: number, direction: -1 | 1): number {
+  const days = [...scheduled].sort((a, b) => a - b);
+  if (days.length === 0) return -1;
+  if (current < 0) return direction > 0 ? days[0] : days[days.length - 1];
+  if (direction > 0) return days.find((i) => i > current) ?? days[days.length - 1];
+  return [...days].reverse().find((i) => i < current) ?? days[0];
 }

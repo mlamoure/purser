@@ -1,10 +1,17 @@
 /* Runs before every test file (vitest.config.ts → setupFiles). */
 
 import "@testing-library/jest-dom/vitest";
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
+import { liveBridge } from "../lib/live";
 import { mockApi, ok, resetApiMock } from "./api";
 import { attentionSummaryOut, categorizeStatus } from "./fixtures";
+
+// A findBy*/waitFor gives up after 3 s, not Testing Library's 1 s (#1386):
+// under CPU load (two suites at once, a shared CI runner) a page that renders
+// in well under a second idle can take longer, and the default failed tests
+// at random. vitest.config.ts raises the per-test limit to match.
+configure({ asyncUtilTimeout: 3000 });
 
 // Swap the API client for the route-table mock in ./api in EVERY test file;
 // the module's other exports (errorDetail, setOnUnauthorized) stay real.
@@ -38,6 +45,7 @@ beforeEach(() => {
       agent_ui_enabled: true, agent_ui_name: "", agent_ui_icon: null, agent_ui_expire_days: 7,
       public_url: "https://purser.example.com",
     }),
+    "GET /agent-requests/questions": ok({}),
     "GET /attention/summary": ok(attentionSummaryOut()),
     "GET /categorize/status": ok(categorizeStatus()),
   });
@@ -47,6 +55,7 @@ afterEach(() => {
   // Unmount explicitly: Testing Library only auto-cleans when the test
   // runner's globals are enabled, and this config keeps them off.
   cleanup();
+  liveBridge.stop();
   vi.unstubAllGlobals();
   const missed = resetApiMock();
   if (missed.length > 0) {

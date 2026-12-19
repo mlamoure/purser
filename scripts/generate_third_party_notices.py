@@ -88,6 +88,7 @@ LICENSE_OVERRIDES = {
     "pyperclip": "BSD-3-Clause",  # LICENSE.txt: BSD 3-Clause
     "jsonschema-path": "Apache-2.0",  # LICENSE: Apache License 2.0
     "pathable": "Apache-2.0",  # LICENSE: Apache License 2.0
+    "segno": "BSD-3-Clause",  # LICENSE: BSD 3-Clause
     # Older contributions BSD-3-Clause, newer dual Apache-2.0/BSD-3-Clause.
     "python-dateutil": "Apache-2.0 AND BSD-3-Clause",
     "uvloop": "MIT OR Apache-2.0",  # LICENSE-MIT + LICENSE-APACHE, either

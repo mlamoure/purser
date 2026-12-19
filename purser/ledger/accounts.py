@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, aliased
 
 from purser import audit, events, locks
 from purser.core import ledger as core
+from purser.core.lots import SELECTION_METHODS
 from purser.feed import drift
 from purser.ledger.errors import LedgerError, NotFoundError, PathConflictError, RowBusy, check_path
 from purser.models import (
@@ -42,6 +43,31 @@ CATEGORY_TYPES = {"category_expense", "category_income"}
 # forecast, so a floor there is refused rather than stored and never useful
 # (#466).
 FLOOR_TYPES = frozenset({"checking", "savings", "cash"})
+# The types an account can be changed among after it is created (#1489,
+# decision 415): checking, savings and cash behave alike everywhere Purser
+# reads a type (the floor, the drift check, the available balance, net
+# worth's cash class, the chart's ranges, the Accounts list's Banking group),
+# so a change among them moves nothing in the ledger. Credit card, loan,
+# property and brokerage stay as created: each holds its own data and moving
+# between an asset and a debt would change what its whole history means.
+CHANGEABLE_TYPES = FLOOR_TYPES
+# An investment account's kind, and the group and tax type each kind fills
+# unless the same request sets them (#1343, decision 336). Brokerage accounts
+# only; the person may set any group or tax type (an account outside the US,
+# an HSA kept as retirement money).
+INVESTMENT_KINDS: dict[str, tuple[str, str]] = {
+    "brokerage": ("brokerage", "taxable"),
+    "stock_plan": ("brokerage", "taxable"),
+    "traditional_ira": ("retirement", "tax_deferred"),
+    "roth_ira": ("retirement", "tax_free"),
+    "401k": ("retirement", "tax_deferred"),  # a 403(b) too
+    "roth_401k": ("retirement", "tax_free"),
+    "hsa": ("other", "tax_free"),
+    "529": ("other", "tax_free"),
+    "other": ("other", "taxable"),
+}
+INVESTMENT_GROUPS = ("brokerage", "retirement", "other")
+TAX_TREATMENTS = ("taxable", "tax_deferred", "tax_free")
 _MONEY_DIGITS = 20  # NUMERIC(20,4)
 _MONEY_PLACES = 4
 
@@ -58,6 +84,60 @@ def check_statement_close_day(account: Account, value: int | None) -> None:
         )
     if isinstance(value, bool) or not 1 <= value <= 31:
         raise LedgerError("statement_close_day must be a day of the month, 1..31")
+
+
+def check_lot_method(account: Account, method: str) -> None:
+    """A brokerage account's default lot method for sales (decision 370):
+    one of ``core.lots.SELECTION_METHODS``."""
+    if account.type != "brokerage":
+        raise LedgerError(
+            f"{account.path} is a {account.type} account; lot_method applies only to "
+            "brokerage accounts"
+        )
+    if method not in SELECTION_METHODS:
+        raise LedgerError(f"lot_method must be one of: {', '.join(SELECTION_METHODS)}")
+
+
+def investment_attributes(
+    account_type: str,
+    *,
+    kind: str | None,
+    group: str | None,
+    tax: str | None,
+    current: tuple[str | None, str | None, str | None] = (None, None, None),
+) -> tuple[str | None, str | None, str | None]:
+    """The (kind, group, tax type) an account ends with: a brokerage account
+    always has all three, any other account none (decision 336). A kind sent
+    fills the group and tax type it implies unless they are sent too; a new
+    brokerage account with no kind is a brokerage one. ``current`` is what
+    the account has now (None for a new account)."""
+    sent = {
+        name: value
+        for name, value in (
+            ("investment_kind", kind),
+            ("investment_group", group),
+            ("tax_treatment", tax),
+        )
+        if value is not None
+    }
+    if account_type != "brokerage":
+        if sent:
+            raise LedgerError(
+                f"{', '.join(sent)} apply to brokerage (investment) accounts only, not to "
+                f"{account_type} accounts"
+            )
+        return None, None, None
+    if kind is not None and kind not in INVESTMENT_KINDS:
+        raise LedgerError(f"investment_kind must be one of: {', '.join(INVESTMENT_KINDS)}")
+    if group is not None and group not in INVESTMENT_GROUPS:
+        raise LedgerError(f"investment_group must be one of: {', '.join(INVESTMENT_GROUPS)}")
+    if tax is not None and tax not in TAX_TREATMENTS:
+        raise LedgerError(f"tax_treatment must be one of: {', '.join(TAX_TREATMENTS)}")
+    if kind is None and current[0] is not None:
+        return current[0], group or current[1], tax or current[2]
+    kind = kind or "brokerage"
+    implied_group, implied_tax = INVESTMENT_KINDS[kind]
+    return kind, group or implied_group, tax or implied_tax
 
 
 def _check_threshold_amount(name: str, value: Decimal) -> None:
@@ -79,6 +159,18 @@ def check_min_balance(account_type: str, value: Decimal | None) -> None:
         raise LedgerError(
             f"min_balance applies only to {', '.join(sorted(FLOOR_TYPES))} accounts, "
             f"not {account_type}"
+        )
+
+
+def check_type_change(account: Account, account_type: str) -> None:
+    """A new type for a real account: only among CHANGEABLE_TYPES (decision 415)."""
+    allowed = ", ".join(sorted(CHANGEABLE_TYPES))
+    if account_type not in CHANGEABLE_TYPES or account.type not in CHANGEABLE_TYPES:
+        raise LedgerError(
+            f"an account's type can change only among {allowed}; {account.path} is a "
+            f"{account.type} account and stays one"
+            if account.type not in CHANGEABLE_TYPES
+            else f"an account's type can change only among {allowed}, not to {account_type}"
         )
 
 
@@ -604,8 +696,17 @@ def create_account(
     connection_id: uuid.UUID | None = None,
     min_balance: Decimal | None = None,
     description: str | None = None,
+    investment_kind: str | None = None,
+    investment_group: str | None = None,
+    tax_treatment: str | None = None,
+    holdings_source: str | None = None,
     actor_token_id: uuid.UUID | None,
 ) -> Account:
+    """Create a real account or a category. A brokerage account gets its
+    investment kind, group and tax type (decision 336: brokerage / brokerage
+    / taxable unless sent), and ``holdings_source`` ``manual`` makes it one
+    whose holdings are entered in Purser from the start, the same switch
+    ``update_account`` makes, in one audit row (#842)."""
     if type_ == "credit":
         # The Direct-to-Bank AccountType contract spells the card type "credit";
         # the ledger's canonical spelling is "credit_card". Reconcile the one
@@ -617,6 +718,13 @@ def create_account(
     if virtual != (type_ in CATEGORY_TYPES):
         raise LedgerError("is_virtual must match the account type (categories are virtual)")
     check_min_balance(type_, min_balance)
+    kind, group, tax = investment_attributes(
+        type_, kind=investment_kind, group=investment_group, tax=tax_treatment
+    )
+    if holdings_source is not None and type_ != "brokerage":
+        raise LedgerError(
+            f"holdings_source applies only to brokerage accounts, not to {type_} accounts"
+        )
 
     if path is None:
         try:
@@ -649,9 +757,18 @@ def create_account(
         # A new brokerage account takes its holdings from the feed, and its
         # balance true-up is on by default there (decision 119).
         balance_true_up=type_ == "brokerage",
+        investment_kind=kind,
+        investment_group=group,
+        tax_treatment=tax,
     )
     session.add(account)
     session.flush()
+    switched: dict[str, Any] = {}
+    if holdings_source is not None:
+        # Function-local: purser.holdings imports the ledger package.
+        from purser.holdings import service as holdings_service
+
+        switched = holdings_service.switch_source(session, account, holdings_source)
     if type_ == "property":
         # Every hand-valued asset has its details row (#567); the asset
         # service fills it in.
@@ -670,6 +787,17 @@ def create_account(
             "type": type_,
             "path": path,
             "min_balance": _money(min_balance),
+            **(
+                {
+                    "investment_kind": kind,
+                    "investment_group": group,
+                    "tax_treatment": tax,
+                    "holdings_source": account.holdings_source,
+                }
+                if type_ == "brokerage"
+                else {}
+            ),
+            **switched,
         },
     )
     return account
@@ -732,9 +860,15 @@ def update_account(
     credit_limit_set: bool = False,
     feed_balance_is_cash: bool | None = None,
     balance_true_up: bool | None = None,
+    feed_cost_basis: str | None = None,
     path: str | None = None,
     statement_close_day: int | None = None,
     statement_close_day_set: bool = False,
+    investment_kind: str | None = None,
+    investment_group: str | None = None,
+    tax_treatment: str | None = None,
+    lot_method: str | None = None,
+    account_type: str | None = None,
     actor_token_id: uuid.UUID | None,
 ) -> Account:
     """Rename / re-describe / hide / move a REAL account (DESIGN §3.4);
@@ -761,21 +895,45 @@ def update_account(
     with the same explicit-clear rule. ``balance_true_up`` (decision 119; None =
     unchanged) switches the post-sync balance true-up of a brokerage account
     whose holdings come from the feed; past adjustments stay.
+    ``feed_cost_basis`` (decision 339; None = unchanged) says what a
+    brokerage account's feed's cost basis is when it is neither shares x
+    purchase price nor the purchase price itself: ``total``, ``per_share`` or
+    ``ignore``. It applies to the
+    snapshots imported from then on (``purser admin rederive-feed-basis``
+    re-reads stored ones).
     ``statement_close_day`` (§3.4, #674, decision 136; applies only when
     ``statement_close_day_set``, None clears it) is the day of the month a
     credit card's statement closes, 1..31; payments to the card whose
-    schedule sizes them from the statement cycle are resized at once."""
+    schedule sizes them from the statement cycle are resized at once.
+    ``investment_kind``, ``investment_group`` and ``tax_treatment`` (#1343,
+    decision 336; None = unchanged) are a brokerage account's: a new kind
+    fills the group and tax type it implies unless they are sent too.
+    ``lot_method`` (#1346, decision 370; None = unchanged) is a brokerage
+    account's default lot method for a sale that names no lots: fifo, lifo
+    or hifo. ``account_type`` (#1489, decision 415; None = unchanged) changes
+    the type among checking, savings and cash only (``check_type_change``)."""
     account = get_account(session, account_id)
     if is_system_account(account):
         raise LedgerError(f"{account.path} is a system account; Purser keeps it as it is")
     if account.is_virtual:
         raise LedgerError(f"{account.path} is a category; use PATCH /categories")
+    if account_type is not None:
+        check_type_change(account, account_type)
     if min_balance_set:
         check_min_balance(account.type, min_balance)
     if credit_limit_set:
         check_credit_limit(account.type, credit_limit)
     if statement_close_day_set:
         check_statement_close_day(account, statement_close_day)
+    investment = investment_attributes(
+        account.type,
+        kind=investment_kind,
+        group=investment_group,
+        tax=tax_treatment,
+        current=(account.investment_kind, account.investment_group, account.tax_treatment),
+    )
+    if lot_method is not None:
+        check_lot_method(account, lot_method)
     if holdings_source is not None or feed_balance_is_cash is not None:
         # Function-local: purser.holdings imports the ledger package.
         from purser.holdings import projection as holdings_projection
@@ -790,6 +948,23 @@ def update_account(
         # validated against holdings_source, so it reads that under the
         # lock too: a switch to the feed committed meanwhile refuses it (422)
         # instead of letting it hit the CHECK.
+        if holdings_source == "manual":
+            # Always, whatever the unlocked row says: a switch back to the
+            # feed committed meanwhile would otherwise switch without them.
+            # Its positions' symbols are held again from the switch on
+            # (#415): take them shared BEFORE the account, the order a close
+            # takes them in (the symbol, then every account holding it,
+            # feed accounts included: decision 340), or the two deadlock.
+            # A feed account's positions are read-only, so the set read
+            # here is the set the switch projects.
+            from purser.models import Position
+
+            holdings_projection.share_symbols(
+                session,
+                session.execute(
+                    select(Position.symbol).where(Position.account_id == account.id)
+                ).scalars(),
+            )
         account = holdings_projection.lock_account(session, account.id)
     resulting_source = holdings_source or account.holdings_source
     resulting_cash = (
@@ -810,6 +985,16 @@ def update_account(
             "holdings come from the feed (holdings_source 'feed'): it keeps the account's cash "
             "in step with the balance the broker reports beside those holdings"
         )
+    if feed_cost_basis is not None:
+        from purser.feed.importer import COST_BASIS_IS
+
+        if feed_cost_basis not in COST_BASIS_IS:
+            raise LedgerError(f"feed_cost_basis must be one of {', '.join(COST_BASIS_IS)}")
+        if account.type != "brokerage":
+            raise LedgerError(
+                f"{account.path} is a {account.type} account; feed_cost_basis applies only "
+                "to brokerage accounts, whose feed sends holdings"
+            )
     if drift_basis_override_set:
         if drift_basis_override is not None and drift_basis_override not in drift.BASES:
             raise LedgerError(
@@ -828,6 +1013,7 @@ def update_account(
         move_account(session, account_id=account.id, path=path, actor_token_id=actor_token_id)
     before = {
         "name": account.name,
+        "type": account.type,
         "description": account.description,
         "hidden_at": account.hidden_at.isoformat() if account.hidden_at else None,
         "feed_start": account.feed_start.isoformat() if account.feed_start else None,
@@ -838,10 +1024,14 @@ def update_account(
         "credit_limit": _money(account.credit_limit),
         "feed_balance_is_cash": account.feed_balance_is_cash,
         "balance_true_up": account.balance_true_up,
+        "feed_cost_basis": account.feed_cost_basis,
         "statement_close_day": account.statement_close_day,
+        **_investment_fields(account),
     }
     if name is not None:
         account.name = name
+    if account_type is not None:
+        account.type = account_type
     if description is not None:
         account.description = description or None
     if hidden is not None:
@@ -867,6 +1057,11 @@ def update_account(
         account.statement_close_day = statement_close_day
     if balance_true_up is not None and holdings_source is None:
         account.balance_true_up = balance_true_up
+    account.investment_kind, account.investment_group, account.tax_treatment = investment
+    if feed_cost_basis is not None:
+        account.feed_cost_basis = feed_cost_basis
+    if lot_method is not None:
+        account.lot_method = lot_method
     session.flush()
     switched: dict[str, Any] = {}
     if holdings_source is not None:
@@ -895,6 +1090,7 @@ def update_account(
         before=before,
         after={
             "name": account.name,
+            "type": account.type,
             "description": account.description,
             "hidden_at": account.hidden_at.isoformat() if account.hidden_at else None,
             "feed_start": account.feed_start.isoformat() if account.feed_start else None,
@@ -905,7 +1101,9 @@ def update_account(
             "credit_limit": _money(account.credit_limit),
             "feed_balance_is_cash": account.feed_balance_is_cash,
             "balance_true_up": account.balance_true_up,
+            "feed_cost_basis": account.feed_cost_basis,
             "statement_close_day": account.statement_close_day,
+            **_investment_fields(account),
             **switched,
         },
     )
@@ -915,6 +1113,19 @@ def update_account(
 
         schedules_service.resize_card_payments(session, account, actor_token_id=actor_token_id)
     return account
+
+
+def _investment_fields(account: Account) -> dict[str, str | None]:
+    """A brokerage account's kind, group and tax type for its audit row;
+    nothing for other accounts, which have none."""
+    if account.type != "brokerage":
+        return {}
+    return {
+        "investment_kind": account.investment_kind,
+        "investment_group": account.investment_group,
+        "tax_treatment": account.tax_treatment,
+        "lot_method": account.lot_method,
+    }
 
 
 def _in_subtree(root: str) -> Any:

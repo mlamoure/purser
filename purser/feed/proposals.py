@@ -65,6 +65,23 @@ _NAME_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+# Which of the brokerage rule's own words the name uses, as the account kind
+# it names (#1343, decision 336): the same words, no new heuristic. Tried in
+# order; a brokerage name none of them matches proposes `brokerage`.
+_KIND_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("roth_401k", re.compile(r"\broth\b.*\b(401k|401\(k\)|403b)|\b(401k|401\(k\)|403b).*\broth\b")),
+    ("roth_ira", re.compile(r"\broth\b")),
+    ("traditional_ira", re.compile(r"\bira\b")),
+    ("401k", re.compile(r"\b(401k|401\(k\)|403b)")),
+)
+
+
+def propose_kind(name: str) -> str:
+    """The investment kind a brokerage account's name proposes."""
+    lowered = name.lower()
+    return next((kind for kind, rule in _KIND_RULES if rule.search(lowered)), "brokerage")
+
+
 class MappingError(ledger_service.LedgerError):
     """A mapping batch that cannot be applied as given (422)."""
 
@@ -89,6 +106,7 @@ class Proposal:
     duplicate_of: str | None = None  # a ledger account path or another ref
     blocked: str | None = None  # why it cannot be mapped now
     lists_holdings: bool = False  # the feed lists holdings for it
+    investment_kind: str | None = None  # a brokerage proposal's kind, from its name
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -116,6 +134,8 @@ class Proposal:
                 "starting_balance": self.starting_balance,
             }
         )
+        if self.investment_kind is not None:
+            out["investment_kind"] = self.investment_kind
         return out
 
 
@@ -319,6 +339,11 @@ def plan(session: Session) -> list[Proposal]:
                     starting_balance=type_ in drift.ELIGIBLE_TYPES,
                     duplicate_of=duplicate_of,
                     lists_holdings=bool(sf_account.get("holdings")),
+                    investment_kind=(
+                        propose_kind(str(sf_account.get("name") or ""))
+                        if type_ == "brokerage"
+                        else None
+                    ),
                 )
             )
     return proposals
@@ -352,6 +377,7 @@ class Step:
     replaces: dict[str, Any] | None = None
     # Import only rows dated on or after this day (decision 207).
     feed_start: date | None = None
+    investment_kind: str | None = None  # a new brokerage account's kind
 
 
 def _feed_start(value: Any) -> date:
@@ -425,6 +451,7 @@ def _resolve(
             "starting_balance",
             "replace_feed",
             "feed_start",
+            "investment_kind",
         }
         if unknown:
             problems.append(f"{where}: unknown field(s) {sorted(unknown)}")
@@ -466,8 +493,8 @@ def _resolve(
             steps.append(Step(proposal=proposal, action="ignore"))
             continue
         if item.get("account") is not None:
-            if any(item.get(k) is not None for k in ("name", "type", "path")):
-                problems.append(f"{where}: give an existing account OR a name, type and path")
+            if any(item.get(k) is not None for k in ("name", "type", "path", "investment_kind")):
+                problems.append(f"{where}: give an existing account OR a name, type, path and kind")
                 continue
             try:
                 existing = ledger_service.resolve_account(session, str(item["account"]))
@@ -547,6 +574,17 @@ def _resolve(
             problems.append(f"{where}: an account already exists at {path}")
             continue
         paths.add(path)
+        kind = item.get("investment_kind")
+        if kind is not None and (
+            type_ != "brokerage" or kind not in ledger_service.INVESTMENT_KINDS
+        ):
+            problems.append(
+                f"{where}: investment_kind applies to a brokerage account and is one of "
+                f"{', '.join(ledger_service.INVESTMENT_KINDS)}"
+            )
+            continue
+        if kind is None and type_ == "brokerage":
+            kind = proposal.investment_kind or propose_kind(name)
         asked = item.get("starting_balance")
         starting = (
             bool(asked) if asked is not None else proposal.starting_balance
@@ -560,6 +598,7 @@ def _resolve(
                 path=path,
                 starting_balance=starting,
                 feed_start=given_start,
+                investment_kind=kind,
             )
         )
     if problems:
@@ -586,6 +625,9 @@ def _line(step: Step, account: Account | None = None, started: str | None = None
             "starting_balance": started if started is not None else step.starting_balance,
         }
     )
+    kind = target.investment_kind if target is not None else step.investment_kind
+    if kind is not None:
+        out["investment_kind"] = kind
     if step.replaces is not None:
         out["replaces"] = step.replaces
     if step.feed_start is not None:
@@ -640,6 +682,7 @@ def apply(
                     "type": str(step.type),
                     "path": str(step.path),
                     "currency": proposal.currency,
+                    **({"investment_kind": step.investment_kind} if step.investment_kind else {}),
                 }
             ),
             starting_balance=step.starting_balance,

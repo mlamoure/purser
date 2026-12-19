@@ -17,9 +17,9 @@ HTML comment.
 
 | Licence | Components |
 | --- | --- |
-| MIT | 113 |
+| MIT | 114 |
+| BSD-3-Clause | 16 |
 | Apache-2.0 | 15 |
-| BSD-3-Clause | 15 |
 | ISC | 6 |
 | LGPL-3.0-only | 2 |
 | MIT OR Apache-2.0 | 2 |
@@ -126,6 +126,7 @@ Native code bundled inside these wheels:
 | rich | 15.0.0 | MIT | https://github.com/Textualize/rich |
 | rich-rst | 2.2.0 | MIT | https://github.com/wasi-master/rich-rst |
 | rpds-py | 2026.9.1 | MIT | https://github.com/crate-py/rpds |
+| segno | 1.6.6 | BSD-3-Clause | https://github.com/heuer/segno/ |
 | shellingham | 1.5.4 | ISC | https://github.com/sarugaku/shellingham |
 | sqlalchemy | 2.1.10 | MIT | https://github.com/sqlalchemy/sqlalchemy |
 | sse-starlette | 3.7.1 | BSD-3-Clause | https://github.com/sysid/sse-starlette |
@@ -223,6 +224,7 @@ because the lockfile marks them as production dependencies.
 | tailwind-merge | 3.7.3 | MIT | https://github.com/dcastil/tailwind-merge |
 | tailwindcss | 4.3.5 | MIT | https://github.com/tailwindlabs/tailwindcss |
 | tslib | 2.9.1 | 0BSD | https://github.com/Microsoft/tslib |
+| uqr | 0.1.3 | MIT | https://github.com/unjs/uqr |
 | use-callback-ref | 1.3.3 | MIT | https://github.com/theKashey/use-callback-ref/ |
 | use-sidecar | 1.1.3 | MIT | https://github.com/theKashey/use-sidecar |
 | which | 2.0.2 | ISC | https://github.com/isaacs/node-which |
@@ -5532,6 +5534,38 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+### segno 1.6.6 (LICENSE)
+
+```text
+Copyright (c) 2016 - 2025, Lars Heuer
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ### set-cookie-parser 2.7.3 (LICENSE)
 
 ```text
@@ -6249,6 +6283,33 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+### uqr 0.1.3 (LICENSE)
+
+```text
+MIT License
+
+Copyright (c) Project Nayuki
+Copyright (c) 2023 Anthony Fu <https://github.com/antfu>
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 ```
 
 ### uvicorn 0.56.0 (LICENSE.md)

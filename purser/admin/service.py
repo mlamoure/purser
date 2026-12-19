@@ -7,9 +7,9 @@ from sqlalchemy import Column, ColumnElement, Row, and_, delete, func, literal, 
 from sqlalchemy.orm import Session
 
 from purser import appsettings, audit
-from purser.admin import oidc, security
+from purser.admin import grants, oidc, security
 from purser.logging import get_logger
-from purser.models import ApiToken, AuditLog, Base, SetupCode, User
+from purser.models import ApiToken, AuditLog, Base, OAuthGrant, SetupCode, User
 
 log = get_logger(__name__)
 
@@ -87,12 +87,14 @@ def create_token(
     kind: str = "api",
     actor_token_id: uuid.UUID | None,
     replaces_token_id: uuid.UUID | None = None,
+    grant_id: uuid.UUID | None = None,
 ) -> tuple[ApiToken, str]:
     """Create an API token; returns (row, raw_token). Raw token is shown once.
 
     ``kind`` is server-controlled: only the login paths pass 'session'. It is
     deliberately NOT exposed on the create endpoint — ledger origin attribution
-    (human vs agent) keys off it.
+    (human vs agent) keys off it. ``grant_id`` names the signed-in device a
+    session belongs to (#1330); API tokens never have one.
     """
     retired = sorted(set(scopes) & set(security.RETIRED_SCOPES))
     if retired:
@@ -130,6 +132,7 @@ def create_token(
         if kind == "api"
         else None,
         authorization=authorization if kind == "api" else None,
+        grant_id=grant_id,
     )
     session.add(token)
     session.flush()
@@ -146,6 +149,7 @@ def create_token(
             "user_id": str(user.id),
             "integration_id": str(token.integration_id) if token.integration_id else None,
             "authorization": authorization,
+            **({"grant_id": str(grant_id)} if grant_id else {}),
         },
     )
     return token, raw
@@ -158,20 +162,29 @@ def manages_user_tokens(actor: ApiToken) -> bool:
     return actor.kind == "session" or security.is_admin(actor.scopes)
 
 
-def may_manage_token(actor: ApiToken, target: ApiToken) -> bool:
+def may_manage_token(session: Session, actor: ApiToken, target: ApiToken) -> bool:
     """Whether ``actor`` may see and revoke ``target`` (decision 75, #355).
 
     A token always manages itself; an admin-scoped token manages any token; a
     session token manages every token of its own user. An agent token without
     admin scope manages only itself, so a leaked read-only token cannot sign
     the admin out or revoke its sibling agents."""
-    if target.id == actor.id or security.is_admin(actor.scopes):
+    if target.id == actor.id or grants.acts_as_admin(session, actor):
         return True
     return actor.kind == "session" and target.user_id == actor.user_id
 
 
 def revoke_token(session: Session, *, token: ApiToken, actor_token_id: uuid.UUID | None) -> None:
+    """Revoke a token (``token.revoke``). A session belonging to a signed-in
+    device revokes the device's whole grant too (#1330, ``oauth.grant_revoke``):
+    its other tokens and its refresh token end with it, so signing a device out
+    is one act wherever it starts."""
     before = {"expires_at": token.expires_at.isoformat() if token.expires_at else None}
+    if token.grant_id is not None:
+        grant = session.execute(
+            select(OAuthGrant).where(OAuthGrant.id == token.grant_id).with_for_update()
+        ).scalar_one()
+        grants.revoke(session, grant, actor_token_id=actor_token_id, reason="sign_out")
     token.expires_at = datetime.now(UTC)
     audit.record(
         session,
@@ -184,8 +197,20 @@ def revoke_token(session: Session, *, token: ApiToken, actor_token_id: uuid.UUID
     )
 
 
-def authenticate_token(session: Session, raw: str) -> ApiToken | None:
-    """Resolve a raw bearer/session token to a live ApiToken row."""
+# How stale ``last_used_at`` may be before a use writes it again (#1434):
+# every request wrote the token row and committed it; a minute is nothing
+# against the inactivity window (hours) and spares that write on all but one
+# request a minute.
+TOUCH_EVERY = timedelta(minutes=1)
+
+
+def authenticate_token(session: Session, raw: str, *, touch: bool = True) -> ApiToken | None:
+    """Resolve a raw bearer/session token to a live ApiToken row.
+
+    ``touch=False`` leaves ``last_used_at`` alone: a re-run the server starts
+    for a ``/live`` subscriber (#1331) is not the person using Purser, so it
+    must not keep an idle session alive. A use writes ``last_used_at`` when
+    it is older than ``TOUCH_EVERY``."""
     token = session.execute(
         select(ApiToken).where(ApiToken.token_hash == security.hash_token(raw))
     ).scalar_one_or_none()
@@ -194,21 +219,25 @@ def authenticate_token(session: Session, raw: str) -> ApiToken | None:
     now = datetime.now(UTC)
     if not token_is_live(token, now):
         return None
-    token.last_used_at = now
+    if touch and (token.last_used_at is None or token.last_used_at <= now - TOUCH_EVERY):
+        token.last_used_at = now
     return token
 
 
 def token_is_live(token: ApiToken, now: datetime) -> bool:
     """The liveness rule every use of a token applies: not past its absolute
     expiry, and a session not idle for longer than the inactivity window
-    (sliding: every authenticated request refreshes ``last_used_at``). The
+    (sliding: an authenticated request refreshes ``last_used_at`` when it is
+    more than ``TOUCH_EVERY`` old). The
     MCP Events delivery job applies it before each delivery too (#740)."""
     if token.expires_at is not None and token.expires_at <= now:
         return False
     return not (token.kind == "session" and _last_seen(token) <= now - session_idle())
 
 
-def login_with_password(session: Session, *, email: str, password: str) -> tuple[User, str] | None:
+def login_with_password(
+    session: Session, *, email: str, password: str, device_name: str | None = None
+) -> tuple[User, str] | None:
     """Verify credentials and mint a session token (browser cookie value).
 
     Every call runs exactly one argon2 verification (issue #304): an unknown
@@ -230,7 +259,7 @@ def login_with_password(session: Session, *, email: str, password: str) -> tuple
     locked = lock_password_hash(session, user.id, for_write=False)
     if locked is None or locked.password_hash != verified:
         return None
-    return user, _mint_session(session, user, "password")
+    return user, _mint_session(session, user, "password", device_name=device_name)
 
 
 def lock_password_hash(
@@ -317,6 +346,7 @@ def login_with_oidc(
     email_verified: bool,
     display_name: str | None,
     allow_provision: bool,
+    device_name: str | None = None,
 ) -> tuple[User, str]:
     """Resolve the user for an OIDC identity and mint a session.
 
@@ -345,7 +375,7 @@ def login_with_oidc(
         select(User).where(User.oidc_issuer == issuer, User.oidc_subject == subject)
     ).scalar_one_or_none()
     if user is not None:
-        return user, _mint_session(session, user, "oidc")
+        return user, _mint_session(session, user, "oidc", device_name=device_name)
 
     legacy = session.execute(
         select(User).where(User.oidc_issuer.is_(None), User.oidc_subject == subject)
@@ -361,7 +391,7 @@ def login_with_oidc(
             before={"oidc_issuer": None},
             after={"oidc_issuer": issuer},
         )
-        return legacy, _mint_session(session, legacy, "oidc")
+        return legacy, _mint_session(session, legacy, "oidc", device_name=device_name)
 
     existing = find_user_by_email(session, email)
     if existing is not None:
@@ -395,7 +425,7 @@ def login_with_oidc(
             entity_id=existing.id,
             after=after,
         )
-        return existing, _mint_session(session, existing, "oidc")
+        return existing, _mint_session(session, existing, "oidc", device_name=device_name)
 
     if not allow_provision:
         raise OidcLoginError(
@@ -415,7 +445,7 @@ def login_with_oidc(
         oidc_subject=subject,
         actor_token_id=None,
     )
-    return user, _mint_session(session, user, "oidc")
+    return user, _mint_session(session, user, "oidc", device_name=device_name)
 
 
 def unlink_oidc(session: Session, *, user: User, actor_token_id: uuid.UUID | None) -> None:
@@ -477,9 +507,12 @@ def cleanup_sessions(session: Session) -> tuple[int, int]:
     # Bookkeeping = audit rows the session wrote about its own login/logout.
     # Anything else it acted on (a transaction, a token it minted, another
     # token it revoked) makes it an attribution anchor.
+    # A sign-out that revoked the session's own device (#1330) is the same
+    # bookkeeping as a self-revoke.
     bookkeeping = or_(
         AuditLog.action == "auth.login",
         and_(AuditLog.action == "token.revoke", AuditLog.entity_id == ApiToken.id),
+        and_(AuditLog.action == "oauth.grant_revoke", AuditLog.entity_id == ApiToken.grant_id),
     )
     # Every other referencing row anchors the session outright; deleting it
     # would violate that foreign key and roll back the whole pass (#473).
@@ -491,12 +524,35 @@ def cleanup_sessions(session: Session) -> tuple[int, int]:
             if col is not AuditLog.__table__.c.actor_token_id
         ),
     )
-    doomed = session.execute(select(ApiToken.id).where(dead, ~anchored)).scalars().all()
+    # The rows are locked as they are chosen (a row a request or a refresh
+    # holds is skipped until the next pass), and each statement below checks
+    # them again: a native grant's refresh revives its access row in place
+    # (#1330), and one landing in between must not be lost.
+    doomed = (
+        session.execute(
+            select(ApiToken.id)
+            .where(dead, ~anchored)
+            .with_for_update(skip_locked=True, of=ApiToken)
+        )
+        .scalars()
+        .all()
+    )
     if doomed:
-        session.execute(delete(AuditLog).where(AuditLog.actor_token_id.in_(doomed)))
-        session.execute(delete(ApiToken).where(ApiToken.id.in_(doomed)))
-    # Retained dead sessions get their death stamped so idle-timeout config
-    # changes can never resurrect them and listing stays a pure expiry check.
+        still_dead = select(ApiToken.id).where(ApiToken.id.in_(doomed), dead)
+        session.execute(delete(AuditLog).where(AuditLog.actor_token_id.in_(still_dead)))
+        doomed = (
+            session.execute(
+                delete(ApiToken)
+                .where(ApiToken.id.in_(doomed), dead, ~anchored)
+                .returning(ApiToken.id)
+            )
+            .scalars()
+            .all()
+        )
+    # Retained dead sessions get their death stamped, so a later change to
+    # the idle timeout cannot bring them back and listing stays a pure expiry
+    # check. Only a native grant's refresh revives its own access row, by
+    # design (decision 313).
     unstamped = (
         session.execute(
             select(ApiToken.id).where(
@@ -506,16 +562,39 @@ def cleanup_sessions(session: Session) -> tuple[int, int]:
         .scalars()
         .all()
     )
+    stamped = 0
     if unstamped:
-        session.execute(update(ApiToken).where(ApiToken.id.in_(unstamped)).values(expires_at=now))
-    stamped = len(unstamped)
-    if doomed or stamped:
+        stamped = int(
+            session.execute(
+                update(ApiToken)
+                .where(
+                    ApiToken.id.in_(unstamped),
+                    dead,
+                    or_(ApiToken.expires_at.is_(None), ApiToken.expires_at > now),
+                )
+                .values(expires_at=now)
+                .execution_options(synchronize_session=False)
+            ).rowcount  # type: ignore[attr-defined]
+            or 0
+        )
+    # Signed-in devices that are over and that no token refers to any more
+    # (#1330): a browser grant whose session was just deleted, a revoked or
+    # expired native grant, an authorization code never exchanged.
+    grants_deleted = len(
+        session.execute(
+            delete(OAuthGrant).where(grants.dead_unreferenced()).returning(OAuthGrant.id)
+        ).all()
+    )
+    if doomed or stamped or grants_deleted:
+        after: dict[str, object] = {"deleted": len(doomed), "stamped_expired": stamped}
+        if grants_deleted:
+            after["grants_deleted"] = grants_deleted
         audit.record(
             session,
             actor_token_id=None,
             action="session.cleanup",
             entity_type="api_token",
-            after={"deleted": len(doomed), "stamped_expired": stamped},
+            after=after,
         )
     return len(doomed), stamped
 
@@ -531,16 +610,26 @@ def cleanup_sessions_job() -> None:
         log.info("session cleanup", deleted=deleted, stamped_expired=stamped)
 
 
-def _mint_session(session: Session, user: User, method: str) -> str:
-    scopes = ADMIN_SESSION_SCOPES if user.role == "admin" else MEMBER_SESSION_SCOPES
+def _mint_session(
+    session: Session, user: User, method: str, *, device_name: str | None = None
+) -> str:
+    """A browser sign-in: a ``purser-web`` grant for this device (#1330,
+    decision 315) and the session that grant owns, the cookie's value.
+    ``device_name`` is read from the browser's User-Agent by the route."""
+    scopes = list(ADMIN_SESSION_SCOPES if user.role == "admin" else MEMBER_SESSION_SCOPES)
+    expires_at = datetime.now(UTC) + session_ttl()
+    grant = grants.create_web(
+        session, user=user, scopes=scopes, device_name=device_name, expires_at=expires_at
+    )
     token, raw = create_token(
         session,
         user=user,
         name=f"session:{method}:{user.email}",
-        scopes=list(scopes),
-        expires_at=datetime.now(UTC) + session_ttl(),
+        scopes=scopes,
+        expires_at=expires_at,
         kind="session",
         actor_token_id=None,
+        grant_id=grant.id,
     )
     audit.record(
         session,

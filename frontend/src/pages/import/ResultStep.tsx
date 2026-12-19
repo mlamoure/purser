@@ -199,7 +199,7 @@ export function ResultStep({
               <li className="flex items-start gap-2.5">
                 <TrendingUp aria-hidden className="mt-0.5 h-4 w-4 shrink-0 text-muted-foreground" />
                 <span>
-                  <Link to="/holdings" className="text-primary underline">
+                  <Link to="/investments" className="text-primary underline">
                     Look at Investments
                   </Link>{" "}
                   <span className="text-muted-foreground">· check the holdings and any split Quicken downloaded</span>

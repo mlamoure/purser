@@ -1,9 +1,12 @@
 ---
 title: Connect an agent
-description: Wire an MCP client to Purser with a scoped token and the right operating conventions.
+description: Give an AI agent access to Purser over MCP and choose what it can read or change.
 ---
 
-Purser's primary interface is its MCP server. Any MCP client that speaks
+Looking for the Linux app? [Connect your desktop](../clients/) by signing
+in through your browser. The API token described here is for an AI agent.
+
+Any MCP client that speaks
 streamable HTTP and runs on the Purser machine or on your home network
 connects the same way: Claude Code, Claude Desktop, Codex, Gemini CLI, an
 OpenClaw agent or a custom runtime.
@@ -65,8 +68,9 @@ tree, and the account list. The same guide is served unauthenticated at
 
 Purser also serves step-by-step how-tos for whole jobs (a weekly review,
 budgets, bills and card statements, brokerage holdings, hand-valued assets,
-splits and paychecks), so your agent does not carry them in every
-conversation. There are two ways to get them:
+splits and paychecks, watching for events and answering requests from
+the Purser interface). Your agent can load each guide when needed in
+either of two ways.
 
 - **From your Purser, over MCP.** A client that supports the MCP Skills
   extension discovers them when it connects and loads one when a task needs

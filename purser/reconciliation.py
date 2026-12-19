@@ -39,7 +39,7 @@ from typing import Literal
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from purser import audit, clock, events, ledger, locks
+from purser import audit, clearing, clock, events, ledger, locks
 from purser.admin import security
 from purser.assets import VALUE_CHANGE_TYPES
 from purser.core import ledger as core
@@ -129,6 +129,8 @@ class Outcome:
     reconciliation_id: uuid.UUID | None  # None on a dry run
     adjustment_tx_id: uuid.UUID | None
     dry_run: bool
+    # The posted rows the reconcile marks cleared (decision 393), by stable id.
+    cleared: tuple[uuid.UUID, ...] = ()
 
 
 def _q(value: Decimal) -> Decimal:
@@ -334,10 +336,13 @@ def reconcile(
         reconciliation_id=None,
         adjustment_tx_id=None,
         dry_run=dry_run,
+        cleared=tuple(clearing.to_clear(session, account, as_of, today)),
     )
     if dry_run:
         return outcome
-    return _record(session, account, outcome, previous=previous, token=token, note=note)
+    return _record(
+        session, account, outcome, previous=previous, token=token, note=note, today=today
+    )
 
 
 def _figure(value: Decimal) -> str:
@@ -353,7 +358,13 @@ def description(outcome: Outcome, note: str | None) -> str:
     return f"{text_} ({note})" if note else text_
 
 
-def _category(session: Session, *, actor_token_id: uuid.UUID) -> Account:
+def category(session: Session) -> Account:
+    """The Balance adjustments category, created on first use: for a
+    system write such as a loan's payment-shaped feed row (decision 403)."""
+    return _category(session, actor_token_id=None)
+
+
+def _category(session: Session, *, actor_token_id: uuid.UUID | None) -> Account:
     try:
         category = ledger.account_by_path(session, CATEGORY_PATH)
     except ledger.NotFoundError:
@@ -380,6 +391,7 @@ def _record(
     previous: date | None,
     token: ApiToken,
     note: str | None = None,
+    today: date,
 ) -> Outcome:
     adjustment_tx_id: uuid.UUID | None = None
     note = note.strip() if note and note.strip() else None
@@ -441,6 +453,8 @@ def _record(
     )
     session.add(row)
     session.flush()
+    # The rows the statement covered are cleared in the same write (decision 393).
+    clearing.store_marks(session, account.id, list(outcome.cleared), today)
 
     facts = {
         "reconciliation_id": str(row.id),
@@ -462,7 +476,11 @@ def _record(
         entity_type="account",
         entity_id=account.id,
         before={"last_reconciled_on": previous.isoformat() if previous else None},
-        after={**facts, "last_reconciled_on": outcome.last_reconciled_on.isoformat()},
+        after={
+            **facts,
+            "last_reconciled_on": outcome.last_reconciled_on.isoformat(),
+            "cleared": [str(stable_id) for stable_id in outcome.cleared],
+        },
     )
     events.emit(
         session,

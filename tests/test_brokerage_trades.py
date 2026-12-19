@@ -32,6 +32,7 @@ from purser.models import (
     Suggestion,
     Transaction,
 )
+from tests import bank_text
 from tests.conftest import now, reset_db, today
 from tests.test_feed import feed_env as feed_env
 from tests.test_mcp import LiveServer, _mcp_call
@@ -50,7 +51,8 @@ def _post(
     on: date | None = None,
     category: str = "expenses.uncategorized",
 ) -> dict[str, Any]:
-    resp = client.post(
+    resp = bank_text.post(
+        client,
         "/transactions",
         json={
             "account": account,

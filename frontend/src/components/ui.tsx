@@ -55,7 +55,7 @@ export function Button({
   return explained ? <Hint text={disabledReason}>{button}</Hint> : button;
 }
 
-export function Input({ className, ...props }: React.InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ className, ...props }: React.ComponentProps<"input">) {
   return (
     <input
       className={cn(

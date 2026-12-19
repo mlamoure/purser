@@ -20,9 +20,11 @@ export default defineConfig({
         "/matching", "/schedules", "/forecast", "/networth", "/holdings",
         "/events", "/webhooks", "/import", "/categorize", "/tokens", "/users",
         "/audit", "/config", "/healthz", "/source", "/agent-requests", "/agent-ui",
+        // Native-client sign-in and its discovery (#1330).
+        "/oauth", "/.well-known",
       ].map((p) => [p, "http://localhost:8000"]),
       ),
-      "/ui/live": { target: "ws://localhost:8000", ws: true },
+      "/live": { target: "ws://localhost:8000", ws: true },
     },
   },
 });

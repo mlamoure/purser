@@ -36,6 +36,7 @@ import {
   type ApplyFrom,
   type BudgetDetail,
   type BudgetOut,
+  type BudgetChartOut,
   type BudgetStatus,
   type ViewMode,
 } from "./budgets/model";
@@ -234,6 +235,21 @@ export default function Budgets() {
     },
     placeholderData: (previous) => (previous?.budget.id === id ? previous : undefined),
   });
+
+  // The chart's own read (#1333): its bars, counts and legend facts.
+  const chart = useQuery({
+    queryKey: ["budgets", "chart", id, mode, month],
+    enabled: id != null,
+    queryFn: async () => {
+      const { data, error: err } = await api.GET("/budgets/{budget_id}/charts/actual", {
+        params: { path: { budget_id: id! }, query: { period: periodParam(mode, month) } },
+      });
+      if (err) throw new Error(errorDetail(err));
+      return data as BudgetChartOut;
+    },
+    placeholderData: (previous) => (previous?.budget_id === id ? previous : undefined),
+  });
+  const chartData = chart.data;
 
   const refresh = () => qc.invalidateQueries({ queryKey: ["budgets"] });
 
@@ -494,7 +510,20 @@ export default function Budgets() {
                     ))}
                   </ul>
                 )}
-                {statusData.lines.length + statusData.yearly_lines.length > 0 && (
+                {chart.error && (
+                  <Card role="region" aria-label="Budget against actual">
+                    <CardTitle className="mb-3 text-base">Budget against actual</CardTitle>
+                    <ErrorText>{`Could not load the chart: ${chart.error.message}`}</ErrorText>
+                  </Card>
+                )}
+                {/* The chart and the table say the same period: a chart read
+                    for another budget or period (still a placeholder) waits. */}
+                {chartData &&
+                  !chart.error &&
+                  chartData.budget_id === statusData.budget.id &&
+                  chartData.start === statusData.start &&
+                  chartData.end === statusData.end &&
+                  chartData.counts.bars > 0 && (
                   <Pickable
                     anchor={{
                       kind: "chart",
@@ -504,8 +533,8 @@ export default function Budgets() {
                       series: [
                         "budget",
                         "actual",
-                        ...(statusData.lines.concat(statusData.yearly_lines).some((line) => moneySign(line.scheduled_remaining) > 0) ? ["scheduled remaining"] : []),
-                        ...(statusData.lines.concat(statusData.yearly_lines).some((line) => line.expected_to_date != null) ? ["expected to date"] : []),
+                        ...(chartData.legend.scheduled ? ["scheduled remaining"] : []),
+                        ...(chartData.legend.paced ? ["expected to date"] : []),
                       ],
                     }}
                     label={`Chart · Budget against actual · ${statusData.budget.name} · ${shownPeriod}`}
@@ -513,18 +542,13 @@ export default function Budgets() {
                   <Card role="region" aria-label="Budget against actual">
                     <CardTitle className="mb-3 text-base">Budget against actual</CardTitle>
                     <BudgetChart
-                      name={name}
+                      chart={chartData}
                       period={periodLabel(shownMode, shownMonth)}
                       anchorContext={{ budgetId: statusData.budget.id, period: shownPeriod }}
-                      groups={[
-                        { label: "Spending", lines: statusData.lines.filter((l) => l.top_most && l.kind === "expense") },
-                        { label: "Income", lines: statusData.lines.filter((l) => l.top_most && l.kind === "income") },
-                        { label: "Yearly lines, year to date", lines: statusData.yearly_lines.filter((l) => l.top_most) },
-                      ]}
                     />
                   </Card>
                   </Pickable>
-                )}
+                  )}
                 <Card role="region" aria-label="Budget lines">
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <CardTitle className="mb-0 text-base">Lines</CardTitle>

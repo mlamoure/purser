@@ -17,8 +17,7 @@ an ltree, a spending rollup is a single indexed subtree query — everything und
 `expenses.dining` is `path <@ 'expenses.dining'`, one query, no recursion in
 application code.
 
-Four virtual accounts are not categories. They are Purser's own system
-accounts under `equity`:
+Purser uses five virtual accounts under `equity` to balance transactions.
 
 - `equity.securities`, the other side of a securities trade's cash (see
   [Enter holdings in Purser](../../how-to/manual-holdings/));
@@ -27,11 +26,13 @@ accounts under `equity`:
 - `equity.capital`, the other side of money put into an asset that no tracked
   account paid;
 - `equity.opening_balances`, the other side of an account's
-  [starting balance](../../how-to/starting-balance/).
+  [starting balance](../../how-to/starting-balance/);
+- `equity.split_clearing`, which tracks money between the date of a split
+  entry and the date of the bank transaction that settles it.
 
-Like a category each is virtual, so it stays out of net worth; unlike one it is
-never offered as a category, never counted as income or spending, and no
-schedule or classifier can book to it. On a brokerage account whose holdings
+Only `equity.split_clearing` counts toward net worth. Its balance goes back
+to zero for that entry once both dates have passed. None of these accounts
+appear as categories or count as income or spending. On a brokerage account whose holdings
 come from the feed you can mark a buy or sell row as a **Securities trade**, and
 a rule scoped to such accounts can do the same (see
 [Mark brokerage buys and sells](../../how-to/brokerage-trades/)); that is an
@@ -114,7 +115,11 @@ One category is not spending: **Reconciliation Adjustments**,
 balance: the difference a [reconciliation](../../how-to/reconcile-an-account/)
 posts, and the lines an import names balance-only (a loan's first balance or
 its payoff, a reconcile plug from Quicken, see
-[Balance adjustments](../../how-to/import-qif-csv/#balance-adjustments)).
+[Balance adjustments](../../how-to/import-qif-csv/#balance-adjustments)),
+and the rows a loan's feed sends that pay the loan down, which repeat a
+payment your paying account records (see
+[Loans](../../explanation/balances/#loans)). On a loan with a feed those
+lender payment rows make up most of this line.
 Each one is a real transaction on its date, so every account's balance is
 right on every date, but none of them is money spent or received.
 

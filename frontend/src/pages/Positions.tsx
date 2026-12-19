@@ -5,6 +5,7 @@ import { formatMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import { useLedgerToday } from "../lib/clock";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Table, Td, Th } from "../components/ui";
+import { RowMenu, focusSoon, useFocusOnClose } from "../components/RowMenu";
 import { QueryState } from "../components/QueryState";
 import { Hint } from "../components/Tooltip";
 import type { components } from "../api/schema";
@@ -71,7 +72,8 @@ export default function PositionsPanel({
     qc.invalidateQueries({ queryKey: ["account", accountId] });
     // The holdings table and the balance chart read the same positions (#595).
     qc.invalidateQueries({ queryKey: ["holdings-summary", accountId] });
-    qc.invalidateQueries({ queryKey: ["balance-history", accountId] });
+    qc.invalidateQueries({ queryKey: ["holdings-portfolio"] });
+    qc.invalidateQueries({ queryKey: ["balance-chart", accountId] });
   };
 
   return (
@@ -177,6 +179,8 @@ function PositionRow({
   // and stays as read-only history (the server refuses while it holds shares).
   // (A string test, like fmtQuantity: no float near a quantity.)
   const holdsNothing = p.closed_at == null && /^0+(\.0*)?$/.test(p.quantity ?? "");
+  // The ⋯ button takes focus back when a form it opened closes (#1498).
+  const menu = useFocusOnClose(editing || buying || splitting);
   const close = useMutation({
     mutationFn: async () => {
       const { error: err } = await api.PATCH("/positions/{position_id}", {
@@ -205,6 +209,7 @@ function PositionRow({
             <span className="flex flex-col items-end gap-1">
               <span className="flex justify-end gap-1">
                 <Input
+                  ref={focusSoon}
                   aria-label={`Quantity of ${p.symbol}`}
                   className="w-32"
                   value={quantity}
@@ -283,68 +288,69 @@ function PositionRow({
               </Button>
             </span>
           ) : (
-            <span className="flex gap-1">
-              <Hint text="Record the share count on a date (a set_quantity event)">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    setQuantity(fmtQuantity(p.quantity));
-                    setAsOf("");
-                    setCostBasis("");
-                    setSplitting(false);
-                    setBuying(false);
-                    setEditing(true);
-                  }}
-                >
-                  Set quantity
-                </Button>
-              </Hint>
-              {p.closed_at == null && (
-                <Hint text="Record a purchase: the shares, and the cash it used when it came from this account">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Record buy of ${p.symbol}`}
-                    onClick={() => {
-                      setEditing(false);
+            // The position's own actions in one ⋯ menu (#1498, decision 418).
+            <span className="flex justify-end">
+              <RowMenu
+                ref={menu}
+                name={p.symbol}
+                actions={[
+                  {
+                    key: "set-quantity",
+                    label: "Set quantity…",
+                    hint: "Record the share count on a date (a set_quantity event)",
+                    opensForm: true,
+                    onSelect: () => {
+                      setQuantity(fmtQuantity(p.quantity));
+                      setAsOf("");
+                      setCostBasis("");
                       setSplitting(false);
-                      setBuying(true);
-                    }}
-                  >
-                    Record buy
-                  </Button>
-                </Hint>
-              )}
-              {p.closed_at == null && !holdsNothing && (
-                <Hint text="Record a stock split: every share becomes a ratio of shares on its effective date">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Record split of ${p.symbol}`}
-                    onClick={() => {
-                      setEditing(false);
                       setBuying(false);
-                      setSplitting(true);
-                    }}
-                  >
-                    Record split
-                  </Button>
-                </Hint>
-              )}
-              {holdsNothing && (
-                <Hint text="This position holds nothing: close it, keeping its history read-only">
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    aria-label={`Close ${p.symbol}`}
-                    disabled={close.isPending}
-                    onClick={() => close.mutate()}
-                  >
-                    Close
-                  </Button>
-                </Hint>
-              )}
+                      setEditing(true);
+                    },
+                  },
+                  ...(p.closed_at == null
+                    ? [
+                        {
+                          key: "buy",
+                          label: "Record buy…",
+                          hint: "Record a purchase: the shares, and the cash it used when it came from this account",
+                          opensForm: true,
+                          onSelect: () => {
+                            setEditing(false);
+                            setSplitting(false);
+                            setBuying(true);
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(p.closed_at == null && !holdsNothing
+                    ? [
+                        {
+                          key: "split",
+                          label: "Record split…",
+                          hint: "Record a stock split: every share becomes a ratio of shares on its effective date",
+                          opensForm: true,
+                          onSelect: () => {
+                            setEditing(false);
+                            setBuying(false);
+                            setSplitting(true);
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(holdsNothing
+                    ? [
+                        {
+                          key: "close",
+                          label: "Close",
+                          hint: "This position holds nothing: close it, keeping its history read-only",
+                          disabled: close.isPending,
+                          onSelect: () => close.mutate(),
+                        },
+                      ]
+                    : []),
+                ]}
+              />
             </span>
           )}
         </Td>
@@ -516,6 +522,7 @@ function RecordBuy({
     <div className="space-y-2 rounded-md border border-border p-3">
       <div className="flex flex-wrap items-end gap-2">
         <Input
+          ref={focusSoon}
           aria-label={`Shares bought of ${p.symbol}`}
           className="w-32"
           placeholder="Shares"
@@ -544,14 +551,16 @@ function RecordBuy({
           value={day}
           onChange={(e) => setTradeDate(e.target.value)}
         />
-        <label className="flex items-center gap-1 pb-2 text-sm">
-          <input
-            type="checkbox"
-            checked={fromCash}
-            onChange={(e) => setFromCash(e.target.checked)}
-          />
-          Paid from this account's cash
-        </label>
+        <Hint text="Untick for shares that came in without this account's cash. They count as money you added.">
+          <label className="flex items-center gap-1 pb-2 text-sm">
+            <input
+              type="checkbox"
+              checked={fromCash}
+              onChange={(e) => setFromCash(e.target.checked)}
+            />
+            Paid with cash in this account
+          </label>
+        </Hint>
       </div>
       {p.tracks_lots && candidates.length > 0 && (
         <div className="flex flex-wrap items-center gap-2">
@@ -666,6 +675,7 @@ function RecordSplit({
     <div className="space-y-2 rounded-md border border-border p-3">
       <div className="flex flex-wrap items-end gap-2">
         <Input
+          ref={focusSoon}
           aria-label={`New shares for ${p.symbol}`}
           className="w-24"
           inputMode="numeric"

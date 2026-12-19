@@ -59,6 +59,15 @@ class Principal:
     name: str
     scopes: tuple[str, ...]
     identity: dict[str, Any] | None = None
+    # The digest of the credential this request presented (#1330): a native
+    # grant's access-token row keeps its id across refreshes, so what was
+    # made with a token is bound to this, not to the row.
+    token_hash: str | None = None
+    # Whether this credential may administer (#1443, decision 378,
+    # ``grants.from_browser``): False for a signed-in device other than the
+    # web app, which never acts as an admin here whatever its scopes. Fails
+    # closed: only the authenticating wrapper (``mount._authenticate``) sets it.
+    may_administer: bool = False
 
 
 current_principal: ContextVar[Principal | None] = ContextVar("current_principal", default=None)
@@ -80,6 +89,21 @@ def _require(check: Any, needed: str) -> Principal:
     if not check(list(principal.scopes)):
         raise McpAuthError(f"requires scope: {needed}")
     return principal
+
+
+# The refusal an admin act gets from a device other than the browser
+# (decision 378); REST answers 403 ``browser_sign_in_required`` with the same
+# sentence.
+BROWSER_ONLY = (
+    "browser_sign_in_required: do this in Purser's web app, signed in from a browser: "
+    "this device cannot administer Purser, create API tokens or sign in another device"
+)
+
+
+def _acts_as_admin(principal: Principal) -> bool:
+    """The admin scope, on a credential allowed to administer (decision
+    378): what a tool that lets an admin do more than others asks."""
+    return security.is_admin(list(principal.scopes)) and principal.may_administer
 
 
 def _token_row(session: Session, principal: Principal) -> Any:
@@ -269,8 +293,13 @@ def _enforce_scope(scope: str) -> Principal:
 
     Factored out so it is testable without registering a throwaway tool —
     the toolset is pinned by equality, so a test-only tool would fail CI.
+    An admin tool also needs a credential allowed to administer (decision
+    378).
     """
-    return _require(SCOPE_CHECKS[scope], scope)
+    principal = _require(SCOPE_CHECKS[scope], scope)
+    if scope == "admin" and not principal.may_administer:
+        raise McpAuthError(BROWSER_ONLY)
+    return principal
 
 
 def _declared_output_schema(fn: Callable[..., Any]) -> dict[str, Any] | None:

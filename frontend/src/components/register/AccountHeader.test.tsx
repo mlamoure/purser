@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { accountOut } from "../../test/fixtures";
 import { connectionOut, syncEntry } from "../../test/overview";
+import { fields } from "../../test/fields";
 import { hoverTip } from "../../test/tooltip";
 import { meQuery } from "../../lib/me";
 import { renderWithProviders } from "../../test/render";
@@ -14,7 +15,7 @@ async function choose(user: ReturnType<typeof renderWithProviders>["user"], item
 }
 
 describe("AccountHeader (#824)", () => {
-  it("shows a breadcrumb, the name, one line about the account and the balance, never the internal path", () => {
+  it("shows a breadcrumb, the type's icon, the name, what is set and the balance, never the internal path", async () => {
     renderWithProviders(
       <AccountHeader account={accountOut({ name: "Everyday", balance: "6730.8300", min_balance: null })} />,
     );
@@ -22,8 +23,14 @@ describe("AccountHeader (#824)", () => {
     expect(crumbs).toHaveTextContent("Accounts›Everyday");
     expect(screen.getByRole("link", { name: "Accounts" })).toHaveAttribute("href", "/accounts");
     expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent("Everyday");
-    // An account no feed fills says so (#1186).
-    expect(screen.getByText("Checking account · Manual account · no minimum balance set")).toBeInTheDocument();
+    // An account no feed fills says so in one field (#1186); nothing says a
+    // minimum balance is not set, and the type is the icon's, on hover (#1489).
+    expect(fields()).toEqual({ Transactions: "Entered by hand" });
+    expect(screen.queryByText(/minimum balance/i)).toBeNull();
+    expect(screen.queryByText(/Checking/)).toBeNull();
+    const icon = screen.getByRole("img", { name: "Checking account" });
+    expect(screen.getByRole("heading", { level: 1 })).toContainElement(icon);
+    expect((await hoverTip(icon)).textContent).toBe("Checking account");
     expect(screen.getByText("$6,730.83")).toBeInTheDocument();
     expect(screen.queryByText("assets.checking")).not.toBeInTheDocument();
   });
@@ -66,12 +73,13 @@ describe("AccountHeader (#824)", () => {
       />,
     );
     // The provider is named before the connection answers.
-    expect(screen.getByText("Checking account · Transactions: SimpleFIN · minimum balance $500.00")).toBeInTheDocument();
-    return waitFor(() =>
-      expect(
-        screen.getByText("Checking account · Transactions: SimpleFIN, synced 2 hours ago · minimum balance $500.00"),
-      ).toBeInTheDocument(),
-    );
+    expect(fields()).toEqual({ "Synced through": "SimpleFIN", "Minimum balance": "$500.00" });
+    return waitFor(() => {
+      const shown = fields();
+      expect(Object.keys(shown)).toEqual(["Synced through", "Last synced", "Minimum balance"]);
+      // The local time, then how long ago.
+      expect(shown["Last synced"]).toMatch(/^\w{3} \d{1,2}, \d{4}, \d{1,2}:\d{2} [AP]M · 2 hours ago$/);
+    });
   });
 
   it("names a brokerage account's holdings source as its own fact (#1186)", () => {
@@ -82,7 +90,8 @@ describe("AccountHeader (#824)", () => {
     const fed = renderWithProviders(
       <AccountHeader account={brokerage({ connection_id: "conn-1", feed_provider: "plaid", holdings_source: "feed" })} />,
     );
-    expect(screen.getByText("Brokerage account · Transactions: Plaid · Holdings: Plaid")).toBeInTheDocument();
+    expect(fields()).toEqual({ "Synced through": "Plaid", "Holdings from": "Plaid" });
+    expect(screen.getByRole("img", { name: "Brokerage account" })).toBeInTheDocument();
     fed.unmount();
     // Transactions from the feed, holdings entered in Purser.
     const mixed = renderWithProviders(
@@ -90,13 +99,11 @@ describe("AccountHeader (#824)", () => {
         account={brokerage({ connection_id: "conn-1", feed_provider: "simplefin", holdings_source: "manual" })}
       />,
     );
-    expect(
-      screen.getByText("Brokerage account · Transactions: SimpleFIN · Holdings: entered in Purser"),
-    ).toBeInTheDocument();
+    expect(fields()).toEqual({ "Synced through": "SimpleFIN", "Holdings from": "entered in Purser" });
     mixed.unmount();
     // No feed: no provider to name for the holdings either.
     renderWithProviders(<AccountHeader account={brokerage({ holdings_source: "feed" })} />);
-    expect(screen.getByText("Brokerage account · Manual account")).toBeInTheDocument();
+    expect(fields()).toEqual({ Transactions: "Entered by hand" });
   });
 
   it("keeps the holdings switch working, naming the account's provider", async () => {
@@ -123,6 +130,67 @@ describe("AccountHeader (#824)", () => {
     confirm.mockRestore();
   });
 
+  it("shows a brokerage account's kind and tax type, and sets them from Kind and tax type (#1343)", async () => {
+    mockApi({ "GET /connections": ok([]), "PATCH /accounts/{account_id}": ok({}) });
+    const view = renderWithProviders(
+      <AccountHeader account={accountOut({ type: "brokerage", investment_kind: "roth_ira", investment_group: "retirement",
+        tax_treatment: "tax_free" })} />,
+    );
+    expect(screen.getByText("Roth IRA")).toBeVisible();
+    expect(screen.getByText("Tax-free")).toBeVisible();
+    await choose(view.user, "Kind and tax type…");
+    expect(screen.getByLabelText("Group")).toHaveDisplayValue("Retirement");
+    // The kind alone: the server fills the group and tax type it implies.
+    await view.user.selectOptions(screen.getByLabelText("Kind"), "hsa");
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
+        params: { path: { account_id: "a-1" } },
+        body: { investment_kind: "hsa" },
+      }),
+    );
+    await view.user.selectOptions(screen.getByLabelText("Tax type"), "taxable");
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenLastCalledWith("/accounts/{account_id}", {
+        params: { path: { account_id: "a-1" } },
+        body: { tax_treatment: "taxable" },
+      }),
+    );
+  });
+
+  it("sets the lots sold first on an account whose holdings are entered in Purser, not on a feed one (#1346)", async () => {
+    mockApi({ "GET /connections": ok([]), "PATCH /accounts/{account_id}": ok({}) });
+    const view = renderWithProviders(
+      <AccountHeader account={accountOut({ type: "brokerage", holdings_source: "manual", investment_kind: "brokerage",
+        investment_group: "brokerage", tax_treatment: "taxable" })} />,
+    );
+    await choose(view.user, "Kind and tax type…");
+    const select = screen.getByLabelText("Lots sold first");
+    expect(select).toHaveDisplayValue("First in");
+    await view.user.selectOptions(select, "hifo");
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
+        params: { path: { account_id: "a-1" } },
+        body: { lot_method: "hifo" },
+      }),
+    );
+    cleanup();
+    const feed = renderWithProviders(
+      <AccountHeader account={accountOut({ type: "brokerage", holdings_source: "feed", investment_kind: "brokerage",
+        investment_group: "brokerage", tax_treatment: "taxable" })} />,
+    );
+    await choose(feed.user, "Kind and tax type…");
+    expect(screen.getByLabelText("Kind")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Lots sold first")).not.toBeInTheDocument();
+  });
+
+  it("offers no kind on an account that is not an investment account", async () => {
+    mockApi({ "GET /connections": ok([]) });
+    const view = renderWithProviders(<AccountHeader account={accountOut({ type: "checking" })} />);
+    expect(screen.queryByText("Taxable")).not.toBeInTheDocument();
+    await view.user.click(screen.getByRole("button", { name: "Account options" }));
+    expect(screen.queryByRole("menuitem", { name: "Kind and tax type…" })).not.toBeInTheDocument();
+  });
+
   it("keeps the hidden and closed badges, and the brokerage method line", () => {
     renderWithProviders(
       <AccountHeader
@@ -146,6 +214,7 @@ describe("AccountHeader (#824)", () => {
     await user.click(screen.getByRole("button", { name: "Account options" }));
     expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
       "Rename…",
+      "Account type…",
       "Set minimum balance…",
       "Hide",
       "Close…",
@@ -329,7 +398,7 @@ describe("AccountHeader: Sync now (#1203)", () => {
     mockApi({ "GET /connections": ok([connection()]) });
     renderWithProviders(<AccountHeader account={fed()} />);
     const button = await screen.findByRole("button", { name: "Sync now" });
-    expect(screen.getByText(/Transactions: SimpleFIN, synced 2 hours ago/)).toBeInTheDocument();
+    expect(fields()["Last synced"]).toMatch(/· 2 hours ago$/);
     expect(button).not.toHaveAttribute("title");
     expect((await hoverTip(button)).textContent).toBe("Syncs every account on this connection");
   });
@@ -349,13 +418,13 @@ describe("AccountHeader: Sync now (#1203)", () => {
 
     mockApi({ "GET /connections": ok([connection()]) });
     const closed = renderWithProviders(<AccountHeader account={fed({ closed_at: "2026-11-02T00:00:00Z" })} />);
-    await screen.findByText(/synced 2 hours ago/);
+    await screen.findByText("· 2 hours ago", { exact: false });
     expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
     closed.unmount();
 
     mockApi({ "GET /connections": ok([connection({ status: "disabled" })]) });
     renderWithProviders(<AccountHeader account={fed()} />);
-    await screen.findByText(/synced 2 hours ago/);
+    await screen.findByText("· 2 hours ago", { exact: false });
     expect(screen.queryByRole("button", { name: "Sync now" })).not.toBeInTheDocument();
   });
 
@@ -429,5 +498,62 @@ describe("AccountHeader: Sync now (#1203)", () => {
     // A click sends nothing (no route: an unrouted call would fail the test).
     await user.click(button);
     expect(apiMock.POST).not.toHaveBeenCalled();
+  });
+});
+
+describe("AccountHeader: account type (#1489, decision 415)", () => {
+  it("changes a checking account to savings from Account type…", async () => {
+    mockApi({ "PATCH /accounts/{account_id}": ok({}) });
+    const { user } = renderWithProviders(<AccountHeader account={accountOut()} />);
+    await choose(user, "Account type…");
+    const types = screen.getAllByRole("radio");
+    expect(types.map((r) => r.closest("label")?.textContent)).toEqual(["Checking", "Savings", "Cash"]);
+    expect(screen.getByRole("radio", { name: "Checking" })).toBeChecked();
+    // The menu hands focus to the panel's first control.
+    await waitFor(() => expect(screen.getByRole("radio", { name: "Checking" })).toHaveFocus());
+    expect(screen.getByRole("group", { name: "Account type" })).toHaveAccessibleDescription(
+      /Nothing in the register changes/,
+    );
+    await user.click(screen.getByRole("radio", { name: "Savings" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
+      params: { path: { account_id: "a-1" } },
+      body: { type: "savings" },
+    });
+    await waitFor(() => expect(screen.queryByRole("radio")).not.toBeInTheDocument());
+  });
+
+  it("saves nothing when the type is left as it was, and shows the server's refusal", async () => {
+    mockApi({ "PATCH /accounts/{account_id}": fail(422, "an account's type can change only among cash, checking, savings") });
+    const { user } = renderWithProviders(<AccountHeader account={accountOut({ type: "cash" })} />);
+    await choose(user, "Account type…");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(apiMock.PATCH).not.toHaveBeenCalled();
+    await choose(user, "Account type…");
+    await user.click(screen.getByRole("radio", { name: "Checking" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText(/can change only among cash, checking, savings/)).toBeInTheDocument();
+  });
+
+  it("is not offered for a card, a loan, a brokerage or an asset", async () => {
+    mockApi({ "GET /connections": ok([]) });
+    for (const over of [
+      { type: "credit_card" },
+      { type: "loan" },
+      { type: "brokerage" },
+      { type: "property" },
+    ] as const) {
+      const view = renderWithProviders(<AccountHeader account={accountOut(over)} />);
+      await view.user.click(screen.getByRole("button", { name: "Account options" }));
+      expect(screen.queryByRole("menuitem", { name: "Account type…" })).not.toBeInTheDocument();
+      view.unmount();
+      cleanup();
+    }
+  });
+
+  it("names a card's statement day as its own field", () => {
+    renderWithProviders(<AccountHeader account={accountOut({ type: "credit_card", statement_close_day: 15 })} />);
+    expect(fields()).toEqual({ Transactions: "Entered by hand", "Statement closes": "Day 15" });
+    expect(screen.getByRole("img", { name: "Credit card" })).toBeInTheDocument();
   });
 });

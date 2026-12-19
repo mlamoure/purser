@@ -22,6 +22,8 @@ from purser.models import AuditLog
 from tests.conftest import today
 from tests.test_prices import FAKE_KEY, _client, _closes, _hold, _stored, broker  # noqa: F401
 
+pytestmark = pytest.mark.usefixtures("no_benchmarks")
+
 EOD_KEY = "eodhd-test-key-not-real-0123456789"
 
 

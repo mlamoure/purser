@@ -42,6 +42,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from hypothesis import HealthCheck, event, example, given, settings
 from hypothesis import strategies as st
 from sqlalchemy import Engine, func, select
@@ -615,6 +616,13 @@ def _assert_invariants(feed: _Feed) -> None:
     session.commit()
 
 
+# Its own time limit (#1444): about 2 minutes on a loaded developer box, and
+# CI runs about three times slower. clean_db, once for all the examples (each
+# makes its own account): every import pairs against the whole ledger, so
+# without it the run time was whatever the previous test left, 33 minutes
+# after the 30,000-row Quicken import.
+@pytest.mark.timeout(900)
+@pytest.mark.usefixtures("clean_db")
 @_SETTINGS
 @given(_dups, _dups, st.lists(_operation, min_size=1, max_size=8))
 # The reviews' findings, pinned: a first-fetch duplicate categorized and then

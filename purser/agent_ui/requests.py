@@ -21,6 +21,7 @@ from purser.agent_ui.schemas import (
     AnswerOut,
     CompactItem,
     CreateIn,
+    HoldingPin,
     PanelItem,
     Ref,
     ReleaseIn,
@@ -137,6 +138,28 @@ def _safe_filters(context: dict[str, Any], withheld: set[str]) -> dict[str, Any]
     return context
 
 
+_LOT_AMOUNTS = (
+    "value",
+    "versus_points",
+    "cost_basis",
+    "unrealized_gain",
+    "total_return",
+    "benchmark_return",
+)
+# A sale's and a Not sold yet holding row's figures are single amounts, as
+# the tax reads declare them (#1346); the tiles and totals are aggregates.
+_TAX_ROW_AMOUNTS = (
+    "value",
+    "proceeds",
+    "cost_basis",
+    "gain",
+    "wash_sale_adjustment",
+    "lots_value",
+    "short_term_gain",
+    "long_term_gain",
+)
+
+
 def _safe_anchors(anchors: list[dict[str, Any]], withheld: set[str]) -> list[dict[str, Any]]:
     if not withheld:
         return anchors
@@ -146,6 +169,41 @@ def _safe_anchors(anchors: list[dict[str, Any]], withheld: set[str]) -> list[dic
         anchor = {key: value for key, value in original.items() if key not in ("label", "_facts")}
         if privacy.AMOUNT in withheld and facts.pop("amount", None) is not None:
             privacy.note(left_out={privacy.AMOUNT})
+        # A lot's figures are its own amounts, withheld as the lots read
+        # withholds them; every other investment figure is an aggregate, and
+        # the shares in no lot (a lot anchor with no lot_id) are valued
+        # unwithheld, as the lots read's `unallocated_value` is.
+        if privacy.AMOUNT in withheld and "lot_id" in anchor:
+            for key in _LOT_AMOUNTS:
+                if facts.pop(key, None) is not None:
+                    privacy.note(left_out={privacy.AMOUNT})
+        tax_row = anchor["kind"] == "sale" or anchor.get("part") == "unsold_holding"
+        if privacy.AMOUNT in withheld and tax_row:
+            for key in _TAX_ROW_AMOUNTS:
+                if facts.pop(key, None) is not None:
+                    privacy.note(left_out={privacy.AMOUNT})
+        # A sell estimate's lot pieces are single amounts and their plans
+        # descriptions, as the estimate read withholds them (#1347); its
+        # totals are aggregates.
+        if anchor["kind"] == "sell_estimate":
+            pieces = [dict(piece) for piece in facts.get("lots") or []]
+            for piece in pieces:
+                if privacy.AMOUNT in withheld:
+                    for key in ("cost_basis", "proceeds", "gain"):
+                        if piece.pop(key, None) is not None:
+                            privacy.note(left_out={privacy.AMOUNT})
+                if privacy.DESCRIPTION in withheld and piece.pop("plan", None) is not None:
+                    privacy.note(left_out={privacy.DESCRIPTION})
+            if pieces:
+                facts["lots"] = pieces
+            outside = facts.get("unallocated")
+            if privacy.AMOUNT in withheld and outside and outside.get("proceeds") is not None:
+                facts["unallocated"] = {"shares": outside["shares"]}
+                privacy.note(left_out={privacy.AMOUNT})
+        # A lot's label is a description, as the lots read withholds it.
+        lot_label = anchor["kind"] == "lot" and privacy.DESCRIPTION in withheld
+        if lot_label and facts.pop("plan", None) is not None:
+            privacy.note(left_out={privacy.DESCRIPTION})
         if privacy.PAYEE in withheld and facts.pop("payee", None):
             facts["name"] = "Transaction"
             privacy.note(left_out={privacy.PAYEE})
@@ -154,6 +212,8 @@ def _safe_anchors(anchors: list[dict[str, Any]], withheld: set[str]) -> list[dic
                 privacy.note(left_out={privacy.DESCRIPTION})
             if facts.pop("description", None) is not None and not facts.get("payee"):
                 facts["name"] = "Transaction"
+            if facts.pop("memo", None) is not None:
+                privacy.note(left_out={privacy.DESCRIPTION})
         result.append(
             {
                 **_safe_filters(anchor, withheld),
@@ -214,7 +274,10 @@ def list_items(
     if pins:
         since = _instant(session) - timedelta(days=7)
         query = query.where(
-            AgentRequest.anchors.contains([{"kind": "transaction"}]),
+            or_(
+                AgentRequest.anchors.contains([{"kind": "transaction"}]),
+                AgentRequest.anchors.contains([{"kind": "holding"}]),
+            ),
             or_(
                 is_open,
                 and_(AgentRequest.status == "answered", AgentRequest.answered_at > since),
@@ -246,11 +309,26 @@ def list_items(
             item = PanelItem(
                 **item.model_dump(),
                 transaction_ids=list(transaction_ids),
+                holdings=_holding_pins(session, row) if pins else [],
                 seen_at=row.seen_at,
                 answered_at=row.answered_at,
             )
         items.append(item)
     return items
+
+
+def _holding_pins(session: Session, row: AgentRequest) -> list[HoldingPin]:
+    """The holdings a thread is about (#1341 2c): the symbol lives in the
+    encrypted anchor context, so only a thread with a holding anchor is
+    read."""
+    if not any(anchor["kind"] == "holding" for anchor in row.anchors):
+        return []
+    held = dict.fromkeys(
+        (anchor.get("account_id"), anchor["symbol"])
+        for anchor in _context(session, row)[0]
+        if anchor["kind"] == "holding"
+    )
+    return [HoldingPin(account_id=account, symbol=symbol) for account, symbol in held]
 
 
 def compact_item(session: Session, request_id: UUID) -> CompactItem | None:

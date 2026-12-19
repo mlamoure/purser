@@ -136,7 +136,7 @@ A card payment estimated from the card's current balance usually runs high:
 you pay the **statement balance** from the last close, and the card has new
 charges since. Purser cannot read statements (SimpleFIN carries no statement
 figure), so you or your agent record it against the payment it is due on —
-on the Bills & income page (**Statement** on a card payment's instance), over
+on the Bills & income page (**Statement…** in a card payment's occurrence **⋯** menu), over
 REST, or with MCP `record_statement_balance`. An agent reading a statement
 email ("statement balance 8,347.00, payment due October 19") makes one call
 (add `"minimum_due"` when the statement prints one and the schedule pays the
@@ -246,7 +246,7 @@ Instances are yours to edit; the rule never overrides what you touched:
 - **Relabel** an occurrence — a different description or payee. A label is not
   an override: the instance stays un-pinned and keeps following the estimate.
 - **Reset** an overridden occurrence (`POST /transactions/{id}/reset-instance`,
-  MCP `reset_instance`, write scope; the **Reset** button on a pinned row in
+  MCP `reset_instance`, write scope; **Reset** in a pinned occurrence's **⋯** menu on
   the Bills & income page). The pin is cleared and the instance takes the rule's
   date (its slot), name, payee and current estimate again, and a recorded
   card statement is removed. If the rule no longer has that slot, or
@@ -275,9 +275,13 @@ terminal and keeps history (`POST /schedules/{id}/pause`, `/resume`, `/end`;
 MCP `end_schedule` with `action` set to `pause`, `resume` or `end`). `GET /schedules/{id}` lists the live instances with
 their slot, pinned and overdue flags; `next_due` is always the earliest live
 instance — an overdue one counts, because it is still due. In the Purser UI the
-same actions live on the Bills & income page (**Occurrences** on a schedule opens its instances;
-pinned rows carry Reset) and on the account register, where a materialized row is marked `scheduled`
-and its more-actions menu (**⋯**) offers Override, Mark paid and Skip.
+same actions live on the Bills & income page, in each row's **⋯** menu (a schedule's
+**Show occurrences**, **Edit…**, **Pause** or **Resume** and **End…**; an occurrence's Enter,
+Override…, Statement… on a card payment, Reset when pinned, Update evidence…, and Skip) and on the
+account register, where a calendar icon before the payee marks an occurrence and the bank row that
+paid one. Its tooltip says "Expected from" or "Paid" and the schedule's name, with how often it
+repeats, and "You edited this occurrence" on a pinned one; clicking it opens the schedule. An
+occurrence's more-actions menu (**⋯**) offers **Enter**, **Override**, **Mark paid** and **Skip**.
 
 ## See an account's forecast
 
@@ -492,11 +496,13 @@ comes back as a card every month. Under **Advanced** in the schedule editor
 payee** names the bank's own text instead: **Automatic**, **Bank payee
 equals** or **Bank payee contains**, with the text, which the last two
 require (`payee_match` and `payee_match_text`). A transfer schedule has the
-same control.
+same control, and its payee counts like a bill's: an occurrence is compared
+with the schedule's payee even though the register shows a transfer's
+occurrence by its memo or name.
 
 | `payee_match` | A bank row is this schedule's when |
 | --- | --- |
-| `automatic` | Its payee is similar enough to the schedule's. The default. |
+| `automatic` | Its payee is similar enough to the schedule's, or its payee or description contains the schedule's payee as whole words ("ACME CLEANING SERVICE BILL PMT 0042" for "Acme Cleaning"), unless the amount match is **any**. The default. |
 | `equals` | The text is the bank row's payee, or its description. |
 | `contains` | The text appears in the payee or the description as whole words: `xstrm media` is in "ACH DEBIT 0042 XSTRM MEDIA", and `ridge` is not in "BRIDGE TOLL". |
 
@@ -507,6 +513,25 @@ payee, so write the text the bank really prints. A row that passes agrees on
 who, and then the date and the amount decide as above
 (`match_days`, `amount_match`). For a linked transfer, Purser also checks the original bank rows.
 A transfer without matching text leaves the payment open.
+
+A one-word payee agrees with every bank row that contains that word: "Uber"
+agrees with "UBER EATS". The amount still has to agree (or be within your
+tolerance) for the match to be made on its own, which is why containing the
+payee does not count when the amount match is **any**. To narrow it, set
+**Bank payee equals** or a longer **Bank payee contains** text.
+
+For a fixed bill, a different payee and an amount outside your tolerance
+usually leave the bank row out of **Confirm matches**. Purser can still ask
+when the bank used the same wording on a payment you confirmed before,
+or the first word of the merchant name agrees on the due date. You can
+still pick a bank transaction yourself.
+
+When Purser is not sure of the payee, its card under **Confirm matches**
+asks "Is this Acme Cleaning?". **Remember this bank text** on that card opens
+this schedule's editor with **Bank payee contains** and the first stretch
+of the bank's text with no digits in it (reference and store numbers change
+from one payment to the next), and the list below shows which rows it would
+take before you save.
 
 Under the rule the editor lists the account's bank descriptions from the last
 180 days (the payee, the description when it differs, the last date and how
@@ -538,10 +563,14 @@ webhook), the `whats_new` MCP digest, and **Late bills** at the top of the
 [Needs attention](../../how-to/suggestions/#what-needs-your-attention) page
 (and its preview on the Overview), where they count as problems. A late bill
 the matcher has proposed a bank row for shows as that proposal's match card
-under **Payment variations** instead: accept it to mark the bill paid, or reject it
+under **Confirm matches** instead: accept it to mark the bill paid, or reject it
 so that row is never proposed for the bill again. A purchase you entered
 after the fact that has waited out those days is not a bill: it is listed
 under **Unmatched entries**, with **Find transaction** and **Edit entry**.
+So is a scheduled transaction entered on its due date (automatic entry)
+that no bank transaction has confirmed after the same wait, on an account a
+bank feeds: it is already in the register, and its bank row is what is
+missing.
 
 ### Act on a late bill
 
@@ -646,13 +675,32 @@ fixed schedule's amount is updated to a new price.
 
 A schedule with a **fixed** amount matches on its own only at that amount
 (`exact`, unless you chose another option). A charge at a new price waits as a
-card under **Payment variations** that says the amount changed: confirming it
+card under **Confirm matches** that says the amount changed: confirming it
 settles the bill and offers to make the new price the schedule's amount
 (**Update the schedule**). Updating a fixed amount, there or in the form, emits
 `recurring.price_changed` (`fixed: true`). Agents confirm the card with
 `decide_suggestion` and set the amount with `update_schedule(amount=...)`. A
 schedule whose amount really varies should be `estimated` instead; see
 [How much the amount may differ](#how-much-the-amount-may-differ).
+
+The same holds for a scheduled **transfer** (a loan or card payment, a
+contribution), whether it waits for the bank or was already posted on its
+date: a bank payment of a different amount ("482.55" against "482.04") is a
+card under **Confirm matches**, and so, for a payment to an account with
+no bank feed or to a loan or property, is one at the scheduled amount whose
+payee or date keeps it from joining on its own (or any such payment while
+matching is set to **Recommend**). Confirming it records
+the payment at the bank's amount, once on each account; with a feed on both
+accounts the other account shows it when its own bank row arrives. A loan or
+property follows the balance its feed reports, so it never waits for a row
+of its own: like an account with no bank feed, it shows the payment at once,
+and the lender's rows never take the payment's place (a row of exactly that
+amount joins it). To such an account the card shows at once; with a feed on
+another kind of account it waits a few days for that account's own row. Once the payment
+was posted on its date and both accounts have a feed, the card is the paying
+account's row: the other bank's rows (a lender's principal and interest, say)
+raise no card of their own. A payment still waiting for the bank keeps its
+first bank row, from either account, until the other arrives.
 
 The authoritative spec is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
@@ -682,7 +730,7 @@ guess while it waits as a suggestion; once you accept it, its schedule's fixed
 amount and date are known, exactly like a schedule you created, and an exact
 match settles on its own.
 
-Use **Update evidence** on an occurrence to change one dimension. The REST
+Use **Update evidence…** in an occurrence's **⋯** menu on Bills & income to change one dimension. The REST
 operation is `PATCH /schedules/instances/{transaction_id}/certainty`; the MCP
 tool is `update_occurrence_certainty`. For example, a paystub can confirm this
 paycheck's amount without changing the date or confirming next month's pay:
@@ -734,7 +782,7 @@ forecast. To mark a fixed planning value uncertain without changing it, annotate
 its occurrence instead.
 
 For a projection beyond the 60-day materialization window, use the forecast
-**Upcoming occurrences and estimate details** list and **Update evidence**. The
+**Upcoming and estimate details** list and **Update evidence**. The
 amount calculation is shown separately from the Estimate label. This form keeps
 the amount and date unchanged.
 

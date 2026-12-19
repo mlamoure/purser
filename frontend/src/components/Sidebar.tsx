@@ -21,6 +21,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
+import type { components } from "../api/schema";
 import { api } from "../lib/api";
 import { ATTENTION_PAGE, useAttentionSummary } from "../lib/attention";
 import { meQuery } from "../lib/me";
@@ -43,7 +44,7 @@ export const SECTION_LINKS: { to: string; label: string; icon: LucideIcon }[] = 
   { to: "/spending", label: "Spending", icon: ChartPie },
   { to: "/schedules", label: "Bills & income", icon: Calendar },
   { to: "/budgets", label: "Budgets", icon: Target },
-  { to: "/holdings", label: "Investments", icon: TrendingUp },
+  { to: "/investments", label: "Investments", icon: TrendingUp },
 ];
 
 /** The sidebar's bottom block: the tools around the work. */
@@ -109,6 +110,29 @@ function IconLink({ to, label, icon: Icon, children }: { to: string; label: stri
 
 type AccountsQuery = ReturnType<typeof useAccounts>;
 
+/** One account in the sidebar: its name and balance, a link to its page. */
+function AccountLink({ account: a }: { account: components["schemas"]["AccountOut"] }) {
+  return (
+    <li>
+      <NavLink
+        to={`/accounts/${a.id}`}
+        className={({ isActive }) =>
+          cn(
+            "flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+            isActive ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-muted",
+          )
+        }
+      >
+        <span className="min-w-0 truncate">{a.name}</span>
+        <span className="sr-only">,</span>{" "}
+        <span className={cn("shrink-0", moneySign(a.balance) < 0 && "text-destructive")}>
+          {formatMoney(a.balance, { currency: a.currency })}
+        </span>
+      </NavLink>
+    </li>
+  );
+}
+
 /** Every visible account under the Dashboard's groups (#593), each a link to
  * its register. Hidden and closed accounts are left out (useAccounts' default
  * reads neither). A group's header folds it; the subtotal stays in view. */
@@ -171,25 +195,22 @@ function AccountsList({
               </button>
               {open && (
                 <ul id={listId} aria-label={g.label} className="flex flex-col gap-0.5">
-                  {g.rows.map((a) => (
-                    <li key={a.id}>
-                      <NavLink
-                        to={`/accounts/${a.id}`}
-                        className={({ isActive }) =>
-                          cn(
-                            "flex items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-                            isActive ? "bg-primary/10 font-semibold text-primary" : "text-foreground hover:bg-muted",
-                          )
-                        }
-                      >
-                        <span className="min-w-0 truncate">{a.name}</span>
-                        <span className="sr-only">,</span>{" "}
-                        <span className={cn("shrink-0", moneySign(a.balance) < 0 && "text-destructive")}>
-                          {formatMoney(a.balance, { currency: a.currency })}
-                        </span>
-                      </NavLink>
-                    </li>
-                  ))}
+                  {g.subgroups
+                    ? g.subgroups.map((sub) => (
+                        <li key={sub.key} className="flex flex-col gap-0.5 pt-1">
+                          <p className="flex items-center justify-between gap-2 px-2.5 pl-7 text-[11px] font-medium text-muted-foreground">
+                            <span className="truncate">{sub.label}</span>
+                            <span className="sr-only">,</span>{" "}
+                            <span className="shrink-0">
+                              {sub.subtotal == null ? "Mixed currencies" : formatMoney(sub.subtotal, { currency: sub.currency })}
+                            </span>
+                          </p>
+                          <ul aria-label={sub.label} className="flex flex-col gap-0.5">
+                            {sub.rows.map((a) => <AccountLink key={a.id} account={a} />)}
+                          </ul>
+                        </li>
+                      ))
+                    : g.rows.map((a) => <AccountLink key={a.id} account={a} />)}
                 </ul>
               )}
             </div>

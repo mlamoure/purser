@@ -13,10 +13,7 @@ import type { Anchor } from "../../agent-ui/types";
 import { formatMoney, moneySign } from "../../lib/money";
 import { useWidth } from "../../lib/useWidth";
 import { Hint } from "../../components/Tooltip";
-import type { PathName } from "../../lib/names";
-import { chartBars, stateLabel, type StatusLine } from "./model";
-
-export type ChartGroup = { label: string; lines: StatusLine[] };
+import { chartBars, stateLabel, type BudgetChartBar, type BudgetChartOut } from "./model";
 
 const GROUP_H = 26;
 const ROW_H = 44;
@@ -31,7 +28,7 @@ function shorten(text: string, chars: number): string {
 }
 
 /** The words a bar's tooltip and the chart summary use. */
-export function barDescription(line: StatusLine, name: string): string {
+export function barDescription(line: BudgetChartBar, name: string): string {
   const income = line.kind === "income";
   const parts = [`${name}: ${formatMoney(line.actual)} ${income ? "received" : "spent"} of ${formatMoney(line.budget)}`];
   if (moneySign(line.scheduled_remaining) > 0)
@@ -56,21 +53,21 @@ function BudgetBar({
   );
 }
 
+/** Draws the budget chart read (#1333): its groups, bars, counts and legend
+ * facts are the server's; only the geometry is worked out here. */
 export function BudgetChart({
-  groups,
-  name,
+  chart,
   period,
   anchorContext,
 }: {
-  groups: ChartGroup[];
-  name: PathName;
+  chart: BudgetChartOut;
   /** The period in words, for the summary: "November 2026". */
   period: string;
   anchorContext?: { budgetId: string; period: string };
 }) {
   const [ref, width] = useWidth<HTMLDivElement>();
-  const shown = groups.filter((g) => g.lines.length > 0);
-  const all = shown.flatMap((g) => g.lines);
+  const shown = chart.groups.filter((g) => g.bars.length > 0);
+  const all = shown.flatMap((g) => g.bars);
   if (all.length === 0) return null;
   const headed = shown.length > 1;
   // One scale for every bar, so the over-budget overhang compares across lines.
@@ -87,9 +84,9 @@ export function BudgetChart({
       );
       y += GROUP_H;
     }
-    for (const line of group.lines) {
+    for (const line of group.bars) {
       const bar = bars.get(line)!;
-      const label = name(line.category);
+      const label = line.name;
       const over = line.kind === "expense" && line.state === "over";
       const projected = line.kind === "expense" && line.state === "projected_over";
       const fill = over ? "var(--color-destructive)" : "var(--color-primary)";
@@ -182,15 +179,13 @@ export function BudgetChart({
     }
   }
 
-  const overCount = all.filter((l) => l.kind === "expense" && l.state === "over").length;
-  const projectedCount = all.filter((l) => l.kind === "expense" && l.state === "projected_over").length;
+  const { bars: lineCount, over: overCount, projected_over: projectedCount } = chart.counts;
   const summary =
-    `Budget against actual, ${period}: ${all.length} line${all.length === 1 ? "" : "s"}` +
+    `Budget against actual, ${period}: ${lineCount} line${lineCount === 1 ? "" : "s"}` +
     (overCount ? `, ${overCount} over` : "") +
     (projectedCount ? `, ${projectedCount} projected to go over` : "") +
     ". The table below lists every amount.";
-  const paced = all.some((l) => l.expected_to_date != null);
-  const scheduled = all.some((l) => moneySign(l.scheduled_remaining) > 0);
+  const { paced, scheduled } = chart.legend;
   const projectedAny = projectedCount > 0;
   // A bar that runs past its budget gets a tick where the budget ends.
   const beyondAny = [...bars.values()].some(

@@ -1108,6 +1108,27 @@ class TestPageReads:
         stats = post(admin_client, history.path, _request(suggested), headers=member)
         assert stats.status_code == 200, stats.text
 
+    def test_a_signed_in_apps_quicken_import_is_a_members(
+        self,
+        admin_client: TestClient,
+        history: Any,  # noqa: F811 - the fixture
+    ) -> None:
+        """Decision 378: an admin's app is no administrator here. Its preview
+        leaves the investment accounts out as a member's does, and committing
+        an admin's mapping of them is 403 browser_sign_in_required."""
+        from tests.test_oauth_grants import _signed_in
+
+        native = {"Authorization": f"Bearer {_signed_in(admin_client)['access_token']}"}
+        admin_suggested = ok(post(admin_client, history.path, {"investments": {}}, preview=True))[
+            "suggested_request"
+        ]
+        resp = post(admin_client, history.path, {"investments": {}}, preview=True, headers=native)
+        assert ok(resp)["suggested_request"]["account_map"]["Brokerage One"] is None
+        refused = post(admin_client, history.path, _request(admin_suggested), headers=native)
+        assert refused.status_code == 403, refused.text
+        assert refused.json()["detail"]["code"] == "browser_sign_in_required"
+        assert "brokerage_one" in refused.json()["detail"]["message"]
+
     def test_a_member_maps_an_investment_account_to_an_existing_brokerage_account(
         self,
         admin_client: TestClient,

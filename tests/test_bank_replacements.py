@@ -312,7 +312,7 @@ def test_paged_sync_and_another_merge_members_edit_preserve_settlement(harness, 
         patch.setattr(tx_update, "lock_rows", pause_edit)
         patch.setattr(matching, "lock_bank_line", notice_preflight)
         edit = workers.submit(
-            client.patch, f"/transactions/{sibling}", json={"description": "Workshop correction"}
+            client.patch, f"/transactions/{sibling}", json={"payee": "Workshop correction"}
         )
         assert editing.wait(10)
         sync = workers.submit(harness.sync, con)
@@ -324,7 +324,7 @@ def test_paged_sync_and_another_merge_members_edit_preserve_settlement(harness, 
     for tx in (bank, sibling):
         detail = client.get(f"/transactions/{tx}").json()
         assert detail["split"]["lines"][1]["merge_id"] == merge_id
-    assert client.get(f"/transactions/{sibling}").json()["description"] == "Workshop correction"
+    assert client.get(f"/transactions/{sibling}").json()["payee"] == "Workshop correction"
 
     undone = client.post(f"/matching/{match}/unmatch")
     assert undone.status_code == 200, undone.text

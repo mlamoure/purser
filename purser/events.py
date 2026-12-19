@@ -26,33 +26,33 @@ log = get_logger(__name__)
 #   inside a savepoint that never fails a sync.
 # - In a running instance, the write never fails over it: the event is
 #   recorded as emitted and the problem is logged once per process at error
-#   level, naming the type and the key. Privacy fails safe instead: GET
-#   /events gives a token without admin scope only what the registry declares
-#   (an unregistered type's payload is left out whole) and names what it left
-#   out (``event_registry.declared_only``); MCP events/poll and agent webhooks
-#   serve only the catalog's closed projections of registered types; admin
-#   webhooks carry the stored payload, as they always have.
+#   level, naming the type and the key (a decimal under a key declared kept
+#   is logged as that: the key is declared, so it is served as declared).
+#   Privacy fails safe instead: GET /events gives a token without admin scope
+#   only what the registry declares (an unregistered type's payload is left
+#   out whole) and names what it left out (``event_registry.declared_only``);
+#   MCP events/poll and agent webhooks serve only the catalog's closed
+#   projections of registered types; admin webhooks carry the stored payload,
+#   as they always have.
 STRICT = False
 VIOLATIONS: list[str] = []
 _LOGGED: set[tuple[str, str]] = set()
 
 
-def _undeclared(type_: str, payload: dict[str, Any]) -> list[str]:
+def _check(type_: str, payload: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """What the type's declaration does not name, and the decimals under a
+    key it declares plainly kept (``EventType.check``)."""
     declared = event_registry.REGISTRY.get(type_)
     if declared is None:
-        return [f"event type {type_!r} is not declared in purser/event_registry.py"]
-    return declared.problems(payload)
+        return [f"event type {type_!r} is not declared in purser/event_registry.py"], []
+    return declared.check(payload)
 
 
-def _log_once(type_: str, problems: list[str]) -> None:
+def _log_once(type_: str, problems: list[str], message: str) -> None:
     fresh = [p for p in problems if (type_, p) not in _LOGGED]
     if fresh:
         _LOGGED.update((type_, p) for p in fresh)
-        log.error(
-            "event not declared: recorded, and left out for tokens without admin scope",
-            event_type=type_,
-            problems=fresh,
-        )
+        log.error(message, event_type=type_, problems=fresh)
 
 
 def emit(
@@ -72,14 +72,24 @@ def emit(
     payload can no longer serve that lookup. The type and its payload keys
     are declared in ``event_registry``: refused in tests (``STRICT``),
     logged and recorded in a running instance (see above)."""
-    problems = _undeclared(type_, payload or {})
+    undeclared, misdeclared = _check(type_, payload or {})
+    problems = [*undeclared, *misdeclared]
     if problems:
         if STRICT:
             VIOLATIONS.extend(problems)
             if type_ not in event_registry.REGISTRY:
                 raise event_registry.UnregisteredEvent("; ".join(problems))
             raise event_registry.UndeclaredPayload("; ".join(problems))
-        _log_once(type_, problems)
+        _log_once(
+            type_,
+            undeclared,
+            "event not declared: recorded, and left out for tokens without admin scope",
+        )
+        _log_once(
+            type_,
+            misdeclared,
+            "event key declared kept holds a decimal: recorded, and served as declared",
+        )
     from purser import transaction_identity
 
     known = {entity_id: stable_id} if entity_id is not None and stable_id is not None else None

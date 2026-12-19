@@ -75,7 +75,9 @@ def _caller() -> service.Caller | None:
     principal = current_principal.get()
     if principal is None:
         return None
-    return service.Caller(token_id=principal.token_id, scopes=principal.scopes)
+    return service.Caller(
+        token_id=principal.token_id, scopes=principal.scopes, token_hash=principal.token_hash
+    )
 
 
 def _sessions() -> Session:

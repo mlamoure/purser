@@ -5,6 +5,14 @@ import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
 import Users from "./Users";
 
+import { rowMenuItems } from "../../test/rowMenu";
+/** Choose `item` from the ⋯ menu of the row named `name` (#1498). */
+async function choose(user: ReturnType<typeof renderWithProviders>["user"], name: string, item: string) {
+  await user.click(await screen.findByRole("button", { name: `More actions for ${name}` }));
+  await user.click(await screen.findByRole("menuitem", { name: item }));
+}
+
+
 type UserOut = components["schemas"]["UserOut"];
 
 const userRow = (over: Partial<UserOut> = {}): UserOut => ({
@@ -132,15 +140,16 @@ describe("Users", () => {
     const row = (await screen.findByText("sso@example.test")).closest("tr")!;
     // Only the linked user offers the action.
     const adminRow = screen.getByText("admin@example.test").closest("tr")!;
-    expect(within(adminRow).queryByRole("button", { name: "Unlink SSO" })).toBeNull();
+    expect(await rowMenuItems(user, adminRow)).not.toContain("Unlink SSO…");
 
-    await user.click(within(row).getByRole("button", { name: "Unlink SSO" }));
+    await choose(user, "sso@example.test", "Unlink SSO…");
     expect(confirm).toHaveBeenCalled();
     expect(apiMock.DELETE).toHaveBeenCalledWith("/users/{user_id}/oidc", {
       params: { path: { user_id: "u-2" } },
     });
     await waitFor(() => expect(within(row).queryByText("oidc")).toBeNull());
-    expect(within(row).queryByRole("button", { name: "Unlink SSO" })).toBeNull();
+    // Nothing left to do for them: no ⋯ menu.
+    expect(within(row).queryByRole("button", { name: /^More actions/ })).toBeNull();
     confirm.mockRestore();
   });
 
@@ -149,7 +158,8 @@ describe("Users", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     const { user } = renderWithProviders(<Users />);
 
-    await user.click(await screen.findByRole("button", { name: "Unlink SSO" }));
+    await user.click(await screen.findByRole("button", { name: /^More actions for / }));
+    await user.click(await screen.findByRole("menuitem", { name: "Unlink SSO…" }));
     expect(apiMock.DELETE).not.toHaveBeenCalled();
     confirm.mockRestore();
   });
@@ -162,7 +172,8 @@ describe("Users", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const { user } = renderWithProviders(<Users />);
 
-    await user.click(await screen.findByRole("button", { name: "Unlink SSO" }));
+    await user.click(await screen.findByRole("button", { name: /^More actions for / }));
+    await user.click(await screen.findByRole("menuitem", { name: "Unlink SSO…" }));
     expect(await screen.findByText("user has no SSO link")).toBeInTheDocument();
     confirm.mockRestore();
   });
@@ -204,9 +215,11 @@ describe("Users", () => {
     const row = (await screen.findByText("member@example.test")).closest("tr")!;
     // No reset for an SSO-only user: they have no password.
     const ssoRow = screen.getByText("sso@example.test").closest("tr")!;
-    expect(within(ssoRow).queryByRole("button", { name: "Reset password" })).toBeNull();
+    await user.click(within(ssoRow).getByRole("button", { name: "More actions for sso@example.test" }));
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual(["Unlink SSO…"]);
+    await user.keyboard("{Escape}");
 
-    await user.click(within(row).getByRole("button", { name: "Reset password" }));
+    await choose(user, "member@example.test", "Reset password…");
     expect(confirm.mock.calls[0][0]).toMatch(/API tokens keep working/);
     expect(apiMock.POST).toHaveBeenCalledWith("/users/{user_id}/password-reset", {
       params: { path: { user_id: "u-2" } },
@@ -218,7 +231,7 @@ describe("Users", () => {
     expect(within(shown).getByRole("button", { name: "Copy code" })).toBeInTheDocument();
     expect(await within(row).findByText("reset code out")).toBeInTheDocument();
 
-    await user.click(within(row).getByRole("button", { name: "Cancel reset code" }));
+    await choose(user, "member@example.test", "Cancel reset code");
     await waitFor(() => expect(within(row).queryByText("reset code out")).toBeNull());
     expect(screen.queryByText("K7QM-2XPA-9TDW-4HRC")).toBeNull();
     confirm.mockRestore();
@@ -232,7 +245,7 @@ describe("Users", () => {
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     const { user } = renderWithProviders(<Users />);
 
-    await user.click(await screen.findByRole("button", { name: "Reset password" }));
+    await choose(user, "member@example.test", "Reset password…");
     expect(await screen.findByText(/signs in only through SSO/)).toBeInTheDocument();
     expect(screen.queryByText(/shown once/)).toBeNull();
     confirm.mockRestore();

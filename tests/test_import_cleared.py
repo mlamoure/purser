@@ -160,7 +160,7 @@ def _register(client: TestClient, account: str) -> dict[str, str]:
     """description -> status for every row touching the account, void included."""
     page = client.get(
         "/transactions",
-        params={"account": account, "status": ALL_STATUSES, "include_collapsed": True},
+        params={"account": account, "status": ALL_STATUSES, "include_voided": True},
     ).json()
     return {row["description"]: row["status"] for row in page["items"]}
 

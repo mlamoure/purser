@@ -1706,6 +1706,322 @@ class TestEarlierManualPeriods:
         assert manual[feed_to + timedelta(days=1)][0] == Decimal("3.000000")
 
 
+class TestPastPeriodsOfAFeedAccount:
+    """#842 item 1, decision 340: on an account whose holdings come from the
+    feed, the days before the feed's first snapshot (a history imported from
+    a file, decision 170) follow a later close dated in them, as a manual
+    account's days do: a manual close, a dropped provider close and the
+    daily job all reach them, and net worth heals from the close's date. The
+    feed's own days are never touched."""
+
+    HELD, FEED_FROM, FEED_TO = 20, 10, 8  # days ago
+
+    def _imported(self, session: Session) -> tuple[Account, str]:
+        """A feed account holding 4 shares since ``HELD`` days ago, fed from
+        ``FEED_FROM`` to ``FEED_TO`` days ago, with the days before the feed
+        written the way the Quicken import writes them."""
+        from purser.holdings import history
+
+        account = _mapped(session, _brokerage(session, manual=False))
+        symbol = _symbol()
+        held = today() - timedelta(days=self.HELD)
+        day = today() - timedelta(days=self.FEED_FROM)
+        while day <= today() - timedelta(days=self.FEED_TO):
+            _feed_snapshot(session, account.id, day, symbol, "4", "400.00")
+            day += timedelta(days=1)
+        _price(session, symbol, held, "10", source=core.SOURCE_MANUAL)
+        history.apply(
+            session,
+            account,
+            [history.plan(session, account, symbol, "EXAMPLE FUND", [history.Step(held, D4)])],
+            token=None,
+            today=today(),
+            source_note="test",
+        )
+        locked = projection.lock_account(session, account.id)
+        projection.project_account(session, locked, today=today(), before_feed=True)
+        return account, symbol
+
+    def _manual(self, session: Session, account: Account) -> dict[date, Decimal | None]:
+        return {
+            r.as_of: r.market_value
+            for r in session.execute(
+                select(HoldingsSnapshot).where(
+                    HoldingsSnapshot.account_id == account.id, HoldingsSnapshot.source == "manual"
+                )
+            ).scalars()
+        }
+
+    def _feed(self, session: Session, account: Account) -> list[tuple]:
+        return sorted(
+            session.execute(
+                select(HoldingsSnapshot.as_of, HoldingsSnapshot.market_value).where(
+                    HoldingsSnapshot.account_id == account.id, HoldingsSnapshot.source == "feed"
+                )
+            ).all()
+        )
+
+    def _watermark(self, session: Session) -> date | None:
+        found: date | None = session.execute(
+            text("SELECT networth_dirty_from FROM balance_watermark")
+        ).scalar_one_or_none()
+        return found
+
+    def test_a_manual_close_reaches_the_days_before_the_feed(self, db_session: Session) -> None:
+        account, symbol = self._imported(db_session)
+        assert self._manual(db_session, account) == {
+            today() - timedelta(days=self.HELD): Decimal("40.0000")
+        }
+        feed = self._feed(db_session, account)
+        db_session.execute(text("UPDATE balance_watermark SET networth_dirty_from = NULL"))
+        corrected = today() - timedelta(days=15)
+        recorded = price_service.record_price(
+            db_session, symbol=symbol, price_date=corrected, close=Decimal("12"), token=None
+        )
+        assert recorded.accounts == 1
+        assert self._manual(db_session, account) == {
+            today() - timedelta(days=self.HELD): Decimal("40.0000"),
+            corrected: Decimal("48.0000"),
+        }
+        assert self._feed(db_session, account) == feed
+        assert self._watermark(db_session) == corrected
+
+    def test_a_close_in_the_feeds_days_writes_nothing_there(self, db_session: Session) -> None:
+        account, symbol = self._imported(db_session)
+        before = self._manual(db_session, account)
+        feed = self._feed(db_session, account)
+        price_service.record_price(
+            db_session,
+            symbol=symbol,
+            price_date=today() - timedelta(days=self.FEED_TO),
+            close=Decimal("99"),
+            token=None,
+        )
+        assert self._manual(db_session, account) == before
+        assert self._feed(db_session, account) == feed
+
+    def test_closes_imported_later_reach_them(self, db_session: Session) -> None:
+        account, symbol = self._imported(db_session)
+        corrected = today() - timedelta(days=16)
+        stored = price_service.record_closes(
+            db_session, {symbol: {corrected: Decimal("11")}}, token=None, source_note="test"
+        )
+        assert stored.accounts == 1
+        assert self._manual(db_session, account)[corrected] == Decimal("44.0000")
+
+    def test_dropped_provider_closes_leave_them(self, db_session: Session) -> None:
+        account, symbol = self._imported(db_session)
+        provider_day = today() - timedelta(days=14)
+        _price(db_session, symbol, provider_day, "13")
+        price_service.record_price(
+            db_session,
+            symbol=symbol,
+            price_date=today() - timedelta(days=self.HELD),
+            close=Decimal("10"),
+            token=None,
+        )
+        assert self._manual(db_session, account)[provider_day] == Decimal("52.0000")
+        dropped = price_service.drop_provider_closes(db_session, symbol=symbol, token=None)
+        assert dropped.accounts == 1
+        assert provider_day not in self._manual(db_session, account)
+
+    def test_a_feed_account_never_gains_rows_before_its_feed_history(
+        self, db_session: Session
+    ) -> None:
+        """Fed, then tracked by hand with a holding backdated before the
+        feed (#402: no row there), then fed again: a close in those days
+        still writes nothing before the feed's first snapshot."""
+        from purser import ledger
+
+        symbol = _symbol()
+        account = _mapped(db_session, _brokerage(db_session, manual=False))
+        first_feed = today() - timedelta(days=9)
+        _feed_snapshot(db_session, account.id, first_feed, symbol, "3", "30.00")
+        ledger.update_account(
+            db_session, account_id=account.id, holdings_source="manual", actor_token_id=None
+        )
+        service.record_position(
+            db_session,
+            account_ref=str(account.id),
+            symbol=symbol,
+            quantity=Decimal("5"),
+            as_of=today() - timedelta(days=20),
+            token=None,
+        )
+        ledger.update_account(
+            db_session, account_id=account.id, holdings_source="feed", actor_token_id=None
+        )
+        before = self._manual(db_session, account)
+        assert min(before) > first_feed
+        price_service.record_price(
+            db_session,
+            symbol=symbol,
+            price_date=today() - timedelta(days=15),
+            close=Decimal("12"),
+            token=None,
+        )
+        assert self._manual(db_session, account) == before
+
+    # The other ways a feed account comes to have manual periods behind it.
+
+    def _hand_tracked(self, session: Session, *, feed_run: tuple[int, int] | None = None):
+        """A mapped account tracked by hand from ``HELD`` days ago (4 shares,
+        a recorded close of 10), after a feed run ``feed_run`` (days ago)
+        when given, then switched to the feed."""
+        from purser import ledger
+
+        account = _mapped(session, _brokerage(session, manual=feed_run is None))
+        symbol = _symbol()
+        if feed_run is not None:
+            day = today() - timedelta(days=feed_run[0])
+            while day <= today() - timedelta(days=feed_run[1]):
+                _feed_snapshot(session, account.id, day, symbol, "4", "400.00")
+                day += timedelta(days=1)
+            ledger.update_account(
+                session, account_id=account.id, holdings_source="manual", actor_token_id=None
+            )
+        held = today() - timedelta(days=self.HELD)
+        _price(session, symbol, held, "10", source=core.SOURCE_MANUAL)
+        service.record_position(
+            session,
+            account_ref=str(account.id),
+            symbol=symbol,
+            quantity=D4,
+            as_of=held,
+            token=None,
+        )
+        ledger.update_account(
+            session, account_id=account.id, holdings_source="feed", actor_token_id=None
+        )
+        return account, symbol
+
+    def _first_fetch(self, session: Session, account: Account, symbol: str) -> None:
+        """The first fetch after the switch, ``FEED_FROM`` days ago, ends the
+        period, and the feed runs to ``FEED_TO`` days ago."""
+        on = today() - timedelta(days=self.FEED_FROM)
+        projection.end_manual_period(session, account, on, reported={symbol}, raw_fetch_id=None)
+        day = on
+        while day <= today() - timedelta(days=self.FEED_TO):
+            _feed_snapshot(session, account.id, day, symbol, "4", "400.00")
+            day += timedelta(days=1)
+
+    def _corrected(self, session: Session, symbol: str) -> date:
+        corrected = today() - timedelta(days=15)
+        price_service.record_price(
+            session, symbol=symbol, price_date=corrected, close=Decimal("12"), token=None
+        )
+        return corrected
+
+    def test_manual_to_feed_after_the_first_fetch(self, db_session: Session) -> None:
+        account, symbol = self._hand_tracked(db_session)
+        self._first_fetch(db_session, account, symbol)
+        feed = self._feed(db_session, account)
+        corrected = self._corrected(db_session, symbol)
+        manual = self._manual(db_session, account)
+        assert manual[corrected] == Decimal("48.0000")
+        assert max(manual) < today() - timedelta(days=self.FEED_FROM)
+        assert self._feed(db_session, account) == feed
+
+    def test_manual_to_feed_before_any_fetch_stays_as_switched(self, db_session: Session) -> None:
+        """The hand-tracked set stays in effect until the first fetch (decision
+        88): that period is the current one, and the feed's to end."""
+        account, symbol = self._hand_tracked(db_session)
+        before = self._manual(db_session, account)
+        self._corrected(db_session, symbol)
+        assert self._manual(db_session, account) == before
+
+    def test_the_gap_between_two_feed_runs(self, db_session: Session) -> None:
+        account, symbol = self._hand_tracked(db_session, feed_run=(30, 25))
+        self._first_fetch(db_session, account, symbol)
+        feed = self._feed(db_session, account)
+        corrected = self._corrected(db_session, symbol)
+        manual = self._manual(db_session, account)
+        assert manual[corrected] == Decimal("48.0000")
+        assert all(today() - timedelta(days=25) < d < today() - timedelta(days=10) for d in manual)
+        assert self._feed(db_session, account) == feed
+
+    def test_a_period_a_lost_mapping_ended_stays_as_it_ended(self, db_session: Session) -> None:
+        """Unmapped while its period was open, the account's period ends today
+        with tombstones (decision 88) and no feed run follows it: it is still
+        the account's current period, so nothing re-projects it."""
+        account, symbol = self._hand_tracked(db_session)
+        projection.lock_account(db_session, account.id)
+        assert service.end_period_unmapped(db_session, account, actor_token_id=None)
+        before = self._manual(db_session, account)
+        assert before[today()] == Decimal("0.0000")  # the tombstone
+        self._corrected(db_session, symbol)
+        assert self._manual(db_session, account) == before
+
+    def test_a_first_fetch_dated_tomorrow_gets_no_manual_row_after_today(
+        self, db_session: Session
+    ) -> None:
+        """The feed dates a fetch by UTC, so an evening fetch west of UTC
+        dates the feed's first set tomorrow. The period before it ends today
+        and is not the current one: a sale's cash still in transit writes no
+        set on its settle day, inside the feed's run."""
+        from purser import ledger
+
+        account = _mapped(db_session, _brokerage(db_session))
+        symbol = _symbol()
+        _price(db_session, symbol, today() - timedelta(days=10), "50", source=core.SOURCE_MANUAL)
+        position = service.record_position(
+            db_session,
+            account_ref=str(account.id),
+            symbol=symbol,
+            quantity=Decimal("100"),
+            as_of=today() - timedelta(days=10),
+            token=None,
+        ).position
+        service.record_event(
+            db_session,
+            position_id=position.id,
+            kind="sell",
+            occurred_on=today(),
+            quantity=Decimal("20"),
+            price=Decimal("50"),
+            settle_on=today() + timedelta(days=2),
+            token=None,
+        )
+        ledger.update_account(
+            db_session, account_id=account.id, holdings_source="feed", actor_token_id=None
+        )
+        tomorrow = today() + timedelta(days=1)
+        projection.end_manual_period(
+            db_session, account, tomorrow, reported={symbol}, raw_fetch_id=None
+        )
+        _feed_snapshot(db_session, account.id, tomorrow, symbol, "80", "4000.00")
+        price_service.record_price(
+            db_session, symbol=symbol, price_date=today(), close=Decimal("51"), token=None
+        )
+        manual = self._manual(db_session, account)
+        assert max(manual) == today()
+        assert manual[today()] == Decimal("5080.0000")  # 80 x 51 and 1000 in transit
+
+
+D4 = Decimal("4")
+
+
+def test_the_daily_job_reaches_the_days_before_the_feed(clean_db: None) -> None:
+    """A close stored for a date before a feed account's first snapshot
+    reaches that day by the daily job's projection (decision 340), with no
+    provider configured: the job re-projects every account with positions."""
+    past = TestPastPeriodsOfAFeedAccount()
+    maker = db.get_sessionmaker()
+    with maker() as session:
+        account, symbol = past._imported(session)
+        session.commit()
+    stored_day = today() - timedelta(days=12)
+    with maker() as session:
+        # Stored without a projection, as a provider's close for another
+        # holder's needs is.
+        _price(session, symbol, stored_day, "15")
+        session.commit()
+    result = price_service.run_fetch(today=today())
+    assert result.accounts_failed == 0
+    with maker() as session:
+        assert past._manual(session, account)[stored_day] == Decimal("60.0000")
+
+
 class TestValueOutOfRangeLogging:
     def test_logged_on_the_transition_not_on_every_new_set(
         self, db_session: Session, monkeypatch: pytest.MonkeyPatch

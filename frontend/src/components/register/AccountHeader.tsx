@@ -1,16 +1,18 @@
 import { Pickable } from "../../agent-ui/Pickable";
 import { AgentLiveTag, PreviousValue } from "../../agent-ui/LiveRow";
 import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
-/* The register's header (#124, restyled in #824): a breadcrumb, the name, one
- * line saying what the account is (its type, where its transactions come
- * from, "Transactions: <provider>" with when it last synced or "Manual
- * account", a brokerage account's holdings source, its minimum balance;
- * #1186, decision 229) with "Sync now" beside it and the sync's result line
- * under it (#1203), the balance with how it is
- * computed, and "Account options": rename, the minimum balance, a card's
- * statement closing day, a brokerage account's holdings source and its
- * switches, the bank feed's sign setting, hide or unhide, close or reopen.
- * Each option opens its editor in a panel under the header. */
+/* The register's header (#124, restyled in #824): a breadcrumb, the type's
+ * icon (which names the type on hover, #1489) and the name, then labelled
+ * fields saying what is set (#1489, decision 415; #1186, decision 229):
+ * Synced through and Last synced, or Entered by hand for an account no feed
+ * fills, a brokerage account's Holdings from, a minimum balance, a card's
+ * statement closing day; with "Sync now" beside them and the sync's result
+ * line under them (#1203), the balance with how it is computed, and
+ * "Account options": rename, the account type (checking, savings and cash),
+ * the minimum balance, a card's statement closing day, a brokerage account's
+ * holdings source and its switches, the bank feed's sign setting, hide or
+ * unhide, close or reopen. Each option opens its editor in a panel under the
+ * header. */
 
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
@@ -21,15 +23,23 @@ import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
 import { FLOOR_TYPES, invalidateBalanceChart } from "../../lib/accountChart";
 import { providerName } from "../../lib/feedProviders";
-import { accountTypeLabel } from "../../lib/labels";
+import {
+  INVESTMENT_GROUP_LABELS,
+  INVESTMENT_KIND_LABELS,
+  LOT_METHOD_LABELS,
+  TAX_TREATMENT_LABELS,
+  accountTypeLabel,
+  investmentKindLabel,
+  taxTreatmentLabel,
+} from "../../lib/labels";
 import type { TermsOut } from "../../lib/loanTypes";
 import { formatMoney, moneyEditText, moneySign, negateMoney } from "../../lib/money";
 import { categoriesQuery, namesFrom } from "../../lib/names";
-import { relativeTime } from "../../lib/relativeTime";
 import { useDocumentTitle } from "../../lib/useDocumentTitle";
 import { useIsAdmin } from "../../lib/useIsAdmin";
 import { cn } from "../../lib/utils";
-import { AccountIcon, assetKindLabel } from "../AccountIcon";
+import { Field, Fields, LastSynced } from "../AccountFields";
+import { TypeIcon } from "../AccountIcon";
 import { LoanTermsForm } from "../loans/LoanTermsForm";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
 import { QueryState } from "../QueryState";
@@ -43,14 +53,11 @@ const selectClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 // A decimal string with at most 4 places (NUMERIC(20,4)); the server checks too.
 const THRESHOLD_PATTERN = /^-?\d{1,16}(\.\d{1,4})?$/;
 
-type Editor = "rename" | "loan-terms" | "threshold" | "close-day" | "holdings" | "feed" | "close" | null;
+type Editor = "rename" | "type" | "loan-terms" | "threshold" | "close-day" | "investment" | "holdings" | "feed" | "close" | null;
 
-/** "Checking account", "Credit card", "Home" (an asset's kind). */
-function accountKind(account: AccountOut): string {
-  if (account.type === "property") return assetKindLabel(account.asset?.kind);
-  const label = accountTypeLabel(account.type);
-  return ["checking", "savings", "cash", "brokerage"].includes(account.type) ? `${label} account` : label;
-}
+/** The types an account can be changed among (mirrors the server's
+ * CHANGEABLE_TYPES, decision 415): they behave alike. */
+const CHANGEABLE_TYPES = ["checking", "savings", "cash"] as const;
 
 /** The connection that fills the account, once GET /connections answers;
  * null for a manual account. Read only for an account a connection fills. */
@@ -89,9 +96,6 @@ export function AccountHeader({
   const helpId = useId();
   const [error, setError] = useState<string | null>(null);
   const connection = useFeedConnection(account);
-  // When the feed last fetched: "synced 2 hours ago", or nothing when it never has.
-  const ago = relativeTime(connection?.last_fetch_at);
-  const synced = ago ? `synced ${ago}` : null;
   // Sync now (#1203): the account's connection, while the account is open
   // and the connection not removed. It syncs every account the connection
   // fills, which its hint says.
@@ -139,6 +143,8 @@ export function AccountHeader({
   const invalidate = () => {
     if (account) qc.invalidateQueries({ queryKey: ["account", account.id] });
     qc.invalidateQueries({ queryKey: ["accounts"] });
+    // Investments shows an account's name, kind, group and tax type.
+    qc.invalidateQueries({ queryKey: ["holdings-portfolio"] });
     // A new floor or a closed account changes the Balance card's forecast.
     invalidateBalanceChart(qc);
   };
@@ -185,21 +191,10 @@ export function AccountHeader({
   const brokerage = account.type === "brokerage";
   // The provider that fills the account, by name; null for a manual account.
   const provider = account.feed_provider ? providerName(account.feed_provider) : null;
-  const facts = [accountKind(account)];
-  // Where the transactions come from (#1186): the feed's provider, or nobody.
-  facts.push(provider ? `Transactions: ${provider}${synced ? `, ${synced}` : ""}` : "Manual account");
   // A brokerage account's holdings have their own source: the same feed, or
   // entered in Purser.
-  if (brokerage && account.holdings_source === "manual") facts.push("Holdings: entered in Purser");
-  else if (brokerage && provider) facts.push(`Holdings: ${provider}`);
-  if (FLOOR_TYPES.has(account.type))
-    facts.push(
-      account.min_balance != null
-        ? `minimum balance ${formatMoney(account.min_balance, { currency: account.currency })}`
-        : "no minimum balance set",
-    );
-  if (account.type === "credit_card" && account.statement_close_day != null)
-    facts.push(`statement closes on day ${account.statement_close_day}`);
+  const holdingsFrom = !brokerage ? null : account.holdings_source === "manual" ? "entered in Purser" : provider;
+  const typeChangeable = (CHANGEABLE_TYPES as readonly string[]).includes(account.type);
 
   // The holdings switch names the feed: the account's provider, SimpleFIN
   // when it has none yet.
@@ -220,8 +215,8 @@ export function AccountHeader({
         <div className="min-w-0 flex-1 basis-72 space-y-1">
           <Pickable anchor={{ kind: "account", account_id: account.id }} label={`Account · ${account.name}`}>
           <h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold tracking-tight">
-            <span className="text-muted-foreground">
-              <AccountIcon type={account.type} kind={account.asset?.kind} className="h-5 w-5" />
+            <span className="flex text-muted-foreground">
+              <TypeIcon type={account.type} kind={account.asset?.kind} className="h-5 w-5" />
             </span>
             {account.name}
             {highlight?.agent && <AgentLiveTag />}
@@ -229,11 +224,41 @@ export function AccountHeader({
             {closed && <Badge variant="amber">closed</Badge>}
           </h1>
           </Pickable>
+          {brokerage && (
+            <p className="flex flex-wrap gap-1.5">
+              <Badge>{investmentKindLabel(account.investment_kind)}</Badge>
+              <Badge>{taxTreatmentLabel(account.tax_treatment)}</Badge>
+            </p>
+          )}
           <PreviousValue previous={highlight?.previous("name")} current={fields.name} />
           <PreviousValue previous={highlight?.previous("hidden")} current={fields.hidden} />
           <PreviousValue previous={highlight?.previous("closed")} current={fields.closed} />
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-            <p className="text-[13px] text-muted-foreground">{facts.join(" · ")}</p>
+          <div className="flex flex-wrap items-end gap-x-7 gap-y-2 pt-1">
+            <Fields>
+              {/* Where the transactions come from (#1186): the feed's
+                  provider and when it last synced, or nobody. */}
+              {provider ? (
+                <>
+                  <Field label="Synced through">{provider}</Field>
+                  {connection && (
+                    <Field label="Last synced">
+                      <LastSynced at={connection.last_fetch_at} />
+                    </Field>
+                  )}
+                </>
+              ) : (
+                <Field label="Transactions">Entered by hand</Field>
+              )}
+              {holdingsFrom && <Field label="Holdings from">{holdingsFrom}</Field>}
+              {FLOOR_TYPES.has(account.type) && account.min_balance != null && (
+                <Field label="Minimum balance">
+                  {formatMoney(account.min_balance, { currency: account.currency })}
+                </Field>
+              )}
+              {account.type === "credit_card" && account.statement_close_day != null && (
+                <Field label="Statement closes">Day {account.statement_close_day}</Field>
+              )}
+            </Fields>
             {syncable && (
               <SyncNowButton
                 sync={sync}
@@ -292,6 +317,7 @@ export function AccountHeader({
               ) : (
                 <>
                   <MenuItem onSelect={() => choose("rename")}>Rename…</MenuItem>
+                  {typeChangeable && <MenuItem onSelect={() => choose("type")}>Account type…</MenuItem>}
                   {loanTerms && <MenuItem onSelect={() => choose("loan-terms")}>Loan terms…</MenuItem>}
                   {FLOOR_TYPES.has(account.type) && (
                     <MenuItem onSelect={() => choose("threshold")}>
@@ -306,6 +332,7 @@ export function AccountHeader({
                       <MenuItem onSelect={() => choose("close-day")}>Statement closing day…</MenuItem>
                     </>
                   )}
+                  {brokerage && <MenuItem onSelect={() => choose("investment")}>Kind and tax type…</MenuItem>}
                   {holdingsOptions && <MenuItem onSelect={() => choose("holdings")}>Holdings…</MenuItem>}
                   {feedSettingsShown && <MenuItem onSelect={() => choose("feed")}>Bank feed settings…</MenuItem>}
                   <MenuSeparator />
@@ -322,6 +349,9 @@ export function AccountHeader({
 
       {editor === "rename" && !closed && (
         <RenamePanel account={account} onDone={done} onCancel={() => setEditor(null)} onError={setError} />
+      )}
+      {editor === "type" && typeChangeable && !closed && (
+        <TypePanel account={account} onDone={done} onCancel={() => setEditor(null)} onError={setError} />
       )}
       {editor === "loan-terms" && loanTerms && !closed && (
         <Panel title="Loan terms" onClose={() => setEditor(null)} focusFirst={loanTerms.data !== undefined}>
@@ -340,6 +370,64 @@ export function AccountHeader({
       )}
       {editor === "close-day" && !closed && (
         <CloseDayEditor account={account} onSaved={done} onCancel={() => setEditor(null)} onError={setError} />
+      )}
+      {editor === "investment" && brokerage && !closed && (
+        <Panel title="Kind and tax type" onClose={() => setEditor(null)}>
+          {/* The kind first: the server fills the group and tax type it
+              implies (decision 336), and either may then be changed. */}
+          <div className="flex flex-wrap gap-4">
+            {(
+              [
+                ["investment_kind", "Kind", INVESTMENT_KIND_LABELS, account.investment_kind],
+                ["investment_group", "Group", INVESTMENT_GROUP_LABELS, account.investment_group],
+                ["tax_treatment", "Tax type", TAX_TREATMENT_LABELS, account.tax_treatment],
+              ] as const
+            ).map(([field, label, options, value]) => (
+              <label key={field} className="flex items-center gap-2 text-sm text-muted-foreground">
+                {label}
+                <select
+                  aria-label={label}
+                  className={selectClass}
+                  value={value ?? ""}
+                  disabled={patch.isPending}
+                  onChange={(e) => patch.mutate({ [field]: e.target.value } as components["schemas"]["AccountUpdate"])}
+                >
+                  {Object.entries(options).map(([key, text]) => (
+                    <option key={key} value={key}>{text}</option>
+                  ))}
+                </select>
+              </label>
+            ))}
+          </div>
+          <p className="max-w-prose text-xs text-muted-foreground">
+            The kind sets the group and tax type; change either for an account they do not fit (one outside
+            the US, say). The group is the account&apos;s heading under Investments.
+          </p>
+          {/* Only where Purser records the sales (decision 370): on a feed
+              account a sale is the broker's closed lot, which names its own. */}
+          {account.holdings_source === "manual" && (
+            <>
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                Lots sold first
+                <select
+                  aria-label="Lots sold first"
+                  className={selectClass}
+                  value={account.lot_method}
+                  disabled={patch.isPending}
+                  onChange={(e) => patch.mutate({ lot_method: e.target.value as AccountOut["lot_method"] })}
+                >
+                  {Object.entries(LOT_METHOD_LABELS).map(([key, text]) => (
+                    <option key={key} value={key}>{text}</option>
+                  ))}
+                </select>
+              </label>
+              <p className="max-w-prose text-xs text-muted-foreground">
+                A sale that names no lots takes these first when every share is in a lot. A sale with shares
+                outside every lot, and a transfer out, still name their lots.
+              </p>
+            </>
+          )}
+        </Panel>
       )}
       {editor === "holdings" && holdingsOptions && (
         <Panel title="Holdings" onClose={() => setEditor(null)}>
@@ -441,6 +529,35 @@ export function AccountHeader({
               correct any that landed backwards.
             </p>
           </div>
+          {/* How the feed sends a holding's cost basis (decision 339): feed
+              configuration, admin only, for the snapshots synced from now on. */}
+          {brokerage && (
+            <div className="space-y-1">
+              <label className="flex items-center gap-2 text-sm text-muted-foreground">
+                Cost basis from the feed is
+                <select
+                  aria-label="Cost basis from the feed"
+                  aria-describedby={`${helpId}-basis`}
+                  className={selectClass}
+                  value={account.feed_cost_basis}
+                  disabled={patch.isPending}
+                  onChange={(e) =>
+                    patch.mutate({ feed_cost_basis: e.target.value as AccountOut["feed_cost_basis"] })
+                  }
+                >
+                  <option value="total">the holding's total</option>
+                  <option value="per_share">per share</option>
+                  <option value="ignore">not to be used</option>
+                </select>
+              </label>
+              <p id={`${helpId}-basis`} className="max-w-prose pl-5 text-xs text-muted-foreground">
+                A cost basis that matches shares times the purchase price is the holding's total, and one equal to the
+                purchase price is per share. Otherwise this says what the bank's cost basis is: the holding's total, its
+                cost per share (Purser multiplies it by the shares), or a figure not to use (the basis stays unknown and
+                no gain is shown, even when the bank sends only a purchase price). It applies from the next sync; the rederive-feed-basis admin command re-reads earlier syncs.
+              </p>
+            </div>
+          )}
         </Panel>
       )}
       {editor === "close" && !closed && (
@@ -539,6 +656,69 @@ function RenamePanel({
         <Button size="sm" type="button" variant="ghost" onClick={onCancel}>
           Cancel
         </Button>
+      </form>
+    </Panel>
+  );
+}
+
+/** The account type, among checking, savings and cash (#1489, decision 415):
+ * they behave alike, so the change shows only in the account's icon and its
+ * type's name. */
+function TypePanel({
+  account,
+  onDone,
+  onCancel,
+  onError,
+}: {
+  account: AccountOut;
+  onDone: () => void;
+  onCancel: () => void;
+  onError: (message: string) => void;
+}) {
+  const [type, setType] = useState(account.type);
+  const helpId = useId();
+  const save = useMutation({
+    mutationFn: async (next: (typeof CHANGEABLE_TYPES)[number]) => {
+      const { error: err } = await api.PATCH("/accounts/{account_id}", {
+        params: { path: { account_id: account.id } },
+        body: { type: next },
+      });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: onDone,
+    onError: (e) => onError(e.message),
+  });
+  return (
+    <Panel title="Account type">
+      <form
+        className="space-y-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (type !== account.type) save.mutate(type as (typeof CHANGEABLE_TYPES)[number]);
+          else onCancel();
+        }}
+      >
+        <fieldset className="space-y-1.5" aria-describedby={helpId}>
+          <legend className="sr-only">Account type</legend>
+          {CHANGEABLE_TYPES.map((t) => (
+            <label key={t} className="flex items-center gap-2 text-sm">
+              <input type="radio" name="account-type" value={t} checked={type === t} onChange={() => setType(t)} />
+              {accountTypeLabel(t)}
+            </label>
+          ))}
+        </fieldset>
+        <p id={helpId} className="max-w-prose text-xs text-muted-foreground">
+          Checking, savings and cash accounts work the same way in Purser: the type changes the account&apos;s
+          icon. Nothing in the register changes.
+        </p>
+        <div className="flex gap-2">
+          <Button size="sm" type="submit" disabled={save.isPending}>
+            Save
+          </Button>
+          <Button size="sm" type="button" variant="ghost" onClick={onCancel}>
+            Cancel
+          </Button>
+        </div>
       </form>
     </Panel>
   );

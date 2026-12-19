@@ -83,6 +83,11 @@ class TestParser:
         with pytest.raises(cc.CsvParseError):
             cc.parse_csv("Date,Payee,Amount\n2024-01-01,X,not-money\n")
 
+    @pytest.mark.parametrize("cell", ["Infinity", "-inf", "NaN", "sNaN"])
+    def test_a_non_finite_amount_is_a_parse_error_naming_its_line(self, cell: str) -> None:
+        with pytest.raises(cc.CsvParseError, match="CSV line 2: invalid amount"):
+            cc.parse_csv(f"Date,Payee,Amount\n2024-01-01,X,{cell}\n")
+
     def test_bad_column_map_reports_missing_column(self) -> None:
         with pytest.raises(cc.CsvParseError):
             cc.parse_csv("A,B,C\n1,2,3\n", column_map={"date": "A", "amount": "B", "payee": "NOPE"})
@@ -305,3 +310,14 @@ class TestColumnMappingApi:
             },
         )
         assert resp.status_code == 422
+
+    @pytest.mark.parametrize("cell", ["Infinity", "sNaN"])
+    def test_a_non_finite_amount_is_422(self, seeded: None, client: TestClient, cell: str) -> None:
+        resp = client.post(
+            "/import/csv",
+            json={
+                "content": f"Date,Payee,Amount\n2024-01-01,X,{cell}\n",
+                "account_map": {"__default__": "assets.checking"},
+            },
+        )
+        assert resp.status_code == 422, resp.text

@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from purser import quicken_investments
-from purser.admin import security
+from purser.admin import grants, security
+from purser.admin.auth import browser_only
 from purser.api.import_models import (
     BALANCE_ONLY_DOC,
     BalanceOnlyLine,
@@ -196,6 +197,32 @@ class InvestmentLaterCount(BaseModel):
     purser_quantity: str
 
 
+class InvestmentCutoffNote(BaseModel):
+    """Where the account's ``cutoff`` joins the file's counts to Purser's
+    (#1219): the file's count of the security on the day before the cutoff
+    (``file_on``) beside Purser's first count from the cutoff on (the
+    feed's first holdings on a feed account, symbols read as the import
+    reads one; else the position's first event from the cutoff, when it is
+    a count: a buy or sell first continues from the file's count, with no
+    note). ``no_later_count``: the file still holds shares there and Purser
+    has no count of the symbol from the cutoff (``purser_on`` and
+    ``purser_quantity`` null): if Purser holds it under another symbol, map
+    it in ``security_map``. A feed row with no share count gives no note. ``count_differs``: the
+    two counts are not equal, so the value steps at the join; not when
+    Purser's first count is a 0 on the cutoff day (the position was ended
+    there, as ``no_later_count`` suggests). A note, never a
+    refusal: the commit writes the same with or without it."""
+
+    security: str
+    symbol: str
+    note: Literal["no_later_count", "count_differs"]
+    file_on: date
+    file_quantity: str
+    purser_on: date | None
+    purser_quantity: str | None
+    detail: str
+
+
 class InvestmentCutoffChoice(BaseModel):
     """One candidate cash cutoff: the file's cash before it; ``left_out``,
     the file's lines from it to the first feed row that neither the import
@@ -271,6 +298,7 @@ class InvestmentAccountPlan(BaseModel):
     cash: InvestmentCashPlan
     cutoff_check: InvestmentCutoffCheck | None = None
     later_counts: list[InvestmentLaterCount] = Field(default_factory=list)
+    cutoff_notes: list[InvestmentCutoffNote] = Field(default_factory=list)
     closing: InvestmentClosing | None = None
 
 
@@ -359,12 +387,15 @@ class InvestmentAccountReconciliation(BaseModel):
     """``cash_reproduced`` is true when the account's cash in Purser equals
     the file's plus ``booked_by_overrides`` on every reported day of its cash
     history (``cash_unexplained`` is zero). Two file accounts
-    mapped to one Purser account are compared as their sum."""
+    mapped to one Purser account are compared as their sum.
+    ``cutoff_notes`` repeats the plan's notes on the join at the account's
+    cutoff (#1219)."""
 
     file_accounts: list[str]
     account: str | None
     balances: list[InvestmentBalance]
     cash_reproduced: bool
+    cutoff_notes: list[InvestmentCutoffNote] = Field(default_factory=list)
 
 
 class InvestmentCategory(BaseModel):
@@ -609,12 +640,17 @@ def _options(
     }
 
 
-def needs_admin(accounts: list[str]) -> HTTPException:
-    return HTTPException(
-        status.HTTP_403_FORBIDDEN,
-        "requires scope: admin. This import would create or switch these accounts with "
-        f"holdings entered in Purser: {', '.join(accounts)}",
+def needs_admin(session: Session, token: ApiToken | None, accounts: list[str]) -> HTTPException:
+    """The refusal of an import that would give accounts hand-tracked
+    holdings (decision 88): the admin scope is missing, or it comes from a
+    device other than the browser (decision 378)."""
+    what = (
+        "This import would create or switch these accounts with holdings entered in "
+        f"Purser: {', '.join(accounts)}"
     )
+    if token is not None and security.is_admin(token.scopes):
+        return browser_only(session, token, f". {what}")
+    return HTTPException(status.HTTP_403_FORBIDDEN, f"requires scope: admin. {what}")
 
 
 def investment_half(
@@ -679,9 +715,9 @@ def investment_half(
             options=options,
             close_closed=body.close_closed,
             token=token,
-            admin=operator or (token is not None and security.is_admin(token.scopes)),
+            admin=operator or (token is not None and grants.acts_as_admin(session, token)),
             register_source=register_source,
             register_request=register_request,
         )
     except quicken_investments.NeedsAdmin as exc:
-        raise needs_admin(exc.accounts) from exc
+        raise needs_admin(session, token, exc.accounts) from exc

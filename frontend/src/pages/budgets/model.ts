@@ -16,6 +16,8 @@ export type BudgetLine = components["schemas"]["BudgetLineOut"];
 export type BudgetLineVersion = components["schemas"]["BudgetLineVersionOut"];
 export type BudgetLineIn = components["schemas"]["BudgetLineIn"];
 export type BudgetStatus = components["schemas"]["BudgetStatusOut"];
+export type BudgetChartOut = components["schemas"]["BudgetChartOut"];
+export type BudgetChartBar = components["schemas"]["BudgetChartBarOut"];
 export type StatusLine = components["schemas"]["BudgetStatusLineOut"];
 export type SuggestOut = components["schemas"]["BudgetSuggestOut"];
 export type SuggestionRow = components["schemas"]["BudgetSuggestionRowOut"];
@@ -144,8 +146,12 @@ export function treeRows(lines: StatusLine[]): TableRow[] {
  * Chart geometry
  * ------------------------------------------------------------------------ */
 
-export type ChartBar = {
-  line: StatusLine;
+/** The figures a chart bar is drawn from: a status line's, or the budget
+ * chart read's bar (#1333), which carries the same fields. */
+export type BarFigures = Pick<StatusLine, "budget" | "actual" | "scheduled_remaining" | "expected_to_date">;
+
+export type ChartBar<L extends BarFigures = StatusLine> = {
+  line: L;
   /** Pixel x where each part ends, from the bar's left edge. */
   track: number;
   actual: number;
@@ -160,14 +166,14 @@ export type ChartBar = {
  * well over budget shows as a fill past the track's end. The scale reaches
  * the largest (actual + scheduled) / budget among the bars, at least 1 and at
  * most 1.5; anything beyond runs to the edge. */
-export function chartBars(lines: StatusLine[], width: number): ChartBar[] {
+export function chartBars<L extends BarFigures>(lines: L[], width: number): ChartBar<L>[] {
   const share = (part: string | null | undefined, whole: string): number => {
     const w = plotCoordinate(whole);
     const p = plotCoordinate(part);
     if (w <= 0) return p > 0 ? Infinity : 0;
     return Math.max(0, p / w);
   };
-  const reach = (line: StatusLine) =>
+  const reach = (line: L) =>
     share(line.actual, line.budget) + (line.scheduled_remaining ? share(line.scheduled_remaining, line.budget) : 0);
   const scale = Math.min(1.5, Math.max(1, ...lines.map(reach)));
   const x = (fraction: number) => (Math.min(fraction, scale) / scale) * width;

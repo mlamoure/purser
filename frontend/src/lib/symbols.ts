@@ -23,6 +23,12 @@ export const symbolSettingsQuery = {
   },
 };
 
+/** Whether a held symbol reads as a ticker once upper-cased (the server's
+ * SYMBOL_PATTERN), rather than a description a feed sent for a fund with
+ * none ("Example Target Retirement 2050 Trust"). Display only: a ticker is
+ * set in monospace, a description in the page's font. */
+export const isTicker = (symbol: string) => /^[A-Z0-9][A-Z0-9.-]{0,14}$/.test(symbol.trim().toUpperCase());
+
 /** The symbol as Purser stores it: trimmed and upper-cased. */
 export const symbolKey = (raw: string) => raw.trim().toUpperCase();
 

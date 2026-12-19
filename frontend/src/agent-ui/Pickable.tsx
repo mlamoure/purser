@@ -13,14 +13,14 @@ export function pickedItem(element: PickableElement): PickedItem | undefined {
 export function usePickable<Element extends PickableElement>(
   anchor: PickedItem["anchor"] | undefined,
   label: string,
-  { resolve, identity }: Pick<PickedItem, "resolve" | "identity"> = {},
+  { resolve, identity, questions }: Pick<PickedItem, "resolve" | "identity" | "questions"> = {},
 ) {
   const element = useRef<Element | null>(null);
   const ref = useCallback((node: Element | null) => {
     if (element.current) pickables.delete(element.current);
     element.current = node;
-    if (node && anchor) pickables.set(node, { anchor, label, element: node, resolve, identity });
-  }, [anchor, label, resolve, identity]);
+    if (node && anchor) pickables.set(node, { anchor, label, element: node, resolve, identity, questions });
+  }, [anchor, label, resolve, identity, questions]);
 
   return { element, props: { ref, "data-agent-pickable": anchor?.kind } };
 }
@@ -30,8 +30,13 @@ export function Pickable({
   label,
   resolve,
   identity,
+  questions,
   children,
-}: PickedItem & { children: ReactElement }) {
-  const { props } = usePickable<HTMLElement>(anchor, label, { resolve, identity });
+}: Omit<PickedItem, "anchor"> & {
+  /** Undefined until the item's read has answered: nothing to pick yet. */
+  anchor: PickedItem["anchor"] | undefined;
+  children: ReactElement;
+}) {
+  const { props } = usePickable<HTMLElement>(anchor, label, { resolve, identity, questions });
   return <Slot {...props}>{children}</Slot>;
 }

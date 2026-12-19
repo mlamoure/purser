@@ -62,14 +62,17 @@ kind of error not on that list.
 - **Bank data:** the archive of every payload received from the bank feed, and
   the bank-feed credentials: SimpleFIN access URLs, which are the
   credentials to your bank data.
-- **Descriptive text (the "narrative layer"):** payee names, transaction
-  descriptions, posting memos, schedule names,
+- **Descriptive text:** payee names, transaction
+  descriptions, posting memos, void notes, asset descriptions, notes on
+  loan rate changes, schedule names,
   rules' match text, payee names and notes, suggestion drafts, evidence and
   decision notes, the notes and history on bill estimates, and the notes,
   plans and references on holdings entered in Purser, tax lots and equity awards.
+- **Agent panel:** requests, the context you selected, answers, changes
+  and suggested changes.
 - **Audit and events:** the before and after detail of audit entries, the
-  recorded authorization details of tokens, and the payloads of the event
-  stream.
+  recorded authorization details of tokens, event payloads, subscription URLs and
+  subscription arguments.
 - **Secrets:** webhook signing secrets, and the secret settings (the AI
   provider API key, the OIDC client secret and the API keys of the price provider and
   the fallback provider),

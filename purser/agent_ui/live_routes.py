@@ -1,4 +1,4 @@
-"""Read-only WebSockets for the agent and signed-in browser."""
+"""The agent socket (decision 284) and helpers ``/live`` shares with it."""
 
 import asyncio
 import json
@@ -21,7 +21,7 @@ from starlette.websockets import WebSocketState
 from purser import audit, network
 from purser.admin import security, service
 from purser.admin.auth import SESSION_COOKIE
-from purser.agent_ui import live_changes, live_presence, requests, settings
+from purser.agent_ui import live_presence, requests, settings
 from purser.agent_ui.errors import RequestError
 from purser.agent_ui.live_listener import Listener, ListenerUnavailable, Notice, Subscription
 from purser.agent_ui.notify import notify
@@ -57,7 +57,7 @@ class SocketQueryGuard:
             root = scope.get("root_path", "")
             if root and path.startswith(f"{root}/"):
                 path = path.removeprefix(root)
-            if path.rstrip("/") in ("/agent-ui/socket", "/ui/live") and scope["query_string"]:
+            if path.rstrip("/") in ("/agent-ui/socket", "/live") and scope["query_string"]:
                 # Uvicorn logs the scope's query string on both HTTP responses
                 # and WebSocket handshakes. Clear it before sending either.
                 scope["query_string"] = b""
@@ -95,9 +95,13 @@ def _origin_allowed(socket: WebSocket) -> bool:
         return False
     own = socket.base_url
     http_scheme = "https" if own.scheme == "wss" else "http"
+    settings = get_settings()
+    # The origins REST's cross-site rule accepts (#429, #633), names in
+    # PURSER_ALLOWED_HOSTS included.
     return network.normalize_origin(origin) in {
         network.normalize_origin(str(own.replace(scheme=http_scheme))),
-        network.normalize_origin(get_settings().public_url),
+        network.normalize_origin(settings.public_url),
+        *network.allowed_origins(settings.public_url, settings.allowed_hosts),
     }
 
 
@@ -116,15 +120,16 @@ async def _send(socket: WebSocket, message: Notice) -> None:
         raise SocketEnd(1012) from None
 
 
-def _decode(message: Mapping[str, Any]) -> dict[str, Any]:
+def _decode(message: Mapping[str, Any], limit: int | None = None) -> dict[str, Any]:
+    limit = limit or MAX_MESSAGE_BYTES
     if message["type"] == "websocket.disconnect":
         raise WebSocketDisconnect(message["code"])
     body = message.get("text")
     if body is None:
-        if len(message.get("bytes") or b"") > MAX_MESSAGE_BYTES:
+        if len(message.get("bytes") or b"") > limit:
             raise SocketEnd(1009)
         raise SocketEnd(1008)
-    if len(body.encode()) > MAX_MESSAGE_BYTES:
+    if len(body.encode()) > limit:
         raise SocketEnd(1009)
     try:
         value = json.loads(body)
@@ -380,84 +385,3 @@ async def agent_socket(socket: WebSocket) -> None:
                     await run_in_threadpool(
                         _agent_audit, owner, "agent_ui.socket_close", close_code
                     )
-
-
-def _browser_state(
-    token_id: UUID,
-    notice: Notice,
-) -> tuple[datetime, list[Notice], Notice | None]:
-    with get_sessionmaker()() as session:
-        token = _require_live(session.get(ApiToken, token_id), browser=True)
-        idle = (token.last_used_at or token.created_at) + service.session_idle()
-        expires = min(idle, token.expires_at) if token.expires_at else idle
-        kind = notice.get("type")
-        if kind == "changed":
-            return expires, live_changes.browser_messages(session, token, notice), None
-        frames = []
-        if kind == "request":
-            frames.append({"type": "request", "id": notice["id"], "status": notice["status"]})
-        summary = (
-            requests.summary(session).model_dump(mode="json")
-            if kind
-            in (
-                "summary",
-                "request",
-            )
-            else None
-        )
-        return expires, frames, summary
-
-
-@router.websocket("/ui/live")
-async def browser_socket(socket: WebSocket) -> None:
-    listener: Listener = socket.app.state.agent_ui_listener
-    try:
-        if not _origin_allowed(socket):
-            raise SocketEnd(4403)
-        raw = socket.cookies.get(SESSION_COOKIE)
-        token = (
-            await run_in_threadpool(live_presence.authenticate, raw, browser=True) if raw else None
-        )
-        if token is None:
-            raise SocketEnd(4401)
-        await listener.wait_ready()
-        with listener.subscribe() as subscription:
-            expires, _, previous = await run_in_threadpool(
-                _browser_state, token.id, {"type": "summary"}
-            )
-            await socket.accept()
-            assert previous is not None
-            await _send(socket, {"type": "summary", **previous})
-            loop = asyncio.get_running_loop()
-            next_summary = loop.time() + _PING_SECONDS
-
-            def deadline() -> float:
-                return min(next_summary, _loop_deadline(expires))
-
-            async with aclosing(_events(socket, subscription, deadline)) as events:
-                async for source, notice in events:
-                    if source == "client":
-                        _decode(notice)
-                        raise SocketEnd(1008)
-                    if source == "timer":
-                        notice = {"type": "summary"}
-                    expires, frames, summary = await run_in_threadpool(
-                        _browser_state,
-                        token.id,
-                        notice,
-                    )
-                    if summary is not None:
-                        next_summary = loop.time() + _PING_SECONDS
-                        if summary != previous or notice.get("settings"):
-                            previous = summary
-                            frames.append({"type": "summary", **summary})
-                    for index, frame in enumerate(frames):
-                        if index:
-                            await run_in_threadpool(_browser_state, token.id, {})
-                        await _send(socket, frame)
-    except WebSocketDisconnect:
-        pass
-    except SocketEnd as exc:
-        await _close(socket, exc.code, exc.reason)
-    except (ListenerUnavailable, SQLAlchemyError):
-        await _close(socket, 1012)

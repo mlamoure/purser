@@ -60,7 +60,6 @@ export function MonthChart({
             <h2 id={`${selectId}-title`} className="text-base font-semibold">
               Month by month
             </h2>
-            <span className="text-sm text-muted-foreground">Select a month to open it</span>
           </div>
           <select
             id={selectId}
@@ -118,6 +117,7 @@ export function MonthChart({
                           className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-1 hidden -translate-x-1/2 whitespace-nowrap rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground shadow-sm group-hover:block group-focus-visible:block"
                         >
                           {monthLabel(month, true)} · {amount}
+                          <span className="block font-normal text-muted-foreground">Click to open</span>
                         </span>
                         <span
                           aria-hidden="true"

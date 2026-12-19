@@ -1,14 +1,11 @@
 ---
 title: Have your agent watch for events
-description: Let your agent hear when a bill is late, a budget line goes over or a bank login needs you, by polling or by an event subscription delivered to your agent gateway, without anyone at the keyboard.
+description: Get alerts from your agent when a bill is late, a budget runs over or a bank needs your attention.
 ---
 
-Purser never notifies you itself: your agent does. Through the MCP Events
-extension, an agent runtime subscribes to the things you ask it to watch
-("tell me when a bill is late", "warn me when dining goes over budget",
-"let me know if a bank login needs attention"), and Purser hands it each
-event as it happens. The runtime can then start a turn with nobody at the
-keyboard.
+Ask your agent to “tell me when a bill is late” or “warn me when dining
+goes over budget.” With the MCP Events extension, your agent can subscribe
+to those events and notify you even when you're away from the keyboard.
 
 There are two ways for an agent to receive events. **Polling** works out of
 the box. An **event subscription**, where Purser sends each event to the
@@ -38,6 +35,10 @@ skips the corrections an edit writes unless asked for them.
 | A subscription or bill that changed price | `recurring.price_changed` |
 | A bill that came in far from what was expected | `variance.threshold` |
 | A house or car whose value needs updating | `asset.stale` |
+| Loan terms set or removed | `loan.terms_set` |
+| An interest rate change on a loan | `loan.rate_changed` |
+| A request queued in the [agent panel](../agent-ui/) | `agent_request.queued` |
+| Your agent finishing a request | `agent_request.answered` |
 | New transactions | `transaction.posted` |
 | A transaction voided so it no longer counts | `transaction.voided` |
 | A voided transaction restored | `transaction.restored` |

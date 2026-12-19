@@ -441,6 +441,61 @@ class TestPriceAgainstANewHolder:
         values = _stored_values(migrated_engine, account_id, "LOCKZ")
         assert values and all(v == Decimal("100.0000") for d, v in values.items() if d >= self.day)
 
+    def test_a_switch_back_to_manual_while_a_price_holds_the_symbol(
+        self, clean_db: None, migrated_engine: Engine
+    ) -> None:
+        """The reverse order (decision 340): a close takes its symbol, then
+        every account holding it, a feed account too. A switch back to manual
+        takes the account's symbols shared BEFORE the account, so it waits
+        for the close instead of holding the account the close waits for."""
+        with db.get_sessionmaker()() as session:
+            account, _ = _feed_account(session)
+            account_id = account.id
+            ledger.update_account(
+                session, account_id=account_id, holdings_source="manual", actor_token_id=None
+            )
+            holdings.record_position(
+                session,
+                account_ref=str(account_id),
+                symbol="LOCKQ",
+                quantity=Decimal("4"),
+                as_of=self.day,
+                token=None,
+            )
+            ledger.update_account(
+                session, account_id=account_id, holdings_source="feed", actor_token_id=None
+            )
+            session.commit()
+        pricer = db.get_sessionmaker()()
+        try:
+            # The close has its symbol and has not reached the account yet.
+            projection.lock_symbol(pricer, "LOCKQ")
+
+            def switch() -> None:
+                with db.get_sessionmaker()() as session:
+                    ledger.update_account(
+                        session,
+                        account_id=account_id,
+                        holdings_source="manual",
+                        actor_token_id=None,
+                    )
+                    session.commit()
+
+            thread, errors = _in_thread(switch)
+            thread.join(timeout=2)
+            assert thread.is_alive()  # waiting for the symbol, holding nothing
+            recorded = prices.record_price(
+                pricer, symbol="LOCKQ", price_date=self.day, close=Decimal("25"), token=None
+            )
+            assert recorded.accounts == 1
+            pricer.commit()
+            thread.join(timeout=60)
+            assert errors == []
+        finally:
+            pricer.close()
+        values = _stored_values(migrated_engine, account_id, "LOCKQ")
+        assert values and all(v == Decimal("100.0000") for d, v in values.items() if d >= self.day)
+
 
 class TestMoveAgainstASync:
     def test_a_move_locks_its_subtree_in_id_order_first(

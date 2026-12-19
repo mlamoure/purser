@@ -36,6 +36,7 @@ from purser.api.matching import (
 )
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
+from purser.live.topics import LEDGER, live
 
 router = APIRouter(prefix="/merges", tags=["merges"])
 
@@ -73,6 +74,11 @@ class KeepIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     entries: list[EntryIn] = Field(min_length=1, max_length=merges.MAX_ENTRIES)
+    account: str | None = Field(
+        default=None,
+        description="the account whose lines are kept (path or id); needed when the entries' "
+        "lines book to several accounts",
+    )
     dry_run: bool = False
 
 
@@ -275,7 +281,8 @@ def keep_entries(body: KeepIn, token: WriteToken, session: DbSession) -> MergeOu
     plan that never reports the contribution, or history from before the
     feed). They stop waiting, so a brokerage's balance true-up corrects
     them and the account's reconciliation stops listing them. No ledger
-    change; `DELETE /merges/{id}` takes it back."""
+    change; `DELETE /merges/{id}` takes it back. `account` names the account
+    whose lines are kept when the entries' lines book to several."""
     can_read = _merge_readback(token, dry_run=body.dry_run)
     try:
         result = merges.keep(
@@ -286,6 +293,7 @@ def keep_entries(body: KeepIn, token: WriteToken, session: DbSession) -> MergeOu
             ],
             token=token,
             dry_run=body.dry_run,
+            account_ref=body.account,
         )
     except ledger.LedgerError as exc:
         raise _write_error(exc, can_read) from exc
@@ -299,6 +307,7 @@ def keep_entries(body: KeepIn, token: WriteToken, session: DbSession) -> MergeOu
 
 
 @router.get("/{merge_id}", dependencies=[disclose(_MERGE_EMITS)])
+@live(LEDGER)
 def get_merge(merge_id: uuid.UUID, token: ReadToken, session: DbSession) -> MergeOut:
     """One merge: its entries, its record rows and whether it stands."""
     try:
@@ -357,6 +366,7 @@ def unmerge(
         )
     ],
 )
+@live(LEDGER)
 def split_entries(
     token: ReadToken,
     session: DbSession,

@@ -13,7 +13,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import clearing, clock, history, ledger, privacy, transaction_identity
+from purser import clearing, clock, history, ledger, memos, privacy, transaction_identity
 from purser.db import consistent_read
 from purser.mcp._registry import _amount, _principal, _run, _token_row, audited_tool
 from purser.mcp.tools_skills import skill_index
@@ -220,7 +220,11 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
     money_put_in (its purchase and transfers); together they are its
     value. Credit cards carry credit_limit as a decimal string or null when
     unset. A loan with terms carries loan_annual_rate, loan_required_payment,
-    and loan_projected_payoff_on from the balance dated today."""
+    and loan_projected_payoff_on from the balance dated today. A brokerage
+    (investment) account carries investment_kind (brokerage, stock_plan,
+    traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other),
+    investment_group (brokerage, retirement, other) and tax_treatment
+    (taxable, tax_deferred, tax_free); update_account sets them."""
 
     def op(session: Session) -> list[dict[str, Any]]:
         from purser import assets as assets_service
@@ -267,6 +271,15 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
                 "hidden": a.hidden_at is not None,
                 "closed": a.closed_at is not None,
                 **({"credit_limit": _amount(a.credit_limit)} if a.type == "credit_card" else {}),
+                **(
+                    {
+                        "investment_kind": a.investment_kind,
+                        "investment_group": a.investment_group,
+                        "tax_treatment": a.tax_treatment,
+                    }
+                    if a.type == "brokerage"
+                    else {}
+                ),
                 **loan_summaries.get(a.id, {}),
                 # keys present only on overlay-valued accounts (token budget)
                 **(_method_field(reported.get(a.id)) if include_balances else {}),
@@ -407,7 +420,7 @@ async def account_balance(account: str, as_of: str | None = None) -> dict[str, A
     scope="read",
     emits=Emits(
         payee=True,
-        description=("did_you_mean",),
+        description=("did_you_mean", "items[].memo"),
         amount=("items[].amount", "items[].remainder"),
         balance=("items[].balance",),
     ),
@@ -456,7 +469,8 @@ async def search_transactions(
     online balance leaves them out), and upcoming (plans and transactions
     dated after today). With an account the filter uses that account's side.
     clearing_status and clearing_date describe the displayed side when a
-    mark applies.
+    mark applies; clearing_marked=true when the check is a person's, an
+    agent's or a reconcile's mark rather than the bank's (mark_cleared).
 
     include_voided=true also lists the zero rows voids left (void_transaction;
     each carries `voided` with its reason); they are hidden by default
@@ -514,6 +528,7 @@ async def search_transactions(
                     session, target.id, [t.id for t in rows]
                 )
         marks = clearing.classify(session, rows, today)
+        notes = memos.memos_for(session, rows)
         items = []
         for t in rows:
             real = [p for p in t.postings if not p.account.is_virtual]
@@ -556,8 +571,11 @@ async def search_transactions(
                     if len(virtual) == 1 and not splits
                     else None,
                     "status": t.status,
+                    # The person's own note (decision 413), only when there is one.
+                    **({"memo": notes[t.stable_id]} if t.stable_id in notes else {}),
                     "clearing_status": mark.status if mark else None,
                     "clearing_date": mark.date.isoformat() if mark else None,
+                    **({"clearing_marked": True} if mark and mark.marked else {}),
                     # Keys present only on transfers / split loan payments,
                     # so flat rows keep the pinned compact shape.
                     **({"counterparty": counterparty} if counterparty is not None else {}),
@@ -596,7 +614,13 @@ async def search_transactions(
     scope="read",
     emits=Emits(
         payee=True,
-        description=("description", "postings[].memo", "split.lines[].memo", "void.note"),
+        description=(
+            "description",
+            "memo",
+            "postings[].memo",
+            "split.lines[].memo",
+            "void.note",
+        ),
         amount=(
             "postings[].amount",
             "split.lines[].amount",
@@ -702,6 +726,7 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
             "origin": t.origin,
             "payee": t.payee.name if t.payee else None,
             "description": t.description,
+            **({"memo": memo} if (memo := memos.effective(session, t)) else {}),
             "postings": [
                 {
                     "account": p.account.path,
@@ -938,7 +963,9 @@ async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
     for the bank row to arrive. Filter using late.
     direction=posted -> unexpected spend to triage. A late row
     needs_attention lists today carries attention: late_bill, or
-    unmatched_entry for an entry recorded after the fact; one left out until
+    unmatched_entry for an entry recorded after the fact or a scheduled
+    occurrence entered on its date that its bank row has not confirmed after
+    the same wait; one left out until
     tomorrow (remind_tomorrow) carries remind_on instead. An expected row the
     matcher has proposed a bank row for carries has_proposed_match,
     proposed_posted_id (that bank row's id) and proposal_id (the proposal's

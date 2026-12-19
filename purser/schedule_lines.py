@@ -1105,7 +1105,7 @@ def lock_for_release(session: Session, match: "Match") -> None:
     """The locks an undo of ``match`` takes before the match row, in the
     LOCK ORDER: the accounts a schedule split of the bank row books to
     (taking the split away may undo merges there), then the bank line."""
-    from purser import lineage, locks, matching, splits
+    from purser import lineage, locks, matching, replacement, splits
 
     head_id = lineage.current_rows(session, [match.posted_id])[match.posted_id]
     head = session.get(Transaction, head_id)
@@ -1115,4 +1115,8 @@ def lock_for_release(session: Session, match: "Match") -> None:
         accounts = splits.destination_ids(session, head, [], include_own=reopens_pending)
         accounts |= splits.destination_ids(session, original, [], include_own=reopens_pending)
         locks.lock_accounts(session, accounts)
+    elif head is not None and replacement.match_conversion(session, head, match.id) is not None:
+        # Giving a converted receipt its category back takes its side off
+        # the account with no feed (#1299).
+        locks.lock_accounts(session, {p.account_id for p in head.postings})
     matching.lock_bank_line(session, match.posted_id)

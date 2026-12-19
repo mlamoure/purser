@@ -185,7 +185,6 @@ def _edit_transaction(
             account=account_ref,
             category=category_ref,
             payee=payee_name,
-            description=description,
         )
         complex_row = (
             transfers.is_transfer(tx) or tx.split_account_id or has_clearing_leg(tx.postings)
@@ -219,7 +218,13 @@ def _edit_transaction(
             and (payee_name is not None or description is not None)
         ):
             return historical_edits._correct(
-                session, tx, token, _specs_of(tx), tx.split_account_id, fields
+                session,
+                tx,
+                token,
+                _specs_of(tx),
+                tx.split_account_id,
+                fields,
+                description=description,
             )
     if tx.split_account_id is None and has_clearing_leg(tx.postings):
         # A merge's record row keeps the bank's amount, date and text, and

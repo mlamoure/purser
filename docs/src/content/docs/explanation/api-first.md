@@ -106,13 +106,17 @@ and its forecast), schedules and positions for direct inspection. Its sidebar li
 (everything that waits for you, with how many on its link), **Transactions**
 (every account at once, with the
 [search syntax](../../how-to/search-transactions/)), **Spending**, **Bills &
-income**, **Budgets**, **Investments** (every brokerage account's positions
-in one place), your accounts (each opens its register; **All accounts** lists
+income**, **Budgets**, **Investments** (every brokerage account's holdings
+in one place, by account, holding or tax type), your accounts (each opens its register; **All accounts** lists
 them), **Import**, and one **Settings**
 area: Connections, Categories (with Rules and AI categorization as
-its tabs), Market data, Agents & API (with Tokens, Sign-ins, Events and Ask me before as its tabs), General, Users, Security and Audit log. A member sees the sections their own
+its tabs), Market data, Agents & API (with Tokens, Signed-in devices, Events and Ask me before as its tabs), General, Users, Security and Audit log. A member sees the sections their own
 access works in; the admin-only ones (General, Users, Security, Audit log)
-are hidden from them. Your agent is the intended interface for day-to-day work.
+are hidden from them. Administration and creating API tokens happen only here,
+in a browser: a signed-in Purser app reads and writes as you but cannot
+administer
+([What only the browser can do](../../explanation/security/#what-only-the-browser-can-do)).
+Your agent is the intended interface for day-to-day work.
 [Grafana](../../how-to/grafana/) supplies broader dashboards over the stable read
 schema. Both use the same underlying financial data and public interfaces.
 

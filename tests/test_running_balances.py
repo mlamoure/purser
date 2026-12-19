@@ -742,8 +742,9 @@ class TestApi:
         assert Decimal(client.get(f"/accounts/{account_id}/balance").json()["balance"]) == Decimal(
             "10.00"
         )
-        collapsed = client.get(
+        voided = client.get(
             "/transactions",
-            params={"account": account_id, "include_collapsed": True, "status": "void"},
+            params={"account": account_id, "include_voided": True, "status": "void"},
         ).json()
-        assert collapsed["items"] and all(t["balance"] is None for t in collapsed["items"])
+        assert tx_id in {t["id"] for t in voided["items"]}
+        assert all(t["balance"] is None for t in voided["items"])

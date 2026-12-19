@@ -240,6 +240,19 @@ class Holding:
     # A manual row's trade cash not yet on the account, included in
     # market_value (decision 104). None when there is none.
     in_transit: Decimal | None = None
+    # Where cost_basis comes from (#1324, decision 365): lots, feed or
+    # average (a hand-tracked position's running cost); None when unknown.
+    cost_source: str | None = None
+
+
+def counted(h: Holding) -> Decimal:
+    """What a row adds to its account's value: its market value, or with
+    none (no close, out of range) its cash in transit alone (decision 104,
+    #1389): the shares add nothing, the cash still counts. As
+    ``networth._row_market_value`` values a stored row."""
+    if h.market_value is not None:
+        return h.market_value
+    return h.in_transit or Decimal(0)
 
 
 def _held(rows: Sequence[HoldingsSnapshot], valuer: Valuer) -> list[Holding]:

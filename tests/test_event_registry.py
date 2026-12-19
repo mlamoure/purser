@@ -363,12 +363,48 @@ class TestStrictEmission:
                 payload={"transaction_id": str(uuid.uuid4()), "probe_amount": "12.34"},
             )
 
+    @pytest.mark.parametrize(
+        ("type_", "payload"),
+        [
+            ("position.updated", {"symbol": "912345678", "quantity_held": "3"}),
+            ("award.updated", {"symbol": "7203", "net_quantity": "10"}),
+            ("holding.unpriced", {"symbol": "0700", "quantity": "5"}),
+            ("price.stale", {"symbol": "912345678", "stale_days": 4}),
+            ("price.fetch_failed", {"symbol": "912345678", "status": 404}),
+            ("holdings.captured", {"symbols": ["7203", "ACME"], "skipped_symbols": ["0700"]}),
+        ],
+    )
+    def test_a_digit_only_symbol_is_declared(self, type_: str, payload: dict[str, object]) -> None:
+        """A fund number or a numeric ticker is digits only (#1222): every
+        symbol key is declared a kept decimal with that reason, so emission
+        accepts it and a token without admin scope receives it."""
+        declared = event_registry.declared(type_)
+        assert declared.problems(payload) == []
+        symbols = {p for p in declared.kept_decimals if "symbol" in p}
+        assert symbols and all(declared.kept_decimals[p] == event_registry.SYMBOL for p in symbols)
+
     def test_strict_refuses_a_decimal_under_a_plain_kept_key(self) -> None:
         with pytest.raises(event_registry.UndeclaredPayload, match="seq"):
             events.emit(
                 None,  # type: ignore[arg-type]
                 type_="transaction.split_backing_added",
                 payload={"seq": "611.17"},
+            )
+
+    def test_a_decimal_is_still_classified_by_its_declaration(self) -> None:
+        """What a decimal is follows its declaration as before: an amount is
+        withheld under ``withhold=amount``, a kept decimal carries its reason,
+        and a key outside the declaration is refused whatever it holds."""
+        declared = event_registry.declared("account.starting_balance_set")
+        assert "amount" in declared.amounts and "bank_balance" in declared.kept_decimals
+        assert "[].payload.amount" in event_registry.event_paths("amounts")
+        assert "[].payload.bank_balance" not in event_registry.event_paths("amounts")
+        assert declared.problems({"amount": "611.17", "bank_balance": "1200.00"}) == []
+        with pytest.raises(event_registry.UndeclaredPayload, match="probe"):
+            events.emit(
+                None,  # type: ignore[arg-type]
+                type_="account.starting_balance_set",
+                payload={"amount": "611.17", "probe": "611.17"},
             )
 
     def test_nested_keys_are_checked_by_path(self) -> None:
@@ -395,6 +431,35 @@ class TestStrictEmission:
         events.emit(Session(), type_="transfer.unlinked", payload={"probe_amount": "1.00"})  # type: ignore[arg-type]
         events.emit(Session(), type_="no.such", payload={"probe_amount": "1.00"})  # type: ignore[arg-type]
         assert len(added) == 2 and not events.VIOLATIONS
+
+    def test_a_running_instance_logs_a_misdeclared_decimal_as_served(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A decimal under a key declared plainly kept is logged as what it
+        is: the key is declared, so a token without admin scope still gets
+        it; only an undeclared key is logged as left out (#1222)."""
+        added: list[object] = []
+        logged: list[tuple[str, list[str]]] = []
+
+        class Session:
+            def add(self, row: object) -> None:
+                added.append(row)
+
+        monkeypatch.setattr(events, "STRICT", False)
+        monkeypatch.setattr(events, "_LOGGED", set())
+        monkeypatch.setattr(
+            events.log, "error", lambda msg, **kw: logged.append((msg, kw["problems"]))
+        )
+        payload = {"seq": "611.17", "probe": "x"}
+        events.emit(Session(), type_="transaction.split_backing_added", payload=payload)  # type: ignore[arg-type]
+        assert len(added) == 1
+        by_message = {msg: problems for msg, problems in logged}
+        (left_out,) = [p for m, p in by_message.items() if "left out" in m]
+        (served,) = [p for m, p in by_message.items() if "served as declared" in m]
+        assert len(left_out) == 1 and "'probe'" in left_out[0]
+        assert len(served) == 1 and "'seq'" in served[0]
+        kept, dropped = event_registry.declared_only("transaction.split_backing_added", payload)
+        assert kept == {"seq": "611.17"} and dropped == ["probe"]
 
 
 class TestDeclaredOnly:

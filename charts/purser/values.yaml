@@ -151,6 +151,13 @@ affinity: {}
 service:
   type: ClusterIP
   port: 8000
+  # HTTPS for native clients (the Purser apps), with a certificate from
+  # Purser's own certificate authority; browsers and agents use `port`. The
+  # "Connect a device" link names this port on PURSER_PUBLIC_URL's host, so
+  # expose it on the same address (a LoadBalancer or NodePort Service, or
+  # your own TCP route). With the ingress (an https PURSER_PUBLIC_URL) the
+  # link tells clients to use the ingress and system trust instead.
+  httpsPort: 8443
 
 ingress:
   enabled: false

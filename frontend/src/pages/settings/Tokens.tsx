@@ -19,7 +19,6 @@ import {
 import { useIsAdmin } from "../../lib/useIsAdmin";
 import { ClientInstructions } from "../wizard/ClientInstructions";
 import { CopyButton } from "../wizard/CopyButton";
-import ChangePassword from "./ChangePassword";
 import { networkQuery } from "./Reachability";
 
 const SCOPES = [
@@ -51,16 +50,8 @@ type Token = {
 
 const isExpired = (t: Token) =>
   !!t.expires_at && new Date(t.expires_at) <= new Date();
-// Session names are server-minted as `session:{method}:{email}`.
-const signInMethod = (t: Token) =>
-  t.name.split(":")[1] === "oidc" ? "SSO" : "Password";
-
 /** What revoking `t` does, said before it happens (#538). */
-function revokePrompt(t: Token, fmtWhen: (iso: string) => string): string {
-  if (t.is_current)
-    return "Sign out? This is the session you are using: revoking it signs this browser out.";
-  if (t.kind === "session")
-    return `Revoke this ${signInMethod(t)} session (signed in ${fmtWhen(t.created_at)})? That browser is signed out.`;
+function revokePrompt(t: Token): string {
   return `Revoke the token "${t.name}"? Anything using it loses access immediately. This cannot be undone.`;
 }
 
@@ -77,9 +68,9 @@ export const tokensQuery = (showExpired: boolean) => ({
   },
 });
 
-/** The API tokens (with the form that creates one) or the browser sign-ins:
- * each is a tab of Settings -> Agents & API (#771). Both read GET /tokens. */
-export default function Tokens({ part }: { part: "api" | "sessions" }) {
+/** The API tokens, with the form that creates one: Settings -> Agents & API
+ * (#771). Browser and app sign-ins are Signed-in devices (#1330). */
+export default function Tokens() {
   const qc = useQueryClient();
   const isAdmin = useIsAdmin();
   const nameId = useId();
@@ -87,7 +78,7 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
   const createHintId = useId();
   // The address the server gives agents (#874), as "Where agents connect"
   // shows it. Admin only, like the route; a member's card does not name it.
-  const network = useQuery({ ...networkQuery, enabled: isAdmin && part === "api" });
+  const network = useQuery({ ...networkQuery, enabled: isAdmin });
   const mcpUrl = network.data?.mcp_url;
   const [name, setName] = useState("");
   // The recommended default for agents (DESIGN §9): read + write.
@@ -97,7 +88,7 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
   const [replaces, setReplaces] = useState("");
   const [minted, setMinted] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [revokeError, setRevokeError] = useState<{ kind: string; message: string } | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
 
   const formatTimestamp = useFormatTimestamp();
   const fmtWhen = (iso: string | null | undefined) => (iso ? formatTimestamp(iso) : "never");
@@ -129,25 +120,15 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
   });
 
   const revoke = async (t: Token) => {
-    if (!window.confirm(revokePrompt(t, fmtWhen))) return;
+    if (!window.confirm(revokePrompt(t))) return;
     setRevokeError(null);
     try {
-      if (t.is_current) {
-        // Revoking the session you are using IS logging out.
-        const { error: err } = await api.POST("/auth/logout");
-        if (err) throw new Error(errorDetail(err));
-        window.location.href = "/login";
-        return;
-      }
       const { error: err } = await api.DELETE("/tokens/{token_id}", {
         params: { path: { token_id: t.id } },
       });
       if (err) throw new Error(errorDetail(err));
     } catch (e) {
-      setRevokeError({
-        kind: t.kind,
-        message: `Could not revoke: ${e instanceof Error ? e.message : String(e)}`,
-      });
+      setRevokeError(`Could not revoke: ${e instanceof Error ? e.message : String(e)}`);
       return;
     }
     qc.invalidateQueries({ queryKey: ["tokens"] });
@@ -155,77 +136,12 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
 
   const all: Token[] = tokens.data ?? [];
   const apiTokens = all.filter((t) => t.kind === "api");
-  const sessions = all.filter((t) => t.kind === "session");
   // Why "Create token" is disabled, so it never disables silently.
   const createHint = !name.trim()
     ? "Enter a token name."
     : scopes.length === 0
       ? "Choose at least one scope."
       : null;
-
-  const sessionsCard = () => (
-    <Card>
-      <CardTitle>Login sessions</CardTitle>
-      <p className="mb-4 text-sm text-muted-foreground">
-        Each browser sign-in creates a session that expires automatically
-        after a period of inactivity. Dead sessions are removed by a
-        background job; revoking one signs that browser out.
-        {isAdmin && (
-          <>
-            {" "}
-            How long a sign-in lasts is set under{" "}
-            <Link to="/settings/security" className="underline">
-              Security
-            </Link>
-            .
-          </>
-        )}
-      </p>
-      <Table>
-        <thead>
-          <tr>
-            <Th>Signed in via</Th>
-            <Th>Created</Th>
-            <Th>Last used</Th>
-            <Th>Expires</Th>
-            <Th />
-          </tr>
-        </thead>
-        <tbody>
-          {sessions.map((t) => (
-            <tr key={t.id}>
-              <Td className="space-x-2">
-                <span>{signInMethod(t)}</span>
-                {t.is_current && <Badge variant="green">current</Badge>}
-                {isExpired(t) && <Badge variant="red">expired</Badge>}
-              </Td>
-              <Td>{fmtWhen(t.created_at)}</Td>
-              <Td>{fmtWhen(t.last_used_at)}</Td>
-              <Td>
-                {t.expires_at ? formatTimestamp(t.expires_at) : "—"}
-              </Td>
-              <Td>
-                <Button
-                  size="sm"
-                  variant={t.is_current ? "outline" : "destructive"}
-                  onClick={() => revoke(t)}
-                >
-                  {t.is_current ? "Sign out" : "Revoke"}
-                </Button>
-              </Td>
-            </tr>
-          ))}
-        </tbody>
-      </Table>
-      <QueryState
-        query={tokens}
-        what="login sessions"
-        empty="No active sessions."
-        isEmpty={() => sessions.length === 0}
-      />
-      <ErrorText>{revokeError?.kind === "session" ? revokeError.message : null}</ErrorText>
-    </Card>
-  );
 
   const expiredToggle = (
     <label className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -237,16 +153,6 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
       Show expired and revoked
     </label>
   );
-
-  if (part === "sessions") {
-    return (
-      <div className="space-y-6">
-        <ChangePassword />
-        {sessionsCard()}
-        {expiredToggle}
-      </div>
-    );
-  }
 
   return (
     <div className="space-y-6">
@@ -404,9 +310,9 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
           <CardTitle>Connect an agent</CardTitle>
           <p className="text-sm text-muted-foreground">
             Only an admin can create API tokens; the admin who gives you one can tell you the
-            address agents connect to. You can sign out your other browser sessions under{" "}
-            <Link to="/settings/agents/sign-ins" className="underline">
-              Sign-ins
+            address agents connect to. You can sign out your other browsers and apps under{" "}
+            <Link to="/settings/agents/devices" className="underline">
+              Signed-in devices
             </Link>
             .
           </p>
@@ -465,7 +371,7 @@ export default function Tokens({ part }: { part: "api" | "sessions" }) {
           empty="No API tokens yet."
           isEmpty={() => apiTokens.length === 0}
         />
-        <ErrorText>{revokeError?.kind === "api" ? revokeError.message : null}</ErrorText>
+        <ErrorText>{revokeError}</ErrorText>
       </Card>
 
       {expiredToggle}

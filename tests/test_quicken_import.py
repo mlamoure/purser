@@ -18,8 +18,8 @@ from typer.testing import CliRunner
 
 from purser.core import qif as core_qif
 from purser.core import quicken_mac
+from tests import bank_text, test_feed
 from tests import quicken_dataset as dataset
-from tests import test_feed
 from tests.conftest import ADMIN_SETUP, reset_db, today
 from tests.quicken_dataset import ACCOUNT_MAP, CARD, CHECKING, OLD_CARD, SAVINGS
 from tests.quicken_store import CLEARED, RECONCILED, UNCLEARED, Line, QuickenStore
@@ -472,10 +472,7 @@ class TestWhatLands:
         # Three opening balances, booked against the system account a
         # starting balance uses, never as income (#860).
         assert stats["opening_balances"] == 3
-        opening = seeded.get(
-            "/transactions",
-            params={"category": "equity.opening_balances", "include_collapsed": True},
-        ).json()
+        opening = seeded.get("/transactions", params={"category": "equity.opening_balances"}).json()
         assert sorted(Decimal(t["amount"]) for t in opening["items"]) == [
             Decimal("-100.00"),
             Decimal("1000.00"),
@@ -494,9 +491,7 @@ class TestWhatLands:
 
         # Cleared state: the one row Quicken marks uncleared lands expected.
         assert stats["uncleared"] == 1
-        expected = seeded.get(
-            "/transactions", params={"status": "expected", "include_collapsed": True}
-        ).json()
+        expected = seeded.get("/transactions", params={"status": "expected"}).json()
         assert [(t["payee"], Decimal(t["amount"])) for t in expected["items"]] == [
             ("Synthetic Plumber", Decimal("-40.00"))
         ]
@@ -1047,7 +1042,8 @@ class TestReconciliation:
         seeded.post(
             "/accounts", json={"name": "Fees", "type": "category_expense", "path": "expenses.fees"}
         )
-        resp = seeded.post(
+        resp = bank_text.post(
+            seeded,
             "/transactions",
             json={
                 "account": ACCOUNT_MAP[SAVINGS],
@@ -2418,9 +2414,7 @@ class TestOldUnclearedRows:
         assert stats["per_account"] == counts
         assert (stats["old_uncleared_posted"], stats["uncleared"]) == (4, 1)
         # Yesterday's row is not old: it still waits as expected.
-        expected = admin_client.get(
-            "/transactions", params={"status": "expected", "include_collapsed": True}
-        ).json()
+        expected = admin_client.get("/transactions", params={"status": "expected"}).json()
         assert [t["payee"] for t in expected["items"]] == ["Synthetic Plumber"]
         assert balances(admin_client) == {
             "assets.example_bank_checking": Decimal("480.00"),

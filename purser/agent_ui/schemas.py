@@ -4,15 +4,84 @@ from datetime import date, datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, StringConstraints, field_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 type Mode = Literal["question", "change"]
 type RequestStatus = Literal["queued", "claimed", "answered", "expired", "cleared"]
 type Outcome = Literal["answered", "could_not"]
-type AnchorKind = Literal["transaction", "account", "budget_line", "schedule_item", "chart", "page"]
-type ChartKind = Literal["balance_history", "forecast", "net_worth", "spending", "budget"]
+type AnchorKind = Literal[
+    "transaction",
+    "account",
+    "budget_line",
+    "schedule_item",
+    "chart",
+    "page",
+    "figure",
+    "performance_breakdown",
+    "holding",
+    "lot",
+    "allocation",
+    "tax_summary",
+    "sale",
+    "sell_estimate",
+]
+type ChartKind = Literal[
+    "balance_history",
+    "forecast",
+    "net_worth",
+    "spending",
+    "budget",
+    "investment_performance",
+    "asset_mix",
+]
+type PerformancePeriod = Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "all"]
+type InvestmentGroup = Literal["brokerage", "retirement", "other"]
+type TaxTreatment = Literal["taxable", "tax_deferred", "tax_free"]
+type Symbol = Annotated[str, StringConstraints(min_length=1, max_length=40)]
+type FigureKind = Literal[
+    "your_gain",
+    "your_return",
+    "benchmark_return",
+    "investment_return",
+    "gain_on_holding",
+    "lot_return",
+]
+type BreakdownBy = Literal["steps", "account", "holding", "tax_treatment", "asset_class"]
+# A built-in column set, or "custom" for one the person built (#1347, decision 372).
+type HoldingColumns = Literal["simple", "performance", "tax", "custom"]
+type AssetClassKey = Literal[
+    "us_stocks",
+    "international_stocks",
+    "bonds",
+    "cash",
+    "real_estate",
+    "commodities",
+    "crypto",
+    "other",
+    "unclassified",
+]
+type TaxPart = Literal[
+    "sold",
+    "unsold",
+    "income",
+    "losses",
+    "turning_long",
+    "sold_table",
+    "unsold_table",
+    "unsold_holding",
+]
+type TaxYear = Annotated[int, Field(ge=1900, le=9999)]
 type EntityKind = Literal[
-    "transaction", "account", "budget", "schedule", "rule", "category", "holding"
+    "transaction", "account", "budget", "schedule", "rule", "category", "holding", "lot"
 ]
 type EntryKind = Literal["question", "reply", "activity", "answer", "system"]
 type PersonText = Annotated[str, StringConstraints(min_length=1, max_length=4000)]
@@ -20,7 +89,22 @@ type ActivityText = Annotated[str, StringConstraints(min_length=1, max_length=30
 type AnswerText = Annotated[str, StringConstraints(min_length=1, max_length=8000)]
 type SuggestionText = Annotated[str, StringConstraints(max_length=300)]
 
-ANCHOR_KINDS = ("transaction", "account", "budget_line", "schedule_item", "chart", "page")
+ANCHOR_KINDS = (
+    "transaction",
+    "account",
+    "budget_line",
+    "schedule_item",
+    "chart",
+    "page",
+    "figure",
+    "performance_breakdown",
+    "holding",
+    "lot",
+    "allocation",
+    "tax_summary",
+    "sale",
+    "sell_estimate",
+)
 
 
 class Input(BaseModel):
@@ -95,6 +179,176 @@ class ChartAnchor(AnchorBase):
     budget_id: UUID | None = None
     range: str | ChartDates
     series: list[str] | None = None
+    # The investment performance chart (#1344): its scope, the benchmarks
+    # drawn (empty: none) and what it shows.
+    group: InvestmentGroup | None = None
+    tax_treatment: TaxTreatment | None = None
+    symbol: Symbol | None = None
+    benchmark: list[Symbol] | None = Field(default=None, max_length=2)
+    mode: Literal["value", "growth", "price"] | None = None
+
+
+class PerformanceAnchor(AnchorBase):
+    """What an investment performance read was asked for (#1344): the
+    scope (every investment account when none is named), the period, or
+    a custom start and end (an end alone is "as of"), and the benchmarks
+    (none named: the first configured; empty: none), as
+    ``investment_performance`` takes them."""
+
+    account_id: UUID | None = None
+    group: InvestmentGroup | None = None
+    tax_treatment: TaxTreatment | None = None
+    symbol: Symbol | None = None
+    lot_id: UUID | None = None
+    period: PerformancePeriod = "1y"
+    start: date | None = None
+    end: date | None = None
+    benchmark: list[Symbol] | None = Field(default=None, max_length=2)
+
+
+class FigureAnchor(PerformanceAnchor):
+    kind: Literal["figure"]
+    figure: FigureKind
+
+
+class BreakdownAnchor(PerformanceAnchor):
+    """Where the change came from (``steps``) or the breakdown by account,
+    holding, tax type or asset class; ``row`` picks one row: a step's kind,
+    an account id, a symbol, a tax type, an asset class or ``other``."""
+
+    kind: Literal["performance_breakdown"]
+    by: BreakdownBy
+    row: Annotated[str, StringConstraints(min_length=1, max_length=64)] | None = None
+
+
+class HoldingAnchor(AnchorBase):
+    """A holding as the Holdings table shows it (#1341 step 2c): one
+    account's (``account_id``), or the security across an account group, a
+    tax type or every investment account; on ``as_of`` (none: today). With
+    ``period``, its gain and return over the period against ``benchmark``
+    (none named: the first configured; empty: none), as the Performance
+    columns show them; ``columns`` is the column set on screen, ``custom``
+    for one the person built (decision 372)."""
+
+    kind: Literal["holding"]
+    symbol: Symbol
+    account_id: UUID | None = None
+    group: InvestmentGroup | None = None
+    tax_treatment: TaxTreatment | None = None
+    period: PerformancePeriod | None = None
+    as_of: date | None = None
+    benchmark: list[Symbol] | None = Field(default=None, max_length=1)
+    columns: HoldingColumns | None = None
+
+
+class LotAnchor(AnchorBase):
+    """One lot of an account's holding, or with no ``lot_id`` the holding's
+    shares in no lot (#1341 step 2c). ``benchmark`` is the one the lot's
+    return is compared with, as the lots read takes it (none named: the
+    first configured; empty: none)."""
+
+    kind: Literal["lot"]
+    account_id: UUID
+    symbol: Symbol
+    lot_id: UUID | None = None
+    benchmark: list[Symbol] | None = Field(default=None, max_length=1)
+
+
+class AllocationAnchor(AnchorBase):
+    """The Allocation tab (#1345): the asset mix of a scope (every open
+    brokerage account, an account ``group``, a ``tax_treatment`` or one
+    account) on ``as_of`` (none: today). ``view``: the mix, or one
+    ``asset_class`` of it; where each class sits, by ``location_by`` (none:
+    by tax type); or what is unclassified, or one unclassified fund
+    (``symbol``, as holdings carry it)."""
+
+    kind: Literal["allocation"]
+    view: Literal["mix", "location", "unclassified"]
+    account_id: UUID | None = None
+    group: InvestmentGroup | None = None
+    tax_treatment: TaxTreatment | None = None
+    as_of: date | None = None
+    asset_class: AssetClassKey | None = None
+    symbol: Annotated[str, StringConstraints(min_length=1, max_length=200)] | None = None
+    location_by: Literal["tax_treatment", "group"] | None = None
+
+
+class TaxSummaryAnchor(AnchorBase):
+    """The Tax tab (#1346, decisions 331 and 369): the taxable accounts of a
+    scope (every investment account, an account ``group`` or one account)
+    and the tax ``year`` (none: this one). ``part`` is a tile (``sold``,
+    ``unsold``, ``income``, ``losses``), the "Turning long-term soon" card,
+    a table's totals (``sold_table``; ``unsold_table`` in its ``view``) or
+    one By holding row of Not sold yet (``unsold_holding``: an account's
+    ``symbol``); none is the whole tab."""
+
+    kind: Literal["tax_summary"]
+    year: TaxYear | None = None
+    account_id: UUID | None = None
+    group: InvestmentGroup | None = None
+    part: TaxPart | None = None
+    view: Literal["holding", "lot", "losses"] | None = None
+    symbol: Symbol | None = None
+
+
+class SaleAnchor(AnchorBase):
+    """One row of "Sold in <year>" (#1346, decisions 331 and 369): a
+    disposition (a lot sold by a sell recorded in Purser, or the broker's
+    closed lot), or a sell with no live disposition (``event_id``), and the
+    tax year it was picked in."""
+
+    kind: Literal["sale"]
+    disposition_id: UUID | None = None
+    event_id: UUID | None = None
+    year: TaxYear | None = None
+
+    @model_validator(mode="after")
+    def _one(self) -> "SaleAnchor":
+        if (self.disposition_id is None) == (self.event_id is None):
+            raise ValueError("name a disposition_id or an event_id")
+        return self
+
+
+# Shares as a decimal string: one schema for a request and an answer (a
+# Decimal field would split the anchor's OpenAPI schema in two).
+def _some_shares(value: str) -> str:
+    if not any(char in "123456789" for char in value):
+        raise ValueError("shares must be greater than zero")
+    return value
+
+
+type Shares = Annotated[
+    str,
+    StringConstraints(pattern=r"^\d{1,14}(\.\d{1,10})?$"),
+    AfterValidator(_some_shares),
+]
+
+
+class SellEstimatePiece(Input):
+    """A piece of a sale the person names: a lot, or ``unallocated`` for
+    shares outside every lot."""
+
+    lot_id: UUID | Literal["unallocated"]
+    quantity: Shares
+
+
+class SellEstimateAnchor(AnchorBase):
+    """A "What if I sell" scenario (#1347, decisions 331 and 371): a
+    position, the shares and a method (none: the account's) or the lots
+    named. The scenario, never a figure: Purser estimates again when the
+    request is sent."""
+
+    kind: Literal["sell_estimate"]
+    position_id: UUID
+    quantity: Shares
+    method: Literal["fifo", "lifo", "hifo"] | None = None
+    lots: list[SellEstimatePiece] | None = Field(default=None, min_length=1, max_length=50)
+
+    @model_validator(mode="after")
+    def _either(self) -> "SellEstimateAnchor":
+        if self.method is not None and self.lots:
+            raise ValueError("give a method or lots, not both")
+        return self
 
 
 class PageAnchor(AnchorBase):
@@ -107,7 +361,20 @@ class PageAnchor(AnchorBase):
 
 
 type Anchor = Annotated[
-    TransactionAnchor | AccountAnchor | BudgetAnchor | ScheduleAnchor | ChartAnchor | PageAnchor,
+    TransactionAnchor
+    | AccountAnchor
+    | BudgetAnchor
+    | ScheduleAnchor
+    | ChartAnchor
+    | PageAnchor
+    | FigureAnchor
+    | BreakdownAnchor
+    | HoldingAnchor
+    | LotAnchor
+    | AllocationAnchor
+    | TaxSummaryAnchor
+    | SaleAnchor
+    | SellEstimateAnchor,
     Field(discriminator="kind"),
 ]
 
@@ -178,8 +445,17 @@ class CompactItem(BaseModel):
     follow_up: bool
 
 
+class HoldingPin(BaseModel):
+    """A holding a pinned thread is about: one account's, or with no
+    account the security across the accounts."""
+
+    account_id: UUID | None
+    symbol: str
+
+
 class PanelItem(CompactItem):
     transaction_ids: list[UUID]
+    holdings: list[HoldingPin] = []
     answered_at: datetime | None
     seen_at: datetime | None
 
@@ -277,3 +553,11 @@ class ChangesOut(BaseModel):
 class PanelChangesOut(ChangesOut):
     answer_record_counts: dict[UUID, int]
     active_record_count: int
+
+
+class StartingQuestions(BaseModel):
+    """Text the popover offers for a kind, per mode, to send or edit
+    (decision 331): shipped beside the prompt templates."""
+
+    question: list[str]
+    change: list[str]

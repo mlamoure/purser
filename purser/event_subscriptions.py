@@ -213,6 +213,10 @@ class Caller:
 
     token_id: uuid.UUID
     scopes: tuple[str, ...]
+    # The digest of the credential the caller presented (#1330). None only
+    # for in-process callers that hold no credential; the token's current
+    # digest is then used.
+    token_hash: str | None = None
 
 
 # -- positions and cursors ---------------------------------------------------
@@ -1094,8 +1098,14 @@ def finish_subscribe(sessions: Callable[[], Session], plan: SubscribePlan) -> di
             .where(EventSubscription.handle == plan.handle)
         ).scalar_one_or_none()
         truncated = False
+        # Bound to the credential the caller presented (#1330): a native
+        # grant's row keeps its id across refreshes, and a subscription made
+        # with a replaced token stops (``_token_reason``). Renewing it binds
+        # it to the token renewing it.
+        bound = caller.token_hash or session.get_one(ApiToken, caller.token_id).token_hash
         if _live(sub, now):
             assert sub is not None
+            sub.token_hash = bound
             status = delivery_status(session, sub)
             repaired = _repair(session, sub, plan)
             rotated = "secret" in repaired or crypto.decrypt(sub.secret_enc) != secret
@@ -1119,6 +1129,7 @@ def finish_subscribe(sessions: Callable[[], Session], plan: SubscribePlan) -> di
                 )
             fields = {
                 "token_id": caller.token_id,
+                "token_hash": bound,
                 "event_name": sub_args.event_type.name,
                 "arguments": sub_args.arguments,
                 "url": plan.url,
@@ -1638,10 +1649,14 @@ def remove(session: Session, subscription_id: uuid.UUID, *, actor_token_id: uuid
 def _token_reason(session: Session, sub: EventSubscription, now: datetime) -> str | None:
     """Why the owning token can no longer receive this subscription, or None.
     The same liveness rule as ``authenticate_token``: absolute expiry, and a
-    session's inactivity window (#740)."""
+    session's inactivity window (#740); and the token must still be the one
+    the subscription was made with (a native grant's refresh replaces it in
+    place, #1330)."""
     token = session.get(ApiToken, sub.token_id)
     if token is None or not admin_service.token_is_live(token, now):
         return "revoked"
+    if token.token_hash != sub.token_hash:
+        return "token_rotated"
     if not security.can_read(list(token.scopes)):
         return "revoked"
     return None
@@ -1670,7 +1685,12 @@ def _ending(
     """(reason, terminated error or None) when the subscription must end."""
     if sub.expires_at <= now:
         return "expired", None
-    if _token_reason(session, sub, now) is not None:
+    token_reason = _token_reason(session, sub, now)
+    if token_reason == "token_rotated":
+        # A native grant refreshed its access token in place: the client
+        # subscribes again with its new token (#1330).
+        return "token_rotated", _forbidden_error("access token replaced")
+    if token_reason is not None:
         return "revoked", _forbidden_error("access revoked")
     if sub.origin not in allowed:
         return "destination_not_allowed", None

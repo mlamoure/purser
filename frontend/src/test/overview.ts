@@ -29,6 +29,7 @@ export const txRow = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   schedule_pinned: false,
   split_lines: 0,
   split_unbacked: false,
+  clearing_marked: false,
   securities_trade: false,
   securities_trade_locked: false,
   balance_adjustment: false,
@@ -92,46 +93,32 @@ export const syncFailure = (connection_id: string, provider: string, error: stri
     voided_pendings: null,
   });
 
-/** A spending summary; `groups` are [name, total] pairs, largest first. */
-export const spendingSummary = (
-  groups: [string, string][] = [],
-  over: Partial<Schemas["SpendingSummaryOut"]> = {},
-): Schemas["SpendingSummaryOut"] => ({
-  group_by: "category",
-  category: null,
-  rollup: true,
+/** The spending chart read (#1333); `bars` are [name, total, share] in the
+ * order the server sends them, every figure stated. */
+export const spendingChartOut = (
+  bars: [string, string, number][] = [],
+  over: Partial<Schemas["SpendingChartOut"]> = {},
+  tiles: Partial<Schemas["SpendingChartOut"]["tiles"]> = {},
+): Schemas["SpendingChartOut"] => ({
   start: "2026-11-01",
   end: "2026-11-17",
-  grand_total: "0.00",
-  group_count: groups.length,
-  truncated: false,
-  groups: groups.map(([name, total]) => ({
+  previous_start: null,
+  previous_end: null,
+  total: "0.00",
+  group_count: bars.length,
+  bars: bars.map(([name, total, share]) => ({
     key: `expenses.${name.toLowerCase()}`,
     name,
-    path: `expenses.${name.toLowerCase()}`,
-    total,
-    transaction_count: 1,
     has_children: false,
+    total,
+    share_pct: share,
+    transaction_count: 1,
+    previous: null,
+    change: null,
   })),
-  ...over,
-});
-
-/** A forecast for one account with these [date, balance] days. */
-export const forecastOut = (
-  account: string,
-  start: string,
-  days: [string, string][],
-  over: Partial<Schemas["ForecastOut"]> = {},
-): Schemas["ForecastOut"] => ({
-  account_id: account,
-  account_path: "assets.checking",
-  start_balance: start,
-  min_balance: null,
-  first_shortfall: null,
-  coverage: { instances: 0, matches_pending: 0, matches_pending_net: null, projected: 0, schedules_active: 0, suggestions_open: 0 },
-  days: days.map(([date, balance]) => ({ date, balance, events: [], high: null, low: null })),
-  pessimistic_low: null,
-  optimistic_low: null,
+  everything_else: null,
+  tiles: { spending: "0.00", income: "0.00", left_over: "0.00", left_over_pct: null, previous: null, ...tiles },
+  balance_adjustments: null,
   ...over,
 });
 
@@ -148,19 +135,19 @@ function paged(rows: TransactionOut[], init: CallInit) {
 export type OverviewData = {
   accounts?: Schemas["AccountOut"][];
   categories?: Schemas["AccountOut"][];
-  networth?: Schemas["NetWorthOut"];
-  /** The net worth history's answer; by default an empty ledger's. */
-  history?: Schemas["NetWorthHistoryOut"];
+  /** The net worth chart read; by default an empty ledger's. */
+  netWorth?: Schemas["NetWorthChartOut"];
   connections?: Schemas["HealthOut"][];
-  spending?: Schemas["SpendingSummaryOut"];
-  income?: Schemas["SpendingSummaryOut"];
+  /** The spending chart read; by default an empty month's. */
+  spending?: Schemas["SpendingChartOut"];
   budgets?: Schemas["BudgetOut"][];
   /** Pending and posted rows, newest first. */
   recent?: TransactionOut[];
   /** Expected rows in the window, newest first (as the server orders them). */
   expected?: TransactionOut[];
   schedules?: Schemas["ScheduleOut"][];
-  forecasts?: Record<string, Schemas["ForecastOut"]>;
+  /** Balance chart reads by account id. */
+  charts?: Record<string, Schemas["BalanceChartOut"]>;
   over?: Record<string, Route>;
 };
 
@@ -170,25 +157,23 @@ export function routeOverview(data: OverviewData = {}) {
   const {
     accounts = [],
     categories = [],
-    networth = { as_of: "2026-11-17", breakdown: [], net_worth: "0.00", assets: "0.00", liabilities: "0.00" },
-    history = {
-      range: "all", start: "2026-11-17", end: "2026-11-17", interval_days: 0, history_start: null,
-      ranges: [], points: [{ date: "2026-11-17", net_worth: "0" }], current: "0", change: "0", change_pct: null,
+    netWorth = {
+      today: "2026-11-17", range: "all", start: "2026-11-17", end: "2026-11-17", history_start: null,
+      ranges: [], points: [{ date: "2026-11-17", value: "0" }],
+      tiles: { net_worth: "0.00", assets: "0.00", liabilities: "0.00", change: "0", change_pct: null },
     },
     connections = [],
-    spending = spendingSummary(),
-    income = spendingSummary([], { category: "income", rollup: false }),
+    spending = spendingChartOut(),
     budgets = [],
     recent = [],
     expected = [],
     schedules = [],
-    forecasts = {},
+    charts = {},
     over = {},
   } = data;
   mockApi({
     "GET /accounts": ok(accounts),
     "GET /categories": ok(categories),
-    "GET /networth": ok(networth),
     "GET /networth/potential": ok({
       as_of: "2026-11-17", owned_assets: "0", liabilities: "0", owned_net_worth: "0",
       unvested_value: "0", known_unvested_value: "0", potential_assets: "0",
@@ -196,19 +181,19 @@ export function routeOverview(data: OverviewData = {}) {
       unknown_quantity_awards: 0, unsupported_currency_awards: 0, unpriced_symbols: [],
       stale_price_symbols: [], oldest_price_as_of: null, next_vest_date: null,
     }),
-    "GET /networth/history": ok(history),
+    "GET /charts/net-worth": ok(netWorth),
     "GET /connections": ok(connections),
-    "GET /spending/summary": (init) => ok(query(init).category === "income" ? income : spending),
+    "GET /charts/spending": ok(spending),
     "GET /budgets": ok(budgets),
     "GET /transactions": (init) => {
       const status = query(init).status as string[] | undefined;
       return paged(status?.includes("expected") ? expected : recent, init);
     },
     "GET /schedules": ok(schedules),
-    "GET /forecast": (init) => {
-      const id = String(query(init).account);
-      const found = forecasts[id];
-      return found ? ok(found) : { error: { detail: "no forecast" }, status: 404 };
+    "GET /accounts/{account_id}/charts/balance": (init) => {
+      const id = String(init.params?.path?.account_id);
+      const found = charts[id];
+      return found ? ok(found) : { error: { detail: "no chart" }, status: 404 };
     },
     ...over,
   });

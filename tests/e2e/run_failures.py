@@ -226,7 +226,7 @@ def main() -> int:
                         "amount": amount,
                         "date": "2026-07-15",
                         "status": "posted",
-                        "description": NARRATIVE,
+                        "memo": NARRATIVE,
                     },
                 )
 
@@ -266,7 +266,7 @@ def main() -> int:
             admin.ok("POST", "/auth/login", ADMIN)
             items = admin.ok("GET", "/transactions?limit=50")["items"]
             assert sorted(t["amount"] for t in items) == ["-10.0000", "-30.0000"]
-            assert all(t["description"] == NARRATIVE for t in items), "narrative lost"
+            assert all(t["memo"] == NARRATIVE for t in items), "narrative lost"
             report["sigkill_restart"] = "every committed row survived and decrypts"
             print(json.dumps(report))
             return 0

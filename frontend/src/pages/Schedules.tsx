@@ -13,7 +13,7 @@ import { useLiveHighlight } from "../agent-ui/useLiveHighlight";
  * the form; the memo is shown in the form only (#1186). The page dogfoods the
  * same REST surface agents use. */
 
-import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../lib/api";
@@ -25,7 +25,8 @@ import { amountBasisLabel } from "../lib/labels";
 import { useCategoryNames, type PathName } from "../lib/names";
 import type { components } from "../api/schema";
 import { EstimatedAmount } from "../components/EstimatedAmount";
-import { OccurrenceCertainty, OccurrenceEvidence } from "../components/OccurrenceCertainty";
+import { EvidenceForm, OccurrenceCertainty } from "../components/OccurrenceCertainty";
+import { RowMenu, focusSoon, useFocusOnClose, type RowAction } from "../components/RowMenu";
 import { Hint } from "../components/Tooltip";
 import { Badge, Button, Card, ErrorText, Input, Table, Td, Th } from "../components/ui";
 import { QueryState } from "../components/QueryState";
@@ -82,6 +83,8 @@ export function InstancesPanel({
   const [draft, setDraft] = useState<{ amount: string; date: string }>({ amount: "", date: "" });
   // The card statement form (#351): the balance as printed and its closing date.
   const [stating, setStating] = useState<string | null>(null);
+  // The occurrence whose evidence form is open under its row (#1498).
+  const [evidencing, setEvidencing] = useState<string | null>(null);
   const [statement, setStatement] = useState<{ balance: string; closed: string; minimum: string }>({
     balance: "",
     closed: "",
@@ -101,6 +104,7 @@ export function InstancesPanel({
     qc.invalidateQueries({ queryKey: ["schedule", scheduleId] });
     qc.invalidateQueries({ queryKey: ["schedules"] });
     qc.invalidateQueries({ queryKey: ["forecast"] });
+    qc.invalidateQueries({ queryKey: ["balance-chart"] });
   };
   const skip = useMutation({
     mutationFn: async (txId: string) => {
@@ -189,8 +193,8 @@ export function InstancesPanel({
         </thead>
         <tbody>
           {instances.map((i) => (
+            <Fragment key={i.transaction_id}>
             <LiveScheduleOccurrenceRow
-              key={i.transaction_id}
               instance={i}
               scheduleId={scheduleId}
               scheduleName={scheduleName}
@@ -210,7 +214,7 @@ export function InstancesPanel({
                 {formatDate(i.occurrence_date)}
                 <PreviousValue previous={previous?.("slot")} current={formatDate(i.occurrence_date)} />
               </Td>
-              <Td className="text-right">
+              <Td className="whitespace-nowrap text-right font-semibold tabular-nums">
                 {formatMoney(i.amount, { currency })}
                 <PreviousValue previous={previous?.("amount")} current={formatMoney(i.amount, { currency })} />
               </Td>
@@ -228,110 +232,154 @@ export function InstancesPanel({
                     Waiting for review of the proposed match.
                   </span>
                 )}
-                <OccurrenceEvidence transactionId={i.transaction_id} onSaved={refresh} />
-                {stating === i.transaction_id ? (
-                  <span className="flex flex-wrap items-center gap-1">
-                    <Input
-                      className="w-32"
-                      value={statement.balance}
-                      onChange={(e) => setStatement({ ...statement, balance: e.target.value })}
-                      placeholder="statement balance"
-                      aria-label="Statement balance (as printed)"
-                    />
-                    <Input
-                      className="w-36"
-                      type="date"
-                      value={statement.closed}
-                      onChange={(e) => setStatement({ ...statement, closed: e.target.value })}
-                      aria-label="Statement closing date"
-                    />
-                    <Input
-                      className="w-28"
-                      value={statement.minimum}
-                      onChange={(e) => setStatement({ ...statement, minimum: e.target.value })}
-                      placeholder="minimum due"
-                      aria-label="Minimum payment due (optional)"
-                    />
-                    <Button size="sm" onClick={() => record.mutate(i.transaction_id)}>
-                      Save
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setStating(null)}>
-                      Cancel
-                    </Button>
-                  </span>
-                ) : editing === i.transaction_id ? (
-                  <span className="flex flex-wrap items-center gap-1">
-                    <Input
-                      className="w-28"
-                      value={draft.amount}
-                      onChange={(e) => setDraft({ ...draft, amount: e.target.value })}
-                      placeholder="amount"
-                    />
-                    <Input
-                      className="w-36"
-                      type="date"
-                      value={draft.date}
-                      onChange={(e) => setDraft({ ...draft, date: e.target.value })}
-                    />
-                    <Button size="sm" onClick={() => override.mutate(i)}>
-                      Save
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setEditing(null)}>
-                      Cancel
-                    </Button>
-                  </span>
-                ) : (
-                  <span className="flex flex-wrap gap-1">
-                    <Button size="sm" variant="outline" disabled={enter.isPending} onClick={() => enter.mutate(i.transaction_id)}>
-                      Enter
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
+                <OccurrenceActions
+                  name={`${scheduleName}, ${formatDate(i.date)}`}
+                  open={stating === i.transaction_id || editing === i.transaction_id || evidencing === i.transaction_id}
+                  actions={[
+                    {
+                      key: "enter",
+                      label: "Enter",
+                      disabled: enter.isPending,
+                      onSelect: () => enter.mutate(i.transaction_id),
+                    },
+                    {
+                      key: "override",
+                      label: "Override…",
+                      opensForm: true,
+                      onSelect: () => {
                         setDraft({ amount: i.amount ?? "", date: i.date });
                         setStating(null);
+                        setEvidencing(null);
                         setEditing(i.transaction_id);
-                      }}
-                    >
-                      Override
-                    </Button>
-                    {cardPayment && (
-                      <Hint text="Record the card statement balance this payment pays">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => {
-                            setStatement({
-                              balance: i.statement_balance ?? "",
-                              closed: i.statement_date ?? "",
-                              minimum: i.minimum_due ?? "",
-                            });
-                            setEditing(null);
-                            setStating(i.transaction_id);
-                          }}
-                        >
-                          Statement
-                        </Button>
-                      </Hint>
-                    )}
-                    {i.pinned && (
-                      <Hint text="Undo your override — the rule's date, name and estimate come back">
-                        <Button size="sm" variant="ghost" onClick={() => reset.mutate(i.transaction_id)}>
-                          Reset
-                        </Button>
-                      </Hint>
-                    )}
-                    <Hint text="Skip this occurrence — it will not come back">
-                      <Button size="sm" variant="ghost" onClick={() => skip.mutate(i.transaction_id)}>
-                        Skip
+                      },
+                    },
+                    ...(cardPayment
+                      ? [
+                          {
+                            key: "statement",
+                            label: "Statement…",
+                            hint: "Record the card statement balance this payment pays",
+                            opensForm: true,
+                            onSelect: () => {
+                              setStatement({
+                                balance: i.statement_balance ?? "",
+                                closed: i.statement_date ?? "",
+                                minimum: i.minimum_due ?? "",
+                              });
+                              setEditing(null);
+                              setEvidencing(null);
+                              setStating(i.transaction_id);
+                            },
+                          },
+                        ]
+                      : []),
+                    {
+                      // An action with a form, under the row (#1498): the
+                      // certainty itself stays on the row as information.
+                      key: "evidence",
+                      label: "Update evidence…",
+                      opensForm: true,
+                      onSelect: () => {
+                        setEditing(null);
+                        setStating(null);
+                        setEvidencing(i.transaction_id);
+                      },
+                    },
+                    ...(i.pinned
+                      ? [
+                          {
+                            key: "reset",
+                            label: "Reset",
+                            hint: "Undo your override — the rule's date, name and estimate come back",
+                            onSelect: () => reset.mutate(i.transaction_id),
+                          },
+                        ]
+                      : []),
+                    {
+                      key: "skip",
+                      label: "Skip",
+                      hint: "Skip this occurrence — it will not come back",
+                      destructive: true,
+                      onSelect: () => skip.mutate(i.transaction_id),
+                    },
+                  ]}
+                >
+                  {stating === i.transaction_id ? (
+                    <span className="flex flex-wrap items-center gap-1">
+                      <Input
+                        ref={focusSoon}
+                        className="w-32"
+                        value={statement.balance}
+                        onChange={(e) => setStatement({ ...statement, balance: e.target.value })}
+                        placeholder="statement balance"
+                        aria-label="Statement balance (as printed)"
+                      />
+                      <Input
+                        className="w-36"
+                        type="date"
+                        value={statement.closed}
+                        onChange={(e) => setStatement({ ...statement, closed: e.target.value })}
+                        aria-label="Statement closing date"
+                      />
+                      <Input
+                        className="w-28"
+                        value={statement.minimum}
+                        onChange={(e) => setStatement({ ...statement, minimum: e.target.value })}
+                        placeholder="minimum due"
+                        aria-label="Minimum payment due (optional)"
+                      />
+                      <Button size="sm" onClick={() => record.mutate(i.transaction_id)}>
+                        Save
                       </Button>
-                    </Hint>
-                  </span>
-                )}
+                      <Button size="sm" variant="ghost" onClick={() => setStating(null)}>
+                        Cancel
+                      </Button>
+                    </span>
+                  ) : editing === i.transaction_id ? (
+                    <span className="flex flex-wrap items-center gap-1">
+                      <Input
+                        ref={focusSoon}
+                        className="w-28"
+                        value={draft.amount}
+                        onChange={(e) => setDraft({ ...draft, amount: e.target.value })}
+                        placeholder="amount"
+                        aria-label="Amount"
+                      />
+                      <Input
+                        className="w-36"
+                        type="date"
+                        value={draft.date}
+                        onChange={(e) => setDraft({ ...draft, date: e.target.value })}
+                        aria-label="Date"
+                      />
+                      <Button size="sm" onClick={() => override.mutate(i)}>
+                        Save
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setEditing(null)}>
+                        Cancel
+                      </Button>
+                    </span>
+                  ) : null}
+                </OccurrenceActions>
               </>}</Td>
             </>}
             </LiveScheduleOccurrenceRow>
+            {evidencing === i.transaction_id && (
+              <tr>
+                <Td colSpan={5}>
+                  <EvidenceForm
+                    transactionId={i.transaction_id}
+                    firstRef={focusSoon}
+                    onSaved={() => {
+                      setEvidencing(null);
+                      refresh();
+                    }}
+                    onCancel={() => setEvidencing(null)}
+                  />
+                </Td>
+              </tr>
+            )}
+            </Fragment>
           ))}
         </tbody>
       </Table>
@@ -429,6 +477,9 @@ export default function Schedules() {
   // list is read with every status until the form has opened.
   const [params, setParams] = useSearchParams();
   const editParam = params.get("edit");
+  // `&payee_text=` with it: a payee card's "Remember this bank text"
+  // (decision 397), read once with the form it opens.
+  const [bankText, setBankText] = useState<{ id: string; text: string } | null>(null);
   const linkedSchedule = params.get("schedule");
   const linkedOccurrence = params.get("occurrence");
   const [statusFilter, setStatusFilter] = useState<"active" | "paused" | "ended" | "all">(
@@ -481,16 +532,19 @@ export default function Schedules() {
     const found = schedules.data.find((s) => s.id === editParam);
     if (found && found.status !== "ended") {
       setCreating(false);
+      const text = params.get("payee_text");
+      setBankText(text ? { id: found.id, text } : null);
       setEditing(found);
     }
     setParams(
       (p) => {
         p.delete("edit");
+        p.delete("payee_text");
         return p;
       },
       { replace: true },
     );
-  }, [editParam, schedules.data, setParams]);
+  }, [editParam, params, schedules.data, setParams]);
 
   const categoryName = useCategoryNames();
   const allAccounts = accounts.data ?? [];
@@ -504,6 +558,7 @@ export default function Schedules() {
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["schedules"] });
     qc.invalidateQueries({ queryKey: ["forecast"] });
+    qc.invalidateQueries({ queryKey: ["balance-chart"] });
     qc.invalidateQueries({ queryKey: ["suggestions"] });
   };
   const action = useMutation({
@@ -593,14 +648,21 @@ export default function Schedules() {
       )}
       {editing && accounts.data && (
         <ScheduleForm
-          key={editing.id}
+          // A second "Remember this bank text" while this schedule's form is
+          // open still prefills: the text is part of the form's identity.
+          key={`${editing.id}:${bankText?.id === editing.id ? bankText.text : ""}`}
           accounts={accounts.data}
           existing={editing}
+          bankPayeeText={bankText?.id === editing.id ? bankText.text : undefined}
           onDone={() => {
             setEditing(null);
+            setBankText(null);
             refresh();
           }}
-          onCancel={() => setEditing(null)}
+          onCancel={() => {
+            setEditing(null);
+            setBankText(null);
+          }}
         />
       )}
 
@@ -665,13 +727,13 @@ export default function Schedules() {
               <div className="hidden lg:block">
                 <Table className="table-fixed">
                   <colgroup>
-                    <col className="w-[20%]" />
+                    <col className="w-[27%]" />
+                    <col className="w-[15%]" />
+                    <col className="w-[15%]" />
                     <col className="w-[12%]" />
                     <col className="w-[13%]" />
-                    <col className="w-[11%]" />
-                    <col className="w-[12%]" />
+                    <col className="w-[10%]" />
                     <col className="w-[8%]" />
-                    <col className="w-[24%]" />
                   </colgroup>
                   <thead>
                     <tr>
@@ -762,7 +824,7 @@ function rowLabels({ schedule: s, mirror, other }: Row, accountName: string, cat
   );
   const amountLabel = typeof amountText === "string" ? amountText : formatEstimate(amount, { currency: s.currency });
   // Muted, with where the estimate comes from as a Hint: table and phone list.
-  const amountClass = `whitespace-nowrap${estimated ? " text-muted-foreground" : ""}`;
+  const amountClass = `whitespace-nowrap font-semibold tabular-nums${estimated ? " text-muted-foreground" : ""}`;
   const amountTitle = estimated
     ? s.estimate_basis
       ? `Estimated from the ${amountBasisLabel(s.estimate_basis)}`
@@ -771,6 +833,10 @@ function rowLabels({ schedule: s, mirror, other }: Row, accountName: string, cat
   return { isTransfer, who, amountText, amountLabel, amountClass, amountTitle };
 }
 
+/** A scheduled transaction's own actions in one ⋯ menu (#1498, decision
+ * 418): its occurrences panel first (skip, override, a card statement; the
+ * row's name opens the editor, #1186), then Edit, Pause or Resume, and End
+ * (destructive, confirmed). */
 function RowActions({
   s,
   who,
@@ -782,39 +848,43 @@ function RowActions({
   RowProps,
   "expanded" | "onToggle" | "onEdit" | "onAction"
 >) {
-  return (
-    <span className="flex flex-wrap gap-1">
-      {/* The occurrences panel (skip, override, a card statement): the row's
-          name opens the editor, so the panel has its own button (#1186). */}
-      <Button size="sm" variant="outline" aria-expanded={expanded} onClick={onToggle}>
-        Occurrences
-      </Button>
-      {s.status !== "ended" && (
-        <Button size="sm" variant="outline" onClick={onEdit}>
-          Edit
-        </Button>
-      )}
-      {s.status === "active" && (
-        <Button size="sm" variant="ghost" onClick={() => onAction("pause")}>
-          Pause
-        </Button>
-      )}
-      {s.status === "paused" && (
-        <Button size="sm" variant="ghost" onClick={() => onAction("resume")}>
-          Resume
-        </Button>
-      )}
-      {s.status !== "ended" && (
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            if (window.confirm(`End ${who}? This is permanent; history stays.`)) onAction("end");
-          }}
-        >
-          End
-        </Button>
-      )}
+  const actions: RowAction[] = [
+    { key: "occurrences", label: expanded ? "Hide occurrences" : "Show occurrences", onSelect: onToggle },
+  ];
+  if (s.status !== "ended") actions.push({ key: "edit", label: "Edit…", onSelect: onEdit });
+  if (s.status === "active") actions.push({ key: "pause", label: "Pause", onSelect: () => onAction("pause") });
+  if (s.status === "paused") actions.push({ key: "resume", label: "Resume", onSelect: () => onAction("resume") });
+  if (s.status !== "ended")
+    actions.push({
+      key: "end",
+      label: "End…",
+      destructive: true,
+      onSelect: () => {
+        if (window.confirm(`End ${who}? This is permanent; history stays.`)) onAction("end");
+      },
+    });
+  return <RowMenu name={who} actions={actions} />;
+}
+
+/** An expected occurrence's actions (#1498): its form while one is open
+ * (Override, Statement), else its ⋯ menu, which takes focus back when the
+ * form closes. */
+function OccurrenceActions({
+  name,
+  open,
+  actions,
+  children,
+}: {
+  name: string;
+  open: boolean;
+  actions: RowAction[];
+  children: ReactNode;
+}) {
+  const menu = useFocusOnClose(open);
+  // A form in the cell replaces the menu; one under the row leaves it.
+  return children ? <>{children}</> : (
+    <span className="flex justify-end">
+      <RowMenu ref={menu} name={name} actions={actions} />
     </span>
   );
 }
@@ -845,8 +915,8 @@ function ScheduleItem({ row, accountName, categoryName, cardPayment, expanded, o
   const highlight = useLiveHighlight("schedule", s.id, { who, amountLabel, cadence, status: s.status }, pickable.element);
   return (
     <li {...pickable.props} {...highlight?.props} className="py-3 text-sm">
-      <div className="flex items-baseline justify-between gap-3">
-        <div>
+      <div className="flex flex-wrap items-baseline justify-between gap-3">
+        <div className="min-w-0 break-words">
           <RowName s={s} who={who} onEdit={onEdit} />
           <PreviousValue previous={highlight?.previous("who")} current={who} />
           {highlight?.agent && <div><AgentLiveTag /></div>}
@@ -916,7 +986,7 @@ function ScheduleRow({ row, accountName, categoryName, cardPayment, expanded, on
           <StatusBadge status={s.status} />
           <PreviousValue previous={highlight?.previous("status")} current={fields.status} />
         </Td>
-        <Td>
+        <Td className="text-right">
           <RowActions s={s} who={who} expanded={expanded} onToggle={onToggle} onEdit={onEdit} onAction={onAction} />
         </Td>
       </tr>

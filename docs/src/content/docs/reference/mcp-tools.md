@@ -119,6 +119,59 @@ claim goes back in the queue as a follow-up.
 | `suggested_change` | string \| null | no | `null` |
 | `outcome` | string | no | `"answered"` |
 
+## asset_mix
+
+**Asset mix** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+The asset mix of the investments, computed by Purser: how much sits
+in US stocks, international stocks, bonds, cash, real estate,
+commodities, crypto and other. Purser counts a fund by what it holds:
+each holding by the mix set for it (set_symbol_settings mix), a crypto
+symbol as crypto, account cash as cash. A holding with no mix set is
+unclassified: Purser never guesses one.
+
+Scope: every open brokerage account (default), an account group
+(group), a tax type (tax_treatment) or one account (UUID or path).
+as_of (ISO date): the mix on a past day, from the holdings then,
+counted with today's mixes.
+total is the Holdings total for the same scope and day.
+
+classes: each class's value, share of the total (percent) and how many
+holdings it counts. unclassified: its value and share, and its symbols,
+largest first, up to 12 at a time (symbols_omitted counts the rest):
+after classifying them with set_symbol_settings(mix=...), read again
+for the next. asset_class lists that class's holdings instead (symbol,
+value, share, weight: the percent of the holding counted in the class,
+source: set, crypto or cash; account cash has no symbol), up to 12
+(parts_omitted). offset skips that many of the list, largest first:
+symbols_next_offset (parts_next_offset) is where the next page starts.
+A classified holding leaves the unclassified list, so to page past
+ones you could not classify, pass the number you left. location adds
+where each class sits: a row per class with its value by tax type or by
+account group, and the column totals.
+target: present when the person set a target for exactly this scope
+(set_target_mix; a tax type and a past as_of never have one): its scope, who set it, and
+a row per class with a value or a target, with target (percent),
+share, drift_points (share less target) and drift_value (value less the
+target's share of the total); unclassified has no target, so the
+drift_values and its value add up to 0. A drift is a distance from the
+person's own target, never advice: never say what to buy or sell.
+truncated says something was left out. Money in cents, rounded so that
+every set adds up: the classes to the total, a class's holdings to the
+class, the grid to its rows and columns. series_uri is the mix over
+time (every day of the year to as_of, through read_series), which
+applies today's mixes to past holdings.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `account` | string \| null | no | `null` |
+| `group` | string \| null | no | `null` |
+| `tax_treatment` | string \| null | no | `null` |
+| `as_of` | string \| null | no | `null` |
+| `asset_class` | string \| null | no | `null` |
+| `location` | string \| null | no | `null` |
+| `offset` | integer | no | `0` |
+
 ## attention_details
 
 **Needs attention details** · read-only: yes · destructive: no · idempotent: yes · open world: no
@@ -364,12 +417,18 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 ## correct_lot_basis
 
-**Correct a lot's basis** · read-only: no · destructive: yes · idempotent: no · open world: no
+**Correct a lot's basis or name** · read-only: no · destructive: yes · idempotent: no · open world: no
 
 Set or correct a lot's basis (write scope): per share, total for the
 lot's quantity, or both agreeing; neither sets it back to unknown.
 Refused while a disposition drew on the lot (its basis came from it):
 reverse those, correct, record them again.
+This tool also sets a lot's NAME: plan is the lot's plan label, what the
+person calls it ("" clears it). Send plan alone to rename a lot: the
+basis stays as it is, and a rename is not refused when dispositions drew
+on the lot. The name is the person's, so later captures keep it, and the
+broker's next capture still matches the lot. To rename an award, use
+update_award.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -377,6 +436,7 @@ reverse those, correct, record them again.
 | `basis_per_share` | string \| null | no | `null` |
 | `cost_basis` | string \| null | no | `null` |
 | `note` | string \| null | no | `null` |
+| `plan` | string \| null | no | `null` |
 
 ## create_schedule
 
@@ -503,8 +563,12 @@ row in category, so forecasts and budgets are unchanged.
 
 Create a transaction in the flat form, with the requested status
 (pending = the bank has not posted it yet; posted is immutable after).
-When the row may be one side of a transfer, transfer_candidates lists
-the rows it may pair with, nearest first; confirm_transfer links one.
+memo is the person's own note on the row (what the register shows under
+the payee, at most 500 characters). A row's description is bank text, the
+text a bank or an import gave it: reads return it, nothing writes it by
+hand. When the row may be one side of a transfer,
+transfer_candidates lists the rows it may pair with, nearest first;
+confirm_transfer links one.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -513,8 +577,8 @@ the rows it may pair with, nearest first; confirm_transfer links one.
 | `amount` | string | yes | — |
 | `date_` | string | yes | — |
 | `payee` | string \| null | no | `null` |
-| `description` | string \| null | no | `null` |
 | `status` | string | no | `"pending"` |
+| `memo` | string \| null | no | `null` |
 
 ## decide_suggestion
 
@@ -750,7 +814,9 @@ whose payment schedule sets payment_amount). Without basis the amount is
 the schedule's own (fixed or an estimate — later card payments sized
 from the cycle are the average of past statements). An estimated event
 may carry range {low, high}: the min and max of its schedule's newest
-six settled amounts and its own;
+six settled amounts and its own; opening_shortfall (present only when
+true) says today's opening balance is already below the floor, which
+the low on day 0 can hide when a deposit is due today;
 low.range {low, high, low_date} is the projected low with every ranged
 event at its worst and at its best, and the headline names what could
 take the account under its floor. days is 1..365. events lists
@@ -852,6 +918,66 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `limit` | integer | no | `5` |
 | `withhold` | array of string \| null | no | `null` |
 
+## investment_performance
+
+**Investment performance** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+Investment performance, computed by Purser so you never do the
+arithmetic: what the investments earned apart from the money put in.
+
+Scope: every investment account (default), an account group (group:
+brokerage, retirement, other), a tax type (tax_treatment), one account
+(UUID or path), a holding (symbol, across the accounts or in the account named), or one
+lot (lot id, since it was acquired). Period: 1m 3m 6m ytd 1y 3y 5y all,
+or start and end (ISO dates; end alone is "as of"). A period starting
+before the scope's history is clamped to its first day (clamped_from).
+
+figures: start_value, end_value, money_added (net of withdrawals:
+transfers, contributions, employer match, shares that arrived with no
+cash at that day's value), joined (accounts that joined or left
+tracking), gain (end - start - money added - joined), income (dividends
+and other income), fees, market_gain; your_return (money-weighted: the
+whole period up to a year, a yearly rate after; a percentage),
+investment_return (time-weighted). steps: where the change came from,
+in cents, summing exactly. benchmarks: up to two symbols (default: the
+first configured) given the same dated deposits, total return; reason
+when there are no figures (no_provider, pending, no_closes,
+no_total_return). benchmark mix:target is "Your target mix": one ETF
+per class the scope's target weights (set_target_mix), at that weight,
+rebalanced daily, today's target applied to the whole period (name,
+legs, note); it compares the whole scope only, so rows, a holding and a
+lot have none against it (scope_only), and no_target or
+no_class_benchmark say why it has no figures. by=account, by=holding, by=tax_treatment or
+by=asset_class adds rows (at most 12, the rest counted in rows_omitted;
+a holding table ends with "Cash and other" so it adds up; a holding
+row's gain counts what it paid out to cash, as its return does). By
+asset class, each holding counts in each class by its mix
+(set_symbol_settings mix), in Unclassified without one; Cash holds the
+account cash and everything else the holdings do not carry. A holding
+adds holding: gain_on_it (with what it paid out), paid_out (dividends
+to cash), security_return, and the first benchmark's own total return
+over the same days with the points between them (benchmark_return,
+security_vs_benchmark_points); a lot adds lot: unrealized_gain and
+total_return. Every figure Purser cannot work out
+is null with a reason. The full daily series is at series_uri, with
+the first configured benchmark beside it, never the target mix.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `account` | string \| null | no | `null` |
+| `group` | string \| null | no | `null` |
+| `tax_treatment` | string \| null | no | `null` |
+| `symbol` | string \| null | no | `null` |
+| `lot` | string \| null | no | `null` |
+| `period` | string | no | `"1y"` |
+| `start` | string \| null | no | `null` |
+| `end` | string \| null | no | `null` |
+| `benchmark` | array of string \| null | no | `null` |
+| `by` | string \| null | no | `null` |
+| `withhold` | array of string \| null | no | `null` |
+
 ## keep_split_entries
 
 **Keep split entries** · read-only: no · destructive: no · idempotent: yes · open world: no
@@ -863,7 +989,9 @@ no_counterpart). They stop waiting: a brokerage's balance check is then
 free to correct them, and the account's reconciliation in the Purser UI
 stops listing them. Changes no balance. Only when
 the person says the row will not come; unmerge with the returned
-merge_id takes it back. entries as for merge_split_entries.
+merge_id takes it back. entries as for merge_split_entries; account
+(path or id) names the account whose lines are kept, needed when the
+entries' lines book to several accounts.
 A preview requires read scope. A write-only caller receives a merge receipt.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
@@ -871,6 +999,7 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
 | `entries` | array of object | yes | — |
+| `account` | string \| null | no | `null` |
 | `dry_run` | boolean | no | `false` |
 | `withhold` | array of string \| null | no | `null` |
 
@@ -894,7 +1023,11 @@ asset carries gain (the sum of its changes in value) and
 money_put_in (its purchase and transfers); together they are its
 value. Credit cards carry credit_limit as a decimal string or null when
 unset. A loan with terms carries loan_annual_rate, loan_required_payment,
-and loan_projected_payoff_on from the balance dated today.
+and loan_projected_payoff_on from the balance dated today. A brokerage
+(investment) account carries investment_kind (brokerage, stock_plan,
+traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other),
+investment_group (brokerage, retirement, other) and tax_treatment
+(taxable, tax_deferred, tax_free); update_account sets them.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -936,8 +1069,10 @@ the grant reference) for that award's vest schedule (vest_id, date,
 units, status), paged the same way — the vest_id is what
 update_award_vest takes. unvested_known false means the broker gave no
 vested count and the schedule does not account for every unit: the
-figure is the scheduled units only, not the whole balance. capture says
-when the broker's awards were last captured. next_cursor continues the
+figure is the scheduled units only, not the whole balance. plan is the
+award's name; plan_source says who named it: capture (the capture that
+recorded it) or person (renamed in Purser; later captures keep it).
+capture says when the broker's awards were last captured. next_cursor continues the
 same listing (same account, symbol and award).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
@@ -1056,8 +1191,10 @@ record_sale, record_transfer_out or void_lot), acquired_on, acquisition,
 status, remaining, basis_per_share (null: unknown), and term_if_sold_today
 (long only after the one-year anniversary); linked_by is the buy event
 that records a captured lot's purchase (record_buy with lot), absent
-while none does. status is open (default), closed, voided, reversed or
-all. next_cursor pages.
+while none does. plan is the lot's label; plan_source says who named it:
+person (set with correct_lot_basis plan=..., kept by later captures) or
+capture (it came with the lot). status is open (default), closed,
+voided, reversed or all. next_cursor pages.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1151,7 +1288,7 @@ dates and amounts on `account`, and the variance; confidence = the match
 score). kind='transfer_pair': two bank rows of exactly opposite amounts
 on two accounts, close in date, that nothing links automatically — is it
 one transfer? (draft = both rows, from_account/to_account, amount, the
-dates and both bank texts). kind='split': "split like last time?" — a new
+dates and both bank texts). kind='split': a recommended split — a new
 bank row from a payee with a split a person or agent made for a close
 amount (draft = the row, the template split, and the lines to apply: the
 template's, with the amount difference on its largest category line, and
@@ -1209,7 +1346,9 @@ than the household's entry match window, 5 days unless changed, plus 2
 for the bank row to arrive. Filter using late.
 direction=posted -> unexpected spend to triage. A late row
 needs_attention lists today carries attention: late_bill, or
-unmatched_entry for an entry recorded after the fact; one left out until
+unmatched_entry for an entry recorded after the fact or a scheduled
+occurrence entered on its date that its bank row has not confirmed after
+the same wait; one left out until
 tomorrow (remind_tomorrow) carries remind_on instead. An expected row the
 matcher has proposed a bank row for carries has_proposed_match,
 proposed_posted_id (that bank row's id) and proposal_id (the proposal's
@@ -1265,7 +1404,9 @@ balance (a debt, with or without credit left) or default (nothing says;
 offered as checking). A line with confident=false needs the person's
 answer; its note says so when the bank names a cash product but also
 lists holdings in it (ask whether it is an investment account, which is
-type brokerage). A line with action=ignore is
+type brokerage). A brokerage line also carries investment_kind, from the
+same words of the bank's name (ira, roth, 401k/403b; otherwise
+brokerage). A line with action=ignore is
 the same account arriving through a second login at the same bank
 (duplicate_of names the first); action=blocked cannot be mapped yet.
 Show the person the plan and get their yes before applying it: AN
@@ -1274,7 +1415,9 @@ needs the delete-account command on the host.
 Then call it with accounts=[{"ref": ...}, ...], one line per account to
 act on. A line with only ref takes the proposal. Override any of name,
 type (checking, savings, credit_card, cash, brokerage, loan, property),
-path, starting_balance; give account (a path or id) to map onto an
+path, starting_balance, investment_kind (a new brokerage account: brokerage,
+stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa, 529,
+other); give account (a path or id) to map onto an
 existing open account instead of a new one (refused, naming its feed,
 when that account already takes a feed: replacing one, replace_feed=true,
 needs an admin token, so ask the person to do it in Purser). A line
@@ -1294,6 +1437,30 @@ bank's account ids and balances are never shown.
 | --- | --- | --- | --- |
 | `accounts` | array of object \| null | no | `null` |
 | `dry_run` | boolean | no | `false` |
+
+## mark_cleared
+
+**Mark a transaction cleared** · read-only: no · destructive: no · idempotent: yes · open world: no
+
+Mark a posted row's side cleared, or take the mark away
+(cleared=false), for a row the bank will never send: a transaction
+rebuilt from a statement, a refund restored by hand. The register shows a
+check dated the day it was marked; the bank's own row still wins when it
+arrives. account names the side; omitted, it is the side the register
+row shows across accounts (a split's own account, a transfer's outflow),
+so pass the account whose Not cleared lists the row. Only a posted row
+whose side has a clearing mark can be marked: a pending or manual
+transaction clears when its bank row matches it, or is voided; a split's
+account line waiting for its bank row is merged (merge_split_entries) or,
+when that row will never come, kept (keep_split_entries) first.
+Unmarking is always allowed; repeating a call changes nothing.
+reconcile_account marks the rows its statement covered.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `transaction_id` | string | yes | — |
+| `cleared` | boolean | no | `true` |
+| `account` | string \| null | no | `null` |
 
 ## match
 
@@ -1371,9 +1538,12 @@ level, title and help. Problems (level problem): late_bills (planned
 payments, deposits and transfers past their date with nothing recorded
 yet: a schedule's occurrence, a one-off planned ahead, an uncleared
 imported row), unmatched_entries (a manual transaction recorded after the
-fact that no bank row has matched, only the entry match window plus 2
-days past it (7 by default): nothing is owed, its bank row is what is
-missing), reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
+fact, or a schedule's occurrence entered on its date, that no bank row
+has matched, only the entry match window plus 2 days past it (7 by
+default): for a manual transaction nothing is owed, its bank row is what
+is missing; for a scheduled one ask whether it was paid, paid from
+another account or came in at another amount),
+reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
 rows with the opposite sign, so it may have changed how it signs
 amounts; the item carries pairs, advice and the account's settings_url;
 tell the person, never change a setting yourself; Acknowledge once they
@@ -1400,7 +1570,13 @@ category that need no review, such as imported history: count 1, one
 item with rows, oldest_date, newest_date and q, the search_transactions
 q that lists them; categorize them with update_transaction or a rule;
 its actions, Snooze 30d and Don't show this again, are
-dismiss_recommendation calls, for when the person says so). Done for
+dismiss_recommendation calls, for when the person says so), stale_prices
+(one item per brokerage account whose holdings are valued at a price
+older than the price_stale_days setting: account, holdings (the first 5
+lines, each symbol, price_as_of and value at that price; holding_count
+when more); url opens the account's holdings; Record price is
+record_price, needing the date and close, and the symbol when the item
+names several; ask the person for the price, never guess one). Done for
 you (done):
 confirmed_automatically (what schedules' rules confirmed and the rows the
 import matched to a split entry in the last 7 days; nothing to decide —
@@ -1692,9 +1868,9 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 **Read a series** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
 Read a purser:// series URI another tool handed out —
-forecast_balance's daily_uri, balance_history's and net_worth's
-series_uri, budget_status's status_uri and history_uri, suggest_budget's
-table_uri — for clients and gateways that forward tools but not
+forecast_balance's daily_uri, balance_history's, net_worth's,
+investment_performance's and asset_mix's series_uri, budget_status's status_uri and
+history_uri, suggest_budget's table_uri — for clients and gateways that forward tools but not
 resources. Returns the resource body byte for byte (JSON text, no
 structuredContent): exactly what resources/read serves. Exempt from the
 response budget like the resources themselves, so call it only when
@@ -1817,7 +1993,10 @@ For a manual brokerage account, component="cash" is REQUIRED and
 statement_balance must be cash only, excluding securities and unvested
 awards. Holdings and prices never change. Other accounts use the default
 component="balance". Results identify which component was reconciled;
-list_accounts gives last_reconciled_on.
+list_accounts gives last_reconciled_on. Every posted row on the account
+dated on or before as_of that no bank row backs is marked cleared
+(rows_cleared; a dry run counts them); mark_cleared with cleared=false
+takes one mark away.
 A hand-valued asset (type property: a house, a car) reconciles to its
 value: statement_balance is what it is worth on as_of, and the difference
 posts against the system account equity.revaluation as a change in value
@@ -1914,11 +2093,11 @@ Record that a brokerage account whose holdings are entered in Purser
 holds quantity shares of symbol on as_of (write scope). "I hold 412.5
 ACME as of 2026-10-14" is one call: it opens the position if the account has none
 open in that symbol, then records a set_quantity event. The account must
-be a brokerage account whose holdings_source is manual (an admin sets
-that once). quantity is a decimal string (up to 10 places); as_of is
-YYYY-MM-DD, today or earlier — a backdated call re-values history from
-that date, and is refused if it would leave the position below zero on
-a later date, or if the position would then hold shares on a day a
+be a brokerage account whose holdings_source is manual (set when the
+account is created, or by an admin later). quantity is a decimal string
+(up to 10 places); as_of is YYYY-MM-DD, today or earlier — a backdated
+call re-values history from that date, and is refused if it would leave
+the position below zero on a later date, or if the position would then hold shares on a day a
 CLOSED position in the symbol on that account held them or sold out
 (positions never overlap; a conflict error: start after that day).
 cost_basis (decimal string) is the TOTAL basis of the quantity, for
@@ -1948,6 +2127,52 @@ bitcoin as BTC-USD. Omitted, the symbol keeps its type.
 | `note` | string \| null | no | `null` |
 | `source_note` | string \| null | no | `null` |
 | `kind` | string \| null | no | `null` |
+
+## record_position_events
+
+**Record position events** · read-only: no · destructive: yes · idempotent: yes · open world: no
+
+Record up to 500 events of one holding all or nothing (write scope), on
+a brokerage account whose holdings are entered in Purser: load a
+broker's history in one call, including behind a lot capture already
+recorded. Each of events is the body of POST /positions/{id}/events:
+{kind (set_quantity, buy, sell, vest, transfer_out, split), occurred_on
+(YYYY-MM-DD), quantity, price, fees, cost_basis, proceeds_to,
+funded_from, settle_on, transaction_id, force_cash, lot_method or lots
+[{lot_id or external_ref or unallocated, quantity}], lot {acquisition,
+external_ref, plan, acquired_on, basis_per_share, cost_basis},
+unallocated, link_lot, gross_quantity, withheld_quantity,
+split_numerator, split_denominator, cash_in_lieu, note, source_note};
+decimals as strings. Record a vest of an award with award (its id or
+grant reference) and ordinal, with gross_quantity, withheld_quantity and
+price as the fair market value, as record_vest takes them: the award's
+vest is then marked vested. A vest event without award adds the shares
+and their lot but leaves the award's schedule untouched, so use award
+whenever the vest belongs to one. The holding's open position is used,
+or opened.
+
+Events go in date order; events of one day keep the order given (a buy
+before the sale it funds). Each moves its cash as the single call would
+(the cash_already_recorded check included); the rules over the whole
+history (never below zero, lots, links) are checked once, after the last
+event. dry_run=true (the default) writes nothing and answers counts,
+plan_hash, and refused (the first refusal and its item index) when one
+would be refused. Commit with dry_run=false and expect_hash=plan_hash:
+refused with preview_stale when the holding changed since, and nothing
+is written when any event is refused. The exact same request again is a
+no-op answering the first commit (retry), even after its events were
+reversed; change note to record them again. detail_offset pages the
+per-event detail, 20 at a time.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `account` | string | yes | — |
+| `symbol` | string | yes | — |
+| `events` | array of object | yes | — |
+| `note` | string \| null | no | `null` |
+| `dry_run` | boolean | no | `true` |
+| `expect_hash` | string \| null | no | `null` |
+| `detail_offset` | integer \| null | no | `null` |
 
 ## record_price
 
@@ -2015,12 +2240,15 @@ call would do — shares before and after, the cash and its settlement
 date, and already_recorded when the double-count check finds the cash —
 and writes nothing. quantity, price and fees are decimal strings.
 
-A position that tracks lots (list_lots) needs the lots the sale drew on:
-lots [{lot, quantity}] where lot is a lot_id from list_lots or the
-broker's lot reference, or 'unallocated' for shares outside every lot;
-or lot_method fifo (oldest first), lifo or hifo (highest basis per share
-first). Use the broker's own lot choice when it shows one. A method never
-takes unallocated shares. The answer's lots summarizes the dispositions
+On a position that tracks lots (list_lots) the sale draws on lots: lots
+[{lot, quantity}] where lot is a lot_id from list_lots or the broker's lot
+reference, or 'unallocated' for shares outside every lot; or lot_method
+fifo (oldest first), lifo or hifo (highest basis per share first). Use
+the broker's own lot choice when it shows one. A method never takes
+unallocated shares. With neither, a sale whose shares are all in lots
+that day uses the account's lot_method (fifo unless update_account
+changed it); one with shares outside every lot is refused
+(allocation_required). The answer's lots summarizes the dispositions
 (basis, proceeds and realized gain where known, terms).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
@@ -2047,9 +2275,12 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Record a stock split** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Record a stock split of symbol on a brokerage account whose holdings
-are entered in Purser (write scope). ratio is new:old shares — '2:1' for a 2-for-1
-forward split, '1:10' for a 1-for-10 reverse split; effective_date
+Record a stock split of symbol on a brokerage account (write scope):
+one whose holdings are entered in Purser, or one whose holdings come
+from the feed and whose lots were captured (the feed's count already
+split; the split splits the lots, with no cash_in_lieu there). ratio
+is new:old shares — '2:1' for a 2-for-1 forward split, '1:10' for a
+1-for-10 reverse split; effective_date
 (YYYY-MM-DD, today or earlier) is the first day the shares trade split.
 At the start of that day every share held the day before becomes that
 many (six decimal places); each lot keeps its total basis, acquisition
@@ -2197,7 +2428,9 @@ the lot must be acquired on vest_date with the net shares (fewer if
 some were sold before the capture) and fmv as its basis. Unlinked, a
 vest the captured list already shows is refused (coverage) when a
 complete capture dated later already counts its shares, and otherwise
-adds them again.
+adds them again. On an account whose holdings come from the feed, the
+feed already holds the vest's shares: capture the lot list first and
+pass lot; without it the vest (net shares above 0) is refused.
 Recording the same vest again with the same figures is a no-op
 (already_recorded); with other figures it is refused — reverse the vest
 event (reverse_position_event) first. dry_run=true writes nothing.
@@ -2503,7 +2736,8 @@ entries waiting for the bank and bank-pending rows when the account's
 online balance leaves them out), and upcoming (plans and transactions
 dated after today). With an account the filter uses that account's side.
 clearing_status and clearing_date describe the displayed side when a
-mark applies.
+mark applies; clearing_marked=true when the check is a person's, an
+agent's or a reconcile's mark rather than the bank's (mark_cleared).
 
 include_voided=true also lists the zero rows voids left (void_transaction;
 each carries `voided` with its reason); they are hidden by default
@@ -2523,6 +2757,53 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `limit` | integer | no | `20` |
 | `offset` | integer | no | `0` |
 | `include_voided` | boolean | no | `false` |
+| `withhold` | array of string \| null | no | `null` |
+
+## sell_estimate
+
+**Sell estimate** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+What selling quantity shares of symbol on account today would draw,
+computed by Purser at the latest close (read scope). It records
+nothing: to compare methods, call it again with another method, never
+add rows up yourself. Purser estimates no tax; the broker's 1099-B is
+the filing record.
+
+method: fifo (oldest lots first), lifo or hifo (highest basis per share
+first); with neither method nor lots, the account's lot_method. A method
+draws on lots only: when the holding has shares outside every lot
+(not_in_lot, lots_only true) the estimate says so, and a sale recorded
+in Purser names which shares it sells. When the lots hold fewer shares
+than asked, the estimate covers them (beyond_lots is the rest). lots
+[{lot, quantity}] names the pieces instead, adding up to quantity: lot
+is a lot_id from list_lots, the broker's lot reference, or 'unallocated'
+for shares outside every lot (they carry proceeds but no basis, gain or
+term). On an account whose holdings come from the feed
+(holdings_source "feed"), the broker's own lot method decides which
+shares the real sale uses. from_tomorrow counts shares in lots captured
+today, which a sale can draw on from tomorrow.
+
+The answer: proceeds (the whole estimate's, no fees) at price; terms
+short and long (held a year or less; long only after the one-year
+anniversary), each the lot pieces whose gain is known (null with no close
+yet: an unknown gain is never 0); no_basis_lots;
+and the lots drawn, in draw order, with each lot's long_from. Lots are
+listed whole up to the answer's bound: lots_omitted counts the rest and
+lots_next_offset is the offset for the next page. Refusals name their
+code: no_lots, over_count (the lots hold more than the account),
+more_than_held, allocation, coverage, overdrawn, before_lot,
+hifo_unknown_basis.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `account` | string | yes | — |
+| `symbol` | string | yes | — |
+| `quantity` | string | yes | — |
+| `method` | string \| null | no | `null` |
+| `lots` | array of object \| null | no | `null` |
+| `offset` | integer | no | `0` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## set_loan_terms
@@ -2551,6 +2832,26 @@ loan's interest. The loan balance and register stay as recorded.
 | `adjustable` | object \| null | no | `null` |
 | `interest_only_until` | string \| null | no | `null` |
 | `balloon_on` | string \| null | no | `null` |
+
+## set_memo
+
+**Set a transaction's memo** · read-only: no · destructive: yes · idempotent: yes · open world: no
+
+Set, change or remove (memo omitted or "") the memo of a live row:
+the person's own note, which the register shows under the payee (at most
+500 characters). Any status, either side of a transfer, a split. An
+annotation: on a posted row it writes no correction, and it stays with
+the row through corrections and the bank's posted copy of a pending row.
+The row's description is bank text, the bank's or the import's words, and
+is not changed here.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `transaction_id` | string | yes | — |
+| `memo` | string \| null | no | `null` |
+| `withhold` | array of string \| null | no | `null` |
 
 ## set_starting_balance
 
@@ -2588,22 +2889,34 @@ the same without writing.
 
 ## set_symbol_settings
 
-**Set how a symbol is priced** · read-only: no · destructive: yes · idempotent: yes · open world: no
+**Set a symbol's pricing and asset mix** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Set how a symbol is priced (write scope); an argument left out keeps
-what is stored. kind: security (the default) or crypto. A crypto symbol
-is priced only from Coinbase, as a USD pair, and never sent to the stock
-providers; a security never to Coinbase. An existing symbol can be made
-crypto: its holdings and history stay as they are. coinbase: the
-symbol's Coinbase pair when the symbol is not one (BITCOIN -> BTC-USD);
-without it a bare coin is asked as {SYMBOL}-USD (BAT -> BAT-USD) and a
-pair such as BTC-USD as itself; USD pairs only; "" clears it. To hold
-both the ETF BTC and bitcoin, record bitcoin as BTC-USD.
-skip_providers: true when no provider is asked and the closes are
-entered by hand (record_price), as for a coin Coinbase does not list.
+Set how a symbol is priced and what it holds (write scope); an
+argument left out keeps what is stored. kind: security (the default) or
+crypto. A crypto symbol is priced only from Coinbase, as a USD pair, and
+never sent to the stock providers; a security never to Coinbase. An
+existing symbol can be made crypto: its holdings and history stay as
+they are. coinbase: the symbol's Coinbase pair when the symbol is not one
+(BITCOIN -> BTC-USD); without it a bare coin is asked as {SYMBOL}-USD
+(BAT -> BAT-USD) and a pair such as BTC-USD as itself; USD pairs only; ""
+clears it. To hold both the ETF BTC and bitcoin, record bitcoin as
+BTC-USD. skip_providers: true when no provider is asked and the closes
+are entered by hand (record_price), as for a coin Coinbase does not list.
 Changing the pair asks for the symbol's dates again; changing the type
 also removes the closes the old type's providers stored for the symbol
 (never closes entered by hand) and asks the new provider for its dates.
+
+mix: what the security holds, as each asset class's percent in a
+string ({"us_stocks": "54.5", "bonds": "45.5"}): us_stocks,
+international_stocks, bonds, cash, real_estate, commodities, crypto,
+other (a class left out is 0; up to 4 decimal places). The shares must
+add up to exactly 100. If a fact sheet's figures do not (rounding, or a
+negative cash line), put the difference in the largest class and set
+cash to 0. {} clears the mix: the holding is Unclassified again. A mix
+applies wherever the security is held; no download replaces it. Purser
+never guesses one: take it from the fund's fact sheet or prospectus. A
+fund the bank names by a description instead of a ticker takes a mix
+and nothing else: pass the description as symbol.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2611,6 +2924,32 @@ also removes the closes the old type's providers stored for the symbol
 | `kind` | string \| null | no | `null` |
 | `coinbase` | string \| null | no | `null` |
 | `skip_providers` | boolean \| null | no | `null` |
+| `mix` | object \| null | no | `null` |
+
+## set_target_mix
+
+**Set a target asset mix** · read-only: no · destructive: yes · idempotent: yes · open world: no
+
+Set the person's own target asset mix for a scope (write scope): all
+investment accounts (no account or group), an account group (group), or
+one open investment account (account: UUID or path). Each scope has its
+own target; none inherits another's. Set it only with the shares the
+person gives you, never ones you choose.
+
+mix: each asset class's percent in a string ({"us_stocks": "60",
+"bonds": "40"}): us_stocks, international_stocks, bonds, cash,
+real_estate, commodities, crypto, other (a class left out is 0; up to 4
+decimal places). The shares must add up to exactly 100. {} clears it.
+
+asset_mix for the same scope then shows how far each class is from the
+target, in points and in dollars. Purser shows how far the mix is from
+the target and never says what to buy or sell.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `mix` | object | yes | — |
+| `account` | string \| null | no | `null` |
+| `group` | string \| null | no | `null` |
 
 ## settle_expected
 
@@ -2771,6 +3110,58 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `category` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
+## tax_summary
+
+**Tax summary** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+The tax picture of the taxable investment accounts, computed by
+Purser (read scope): what was sold in a calendar year and what is not
+sold yet, by term (short: held a year or less; long only after the
+one-year anniversary). Purser reports gains and terms, not tax owed, and
+detects no wash sale; the broker's 1099-B is the filing record.
+
+Scope: every taxable investment account (default), an account group
+(group) or one account (UUID or path). Accounts that are not taxable
+are named in left_out. year: the calendar year of the sales and the
+dividends (default this year); years lists the choices.
+
+Without section: the tiles. sold: the year's gain by term
+(unknown_term_gain: sales at the running average cost, with no term),
+sales, without_gain (lots sold with no proceeds or cost, never counted
+as 0) and without_term. not_sold and losses: today's lots' gain by
+term, all of them and those worth less than cost. income: dividends and
+interest, and uncategorized_rows (money that came in with no category,
+not added). excluded: what the lots' figures leave out (holdings with
+shares not in a lot or with lots beyond the account's count, holdings
+with no lots, lots with no cost or no price). turning_long: lots turning
+long-term within 90 days, soonest first. The tiles list as many of
+turning_long and left_out as fit and count the rest (*_omitted): page
+every lot with section="turning_long", and read the accounts left out
+past the first few with list_accounts. feed_accounts: each taxable
+account whose holdings come from its bank feed, with lots_as_of, the day
+its lots were last imported from the broker (null: never): its sales
+count only once the broker's closed lots are imported.
+
+section="sales": the year's sales, one row per lot sold (by sale date),
+with totals by term. section="unsold": by holding (by value), each with
+its lots' basis, value and gain by term, and lots_without_gain.
+section="losses": the lots worth less than cost, by lot, largest loss
+first. section="turning_long": every lot turning long-term within 90
+days, soonest first. Each list gives whole rows up to the answer's bound: *_omitted
+counts the rest and *_next_offset is the offset to pass for the next
+page. Every figure is Purser's; never add rows up yourself.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `year` | integer \| null | no | `null` |
+| `group` | string \| null | no | `null` |
+| `account` | string \| null | no | `null` |
+| `section` | string \| null | no | `null` |
+| `offset` | integer | no | `0` |
+| `withhold` | array of string \| null | no | `null` |
+
 ## trigger_sync
 
 **Sync the bank feed** · read-only: no · destructive: yes · idempotent: no · open world: yes
@@ -2828,7 +3219,22 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 **Update an account** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
 Rename, re-describe or hide a real account, or set its floor (write
-scope); only the fields sent change. asset_kind sets what a hand-valued
+scope); only the fields sent change. type changes a checking, savings or
+cash account to another of those three (they behave alike: only its icon
+changes); a credit card, loan, property or brokerage account keeps its
+type. Set it when the person says an account is really savings, say.
+investment_kind, on a brokerage (investment) account, says what it is: brokerage, stock_plan,
+traditional_ira, roth_ira, 401k (a 403(b) too), roth_401k, hsa, 529 or
+other. It fills investment_group (brokerage, retirement, other: the
+heading the account sits under) and tax_treatment (taxable,
+tax_deferred, tax_free) with the kind's own unless you send them too;
+send either alone to change just that (an account outside the US, an HSA
+kept as retirement money). Set the kind when the person tells you what
+an account is; they show in list_accounts. lot_method, on a brokerage
+account, is the lots a record_sale that names none draws on when every
+share is in a lot that day: fifo (first in, the default), lifo (last in)
+or hifo (highest cost per share); set it when the person says which lots
+their broker sells first. asset_kind sets what a hand-valued
 asset (type property) is: house, land, car, boat, rv, jewelry, art,
 equipment or other (a label and an icon only). secured_by, on a loan,
 names the hand-valued asset that secures it (its path or id; "" clears
@@ -2841,6 +3247,14 @@ Purser posts a labelled "Balance adjustment" against Securities trade so
 the account's cash plus holdings equal the balance the broker reported
 in the same fetch (it covers a buy row the broker never sent). false
 stops future adjustments; past ones stay.
+feed_cost_basis, on a brokerage account, says what its feed's cost basis
+is when it is neither shares x purchase price nor the purchase price
+itself: total (the default), per_share (Purser multiplies it by the
+shares) or ignore (stored as unknown, so no gain is shown). Set it when the person
+says the bank's basis is per share or wrong, e.g. a gain near 100% on
+every line. It needs an admin token (ask the person to set it under
+Account options -> Bank feed settings otherwise) and applies from the
+next sync.
 name is the display name only: the account's path, which tools, rules
 and outside integrations use to find it, never changes, so a rename breaks
 nothing that refers to the account. The name is also
@@ -2884,7 +3298,31 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `revalue_after_days` | integer \| null | no | `null` |
 | `balance_true_up` | boolean \| null | no | `null` |
 | `statement_close_day` | integer \| null | no | `null` |
+| `investment_kind` | string \| null | no | `null` |
+| `investment_group` | string \| null | no | `null` |
+| `tax_treatment` | string \| null | no | `null` |
+| `feed_cost_basis` | string \| null | no | `null` |
+| `lot_method` | string \| null | no | `null` |
+| `type` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
+
+## update_award
+
+**Rename an award** · read-only: no · destructive: yes · idempotent: no · open world: no
+
+Rename an award or set its note (write scope). plan is the award's
+name, the title of its Vesting card ("" clears it): the name is the
+person's, so later captures keep it (plan_source person). Rename only
+when the person asks. award is an award_id from list_awards, or its
+grant reference with account. note="" clears the note. The answer says
+whether the award has a name (named) and who gave it (plan_source).
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `award` | string | yes | — |
+| `plan` | string \| null | no | `null` |
+| `note` | string \| null | no | `null` |
+| `account` | string \| null | no | `null` |
 
 ## update_award_vest
 
@@ -3002,7 +3440,10 @@ dtstart (required with it).
 **Update a transaction** · read-only: no · destructive: yes · idempotent: no · open world: no
 
 Edit a transaction. pending/expected edit in place; posted becomes an
-atomic reversal+replacement pair.
+atomic reversal+replacement pair. memo is the person's own note ("" clears
+it): a memo alone is an annotation and writes no correction (set_memo
+does the same). The description is bank text (the bank's or the import's
+words for the row) and is not edited.
 
 Transfers ride the category field: category='[account path]' converts the
 row into a transfer to that account (absorbing or confirming it with the
@@ -3014,7 +3455,7 @@ schedule instance defaults to its schedule's account), keeps that leg's
 sign and moves both legs; a posted or bank-linked transfer is refused,
 and the error says how to correct it. On a schedule instance an amount,
 date or category edit pins it (the rule stops re-estimating it; undo
-with reset_instance); a description or payee edit is a label and does
+with reset_instance); a payee edit is a label and does
 not.
 
 securities_trade=true (in place of category) marks a row on a brokerage
@@ -3036,9 +3477,9 @@ edited row may pair with as a transfer.
 | `amount` | string \| null | no | `null` |
 | `category` | string \| null | no | `null` |
 | `payee` | string \| null | no | `null` |
-| `description` | string \| null | no | `null` |
 | `account` | string \| null | no | `null` |
 | `securities_trade` | boolean \| null | no | `null` |
+| `memo` | string \| null | no | `null` |
 
 ## upsert_awards
 
@@ -3077,7 +3518,8 @@ that the broker no longer lists is counted as due: record it.
 **Capture tax lots** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
 Bulk, idempotent input of a broker's tax lots as of a day (write
-scope) on a brokerage account whose holdings are entered in Purser. positions: [{symbol, lots:
+scope) on a brokerage account, whether its holdings are entered in
+Purser or come from the feed. positions: [{symbol, lots:
 [{acquired_on, quantity (shares REMAINING on as_of), external_ref (the
 broker's lot reference, when shown: the lot's identity), plan,
 ordinal (when lots of one date and plan have no reference: 1, 2, ...
@@ -3094,9 +3536,29 @@ dry_run=true (the default) returns the plan and plan_hash, writing
 nothing; commit with dry_run=false and expect_hash=plan_hash (refused
 with preview_stale if anything changed). Re-sending the exact same
 request is a no-op (retry); the same holdings read again later only
-record freshness. New lots are adopted; a complete capture recounts
-the position up to the broker's total. A row that matches no lot meets
-a purchase recorded earlier halfway: the one lot a buy opened on its
+record freshness. closed (per symbol, optional): the broker's closed
+lots from its realized gains report, [{acquired_on, sold_on, quantity,
+proceeds (omit when the shares left with no sale), cost_basis or
+basis_per_share, external_ref/plan/ordinal naming the lot, occurrence
+(1, 2... for identical sales), term, wash_sale_adjustment}]. Each is
+recorded as a sale of the lot Purser held then, or as a closed lot of its
+own; never stale, never a share count or cash (the feed has those);
+send partial when only closed rows are listed. A sale already recorded
+is skipped; one recorded with other figures is closed_differs (void it
+with void_closed_lot, capture again); closed_exceeds_lot and
+basis_differs are conflicts, and so is ambiguous_identity (give the lot's
+ordinal or external_ref). Closed rows are taken on accounts whose
+holdings come from the feed; an account whose holdings are entered in
+Purser takes sales as record_sale events. When the open lot list you
+have is older than one already captured, send the closed rows on their
+own (an older open list is a stale conflict). New lots are adopted; a complete capture recounts
+the position up to the broker's total. On an account whose holdings
+come from the feed, the feed stays the share count: the capture never
+recounts, its lots must fit in the feed's count on as_of (else
+insufficient_unallocated: capture as of a day the feed's set includes
+them), and shares the feed holds beyond the lots are not in a lot. A
+row that matches no lot meets a purchase recorded earlier halfway: the
+one lot a buy opened on its
 acquired_on with no reference and no plan, holding exactly its
 quantity, takes the row's reference and plan instead of a second lot
 being adopted. A buy recorded after the capture links the captured lot
@@ -3122,6 +3584,21 @@ symbols without any.
 | `dry_run` | boolean | no | `true` |
 | `expect_hash` | string \| null | no | `null` |
 | `skip_conflicts` | boolean | no | `false` |
+
+## void_closed_lot
+
+**Void a closed lot** · read-only: no · destructive: yes · idempotent: yes · open world: no
+
+Void a closed lot a capture recorded wrongly (write scope): it counts
+for nothing from now on and stays as read-only history, and the lot it
+drew on has its shares back. Capture the closed lot again (a new
+captured_at) to record it right. A sale recorded as an event is undone
+with reverse_position_event instead.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `disposition_id` | string | yes | — |
+| `note` | string \| null | no | `null` |
 
 ## void_lot
 

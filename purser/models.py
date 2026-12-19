@@ -76,6 +76,40 @@ class ApiToken(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
     integration_id: Mapped[uuid.UUID | None]
     authorization: Mapped[dict[str, Any] | None] = mapped_column("authorization_enc", EncryptedJSON)
+    # The signed-in device this session belongs to (#1330, migration 0122):
+    # every session minted since then has one; API tokens never do.
+    grant_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("oauth_grants.id"))
+
+
+class OAuthGrant(Base):
+    """One signed-in device (#1330, decisions 313-316): a browser's
+    ``purser-web`` sign-in or a native client's OAuth grant. Its access
+    tokens are ``api_tokens`` rows of kind ``session`` carrying its id. While
+    ``activated_at`` is NULL the grant is an authorization code waiting for
+    its exchange, and ``expires_at`` is the code's expiry."""
+
+    __tablename__ = "oauth_grants"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
+    client_id: Mapped[str]
+    device_name: Mapped[str]
+    scopes: Mapped[list[str]] = mapped_column(ARRAY(TEXT))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+    activated_at: Mapped[datetime | None]
+    last_used_at: Mapped[datetime | None]
+    expires_at: Mapped[datetime]
+    revoked_at: Mapped[datetime | None]
+    code_hash: Mapped[str | None]
+    code_challenge: Mapped[str | None]
+    redirect_uri: Mapped[str | None]
+    # Refresh tokens are ``purser_rt_<family>.<secret>``: the family is random
+    # and fixed for the grant's life, only the current secret's hash is kept,
+    # so a known family with any other secret is reuse (decision 313).
+    refresh_family: Mapped[str | None]
+    refresh_hash: Mapped[str | None]
 
 
 class WebhookSubscription(Base):
@@ -134,6 +168,10 @@ class EventSubscription(Base):
     )
     handle: Mapped[str]
     token_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("api_tokens.id"))
+    # The access token it was made (or last renewed) with (#1330): a native
+    # grant's row is refreshed in place, and delivery stops when its token
+    # is no longer this one.
+    token_hash: Mapped[str]
     event_name: Mapped[str]
     # Canonical subscription arguments: filters may name accounts and amounts.
     arguments: Mapped[dict[str, Any]] = mapped_column("arguments_enc", EncryptedJSON)
@@ -421,6 +459,23 @@ class SetupCode(Base):
 
     id: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
     code: Mapped[str] = mapped_column("code_enc", EncryptedText)
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class CertificateAuthority(Base):
+    """Purser's own certificate authority (#1332, decision 361). At most one
+    row (id is CHECKed true), created by the first ``purser serve``
+    (``purser.tls.ensure_authority``) and never changed: native clients pin
+    it, so a new one would mean pairing every device again. The certificate
+    is public; the private key is Fernet-encrypted like every other secret.
+    The HTTPS port's server certificate is signed from it in memory by each
+    serving process and never stored."""
+
+    __tablename__ = "certificate_authority"
+
+    id: Mapped[bool] = mapped_column(primary_key=True, server_default=text("true"))
+    certificate: Mapped[str] = mapped_column(TEXT)
+    private_key: Mapped[str] = mapped_column("private_key_enc", EncryptedText)
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
@@ -718,6 +773,38 @@ class Transaction(Base):
 
     postings: Mapped[list["Posting"]] = relationship(back_populates="transaction")
     payee: Mapped[Payee | None] = relationship()
+
+
+class TransactionMemo(Base):
+    """A person's or an agent's memo on a register row (#1487, decision 413,
+    migration 0142): keyed by the row's public identity (``stable_id``,
+    shared by its revisions), so it follows corrections, a pending row's
+    posted successor and conversions. An annotation outside the posted guard:
+    setting it writes no correction. Removing it deletes the row; who and
+    when are on the audit row."""
+
+    __tablename__ = "transaction_memos"
+
+    stable_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    memo: Mapped[str] = mapped_column("memo_enc", EncryptedText)
+    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class ClearedMark(Base):
+    """A person's, an agent's or a reconcile's "cleared" on one side of a
+    posted register row (#1455, decisions 392-393, migration 0141): keyed by
+    the row's public identity (``stable_id``, kept through corrections) and
+    the side's account. ``marked_on`` is the ledger day it was marked, the
+    date the mark shows. Bank evidence wins over it when it reads
+    (``purser.clearing``); unmarking deletes the row."""
+
+    __tablename__ = "cleared_marks"
+
+    stable_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    marked_on: Mapped[date_type]
 
 
 class TransactionVoid(Base):
@@ -1058,8 +1145,12 @@ class Lot(Base):
     cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     basis_source: Mapped[str | None]
     acquisition: Mapped[str]
+    # The label shown (plan_enc) and the capture identity (plan_bidx, set
+    # once) are apart since 0126: a name the person sets changes the label
+    # only (decision 337), and plan_set_by_person keeps captures off it.
     plan: Mapped[str | None] = mapped_column("plan_enc", EncryptedText)
     plan_bidx: Mapped[str | None]
+    plan_set_by_person: Mapped[bool] = mapped_column(server_default=text("false"))
     external_ref: Mapped[str | None] = mapped_column("external_ref_enc", EncryptedText)
     external_ref_bidx: Mapped[str | None]
     ordinal: Mapped[int]
@@ -1085,9 +1176,19 @@ class LotDisposition(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         primary_key=True, server_default=text("gen_random_uuid()")
     )
-    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("position_events.id"))
+    # A sale's or transfer out's event, or (0130, decision 366) the capture
+    # that recorded a broker's closed lot: exactly one.
+    event_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("position_events.id"))
+    capture_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("holdings_captures.id"))
     position_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("positions.id"))
     lot_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("lots.id"))
+    # A closed lot's own: its acquisition day (a lot Purser never held has
+    # none to read it from), which of identical sales it is, the broker's
+    # disallowed loss (shown, never applied), and its void.
+    acquired_on: Mapped[date | None]
+    occurrence: Mapped[int | None]
+    wash_sale_adjustment: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
+    voided_at: Mapped[datetime | None]
     disposed_on: Mapped[date]
     quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
     cost_basis: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
@@ -1114,6 +1215,8 @@ class Award(Base):
     grant_ref_bidx: Mapped[str]
     granted_on: Mapped[date]
     plan: Mapped[str | None] = mapped_column("plan_enc", EncryptedText)
+    # The person (or their agent) named it (decision 337, migration 0126).
+    plan_set_by_person: Mapped[bool] = mapped_column(server_default=text("false"))
     granted_quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10))
     cancelled_quantity: Mapped[Decimal] = mapped_column(Numeric(24, 10), server_default=text("0"))
     reported_vested_quantity: Mapped[Decimal | None] = mapped_column(Numeric(24, 10))
@@ -1161,6 +1264,10 @@ class SecurityPrice(Base):
     price_date: Mapped[date] = mapped_column(primary_key=True)
     source: Mapped[str] = mapped_column(primary_key=True)
     close: Mapped[Decimal] = mapped_column(Numeric(24, 10))
+    # A provider's day-over-day total return (#1344, decision 345): its
+    # adjusted close over its adjusted close on the previous row of the same
+    # answer. NULL on manual closes and an answer's first row.
+    total_return_factor: Mapped[Decimal | None] = mapped_column(Numeric(30, 20))
     fetched_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
@@ -1195,6 +1302,57 @@ class SecuritySetting(Base):
     price_by_hand: Mapped[bool] = mapped_column(server_default=text("false"))
     kind: Mapped[str] = mapped_column(server_default=text("'security'"))
     aliases: Mapped[dict[str, str]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class SecurityMix(Base):
+    """A security's asset mix (#1345, decision 348): its share of each asset
+    class in percent, the eight summing to exactly 100 (CHECKed). Keyed by
+    ``investments.allocation.mix_key``: ASCII whitespace stripped, then a
+    ticker upper-cased, otherwise the text as sent, so a plan fund with no
+    ticker can be classified. ``origin``: ``manual`` (a person) or ``agent``. No
+    row: the holding is Unclassified."""
+
+    __tablename__ = "security_mixes"
+
+    symbol: Mapped[str] = mapped_column(primary_key=True)
+    us_stocks: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    international_stocks: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    bonds: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    cash: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    real_estate: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    commodities: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    crypto: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    other: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    origin: Mapped[str]
+    updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class TargetMix(Base):
+    """The person's target asset mix for a scope (#1347, decision 373): all
+    investment accounts (both keys null), an account group
+    (``investment_group``) or one investment account (``account_id``), at
+    most one per scope. The classes are ``SecurityMix``'s, in percent,
+    summing to exactly 100 (CHECKed). ``origin``: ``manual`` or ``agent``."""
+
+    __tablename__ = "target_mixes"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE")
+    )
+    investment_group: Mapped[str | None]
+    us_stocks: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    international_stocks: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    bonds: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    cash: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    real_estate: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    commodities: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    crypto: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    other: Mapped[Decimal] = mapped_column(Numeric(7, 4), server_default=text("0"))
+    origin: Mapped[str]
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
@@ -1343,6 +1501,24 @@ class Account(Base):
     # decision 119). On for feed-holdings brokerage accounts by default
     # (create_account, migration 0058), and only there (CHECK).
     balance_true_up: Mapped[bool] = mapped_column(server_default=text("false"))
+    # What kind of investment account a brokerage account is, the group it
+    # sits under and its tax type (#1343, decision 336, migration 0126): set
+    # on every brokerage account and on nothing else (CHECK). Display and
+    # scoping only: nothing that values holdings or net worth reads them.
+    investment_kind: Mapped[str | None]
+    investment_group: Mapped[str | None]
+    tax_treatment: Mapped[str | None]
+    # What this account's feed's cost_basis is when it is neither shares x
+    # purchase price nor the purchase price (#1325, decision 339): ``total``
+    # (SimpleFIN's convention), ``per_share`` or ``ignore`` (stored NULL). Brokerage only (CHECK,
+    # migration 0125); admin-set like the other feed configuration.
+    feed_cost_basis: Mapped[str] = mapped_column(server_default="total")
+    # How a sell recorded in Purser that names no lots draws on them when
+    # every share is in a lot that day (#1346, decision 370, migration 0131):
+    # fifo (the default), lifo or hifo. Only a brokerage account takes
+    # another than fifo (CHECK); an account whose holdings come from the
+    # feed records no sale, so nothing reads it there.
+    lot_method: Mapped[str] = mapped_column(server_default="fifo")
     min_balance: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     credit_limit: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     # The day of the month a credit card's statement closes, 1..31 (a day

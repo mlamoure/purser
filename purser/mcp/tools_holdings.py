@@ -13,7 +13,9 @@ service path as REST ``POST /positions/{id}/events`` kind ``sell``,
 """
 
 import json
+import uuid
 from datetime import date as date_type
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
@@ -22,12 +24,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from purser import clock, transaction_identity
-from purser.mcp import presentation
+from purser.mcp import fitting, presentation
 from purser.mcp._registry import _principal, _run, _token_row, audited_tool
 from purser.mcp.toolschemas import (
     HoldingsResult,
     LotAllocationInput,
     RecordBuyResult,
+    RecordPositionEventsResult,
     RecordPositionResult,
     RecordSaleResult,
     RecordSplitResult,
@@ -203,6 +206,7 @@ async def list_holdings(
         from purser import ledger as ledger_service
         from purser import networth as service
         from purser.core import holdings as core
+        from purser.holdings import overlay
         from purser.models import Account
 
         today = clock.ledger_today()
@@ -237,9 +241,8 @@ async def list_holdings(
             rows = service.latest_holdings(session, acct.id)
             kinds = symbol_kinds(session, {h.symbol for h in rows})
             crypto = {s for s, k in kinds.items() if k == "crypto"}
-            market = sum(
-                (Decimal(h.market_value) for h in rows if h.market_value is not None), Decimal(0)
-            )
+            # A line with no value still adds its cash in transit (#1389).
+            market = sum((overlay.counted(h) for h in rows), Decimal(0))
             closed = acct.closed_at is not None
             if not closed:
                 grand += market
@@ -289,6 +292,8 @@ async def list_holdings(
                     line["unrealized_gain"] = _cents(gain)
                 if single:
                     line["cost_basis"] = _cents(h.cost_basis)
+                if h.cost_source is not None:
+                    line["cost_source"] = h.cost_source
                 account_lines.append((Decimal(h.market_value or 0), line))
             account_lines.sort(key=lambda pair: (-pair[0], pair[1]["symbol"]))
             entry: dict[str, Any] = {
@@ -463,11 +468,11 @@ async def record_position(
     holds quantity shares of symbol on as_of (write scope). "I hold 412.5
     ACME as of 2026-10-14" is one call: it opens the position if the account has none
     open in that symbol, then records a set_quantity event. The account must
-    be a brokerage account whose holdings_source is manual (an admin sets
-    that once). quantity is a decimal string (up to 10 places); as_of is
-    YYYY-MM-DD, today or earlier — a backdated call re-values history from
-    that date, and is refused if it would leave the position below zero on
-    a later date, or if the position would then hold shares on a day a
+    be a brokerage account whose holdings_source is manual (set when the
+    account is created, or by an admin later). quantity is a decimal string
+    (up to 10 places); as_of is YYYY-MM-DD, today or earlier — a backdated
+    call re-values history from that date, and is refused if it would leave
+    the position below zero on a later date, or if the position would then hold shares on a day a
     CLOSED position in the symbol on that account held them or sold out
     (positions never overlap; a conflict error: start after that day).
     cost_basis (decimal string) is the TOTAL basis of the quantity, for
@@ -625,12 +630,15 @@ async def record_sale(
     date, and already_recorded when the double-count check finds the cash —
     and writes nothing. quantity, price and fees are decimal strings.
 
-    A position that tracks lots (list_lots) needs the lots the sale drew on:
-    lots [{lot, quantity}] where lot is a lot_id from list_lots or the
-    broker's lot reference, or 'unallocated' for shares outside every lot;
-    or lot_method fifo (oldest first), lifo or hifo (highest basis per share
-    first). Use the broker's own lot choice when it shows one. A method never
-    takes unallocated shares. The answer's lots summarizes the dispositions
+    On a position that tracks lots (list_lots) the sale draws on lots: lots
+    [{lot, quantity}] where lot is a lot_id from list_lots or the broker's lot
+    reference, or 'unallocated' for shares outside every lot; or lot_method
+    fifo (oldest first), lifo or hifo (highest basis per share first). Use
+    the broker's own lot choice when it shows one. A method never takes
+    unallocated shares. With neither, a sale whose shares are all in lots
+    that day uses the account's lot_method (fifo unless update_account
+    changed it); one with shares outside every lot is refused
+    (allocation_required). The answer's lots summarizes the dispositions
     (basis, proceeds and realized gain where known, terms)."""
 
     def op(session: Session) -> CallToolResult:
@@ -1117,9 +1125,12 @@ async def record_split(
     lot_method: str | None = None,
     note: str | None = None,
 ) -> Annotated[CallToolResult, RecordSplitResult]:
-    """Record a stock split of symbol on a brokerage account whose holdings
-    are entered in Purser (write scope). ratio is new:old shares — '2:1' for a 2-for-1
-    forward split, '1:10' for a 1-for-10 reverse split; effective_date
+    """Record a stock split of symbol on a brokerage account (write scope):
+    one whose holdings are entered in Purser, or one whose holdings come
+    from the feed and whose lots were captured (the feed's count already
+    split; the split splits the lots, with no cash_in_lieu there). ratio
+    is new:old shares — '2:1' for a 2-for-1 forward split, '1:10' for a
+    1-for-10 reverse split; effective_date
     (YYYY-MM-DD, today or earlier) is the first day the shares trade split.
     At the start of that day every share held the day before becomes that
     many (six decimal places); each lot keeps its total basis, acquisition
@@ -1192,6 +1203,163 @@ async def record_split(
         )
 
     return await _run(op)
+
+
+# The per-item detail an answer pages through, and the answer's bound
+# (DESIGN §10): structured content and headline together.
+_BATCH_DETAIL_PAGE = 20
+_BATCH_BUDGET = 6000
+_BATCH_MESSAGE = 1500  # a refusal's message, at most
+
+
+@audited_tool(kind="write", entity="position", scope="write", emits=NOTHING)
+async def record_position_events(
+    account: str,
+    symbol: str,
+    events: list[dict[str, Any]],
+    note: str | None = None,
+    dry_run: bool = True,
+    expect_hash: str | None = None,
+    detail_offset: int | None = None,
+) -> Annotated[CallToolResult, RecordPositionEventsResult]:
+    """Record up to 500 events of one holding all or nothing (write scope), on
+    a brokerage account whose holdings are entered in Purser: load a
+    broker's history in one call, including behind a lot capture already
+    recorded. Each of events is the body of POST /positions/{id}/events:
+    {kind (set_quantity, buy, sell, vest, transfer_out, split), occurred_on
+    (YYYY-MM-DD), quantity, price, fees, cost_basis, proceeds_to,
+    funded_from, settle_on, transaction_id, force_cash, lot_method or lots
+    [{lot_id or external_ref or unallocated, quantity}], lot {acquisition,
+    external_ref, plan, acquired_on, basis_per_share, cost_basis},
+    unallocated, link_lot, gross_quantity, withheld_quantity,
+    split_numerator, split_denominator, cash_in_lieu, note, source_note};
+    decimals as strings. Record a vest of an award with award (its id or
+    grant reference) and ordinal, with gross_quantity, withheld_quantity and
+    price as the fair market value, as record_vest takes them: the award's
+    vest is then marked vested. A vest event without award adds the shares
+    and their lot but leaves the award's schedule untouched, so use award
+    whenever the vest belongs to one. The holding's open position is used,
+    or opened.
+
+    Events go in date order; events of one day keep the order given (a buy
+    before the sale it funds). Each moves its cash as the single call would
+    (the cash_already_recorded check included); the rules over the whole
+    history (never below zero, lots, links) are checked once, after the last
+    event. dry_run=true (the default) writes nothing and answers counts,
+    plan_hash, and refused (the first refusal and its item index) when one
+    would be refused. Commit with dry_run=false and expect_hash=plan_hash:
+    refused with preview_stale when the holding changed since, and nothing
+    is written when any event is refused. The exact same request again is a
+    no-op answering the first commit (retry), even after its events were
+    reversed; change note to record them again. detail_offset pages the
+    per-event detail, 20 at a time."""
+
+    def op(session: Session) -> CallToolResult:
+        from pydantic import ValidationError
+
+        from purser.api.positions import PositionEventBatchItem
+        from purser.holdings import batch as event_batch
+        from purser.ledger import LedgerError
+
+        principal = _principal()
+        if len(events) > event_batch.MAX_ITEMS:
+            raise LedgerError(
+                f"a batch takes at most {event_batch.MAX_ITEMS} events; send the rest in another"
+            )
+        items: list[Any] = []
+        for index, raw in enumerate(events):
+            try:
+                items.append(PositionEventBatchItem.model_validate(raw).item())
+            except ValidationError as exc:
+                first = exc.errors()[0]
+                where = ".".join(str(part) for part in first["loc"])
+                raise LedgerError(f"events[{index}].{where}: {first['msg']}") from exc
+        try:
+            outcome = event_batch.record(
+                session,
+                event_batch.BatchIn(items=tuple(items), account=account, symbol=symbol, note=note),
+                dry_run=dry_run,
+                expect_hash=expect_hash,
+                token=_token_row(session, principal),
+            )
+        except event_batch.BatchStale as exc:
+            raise LedgerError(f"preview_stale: {exc} (plan_hash {exc.plan_hash})") from exc
+        if not outcome.applied:
+            session.rollback()
+        return _batch_answer(outcome, detail_offset)
+
+    return await _run(op)
+
+
+def _batch_answer(outcome: Any, detail_offset: int | None) -> CallToolResult:
+    """record_position_events' three tiers: counts and the hash, the first
+    refusal, and a page of per-event detail only when asked for."""
+    from purser.holdings import batch as event_batch
+
+    summary = outcome.summary
+    refusal = outcome.refusal
+    payload: dict[str, Any] = {
+        "dry_run": outcome.dry_run,
+        "applied": outcome.applied,
+        "retry": outcome.retry,
+        "plan_hash": outcome.plan_hash,
+        "position_id": str(outcome.position_id) if outcome.position_id else None,
+        "capture_id": str(outcome.capture_id) if outcome.capture_id else None,
+        **summary,
+        "quantity_held": _plain(outcome.quantity_held)
+        if outcome.quantity_held is not None
+        else None,
+        "refused": None
+        if refusal is None
+        else {
+            "item": refusal.item,
+            "code": refusal.code,
+            "message": refusal.message
+            if len(refusal.message) <= _BATCH_MESSAGE
+            else refusal.message[: _BATCH_MESSAGE - 1] + "…",
+            "day": refusal.day.isoformat() if refusal.day else None,
+        },
+    }
+    if detail_offset is not None:
+        chunk, following = event_batch.page(outcome, detail_offset, _BATCH_DETAIL_PAGE)
+        payload["detail"] = [
+            {
+                "item": r.item,
+                "kind": r.kind,
+                "occurred_on": r.occurred_on.isoformat(),
+                "quantity": _plain(r.quantity) if r.quantity is not None else None,
+                "cash": r.cash,
+                "lot": r.lot,
+                "dispositions": r.dispositions,
+                "vest": r.vest,
+                "event_id": str(r.event_id) if r.event_id else None,
+            }
+            for r in chunk
+        ]
+        payload["next_detail_offset"] = following
+    counts = ", ".join(f"{kind} {n}" for kind, n in summary["counts"].items())
+    span = f"{summary['first_date']} to {summary['last_date']}"
+    if refusal is not None:
+        where = f"event {refusal.item}" if refusal.item is not None else "the history"
+        headline = (
+            f"Dry run, nothing written: the batch would be refused at {where} "
+            f"({refusal.code}); refused says why."
+        )
+    elif outcome.retry:
+        headline = f"Already recorded: this exact batch was committed before ({counts}, {span})."
+    elif outcome.applied:
+        headline = f"Recorded {summary['items']} events ({counts}) from {span}, all or nothing."
+    else:
+        headline = (
+            f"Dry run, nothing written: {summary['items']} events ({counts}) from {span} would "
+            "be recorded; commit with dry_run=false and expect_hash=plan_hash."
+        )
+    # Within the bound: the detail page shrinks (its next offset follows),
+    # never the counts, the hash or the refusal.
+    while payload.get("detail") and len(json.dumps(payload)) + len(headline) > _BATCH_BUDGET:
+        payload["detail"].pop()
+        payload["next_detail_offset"] = (detail_offset or 0) + len(payload["detail"])
+    return presentation.three_tier(headline, payload)
 
 
 def _split_answer(
@@ -1422,45 +1590,628 @@ async def set_symbol_settings(
     kind: Literal["security", "crypto"] | None = None,
     coinbase: str | None = None,
     skip_providers: bool | None = None,
+    mix: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Set how a symbol is priced (write scope); an argument left out keeps
-    what is stored. kind: security (the default) or crypto. A crypto symbol
-    is priced only from Coinbase, as a USD pair, and never sent to the stock
-    providers; a security never to Coinbase. An existing symbol can be made
-    crypto: its holdings and history stay as they are. coinbase: the
-    symbol's Coinbase pair when the symbol is not one (BITCOIN -> BTC-USD);
-    without it a bare coin is asked as {SYMBOL}-USD (BAT -> BAT-USD) and a
-    pair such as BTC-USD as itself; USD pairs only; "" clears it. To hold
-    both the ETF BTC and bitcoin, record bitcoin as BTC-USD.
-    skip_providers: true when no provider is asked and the closes are
-    entered by hand (record_price), as for a coin Coinbase does not list.
+    """Set how a symbol is priced and what it holds (write scope); an
+    argument left out keeps what is stored. kind: security (the default) or
+    crypto. A crypto symbol is priced only from Coinbase, as a USD pair, and
+    never sent to the stock providers; a security never to Coinbase. An
+    existing symbol can be made crypto: its holdings and history stay as
+    they are. coinbase: the symbol's Coinbase pair when the symbol is not one
+    (BITCOIN -> BTC-USD); without it a bare coin is asked as {SYMBOL}-USD
+    (BAT -> BAT-USD) and a pair such as BTC-USD as itself; USD pairs only; ""
+    clears it. To hold both the ETF BTC and bitcoin, record bitcoin as
+    BTC-USD. skip_providers: true when no provider is asked and the closes
+    are entered by hand (record_price), as for a coin Coinbase does not list.
     Changing the pair asks for the symbol's dates again; changing the type
     also removes the closes the old type's providers stored for the symbol
-    (never closes entered by hand) and asks the new provider for its dates."""
+    (never closes entered by hand) and asks the new provider for its dates.
+
+    mix: what the security holds, as each asset class's percent in a
+    string ({"us_stocks": "54.5", "bonds": "45.5"}): us_stocks,
+    international_stocks, bonds, cash, real_estate, commodities, crypto,
+    other (a class left out is 0; up to 4 decimal places). The shares must
+    add up to exactly 100. If a fact sheet's figures do not (rounding, or a
+    negative cash line), put the difference in the largest class and set
+    cash to 0. {} clears the mix: the holding is Unclassified again. A mix
+    applies wherever the security is held; no download replaces it. Purser
+    never guesses one: take it from the fund's fact sheet or prospectus. A
+    fund the bank names by a description instead of a ticker takes a mix
+    and nothing else: pass the description as symbol."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.holdings import prices as price_service
         from purser.holdings.service import symbol_of
+        from purser.investments import allocation
+        from purser.ledger import LedgerError
+        from purser.models import SecurityMix
 
         principal = _principal()
-        normalized = symbol_of(symbol)
-        current = price_service.symbol_settings(session).get(normalized)
-        aliases = dict(current.aliases) if current is not None else {}
-        if coinbase is not None:
-            aliases["coinbase"] = coinbase
-        row = price_service.set_symbol_settings(
-            session,
-            symbol=normalized,
-            skip_providers=skip_providers,
-            aliases=aliases,
-            kind=kind,
-            token=_token_row(session, principal),
-        )
+        token = _token_row(session, principal)
+        settings_given = kind is not None or coinbase is not None or skip_providers is not None
+        try:
+            normalized: str | None = symbol_of(symbol)
+        except LedgerError:
+            if mix is None:
+                raise
+            if settings_given:
+                raise LedgerError(
+                    f"{symbol.strip()} is not a ticker: only its mix can be set"
+                ) from None
+            normalized = None
+        row = price_service.symbol_settings(session).get(normalized) if normalized else None
+        if settings_given:
+            aliases = dict(row.aliases) if row is not None else {}
+            if coinbase is not None:
+                aliases["coinbase"] = coinbase
+            row = price_service.set_symbol_settings(
+                session,
+                symbol=symbol,
+                skip_providers=skip_providers,
+                aliases=aliases,
+                kind=kind,
+                token=token,
+            )
+        stored = None
+        if mix is not None:
+            # A mix alone writes no price setting (and no audit row for one).
+            stored = allocation.set_mix(
+                session, symbol=symbol, mix=allocation.parse(mix) or None, token=token
+            )
+        else:
+            stored = session.get(SecurityMix, allocation.mix_key(symbol))
         return {
-            "symbol": normalized,
+            "symbol": normalized or allocation.mix_key(symbol),
             "kind": row.kind if row is not None else "security",
             "coinbase": (row.aliases or {}).get("coinbase") if row is not None else None,
             "skip_providers": row.price_by_hand if row is not None else False,
+            "mix": allocation.view(stored),
         }
 
     return await _run(op)
+
+
+@audited_tool(kind="write", entity="target_mix", scope="write", emits=NOTHING)
+async def set_target_mix(
+    mix: dict[str, str],
+    account: str | None = None,
+    group: Literal["brokerage", "retirement", "other"] | None = None,
+) -> dict[str, Any]:
+    """Set the person's own target asset mix for a scope (write scope): all
+    investment accounts (no account or group), an account group (group), or
+    one open investment account (account: UUID or path). Each scope has its
+    own target; none inherits another's. Set it only with the shares the
+    person gives you, never ones you choose.
+
+    mix: each asset class's percent in a string ({"us_stocks": "60",
+    "bonds": "40"}): us_stocks, international_stocks, bonds, cash,
+    real_estate, commodities, crypto, other (a class left out is 0; up to 4
+    decimal places). The shares must add up to exactly 100. {} clears it.
+
+    asset_mix for the same scope then shows how far each class is from the
+    target, in points and in dollars. Purser shows how far the mix is from
+    the target and never says what to buy or sell."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import ledger
+        from purser.investments import allocation
+
+        principal = _principal()
+        token = _token_row(session, principal)
+        account_id = ledger.resolve_account(session, account).id if account is not None else None
+        row = allocation.set_target(
+            session,
+            account_id=account_id,
+            group=group,
+            mix=allocation.parse(mix) or None,
+            token=token,
+        )
+        return {
+            "scope": allocation.scope_key(account_id, group),
+            "mix": allocation.view(row),
+            "origin": row.origin if row is not None else None,
+        }
+
+    return await _run(op)
+
+
+# The most rows investment_performance's by-account or by-holding table
+# returns (DESIGN §10, #738): a short table of computed rows, largest end
+# value first, the rest counted in rows_omitted.
+PERFORMANCE_MAX_ROWS = 12
+# The largest answer that bound allows, in characters of JSON (DESIGN §10):
+# ten accounts' table, or twelve holding rows, with two benchmarks (about
+# 4,100 measured); with an eight-leg target mix beside a symbol (decision
+# 374), about 4,700.
+PERFORMANCE_MAX_CHARS = 5000
+
+
+def performance_scope_uri(
+    account_id: str | None,
+    symbol: str | None,
+    period: str | None,
+    start: str | None,
+    end: str | None,
+    group: str | None = None,
+    tax_treatment: str | None = None,
+) -> str:
+    """The purser:// URI of the full daily series behind an answer."""
+    if symbol is not None:
+        if account_id is not None:
+            scope = f"holding:{account_id}:{symbol}"
+        elif group is not None:
+            scope = f"holding:group:{group}:{symbol}"
+        elif tax_treatment is not None:
+            scope = f"holding:tax:{tax_treatment}:{symbol}"
+        else:
+            scope = f"holding:all:{symbol}"
+    elif account_id is not None:
+        scope = f"account:{account_id}"
+    elif group is not None:
+        scope = f"group:{group}"
+    elif tax_treatment is not None:
+        scope = f"tax:{tax_treatment}"
+    else:
+        scope = "all"
+    window = f"{start}_{end}" if start is not None and end is not None else (period or "1y")
+    return f"purser://investment-performance/{scope}/{window}"
+
+
+@audited_tool(
+    kind="read",
+    entity="holding",
+    scope="read",
+    # A lot's own figures are one holding's amounts, withheld with amounts
+    # as REST withholds them; everything else is an aggregate.
+    emits=Emits(
+        amount=(
+            "lot.remaining_basis",
+            "lot.unrealized_gain",
+            "lot.total_return",
+            "lot.benchmark_return",
+        )
+    ),
+)
+async def investment_performance(
+    account: str | None = None,
+    group: Literal["brokerage", "retirement", "other"] | None = None,
+    tax_treatment: Literal["taxable", "tax_deferred", "tax_free"] | None = None,
+    symbol: str | None = None,
+    lot: str | None = None,
+    period: Literal["1m", "3m", "6m", "ytd", "1y", "3y", "5y", "all"] = "1y",
+    start: str | None = None,
+    end: str | None = None,
+    benchmark: list[str] | None = None,
+    by: Literal["account", "holding", "tax_treatment", "asset_class"] | None = None,
+) -> CallToolResult:
+    """Investment performance, computed by Purser so you never do the
+    arithmetic: what the investments earned apart from the money put in.
+
+    Scope: every investment account (default), an account group (group:
+    brokerage, retirement, other), a tax type (tax_treatment), one account
+    (UUID or path), a holding (symbol, across the accounts or in the account named), or one
+    lot (lot id, since it was acquired). Period: 1m 3m 6m ytd 1y 3y 5y all,
+    or start and end (ISO dates; end alone is "as of"). A period starting
+    before the scope's history is clamped to its first day (clamped_from).
+
+    figures: start_value, end_value, money_added (net of withdrawals:
+    transfers, contributions, employer match, shares that arrived with no
+    cash at that day's value), joined (accounts that joined or left
+    tracking), gain (end - start - money added - joined), income (dividends
+    and other income), fees, market_gain; your_return (money-weighted: the
+    whole period up to a year, a yearly rate after; a percentage),
+    investment_return (time-weighted). steps: where the change came from,
+    in cents, summing exactly. benchmarks: up to two symbols (default: the
+    first configured) given the same dated deposits, total return; reason
+    when there are no figures (no_provider, pending, no_closes,
+    no_total_return). benchmark mix:target is "Your target mix": one ETF
+    per class the scope's target weights (set_target_mix), at that weight,
+    rebalanced daily, today's target applied to the whole period (name,
+    legs, note); it compares the whole scope only, so rows, a holding and a
+    lot have none against it (scope_only), and no_target or
+    no_class_benchmark say why it has no figures. by=account, by=holding, by=tax_treatment or
+    by=asset_class adds rows (at most 12, the rest counted in rows_omitted;
+    a holding table ends with "Cash and other" so it adds up; a holding
+    row's gain counts what it paid out to cash, as its return does). By
+    asset class, each holding counts in each class by its mix
+    (set_symbol_settings mix), in Unclassified without one; Cash holds the
+    account cash and everything else the holdings do not carry. A holding
+    adds holding: gain_on_it (with what it paid out), paid_out (dividends
+    to cash), security_return, and the first benchmark's own total return
+    over the same days with the points between them (benchmark_return,
+    security_vs_benchmark_points); a lot adds lot: unrealized_gain and
+    total_return. Every figure Purser cannot work out
+    is null with a reason. The full daily series is at series_uri, with
+    the first configured benchmark beside it, never the target mix."""
+
+    def op(session: Session) -> CallToolResult:
+        import uuid as uuid_module
+
+        from purser import ledger
+        from purser.api.investments import to_out
+        from purser.investments import performance as service
+
+        account_id = ledger.resolve_account(session, account).id if account is not None else None
+        result = service.compute(
+            session,
+            account_id=account_id,
+            group=group,
+            tax_treatment=tax_treatment,
+            symbol=symbol,
+            lot_id=uuid_module.UUID(lot) if lot is not None else None,
+            period=None if start is not None else period,
+            start=date_type.fromisoformat(start) if start is not None else None,
+            end=date_type.fromisoformat(end) if end is not None else None,
+            benchmarks=benchmark,
+            breakdown=by,
+        )
+        out = to_out(result).model_dump(
+            mode="json", by_alias=True, exclude={"series"}, exclude_none=True
+        )
+        scope_out = out["scope"]
+        scope_out["accounts"] = len(scope_out.pop("account_ids"))
+        if "holding" in out:
+            # The days a holding's count changed are chart data, one per
+            # purchase: unbounded, so they stay behind series_uri.
+            out["holding"].pop("changes", None)
+        rows = _fold_rows(out.pop("rows", []), result.scope.kind) if by is not None else []
+        for row in rows:
+            # The budget: paid_out is inside the row's gain, and the web
+            # page's link (account_id) means nothing to an agent here.
+            row.pop("paid_out", None)
+            row.pop("account_id", None)
+        if by is not None:
+            out["rows"] = rows
+        _to_cents(out)
+        if result.lot is None:
+            out["series_uri"] = performance_scope_uri(
+                str(account_id) if account_id else None,
+                result.scope.symbol if result.scope.kind == "holding" else None,
+                None,
+                result.start.isoformat(),
+                result.end.isoformat(),
+                group=group,
+                tax_treatment=tax_treatment,
+            )
+        return presentation.three_tier(_performance_headline(out), out)
+
+    return await _run(op)
+
+
+# asset_mix (#1345, decision 349): at most this many unclassified symbols or
+# class parts are listed, largest first, while the answer stays within
+# ASSET_MIX_MAX_CHARS characters of JSON (DESIGN §10, #738); the rest are
+# counted. A plan fund's description costs its length, not a fixed slot.
+ASSET_MIX_MAX_ITEMS = 12
+ASSET_MIX_MAX_CHARS = 2500
+
+
+def _mix_share(value: Decimal | None) -> str | None:
+    return str(value) if value is not None else None
+
+
+def _fit_items(
+    out: dict[str, Any],
+    holder: dict[str, Any],
+    key: str,
+    items: list[dict[str, Any]],
+    offset: int = 0,
+) -> None:
+    """``fitting.fit_items`` within asset_mix's bounds."""
+    fitting.fit_items(
+        out,
+        holder,
+        key,
+        items,
+        offset,
+        max_items=ASSET_MIX_MAX_ITEMS,
+        max_chars=ASSET_MIX_MAX_CHARS,
+    )
+
+
+@audited_tool(kind="read", entity="holding", scope="read", emits=NOTHING)
+async def asset_mix(
+    account: str | None = None,
+    group: Literal["brokerage", "retirement", "other"] | None = None,
+    tax_treatment: Literal["taxable", "tax_deferred", "tax_free"] | None = None,
+    as_of: str | None = None,
+    asset_class: Literal[
+        "us_stocks",
+        "international_stocks",
+        "bonds",
+        "cash",
+        "real_estate",
+        "commodities",
+        "crypto",
+        "other",
+        "unclassified",
+    ]
+    | None = None,
+    location: Literal["tax_treatment", "group"] | None = None,
+    offset: int = 0,
+) -> CallToolResult:
+    """The asset mix of the investments, computed by Purser: how much sits
+    in US stocks, international stocks, bonds, cash, real estate,
+    commodities, crypto and other. Purser counts a fund by what it holds:
+    each holding by the mix set for it (set_symbol_settings mix), a crypto
+    symbol as crypto, account cash as cash. A holding with no mix set is
+    unclassified: Purser never guesses one.
+
+    Scope: every open brokerage account (default), an account group
+    (group), a tax type (tax_treatment) or one account (UUID or path).
+    as_of (ISO date): the mix on a past day, from the holdings then,
+    counted with today's mixes.
+    total is the Holdings total for the same scope and day.
+
+    classes: each class's value, share of the total (percent) and how many
+    holdings it counts. unclassified: its value and share, and its symbols,
+    largest first, up to 12 at a time (symbols_omitted counts the rest):
+    after classifying them with set_symbol_settings(mix=...), read again
+    for the next. asset_class lists that class's holdings instead (symbol,
+    value, share, weight: the percent of the holding counted in the class,
+    source: set, crypto or cash; account cash has no symbol), up to 12
+    (parts_omitted). offset skips that many of the list, largest first:
+    symbols_next_offset (parts_next_offset) is where the next page starts.
+    A classified holding leaves the unclassified list, so to page past
+    ones you could not classify, pass the number you left. location adds
+    where each class sits: a row per class with its value by tax type or by
+    account group, and the column totals.
+    target: present when the person set a target for exactly this scope
+    (set_target_mix; a tax type and a past as_of never have one): its scope, who set it, and
+    a row per class with a value or a target, with target (percent),
+    share, drift_points (share less target) and drift_value (value less the
+    target's share of the total); unclassified has no target, so the
+    drift_values and its value add up to 0. A drift is a distance from the
+    person's own target, never advice: never say what to buy or sell.
+    truncated says something was left out. Money in cents, rounded so that
+    every set adds up: the classes to the total, a class's holdings to the
+    class, the grid to its rows and columns. series_uri is the mix over
+    time (every day of the year to as_of, through read_series), which
+    applies today's mixes to past holdings."""
+
+    def op(session: Session) -> CallToolResult:
+        from purser import ledger
+        from purser.investments import allocation
+
+        day = date_type.fromisoformat(as_of) if as_of is not None else None
+        if day is not None and day > clock.ledger_today():
+            raise ValueError("as_of is in the future")
+        if offset < 0:
+            raise ValueError("offset cannot be negative")
+        account_id = ledger.resolve_account(session, account).id if account is not None else None
+        answer = allocation.mix(
+            session,
+            account_id=account_id,
+            group=group,
+            tax_treatment=tax_treatment,
+            as_of=day,
+            quantum=allocation.CENT,
+        )
+        by_class = {c.asset_class: c for c in answer.classes}
+        unclassified: dict[str, Any] = {
+            "value": _cents(answer.unclassified.value),
+            "share": _mix_share(answer.unclassified.share),
+        }
+        out: dict[str, Any] = {
+            "as_of": answer.as_of.isoformat(),
+            "total": _cents(answer.total),
+            "classes": [
+                {
+                    "class": c.asset_class,
+                    "value": _cents(c.value),
+                    "share": _mix_share(c.share),
+                    "holdings": c.holdings,
+                }
+                for c in answer.classes
+                if c.parts  # a target's class nothing is in is listed under target only
+            ],
+            "unclassified": unclassified,
+            "series_uri": _mix_series_uri(account_id, group, tax_treatment, day),
+        }
+        if answer.target is not None:
+            out["target"] = {
+                "scope": allocation.scope_key(answer.target.account_id, answer.target.group),
+                "origin": answer.target.origin,
+                "classes": [
+                    {
+                        "class": c.asset_class,
+                        "target": _mix_share(c.target_share),
+                        "share": _mix_share(c.share),
+                        "drift_points": _mix_share(c.drift_points),
+                        "drift_value": _cents(c.drift_value),
+                    }
+                    for c in answer.classes
+                ],
+            }
+        if location is not None:
+            out["location"] = {
+                "by": location,
+                "rows": [
+                    {
+                        "class": row.asset_class,
+                        **{cell.key: _cents(cell.value) for cell in row.cells},
+                    }
+                    for row in getattr(answer.location, location)
+                ],
+                "totals": {t.key: _cents(t.value) for t in answer.location.totals[location]},
+            }
+        if asset_class is not None:
+            found = by_class.get(asset_class)
+            parts = []
+            for p in found.parts if found is not None else []:
+                item: dict[str, Any] = {} if p.symbol is None else {"symbol": p.symbol}
+                item.update(
+                    value=_cents(p.value),
+                    share=_mix_share(p.share),
+                    weight=_plain(p.weight),
+                    source=p.source,
+                )
+                parts.append(item)
+            _fit_items(out, out, "parts", parts, offset)
+        else:
+            symbols = [
+                {"symbol": s.symbol, "value": _cents(s.value)}
+                | ({"name": s.name} if s.name and s.name != s.symbol else {})
+                for s in answer.unclassified.symbols
+            ]
+            _fit_items(out, unclassified, "symbols", symbols, offset)
+        return presentation.three_tier(_mix_headline(out), out)
+
+    return await _run(op)
+
+
+def _mix_series_uri(
+    account_id: uuid.UUID | None,
+    group: str | None,
+    tax_treatment: str | None,
+    as_of: date_type | None,
+) -> str:
+    """The purser:// URI of the scope's daily mix over the year ending on
+    the answer's day (today without ``as_of``)."""
+    if account_id is not None:
+        scope = f"account:{account_id}"
+    elif group is not None:
+        scope = f"group:{group}"
+    elif tax_treatment is not None:
+        scope = f"tax:{tax_treatment}"
+    else:
+        scope = "all"
+    if as_of is None:
+        return f"purser://asset-mix/{scope}/1y"
+    from purser.investments.performance import years_back
+
+    first = years_back(as_of, 1) + timedelta(days=1)
+    return f"purser://asset-mix/{scope}/{first.isoformat()}_{as_of.isoformat()}"
+
+
+def _mix_headline(out: dict[str, Any]) -> str:
+    """One sentence: the total and each class's share."""
+    if not out["classes"]:
+        return f"No investments to count on {out['as_of']}."
+    shares = ", ".join(
+        f"{c['class']} {c['share']}%" if c["share"] is not None else f"{c['class']} {c['value']}"
+        for c in out["classes"]
+    )
+    headline = f"Asset mix on {out['as_of']}, total {out['total']}: {shares}."
+    target = out.get("target")
+    if target is not None:
+        drifts = ", ".join(
+            f"{c['class']} {c['drift_points']} pts"
+            for c in target["classes"]
+            if c["drift_points"] is not None
+        )
+        headline += f" Drift from the target: {drifts}." if drifts else " A target is set."
+    return headline
+
+
+_MONEY_KEYS = frozenset(
+    {
+        "start_value",
+        "end_value",
+        "joined",
+        "money_added",
+        "gain",
+        "income",
+        "fees",
+        "market_gain",
+        "money_in",
+        "money_out",
+        "difference_value",
+        "gain_on_it",
+        "paid_out",
+        "remaining_basis",
+        "unrealized_gain",
+        "amount",
+    }
+)
+
+
+def _to_cents(node: Any) -> None:
+    """Money as cents in the answer (the stored four places only burn the
+    budget); rates and counts stay as they are."""
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in _MONEY_KEYS and isinstance(value, str):
+                node[key] = str(Decimal(value).quantize(Decimal("0.01")))
+            else:
+                _to_cents(value)
+    elif isinstance(node, list):
+        for item in node:
+            _to_cents(item)
+
+
+def _fold_rows(rows: list[dict[str, Any]], scope_kind: str) -> list[dict[str, Any]]:
+    """At most ``PERFORMANCE_MAX_ROWS`` rows: the largest kept, the rest
+    folded into one row (its figures summed, no return) so the table still
+    adds up; a holding table's "Cash and other" row stays last."""
+    other = [r for r in rows if r["kind"] == "other"]
+    items = [r for r in rows if r["kind"] != "other"]
+    room = PERFORMANCE_MAX_ROWS - len(other)
+    if len(items) <= room:
+        return rows
+    kept, rest = items[: room - 1], items[room - 1 :]
+    folded: dict[str, Any] = {
+        "kind": "others",
+        "key": "others",
+        "name": {"holding": "Other holdings", "account": "Other accounts"}.get(
+            rest[0]["kind"], "Others"
+        ),
+        "count": len(rest),
+    }
+    for key in ("start_value", "money_added", "joined", "gain", "end_value"):
+        folded[key] = str(sum((Decimal(r.get(key, "0")) for r in rest), Decimal(0)))
+    return [*kept, folded, *other]
+
+
+def _performance_headline(out: dict[str, Any]) -> str:
+    """One sentence: the gain after money added, your return, the first
+    benchmark with the same deposits."""
+    period = out["period"]
+    span = f"{period['start']} to {period['end']}"
+    if out.get("lot") is not None:
+        lot = out["lot"]
+        total = lot["total_return"]
+        rate = (
+            f"{total['value']}%"
+            if total.get("value") is not None
+            else f"no return ({total.get('reason')})"
+        )
+        gain = lot.get("unrealized_gain")
+        text = f"Lot acquired {lot['acquired_on']}: total return {rate}"
+        return text + (f"; unrealized gain {gain}." if gain is not None else ".")
+    fig = out["figures"]
+    mine = fig["your_return"]
+    rate = (
+        f"{mine['value']}%{' a year' if mine['basis'] == 'yearly' else ''}"
+        if mine.get("value") is not None
+        else f"no rate ({mine.get('reason')})"
+    )
+    text = f"Gain {fig['gain']} over {span} after {fig['money_added']} added"
+    if Decimal(fig.get("joined", "0")) != 0:
+        text += f" and {fig['joined']} joining or leaving tracking"
+    text += f"; your return {rate}"
+    for bench in out["benchmarks"][:1]:
+        returned = bench.get("return") or {}
+        label = _benchmark_label(bench)
+        if returned.get("value") is not None:
+            text += f"; {label} with the same deposits {returned['value']}%"
+            if bench.get("difference_points") is not None:
+                text += f" ({bench['difference_points']} pts)"
+        else:
+            text += f"; {label}: {bench.get('reason')}"
+    return text + "."
+
+
+def _benchmark_label(bench: dict[str, Any]) -> str:
+    """A benchmark as the headline names it: its symbol, or the target
+    mix's name with its legs and that today's target applies (decision
+    374)."""
+    from purser.investments import performance as service
+
+    if bench.get("name") is None:
+        return str(bench["symbol"])
+    legs = [
+        service.Leg(leg["class"], Decimal(leg["weight"]), leg.get("symbol"))
+        for leg in bench.get("legs", [])
+    ]
+    return service.benchmark_label(bench["symbol"], bench["name"], legs)

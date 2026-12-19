@@ -446,7 +446,9 @@ async def forecast_balance(
     the schedule's own (fixed or an estimate — later card payments sized
     from the cycle are the average of past statements). An estimated event
     may carry range {low, high}: the min and max of its schedule's newest
-    six settled amounts and its own;
+    six settled amounts and its own; opening_shortfall (present only when
+    true) says today's opening balance is already below the floor, which
+    the low on day 0 can hide when a deposit is due today;
     low.range {low, high, low_date} is the projected low with every ranged
     event at its worst and at its best, and the headline names what could
     take the account under its floor. days is 1..365. events lists
@@ -540,6 +542,9 @@ async def forecast_balance(
             "end_balance": _cents(fc.days[-1].balance),
             "min_balance": _cents(fc.min_balance),
             **({"is_credit_card": True} if is_card else {}),
+            # The opening balance already under the floor (#1333): the
+            # chart read's "below zero now". Only when true (guardrail 6).
+            **({"opening_shortfall": True} if fc.opening_shortfall else {}),
             "low": {"date": low_date, "balance": _cents(minimum.balance)},
             "coverage": coverage,
             "events": [],

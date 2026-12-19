@@ -4,11 +4,11 @@ import { Hint } from "./Tooltip";
  * <details>: keyboard and screen-reader friendly with no script, and themed
  * only through the CSS variables. */
 const EXAMPLES: [string, string][] = [
-  ["coffee", "payee, description or memo contains it"],
+  ["coffee", "payee, bank text or memo contains it"],
   ["whole foods", "both words, anywhere"],
   ['"whole foods"', "the exact phrase"],
   ["-refund", "leave out rows that match"],
-  ["payee:costco", "only the payee (also desc:, memo:)"],
+  ["payee:costco", "only the payee (also desc: for bank text, memo:)"],
   ["account:checking", "account name or path"],
   ["category:dining", "category, with its subcategories"],
   ["amount:>100", "size of the amount (also 42.10, 10..20)"],

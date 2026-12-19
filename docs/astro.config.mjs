@@ -20,7 +20,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'Purser',
-      description: 'The privately hosted finance back-end, designed for use by your personal AI Agent.',
+      description: 'Self-hosted personal finance with a web app, a Linux preview and access for your own AI agent.',
       favicon: '/favicon.svg',
       // Purser's green as the site accent, and the home page's layout (#1200).
       customCss: ['./src/styles/theme.css', './src/styles/landing.css'],
@@ -43,14 +43,55 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'Purser',
           description:
-            'Privately hosted finance back-end for your personal AI agent. Mostly headless, with the Purser UI, MCP and REST interfaces, and controls for sharing financial data.',
+            'Self-hosted personal finance. Use the web app or Linux preview, and connect your own agent over MCP or REST with permissions you choose.',
         }),
         starlightMdTxt({ format: '.md.txt' }),
         starlightLinksValidator({ errorOnRelativeLinks: false }),
       ],
       sidebar: [
-        { label: 'Tutorials', items: [{ autogenerate: { directory: 'tutorials' } }] },
-        { label: 'How-to', items: [{ autogenerate: { directory: 'how-to' } }] },
+        {
+          label: 'Get started',
+          items: ['tutorials/quickstart', 'tutorials/ai-setup', 'how-to/clients', 'how-to/connect-an-agent'],
+        },
+        {
+          label: 'Accounts and imports',
+          items: [
+            'how-to/simplefin', 'how-to/move-from-quicken-mac',
+            'how-to/import-qif-csv', 'how-to/starting-balance',
+          ],
+        },
+        {
+          label: 'Everyday finances',
+          items: [
+            'how-to/search-transactions', 'how-to/review-new-transactions', 'how-to/split-transactions',
+            'how-to/transfers', 'how-to/rules', 'how-to/suggestions', 'how-to/reconcile-an-account',
+            'how-to/schedules-and-bills', 'how-to/budgets',
+          ],
+        },
+        {
+          label: 'Investments, assets and loans',
+          collapsed: true,
+          items: [
+            'how-to/manual-holdings', 'how-to/brokerage-trades', 'how-to/lots-and-awards',
+            'how-to/crypto', 'how-to/hand-valued-assets', 'how-to/track-a-loan',
+          ],
+        },
+        {
+          label: 'Work with your agent',
+          items: [
+            'how-to/agent-ui', 'how-to/decide-from-a-chat', 'how-to/agent-skills',
+            'how-to/ask-before-writes', 'how-to/watch-for-events', 'how-to/openclaw-webhooks',
+          ],
+        },
+        {
+          label: 'Run your server',
+          collapsed: true,
+          items: [
+            'how-to/docker-compose', 'how-to/macos-uvx', 'how-to/kubernetes-helm',
+            'how-to/reverse-proxy', 'how-to/oidc', 'how-to/forgot-password',
+            'how-to/backup-restore', 'how-to/local-model', 'how-to/grafana',
+          ],
+        },
         {
           label: 'Reference',
           items: [
@@ -58,10 +99,11 @@ export default defineConfig({
             'reference/configuration',
             'reference/cli',
             'reference/events-webhooks',
+            'reference/live',
             ...openAPISidebarGroups,
           ],
         },
-        { label: 'Explanation', items: [{ autogenerate: { directory: 'explanation' } }] },
+        { label: 'How Purser works', items: [{ autogenerate: { directory: 'explanation' } }] },
       ],
     }),
   ],

@@ -1,13 +1,15 @@
 """Role commands: one image, multiple roles (serve / worker / migrate)."""
 
+import contextlib
 import ctypes
+import functools
+import socket
 import sys
 import time
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-import uvicorn
 from sqlalchemy import Connection, create_engine, text
 from sqlalchemy.pool import NullPool
 
@@ -242,7 +244,7 @@ def keygen() -> None:
 def migrate() -> None:
     """Apply database migrations to head."""
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
     log.info("migrations applied")
 
@@ -253,6 +255,18 @@ def serve() -> None:
     _require_encryption_key()
     settings = get_settings()
     configure_logging(settings.log_level)
+    processes = settings.serve_processes
+    if processes > 1 and not (settings.disable_scheduler or settings.inert):
+        # Every serve process would run every job (decision 376): the jobs
+        # take no lock against each other.
+        typer.echo(
+            f"error: PURSER_SERVE_PROCESSES is {processes}: more than one serve process "
+            "needs the scheduled jobs in a separate `purser worker`. Set "
+            "PURSER_DISABLE_SCHEDULER=1 here and run exactly one worker "
+            "(docker-compose.split.yml), or set PURSER_SERVE_PROCESSES=1.",
+            err=True,
+        )
+        raise typer.Exit(1)
     _run_migrations_checked()
     log.info("migrations applied")
     _convert_split_backing()
@@ -261,30 +275,106 @@ def serve() -> None:
     from purser.admin import setup_code
 
     setup_code.announce()
+    # The HTTPS port for native clients (#1332, decision 362): Purser's own
+    # certificate authority, created on the first start, signs this
+    # process's server certificate. Before the scheduler starts, and never
+    # fatal: None (logged) leaves the HTTP port serving alone. Several serve
+    # processes (decision 376) each prepare their own, in the child.
+    from purser import servers, tls
+
+    renewer = tls.prepare(settings) if processes == 1 else None
 
     scheduler = None
-    if settings.inert:
-        # A copy started inert (#813, decision 200): no job runs, and every
-        # outbound call refuses (purser.inert). The web app and API serve.
-        log.warning("purser started inert: no scheduler, no outbound calls")
-    elif not settings.disable_scheduler:
-        from purser.due_entries import run_job as promote_due_entries
-        from purser.scheduler import build_scheduler
+    caught: list[int] = []
+    try:
+        if settings.inert:
+            # A copy started inert (#813, decision 200): no job runs, and every
+            # outbound call refuses (purser.inert). The web app and API serve.
+            log.warning("purser started inert: no scheduler, no outbound calls")
+        elif not settings.disable_scheduler:
+            from purser.due_entries import run_job as promote_due_entries
+            from purser.scheduler import build_scheduler
 
-        promote_due_entries()
-        scheduler = build_scheduler()
-        scheduler.start()
-    # Searchable text in memory (#141, DESIGN §9), built in the background:
-    # searches decrypt per row until it is ready, so serving never waits.
-    from purser.search import textcache
+            promote_due_entries()
+            scheduler = build_scheduler()
+            scheduler.start()
+        _log_forwarded_trust()
+        if processes == 1:
+            # Searchable text in memory (#141, DESIGN §9), built in the
+            # background: searches decrypt per row until it is ready, so
+            # serving never waits.
+            from purser.search import textcache
 
-    textcache.start_background()
-    # Forwarded headers only from the proxies the operator names (#784,
-    # decision 164). The app applies them itself (api.middleware.
-    # ForwardedHeaders, from FORWARDED_ALLOW_IPS), so uvicorn's own proxy
-    # handling is off: its default believes X-Forwarded-For and
-    # X-Forwarded-Proto from 127.0.0.1 and ::1, which let any caller on
-    # loopback pick its own throttle key.
+            textcache.start_background()
+            caught = servers.run(renewer, https_port=settings.https_port, **_server_options())
+        else:
+            http, https, https_failure = servers.bind_ports(
+                settings.host, settings.port, 0 if settings.inert else settings.https_port
+            )
+            _check_connection_budget(processes)
+            # The children open their own connections; this process keeps none.
+            from purser.db import get_engine
+
+            get_engine().dispose()
+            caught = servers.supervise(processes, _serve_process, http, https, https_failure)
+    finally:
+        if scheduler is not None:
+            scheduler.shutdown(wait=False)
+    servers.reraise(caught)
+
+
+def _connections_allowed() -> int:
+    """How many connections the database admits for Purser's role: its
+    max_connections less those reserved for superusers (and, from Postgres
+    16, for roles granted pg_use_reserved_connections)."""
+    from purser.db import get_engine
+
+    with get_engine().connect() as connection:
+        return int(
+            connection.execute(
+                text(
+                    "SELECT current_setting('max_connections')::int"
+                    " - current_setting('superuser_reserved_connections')::int"
+                    " - coalesce(current_setting('reserved_connections', true)::int, 0)"
+                )
+            ).scalar_one()
+        )
+
+
+def _check_connection_budget(processes: int) -> None:
+    """Several serve processes can together open more connections than the
+    database admits (decision 376). The extra ones open only under load, so
+    an instance that never reaches it would run fine: say so loudly at start
+    rather than refuse, and let the operator choose the fix."""
+    from purser.db import SERVE_PROCESS_CONNECTIONS, WORKER_CONNECTIONS
+
+    needed = processes * SERVE_PROCESS_CONNECTIONS + WORKER_CONNECTIONS
+    allowed = _connections_allowed()
+    if needed > allowed:
+        log.error(
+            "database connections may run out",
+            serve_processes=processes,
+            needed=needed,
+            allowed=allowed,
+            consequence=(
+                "under load the database refuses new connections and requests fail; "
+                f"each serve process can open {SERVE_PROCESS_CONNECTIONS} and the worker "
+                f"about {WORKER_CONNECTIONS}"
+            ),
+            fix=(
+                f"raise the database's max_connections to at least {needed + 3}, "
+                "or lower PURSER_SERVE_PROCESSES"
+            ),
+        )
+
+
+def _log_forwarded_trust() -> None:
+    """Forwarded headers only from the proxies the operator names (#784,
+    decision 164). The app applies them itself (api.middleware.
+    ForwardedHeaders, from FORWARDED_ALLOW_IPS), so uvicorn's own proxy
+    handling is off: its default believes X-Forwarded-For and
+    X-Forwarded-Proto from 127.0.0.1 and ::1, which let any caller on
+    loopback pick its own throttle key."""
     from purser import network
 
     trusted = network.trusted_proxies()
@@ -292,7 +382,9 @@ def serve() -> None:
         log.info(
             "forwarded headers not trusted",
             reason=f"{network.TRUST_SETTING} is not set",
-            hint=f"needed only behind a reverse proxy: set {network.TRUST_SETTING} to its address",
+            hint=(
+                f"needed only behind a reverse proxy: set {network.TRUST_SETTING} to its address"
+            ),
         )
     elif network.trusts_everyone(trusted):
         log.warning(
@@ -306,21 +398,66 @@ def serve() -> None:
         )
     else:
         log.info("forwarded headers trusted", from_addresses=trusted)
-    try:
-        from purser.agent_ui.live_routes import MAX_MESSAGE_BYTES
 
-        uvicorn.run(
-            "purser.api.app:create_app",
-            factory=True,
-            host=settings.host,
-            port=settings.port,
-            log_config=None,
-            proxy_headers=False,
-            ws_max_size=MAX_MESSAGE_BYTES,
-        )
-    finally:
-        if scheduler is not None:
-            scheduler.shutdown(wait=False)
+
+def _server_options() -> dict[str, Any]:
+    """uvicorn's options for a serve process's HTTP server."""
+    from purser.api.app import create_app
+    from purser.live.routes import MAX_SOCKET_FRAME_BYTES
+
+    settings = get_settings()
+    return {
+        # Built once, inside the event loop as before, and shared by both
+        # ports (purser.servers).
+        "app": functools.cache(create_app),
+        "factory": True,
+        "host": settings.host,
+        "port": settings.port,
+        "log_config": None,
+        "proxy_headers": False,
+        "ws_max_size": MAX_SOCKET_FRAME_BYTES,
+    }
+
+
+def _serve_process(
+    index: int,
+    parent: int,
+    http: socket.socket,
+    https: socket.socket | None,
+    https_failure: str | None,
+) -> None:
+    """One of several serve processes (decision 376), started by
+    ``servers.supervise`` on the ports the parent bound. It serves exactly
+    as a single ``purser serve`` does, with its own server certificate (decision
+    361), live listener, sign-in throttles and search text cache; the parent
+    ran the migrations and runs no scheduler."""
+    from purser import servers, tls
+
+    servers.child_started(parent)
+    settings = get_settings()
+    configure_logging(settings.log_level)
+    if https_failure is not None:
+        # The parent could not bind the HTTPS port and logged why; this
+        # process reports the same reason as its own HTTPS status.
+        tls.set_https_status("failed", f"the port could not be bound: {https_failure}")
+        renewer = None
+    else:
+        renewer = tls.prepare(settings)
+    from purser.search import textcache
+
+    textcache.start_background()
+    log.info("serve process started", index=index)
+    caught = servers.run(
+        renewer,
+        https_port=settings.https_port,
+        http_socket=http,
+        https_socket=https,
+        **_server_options(),
+    )
+    # A stop passed on from the parent ends this process as the signal asks;
+    # Ctrl-C's KeyboardInterrupt here would only print a traceback per child.
+    with contextlib.suppress(KeyboardInterrupt):
+        servers.reraise(caught)
 
 
 @app.command()
@@ -337,7 +474,7 @@ def seed_demo(
     recurring bill). Skips silently when the database already holds user
     data unless --force is given."""
     _require_settings()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     from purser.seed import seed_demo_command
 
     seed_demo_command(force=force)
@@ -403,7 +540,7 @@ def reset_password(
     again to replace it, or with `--cancel` to withdraw it.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from purser.admin.password import reset_password_command
@@ -473,7 +610,7 @@ def import_quicken(
     `docker compose exec purser purser import-quicken /data/Example.quicken`.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from purser.admin.quicken import run_import
@@ -496,7 +633,7 @@ def delete_account(
     --yes to execute. Refuses on virtual / SimpleFIN-attached / parent accounts.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from purser.admin.account_delete import run_delete
@@ -524,7 +661,7 @@ def move_opening_balances(
     `transaction.opening_balance_moved`.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from purser.admin.opening_balances import run_move
@@ -577,7 +714,7 @@ def purge_feed_rows(
         )
         raise typer.Exit(2)
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from datetime import date as date_type
@@ -612,7 +749,7 @@ def replay_archive(
     and a re-run is safe.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from datetime import date as date_type
@@ -620,6 +757,35 @@ def replay_archive(
     from purser.admin.feed_repair import run_replay
 
     run_replay(connection_id, since=date_type.fromisoformat(since) if since else None, execute=yes)
+
+
+@admin_app.command("rederive-feed-basis")
+def rederive_feed_basis(
+    ref: str | None = typer.Argument(
+        None, help="Brokerage account path or UUID (omit for every brokerage account)."
+    ),
+    yes: bool = typer.Option(
+        False, "--yes", help="Write the re-derived basis (default reports the counts only)."
+    ),
+) -> None:
+    """Re-derive feed holdings' cost basis from the archived fetches.
+
+    Each feed holdings snapshot's basis is computed again from its own
+    archived fetch, as a sync would store it today (decision 339): the
+    feed's total, shares x purchase price when it sent no cost basis (not
+    under ignore), a cost
+    basis equal to the purchase price times the shares, else as the
+    account's feed_cost_basis setting reads it. Quantities and values are
+    left as recorded; raw_fetches is only read. Dry run by default; safe to
+    re-run.
+    """
+    _require_encryption_key()
+    configure_logging(get_settings().log_level, stderr=True)
+    _run_migrations_checked()
+
+    from purser.admin import feed_basis
+
+    feed_basis.run(ref, execute=yes)
 
 
 merges_app = typer.Typer(
@@ -640,7 +806,7 @@ def merges_preflight() -> None:
     still in the old model. Changes nothing; never migrates. Retired with the
     conversion in the release after the one that ships merges (decision 221)."""
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     import json
 
     from purser import merges
@@ -725,7 +891,7 @@ def purge_retired_rows(
     are batches too — name only the batch you mean.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
     _run_migrations_checked()
 
     from purser.admin.retired_rows import run_purge_retired
@@ -742,6 +908,95 @@ def purge_retired_rows(
     )
 
 
+@admin_app.command("connect-link")
+def connect_link(
+    qr: Annotated[
+        bool, typer.Option("--qr/--no-qr", help="Print the link as a QR code as well.")
+    ] = True,
+    invert: Annotated[
+        bool,
+        typer.Option("--invert", help="Draw the QR code for a terminal with a light background."),
+    ] = False,
+) -> None:
+    """Print the "Connect a device" link for the native Purser apps (#1332).
+
+    The same link Settings -> Agents & API -> Signed-in devices shows, read on the host
+    instead (`docker compose exec purser purser admin connect-link`): the
+    HTTPS address, the fingerprint of Purser's own certificate authority, and
+    the link as a QR code to scan. The web page that shows it is served over
+    plain HTTP on the home network; this is the way to pair, or to check the
+    fingerprint an app shows, without trusting that network. Before printing
+    it connects to the HTTPS port on this machine and checks that the served
+    certificate comes from that authority. Read only."""
+    _require_encryption_key()
+    settings = get_settings()
+    from purser import tls
+    from purser.db import get_sessionmaker
+
+    with get_sessionmaker()() as session:
+        pem = tls.stored_certificate(session)
+    fingerprint = None if pem is None else tls.pem_fingerprint(pem)
+    try:
+        out = tls.connect_link(settings, fingerprint)
+    except tls.HttpsOff:
+        typer.echo("error: HTTPS for the Purser apps is turned off (PURSER_HTTPS_PORT=0)", err=True)
+        raise typer.Exit(1) from None
+    except LookupError:
+        typer.echo(
+            "error: Purser has not created its certificate authority yet: start `purser serve`"
+            " once, then run this again",
+            err=True,
+        )
+        raise typer.Exit(1) from None
+    if pem is not None and out.trust == "purser_ca":
+        host = "127.0.0.1" if settings.host in ("", "0.0.0.0", "::") else settings.host
+        problem = tls.check_served(host, settings.https_port, pem)
+        if problem is not None:
+            typer.echo(
+                f"error: the HTTPS port is not serving this authority's certificate: {problem}."
+                " Check that `purser serve` is running and its log for `https port not served`.",
+                err=True,
+            )
+            raise typer.Exit(1)
+    typer.echo(f"Link:        {out.link}")
+    typer.echo(f"Address:     {out.url}")
+    if out.fingerprint is not None:
+        typer.echo(f"Fingerprint: {out.fingerprint}")
+        typer.echo(
+            "An app trusts Purser's own certificate authority only if its fingerprint is this."
+        )
+        typer.echo("Checked: the HTTPS port on this machine serves a certificate from it.")
+    else:
+        typer.echo("Trust:       the system's (PURSER_PUBLIC_URL is https)")
+    if qr:
+        typer.echo(_terminal_qr(out.link, invert=invert))
+        typer.echo(
+            "The code is drawn for a dark terminal background: on a light one, run this with"
+            " --invert, or copy the link instead."
+        )
+
+
+def _terminal_qr(text: str, *, invert: bool) -> str:
+    """``text`` as a QR code in half-block characters, two module rows per
+    line. Without ``invert`` the light modules are drawn (a dark terminal
+    background shows the dark ones); with it, the dark modules."""
+    import segno
+
+    rows = [list(row) for row in segno.make(text, error="m").matrix_iter(border=2)]
+    if len(rows) % 2:
+        rows.append([0] * len(rows[0]))
+    blocks = {(True, True): "\u2588", (True, False): "\u2580", (False, True): "\u2584"}
+    lines = []
+    for top, bottom in zip(rows[0::2], rows[1::2], strict=True):
+        lines.append(
+            "".join(
+                blocks.get((bool(a) == invert, bool(b) == invert), " ")
+                for a, b in zip(top, bottom, strict=True)
+            )
+        )
+    return "\n".join(lines)
+
+
 @admin_app.command("rotate-key")
 def rotate_key() -> None:
     """Re-encrypt every encrypted column under the new primary key (#137).
@@ -755,7 +1010,7 @@ def rotate_key() -> None:
     restart again afterwards.
     """
     _require_encryption_key()
-    configure_logging(get_settings().log_level)
+    configure_logging(get_settings().log_level, stderr=True)
 
     from purser.admin.rotate_key import run_rotate
 

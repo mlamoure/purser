@@ -30,6 +30,7 @@ from sqlalchemy import Engine, text
 
 import purser.db
 from purser import attention, crypto, review
+from tests import bank_text
 from tests.conftest import MCP_HTTP_TIMEOUT, PinnedClock, today
 from tests.test_matching import _imported
 from tests.test_mcp import LiveServer
@@ -54,6 +55,10 @@ CHECKING = "assets.checking"
 SAVINGS = "assets.savings"
 CARD = "liabilities.card"
 BROKER = "assets.broker"
+# A brokerage account whose holdings are entered in Purser (#1457).
+HELD = "assets.held"
+# Its hand-priced fund, priced last 40 days ago: a stale price.
+STALE_SYMBOL = "EXCIT"
 
 # Payees and texts the world uses: the disclosure test withholds them.
 LATE_PAYEE = "Example Water Co"
@@ -334,7 +339,8 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
     # A trade_rule card: a row on a feed-holdings brokerage account marked
     # as a securities trade, like one marked last month.
     earlier = _ok(
-        c.post(
+        bank_text.post(
+            c,
             "/transactions",
             json={
                 "account": BROKER,
@@ -350,7 +356,8 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
     )
     _ok(c.patch(f"/transactions/{earlier['id']}", json={"securities_trade": True}))
     trade = _ok(
-        c.post(
+        bank_text.post(
+            c,
             "/transactions",
             json={
                 "account": BROKER,
@@ -365,6 +372,35 @@ def build_world(c: TestClient, engine: Engine, clock: PinnedClock) -> dict[str, 
         201,
     )
     _ok(c.patch(f"/transactions/{trade['id']}", json={"securities_trade": True}))
+
+    # A stale price (#1457): a fund in a brokerage account whose holdings are
+    # entered in Purser, priced by hand 40 days ago (past price_stale_days).
+    ids[HELD] = _ok(
+        c.post("/accounts", json={"name": "Held Funds", "type": "brokerage", "path": HELD}), 201
+    )["id"]
+    _ok(c.patch(f"/accounts/{ids[HELD]}", json={"holdings_source": "manual"}))
+    _ok(
+        c.post(
+            f"/accounts/{ids[HELD]}/positions",
+            json={
+                "symbol": STALE_SYMBOL,
+                "quantity": "4",
+                "cost_basis": "100.00",
+                "as_of": (today() - timedelta(days=60)).isoformat(),
+            },
+        ),
+        201,
+    )
+    _ok(
+        c.post(
+            "/prices",
+            json={
+                "symbol": STALE_SYMBOL,
+                "date": (today() - timedelta(days=40)).isoformat(),
+                "close": "30.00",
+            },
+        )
+    )
 
     # Rows to review: a bank-sync row with no category on the card, and a
     # reconciliation adjustment on savings.
@@ -480,7 +516,7 @@ SPEC: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("problem", "sign_changes", "Bank sign changes", ("sign_change",)),
     ("problem", "bank_connections", "Bank connections", ()),
     ("problem", "rules_to_closed_accounts", "Rules to closed accounts", ()),
-    ("decide", "payment_variations", "Payment variations", ("match",)),
+    ("decide", "payment_variations", "Confirm matches", ("match",)),
     ("decide", "possible_transfers", "Possible transfers", ("transfer_pair", "split_backing")),
     ("decide", "split_entries", "Split entries to merge", ()),
     ("decide", "uncategorized", "Uncategorized transactions", ()),
@@ -492,6 +528,7 @@ SPEC: list[tuple[str, str, str, tuple[str, ...]]] = [
     ),
     ("recommended", "category_rules", "Category rules", ("split", "transfer_link", "trade_rule")),
     ("recommended", "uncategorized_other", "Other uncategorized transactions", ()),
+    ("recommended", "stale_prices", "Stale prices", ()),
     ("done", "confirmed_automatically", "Confirmed automatically", ()),
 ]
 COUNTED_LEVELS = ("problem", "decide")
@@ -571,6 +608,16 @@ def _reads(c: TestClient, account: str | None = None) -> list[tuple[str, str, in
                 )
             )["total"]
             out.append((key, level, 1 if rows else 0, [key] if rows else []))
+        elif key == "stale_prices":
+            # The web app's read: the Holdings page's accounts (#1457), each
+            # with a line on a stale price.
+            portfolio = _ok(c.get("/holdings/portfolio", params=params))
+            stale = [
+                a["account_id"]
+                for a in portfolio["accounts"]
+                if any(line["stale_price"] for line in a["lines"])
+            ]
+            out.append((key, level, len(stale), stale[:10]))
         else:
             out.append((key, level, len(confirmed), [r["match_id"] for r in confirmed][:10]))
     return out
@@ -690,6 +737,7 @@ class TestThePicture:
             "recommended_schedules": ["schedule"],
             "category_rules": ["split", "transfer_link", "trade_rule"],
             "uncategorized_other": [],
+            "stale_prices": [],
             "confirmed_automatically": ["auto_confirmed"],
         }
         # The MCP answer's kinds say the same.
@@ -716,7 +764,7 @@ class TestThePicture:
     def test_one_account_narrows_every_count(
         self, world: dict[str, Any], admin_client: TestClient, live_server: LiveServer
     ) -> None:
-        for path in (CHECKING, SAVINGS, CARD, BROKER):
+        for path in (CHECKING, SAVINGS, CARD, BROKER, HELD):
             account_id = world[path]
             expected = _reads(admin_client, account_id)
             _, out = _attention(live_server.url, world["reader"], account=path, limit=10)
@@ -890,12 +938,13 @@ class TestCounting:
         assert text.startswith(
             f"{problems + decide} items need attention ({problems} problems, {decide} to decide): "
             "Late bills 1; Unmatched entries 1; Reconciliation adjustments 1; "
-            "Payment variations 2; "
+            "Confirm matches 2; "
             "Possible transfers 1; Uncategorized transactions 1. "
             "Recommendations: Recommended scheduled transactions 1; Category rules 2; "
             "Other uncategorized transactions "
-            f"{by_key['uncategorized_other']['items'][0]['rows']}."
+            f"{by_key['uncategorized_other']['items'][0]['rows']}; Stale prices 1."
         )
+        assert by_key["stale_prices"]["counted"] == 0
 
     def test_the_uncategorized_window_counts_by_transaction_date(
         self, admin_client: TestClient, live_server: LiveServer
@@ -1153,7 +1202,11 @@ class TestSummaryRoute:
         # only then are they read). The rows with no category that need no
         # review (#796) are counted in the review reasons' statement. Plus one
         # for the active rules whose target account is closed (#1105).
-        assert statements() == before <= 11
+        # Plus one for the brokerage accounts with a stale price (#1457; no
+        # holdings summary is built), and one for the occurrences schedules
+        # entered that may still wait for their bank row (#1453): each is
+        # loaded only once it is late.
+        assert statements() == before <= 13
         assert statements(account_ref=CARD) <= before + 2
 
 
@@ -1183,10 +1236,12 @@ def _fill(action: dict[str, Any], engine: Engine, client: TestClient) -> dict[st
             arguments["amount"] = "-41.00"
         elif name == "date":
             # Paid yesterday (Mark paid), or expected tomorrow (Change
-            # expected date): either way the item leaves the list.
-            arguments["date"] = (
-                today() + timedelta(days=-1 if action["tool"] == "settle_expected" else 1)
-            ).isoformat()
+            # expected date): either way the item leaves the list. A price
+            # recorded for yesterday is current.
+            back = action["tool"] in ("settle_expected", "record_price")
+            arguments["date"] = (today() + timedelta(days=-1 if back else 1)).isoformat()
+        elif name == "close":
+            arguments["close"] = "31.00"
         else:
             raise AssertionError(f"no test value for {name}")
     return arguments
@@ -1245,6 +1300,7 @@ def _source(type_key: str, item: dict[str, Any]) -> str:
         "uncategorized": attention.REVIEW,
         "reconciliation_adjustments": attention.REVIEW,
         "uncategorized_other": attention.UNCATEGORIZED_OTHER,
+        "stale_prices": attention.STALE_PRICES,
         "confirmed_automatically": attention.AUTO_CONFIRMED,
     }[type_key]
 
@@ -1253,7 +1309,10 @@ def _ids(item: dict[str, Any]) -> dict[str, Any]:
     """What actions_for reads besides the item's own keys: for a late bill
     or an unmatched entry, the unmatched report's fields its actions follow
     (its schedule, what the money does, whether a bank feeds the account,
-    whether a series stands behind it)."""
+    whether a series stands behind it); for a stale prices item, its
+    symbols."""
+    if "holdings" in item:
+        return {"symbols": [h["symbol"] for h in item["holdings"]]}
     if "aging_days" not in item:
         return {}
     with purser.db.get_sessionmaker()() as session:
@@ -1283,7 +1342,8 @@ def test_actions_per_group(world: dict[str, Any], live_server: LiveServer) -> No
         ["Mark paid", "Change expected date", "Skip this payment", "Remind me tomorrow"]
     ]
     assert labels["unmatched_entries"] == [["Mark paid"]]
-    assert labels["match"] == [["Confirm", "Not this one"]] * 2
+    assert labels["stale_prices"] == [["Record price"]]
+    assert labels["match"] == [["Confirm match", "Not this one"]] * 2
     assert labels["transfer_pair"] == [["Link as transfer", "Snooze 30d", "Not a transfer"]]
     assert labels["split"] == [
         ["Split like this", "Snooze 30d", "Reject this one", "Never for this payee"]
@@ -1451,6 +1511,10 @@ def test_links_carry_ids_only_and_name_the_item(
                     "attention": ["transactions"],
                     "q": [review.UNCATEGORIZED_OTHER_QUERY],
                 }
+            elif key == "stale_prices":
+                # The account's holdings (#1457).
+                assert url.path == "/"
+                assert query == {"attention": ["holdings"], "account": [item["id"]]}
             else:
                 assert url.path == "/needs-attention"
                 assert query == {"type": [key], "card": [item["id"]]}
@@ -1459,6 +1523,7 @@ def test_links_carry_ids_only_and_name_the_item(
                     key,
                     "review",
                     "transactions",
+                    "holdings",
                     review.UNCATEGORIZED_OTHER_QUERY,
                 ) or uuid.UUID(value)
         for account in group.get("accounts", []):
@@ -1754,7 +1819,7 @@ def test_every_busy_type_shows_its_first_item_at_the_default_limit(
     live_server: LiveServer,
 ) -> None:
     """Decision 148's rule, in practice (#750): with every type but split
-    entries busy (twelve) and both review account lists full, every type
+    entries busy (fourteen) and both review account lists full, every type
     shows at least its first item at the default limit, inside the budget."""
     from purser.mcp.tools_attention import BUDGET_CHARS, DEFAULT_LIMIT, size
 
@@ -1782,11 +1847,11 @@ def test_a_split_combination_shows_its_evidence_inside_the_budget(
     migrated_engine: Engine,
     live_server: LiveServer,
 ) -> None:
-    """All fourteen types busy (#1186, #1188): the split entries item, one
-    account with its combination's evidence, is listed inside the same
+    """All fifteen types busy (#1186, #1188, #1457): the split entries item,
+    one account with its combination's evidence, is listed inside the same
     budget, and every type that counts (problems, to decide) and every
     recommendation still shows its first item. The first round then
-    measures about 15,020 characters, so the last type, what was confirmed
+    measures about 15,720 characters, so the last type, what was confirmed
     automatically, gives way and ``truncated`` says so."""
     from purser.mcp.tools_attention import BUDGET_CHARS, size
 
@@ -2223,3 +2288,218 @@ class TestWidget:
             [("attention_details", {"ids": [str(uuid.uuid4()) for _ in range(51)]})],
         )
         assert result.is_error and "at most 50" in result.content[0].text
+
+
+# --------------------------------------------------------------------------
+# Stale prices (#1457, decision 399)
+# --------------------------------------------------------------------------
+
+
+def _stale_group(account: str | None = None) -> dict[str, Any] | None:
+    with purser.db.get_sessionmaker()() as session:
+        picture = attention.picture(session, account_ref=account, kind="stale_prices")
+    return picture["groups"][0] if picture["groups"] else None
+
+
+def _price_on(c: TestClient, symbol: str, close: str, days_ago: int) -> None:
+    _ok(
+        c.post(
+            "/prices",
+            json={
+                "symbol": symbol,
+                "date": (today() - timedelta(days=days_ago)).isoformat(),
+                "close": close,
+            },
+        )
+    )
+
+
+def test_a_holding_priced_by_hand_long_ago_is_a_recommendation_until_a_newer_price(
+    admin_client: TestClient,
+) -> None:
+    """The issue's acceptance: a fund priced by hand beyond the staleness
+    threshold (7 days by default) is one uncounted item for its account,
+    naming the symbol, the price's date and the value at that price; a
+    newer price removes it. A fund priced inside the threshold is not
+    named."""
+    c = admin_client
+    account = _ok(
+        c.post("/accounts", json={"name": "Plan Funds", "type": "brokerage", "path": HELD}), 201
+    )["id"]
+    _ok(c.patch(f"/accounts/{account}", json={"holdings_source": "manual"}))
+    for symbol in (STALE_SYMBOL, "EXFRESH"):
+        _ok(
+            c.post(
+                f"/accounts/{account}/positions",
+                json={
+                    "symbol": symbol,
+                    "quantity": "4",
+                    "cost_basis": "100.00",
+                    "as_of": (today() - timedelta(days=60)).isoformat(),
+                },
+            ),
+            201,
+        )
+    _price_on(c, STALE_SYMBOL, "30.00", days_ago=8)
+    _price_on(c, "EXFRESH", "20.00", days_ago=7)
+
+    summary = _summary(c)
+    (stale_type,) = [t for t in summary["types"] if t["key"] == "stale_prices"]
+    assert (stale_type["level"], stale_type["count"], stale_type["counted"]) == (
+        "recommended",
+        1,
+        0,
+    )
+    assert summary["counted"] == 0
+    group = _stale_group()
+    assert group is not None
+    (item,) = group["items"]
+    assert item["id"] == account and item["account"] == "Plan Funds"
+    assert item["holdings"] == [
+        {
+            "symbol": STALE_SYMBOL,
+            "price_as_of": (today() - timedelta(days=8)).isoformat(),
+            "value": "120.0000",
+        }
+    ]
+    assert item["url"].endswith(f"/?attention=holdings&account={account}")
+    assert item["actions"] == [
+        {
+            "label": "Record price",
+            "tool": "record_price",
+            "arguments": {"symbol": STALE_SYMBOL},
+            "needs": ["date", "close"],
+        }
+    ]
+    # The holdings summary says the same of the line.
+    lines = _ok(c.get(f"/accounts/{account}/holdings/summary"))["lines"]
+    assert [line["symbol"] for line in lines if line["stale_price"]] == [STALE_SYMBOL]
+
+    _price_on(c, STALE_SYMBOL, "31.00", days_ago=0)
+    assert _stale_group() is None
+    assert next(t for t in _summary(c)["types"] if t["key"] == "stale_prices")["count"] == 0
+
+
+def test_a_feed_fund_valued_from_an_old_close_is_named_and_the_account_narrows(
+    admin_client: TestClient, db_session: Any
+) -> None:
+    """A feed holding the bank values at 0 (a plan-only fund) is valued
+    from the newest close recorded for it (decision 92): an old one is a
+    stale price too. Several stale lines are one item whose Record price
+    asks for the symbol; ``account`` narrows the type to that account."""
+    from purser.models import HoldingsSnapshot
+
+    c = admin_client
+    feed = _ok(
+        c.post("/accounts", json={"name": "Workplace Plan", "type": "brokerage", "path": BROKER}),
+        201,
+    )["id"]
+    _ok(c.post("/accounts", json={"name": "Everyday", "type": "checking", "path": CHECKING}), 201)
+    for symbol in ("EXPLANA", "EXPLANB"):
+        db_session.add(
+            HoldingsSnapshot(
+                account_id=uuid.UUID(feed),
+                as_of=today() - timedelta(days=1),
+                symbol=symbol,
+                quantity=Decimal("10"),
+                market_value=Decimal("0"),
+            )
+        )
+    db_session.commit()
+    _price_on(c, "EXPLANA", "12.00", days_ago=30)
+    _price_on(c, "EXPLANB", "15.00", days_ago=20)
+
+    group = _stale_group()
+    assert group is not None
+    (item,) = group["items"]
+    assert item["id"] == feed
+    assert [(h["symbol"], h["value"]) for h in item["holdings"]] == [
+        ("EXPLANB", "150.0000"),
+        ("EXPLANA", "120.0000"),
+    ]
+    (action,) = item["actions"]
+    assert (action["arguments"], action["needs"]) == ({}, ["symbol", "date", "close"])
+    assert _stale_group(BROKER) is not None
+    assert _stale_group(CHECKING) is None
+    assert (
+        next(t for t in _summary(c, account=CHECKING)["types"] if t["key"] == "stale_prices")[
+            "count"
+        ]
+        == 0
+    )
+
+    _price_on(c, "EXPLANA", "12.50", days_ago=1)
+    _price_on(c, "EXPLANB", "15.50", days_ago=1)
+    assert _stale_group() is None
+
+
+def test_the_stale_count_agrees_with_the_holdings_summary_row_by_row(
+    admin_client: TestClient, db_session: Any
+) -> None:
+    """The count is one statement (no holdings summary is built for it), so
+    it follows the summary's rule row by row: a hand-tracked row of no
+    shares (a sold-out position's tombstone) and a feed row with no close
+    at all (unpriced) are not stale; a feed row valued from an old close
+    is. Each time the summary's count is the picture's items."""
+    from purser.models import HoldingsSnapshot
+
+    c = admin_client
+    manual = _ok(
+        c.post("/accounts", json={"name": "Held Funds", "type": "brokerage", "path": HELD}),
+        201,
+    )["id"]
+    _ok(c.patch(f"/accounts/{manual}", json={"holdings_source": "manual"}))
+    feed = _ok(
+        c.post("/accounts", json={"name": "Workplace Plan", "type": "brokerage", "path": BROKER}),
+        201,
+    )["id"]
+    # A hand-tracked position, then its newest row made a sold-out
+    # tombstone carrying an old price.
+    _ok(
+        c.post(
+            f"/accounts/{manual}/positions",
+            json={
+                "symbol": "EXSOLD",
+                "quantity": "2",
+                "as_of": (today() - timedelta(days=60)).isoformat(),
+            },
+        ),
+        201,
+    )
+    db_session.execute(
+        text(
+            "UPDATE holdings_snapshots SET quantity = 0, market_value = 0, price = 10, "
+            "price_as_of = :old WHERE account_id = :a AND as_of = "
+            "(SELECT max(as_of) FROM holdings_snapshots WHERE account_id = :a)"
+        ),
+        {"a": manual, "old": today() - timedelta(days=90)},
+    )
+    db_session.add(
+        HoldingsSnapshot(
+            account_id=uuid.UUID(feed),
+            as_of=today() - timedelta(days=1),
+            symbol="EXNOCLOSE",
+            quantity=Decimal("3"),
+            market_value=Decimal("0"),
+        )
+    )
+    db_session.commit()
+
+    def agree() -> tuple[int, dict[str, bool]]:
+        count = next(t for t in _summary(c)["types"] if t["key"] == "stale_prices")["count"]
+        group = _stale_group()
+        assert count == (len(group["items"]) if group else 0)
+        lines = {
+            line["symbol"]: line["stale_price"]
+            for account in (manual, feed)
+            for line in _ok(c.get(f"/accounts/{account}/holdings/summary"))["lines"]
+        }
+        return int(count), lines
+
+    count, lines = agree()
+    assert count == 0
+    assert "EXSOLD" not in lines and lines["EXNOCLOSE"] is False
+    _price_on(c, "EXNOCLOSE", "4.00", days_ago=30)
+    count, lines = agree()
+    assert count == 1 and lines["EXNOCLOSE"] is True
+    assert _stale_group()["items"][0]["id"] == feed  # type: ignore[index]

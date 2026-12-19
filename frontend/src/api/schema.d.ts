@@ -4,6 +4,28 @@
  */
 
 export interface paths {
+    "/.well-known/oauth-authorization-server": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Authorization Server Metadata
+         * @description OAuth 2.0 Authorization Server Metadata (RFC 8414), public. Native
+         *     Purser clients read it first: where to sign in, and whether this server
+         *     accepts their version.
+         */
+        get: operations["authorization_server_metadata__well_known_oauth_authorization_server_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/accounts": {
         parameters: {
             query?: never;
@@ -38,7 +60,8 @@ export interface paths {
         head?: never;
         /**
          * Update Account
-         * @description Rename / re-describe / hide / move a real account, or change its thresholds.
+         * @description Rename / re-describe / hide / move a real account, change its thresholds, or change
+         *     its type among checking, savings and cash.
          *
          *     ``min_balance`` sets (or, with null, clears) the floor the nightly
          *     forecast scan checks. ``credit_limit`` sets or clears a card's limit. A new ``path`` moves the
@@ -195,6 +218,30 @@ export interface paths {
          *     freshness.
          */
         get: operations["list_captures_accounts__account_id__captures_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/accounts/{account_id}/charts/balance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Balance Chart
+         * @description The account Balance chart in one read: history and forecast in one
+         *     committed snapshot, the lowest point (or most owed), the markers, the
+         *     first day the forecast goes below zero, below the minimum balance or
+         *     over the credit limit, the tile values and the footnote facts. A card or
+         *     loan charts what is owed. A closed account has no forecast.
+         */
+        get: operations["balance_chart_accounts__account_id__charts_balance_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -361,7 +408,11 @@ export interface paths {
         put?: never;
         /**
          * Capture Lots
-         * @description Bulk, idempotent lot input: a broker's lot list as of a day. A dry run
+         * @description Bulk, idempotent lot input: a broker's lot list as of a day, on any
+         *     brokerage account. Where the holdings come from the feed, the feed stays
+         *     the share count: the capture never recounts, and its lots must fit in
+         *     the feed's count on `as_of` (`insufficient_unallocated`); shares beyond
+         *     them are not in a lot (decision 365). A dry run
          *     (the default) returns the plan and its `plan_hash`; commit with
          *     `dry_run: false` and `expect_hash`. A commit whose state changed since
          *     the preview is 409 `preview_stale`; one with conflicts is 409
@@ -378,6 +429,38 @@ export interface paths {
          *     (`possible_duplicate`; decision 167).
          */
         post: operations["capture_lots_accounts__account_id__lot_captures_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/accounts/{account_id}/lot-imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Import Lots
+         * @description Import a broker's lot CSV (#625, decision 367): open lots and closed
+         *     lots (a row with a sale date) as the capture an agent would send, with
+         *     the same plan, conflicts and `plan_hash`. A dry run (the default) is the
+         *     preview; commit with `dry_run: false` and `expect_hash`. The file is
+         *     archived raw-first. Importing the same file again with the same mapping,
+         *     completeness and basis policy, on any day, is a retry (`retry`): nothing
+         *     is written, a new `as_of` is ignored and the answer's `as_of` is the
+         *     first capture's. A file committed with `skip_conflicts` that skipped a
+         *     symbol is planned again when imported again. A file Purser cannot read
+         *     is a 422 whose `detail.code` is `columns_not_found` (`missing` names the
+         *     fields, `columns` the file's headers, to send `column_map` or `symbol`)
+         *     or `unreadable_file` (the `row`, 1 being the first after the header, and
+         *     `column` of the cell when there is one).
+         */
+        post: operations["import_lots_accounts__account_id__lot_imports_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -415,7 +498,9 @@ export interface paths {
          * List Positions
          * @description The account's positions, each valued as of today. A feed-sourced
          *     account lists the positions entered while its holdings were entered in Purser, if
-         *     any; they are read-only until it is switched back to manual.
+         *     any; they are read-only until it is switched back to manual. A `symbol`
+         *     that is no ticker (a feed holding named by a description) lists none:
+         *     no position can have it.
          */
         get: operations["list_positions_accounts__account_id__positions_get"];
         put?: never;
@@ -485,7 +570,9 @@ export interface paths {
          *     split or accepted (``POST /transactions/{id}/accept-adjustment``), so a
          *     person sees it. When the register already matches, nothing is posted and
          *     the reconcile is still recorded. Either way an ``account.reconciled``
-         *     event is emitted.
+         *     event is emitted. Every posted row on the account dated on or before
+         *     ``as_of`` that no bank row backs is marked cleared (``rows_cleared``);
+         *     unmark one with ``PUT /transactions/{tx_id}/cleared``.
          *
          *     Any date, any number of times: the same date again posts whatever
          *     difference remains, so a retry of the same figure posts nothing. An
@@ -643,6 +730,28 @@ export interface paths {
         put?: never;
         /** Clear */
         post: operations["clear_agent_requests_clear_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent-requests/questions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Starting Questions
+         * @description Starting questions per pickable kind and mode, shipped with Purser
+         *     beside the prompt templates (decision 331): text the person can send or
+         *     edit. A kind with none is left out.
+         */
+        get: operations["starting_questions_agent_requests_questions_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1064,7 +1173,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Logout */
+        /**
+         * Logout
+         * @description Sign out: the calling token is revoked, and with it the signed-in
+         *     device it belongs to (#1330).
+         */
         post: operations["logout_auth_logout_post"];
         delete?: never;
         options?: never;
@@ -1166,7 +1279,9 @@ export interface paths {
         put?: never;
         /**
          * Change Password
-         * @description Change your own password (a signed-in person only; DESIGN decision 164).
+         * @description Change your own password (a person signed in to the web app in a
+         *     browser only; DESIGN decisions 164 and 378: a signed-in app gets 403
+         *     `browser_sign_in_required`, since the answer is a browser session).
          *
          *     Needs the current password, checked under sign-in's throttle for your
          *     email and address (decision 59: 429 + `Retry-After` before any check). A
@@ -1312,7 +1427,8 @@ export interface paths {
         head?: never;
         /**
          * Update Award
-         * @description Correct an award's granted or cancelled units (audited).
+         * @description Correct an award's granted or cancelled units, or name it (`plan`;
+         *     audited).
          */
         patch: operations["update_award_awards__award_id__patch"];
         trace?: never;
@@ -1418,6 +1534,28 @@ export interface paths {
          * @description Rename, change notes, make active or not, archive or restore.
          */
         patch: operations["update_budget_budgets__budget_id__patch"];
+        trace?: never;
+    };
+    "/budgets/{budget_id}/charts/actual": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Budget Chart
+         * @description Budget against actual in one read: a bar per top-most line (budget,
+         *     actual, scheduled still to come, the even-pace mark, its state), grouped
+         *     as spending, income and yearly lines, with the counts the chart states.
+         */
+        get: operations["budget_chart_budgets__budget_id__charts_actual_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/budgets/{budget_id}/history": {
@@ -1642,6 +1780,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/charts/net-worth": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Net Worth Chart
+         * @description The Net worth chart in one read: today's net worth, assets and
+         *     liabilities, the sampled history (as /networth/history) and its change.
+         */
+        get: operations["net_worth_chart_charts_net_worth_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/charts/spending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Spending Chart
+         * @description Spending by top-level category for a period in one read: the
+         *     largest categories as bars with their shares, everything else as one
+         *     bar, income and what is left over, and each change from the previous
+         *     period when one is given.
+         */
+        get: operations["spending_chart_charts_spending_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/clock": {
         parameters: {
             query?: never;
@@ -1785,6 +1967,34 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/connect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Connect Link
+         * @description The "Connect a device" link for a native Purser client: Purser's HTTPS
+         *     address and the fingerprint of Purser's own certificate authority, which
+         *     the client pins for this server (or, when PURSER_PUBLIC_URL is already
+         *     https, an instruction to use the system's trust). Pairing is a person's
+         *     act, done from Purser's own page, so an API token is refused: the link
+         *     reaches a device from the person's screen, never through an agent. It
+         *     carries no secret; signing in still happens on the device. 503, with the
+         *     reason, while this process does not serve its HTTPS port (turned off, an
+         *     inert copy, or a failure at start).
+         */
+        get: operations["connect_link_connect_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/connections": {
         parameters: {
             query?: never;
@@ -1857,13 +2067,14 @@ export interface paths {
          *     whole batch is checked first and lands whole or not at all; ``dry_run``
          *     answers the same without writing. Mapping imports what was already
          *     fetched and, by default, starts a cash or card account from the bank's
-         *     balance. **An account's type cannot be changed afterwards**, so confirm
-         *     the plan with the person before applying it.
+         *     balance. **An account's type can change afterwards only among checking,
+         *     savings and cash**, so confirm the plan with the person before applying it.
          *
          *     A line onto an existing account that already takes a feed is refused,
          *     naming that feed, unless it says ``replace_feed`` and the token is an
          *     admin's (decision 134); such a line names the feed it replaces in
-         *     ``replaces``, the dry run included.
+         *     ``replaces``, the dry run included. An admin's ``replace_feed`` from a
+         *     signed-in app is 403 ``browser_sign_in_required`` (decision 378).
          *
          *     The bank's account ids and balances are never part of the answer.
          */
@@ -2460,7 +2671,14 @@ export interface paths {
          *     entered in Purser, each account's totals, totals per currency, and counts
          *     of stale, unpriced and unpriceable lines (#684). A line whose price is a
          *     close entered by hand says so (`manual_price`, #689). A line the bank
-         *     values carries its implied price (market value / shares).
+         *     values carries its implied price (market value / shares), and a line
+         *     with open lots their unrealized gain by term (#1343). `group` or
+         *     `account` narrows the scope; `sections` group it as `group_by` asks,
+         *     with subtotals, and for `holding`, `tax_treatment` and `asset_class`
+         *     each security summed across the section's accounts. By `asset_class`
+         *     (#1345) a security sits in each class of its mix with its figures
+         *     scaled to its part, Unclassified without one, and the cash section
+         *     carries the accounts' cash: the sections add up to the scope's total.
          */
         get: operations["holdings_portfolio_holdings_portfolio_get"];
         put?: never;
@@ -2704,6 +2922,236 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/investments/allocation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Allocation
+         * @description The asset mix of a scope (#1345, decision 349): the Holdings tab's
+         *     accounts and total for the same scope and day, each holding counted by
+         *     what it holds (its mix), account cash as cash, and what Purser does not
+         *     know the mix of as unclassified. Each class lists the holdings behind
+         *     it; the location grid puts each class by tax type and by account
+         *     group.
+         */
+        get: operations["get_allocation_investments_allocation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/allocation/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Allocation History
+         * @description The asset mix of a scope over a period (#1345, decision 349), on the
+         *     Performance chart's days (at most 401 points): each day, the holdings
+         *     held that day in the accounts in scope that day, each counted by its
+         *     mix, and account cash as cash, so a day's classes add up to the
+         *     Performance chart's value. Today's mixes are applied to past holdings:
+         *     one mix is stored per security.
+         */
+        get: operations["get_allocation_history_investments_allocation_history_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/allocation/mix": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Asset Mix
+         * @description Set what a security holds (#1345, decision 348): its share of US
+         *     stocks, international stocks, bonds, cash, real estate, commodities,
+         *     crypto and other, adding up to exactly 100. It applies wherever the
+         *     security is held, and no download replaces it. Null clears it.
+         */
+        put: operations["put_asset_mix_investments_allocation_mix_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/allocation/target": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Put Target Mix
+         * @description Set the person's target asset mix for all investment accounts, an
+         *     account group or one account (#1347, decision 373). Each scope has its
+         *     own; none inherits another's. The mix read for that scope then shows how
+         *     far each class is from it, in points and dollars. Purser never says what
+         *     to buy or sell. Null clears it.
+         */
+        put: operations["put_target_mix_investments_allocation_target_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/performance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Investment Performance
+         * @description Investment performance for a scope and a period (#1344): your gain,
+         *     your return (money-weighted: whole period up to a year, a yearly rate
+         *     after), the time-weighted investment return, the benchmarks given the
+         *     same deposits, where the change came from (summing to the cent), a
+         *     breakdown by account, holding, tax type or asset class (each holding
+         *     split by its mix, with the account cash and the rest in Cash), and
+         *     optionally the chart series.
+         */
+        get: operations["investment_performance_investments_performance_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/tax": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tax Summary
+         * @description The Tax tab's tiles (#1346, decision 369) for the taxable accounts in
+         *     scope: sold in the year by term, not sold yet and the losses you could
+         *     use (today's lots), dividends and interest in the year, what the lots
+         *     leave out, and the lots turning long-term within 90 days. Each tile is
+         *     its table's total (`/investments/tax/sales`, `/investments/tax/unsold`);
+         *     tiles are aggregates and stay under `withhold=amount`. Purser estimates
+         *     no tax; the broker's 1099-B is the filing record.
+         */
+        get: operations["get_tax_summary_investments_tax_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/tax/sales": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tax Sales
+         * @description Sold in a year (#1346, decision 369): one row per lot sold across
+         *     the taxable accounts in scope (a scope with none answers no rows and
+         *     names the accounts it leaves out), by sale date, symbol and id, with
+         *     totals by term over every page. A sale is a live disposition of a sell,
+         *     a closed lot from the broker with proceeds, or a sell with no live
+         *     disposition at the running average cost with no term. Purser estimates
+         *     no tax and detects no wash sale; the broker's 1099-B is the filing
+         *     record.
+         */
+        get: operations["get_tax_sales_investments_tax_sales_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/tax/sales.csv": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tax Sales Csv
+         * @description The year's sales as a CSV in Form 8949 column order (#1346, decision
+         *     369): (a) description, (b) acquired, (c) sold, (d) proceeds, (e) cost,
+         *     (f) code, (g) adjustment, (h) gain or loss, then the Part (I short-term,
+         *     II long-term, or Unknown) and the account. (d), (e) and (g) are rounded
+         *     half up to cents and (h) is (d) - (e) + (g) from them; `W` and (g) only
+         *     for a broker's wash-sale adjustment above 0; a figure Purser does not
+         *     know is an empty cell (the cost of a sale at the running average cost
+         *     included). The file is made of single amounts, so `withhold=amount` is
+         *     refused (422).
+         */
+        get: operations["get_tax_sales_csv_investments_tax_sales_csv_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/investments/tax/unsold": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Tax Unsold
+         * @description Not sold yet (#1346, decision 369): what a sale today would realize
+         *     across the taxable accounts in scope. By holding (by value, largest
+         *     first), by lot (by gain, the largest loss first), or losses only. The
+         *     totals count the lots whose gain is known; shares not in a lot, the lots
+         *     of a holding whose lots exceed the account's count, and lots with no
+         *     cost or no price are left out and named in ``excluded``. A gain is
+         *     never computed where the basis is missing.
+         */
+        get: operations["get_tax_unsold_investments_tax_unsold_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/llms.txt": {
         parameters: {
             query?: never;
@@ -2719,6 +3167,29 @@ export interface paths {
         get: operations["llms_txt_llms_txt_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/lot-dispositions/{disposition_id}/void": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Void Closed Lot
+         * @description Void a closed lot a capture recorded (decision 366): it counts for
+         *     nothing from now on and stays as history; the lot it drew on has its
+         *     shares back. A sale recorded as an event is undone by reversing that
+         *     event instead. Capturing the same closed lot again records it afresh.
+         */
+        post: operations["void_closed_lot_lot_dispositions__disposition_id__void_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2746,8 +3217,10 @@ export interface paths {
         /**
          * Correct Lot Basis
          * @description Set or correct a lot's basis (per share, total, or both agreeing;
-         *     neither sets it back to unknown). Refused (422 `basis_locked`) while a
-         *     disposition drew on the lot: its basis came from it.
+         *     neither sets it back to unknown), or name it (`plan`). Refused (422
+         *     `basis_locked`) while a disposition drew on the lot: its basis came from
+         *     it; naming it is not refused then. A body with `plan` and no basis field
+         *     names the lot only. Both audited.
          */
         patch: operations["correct_lot_basis_lots__lot_id__patch"];
         trace?: never;
@@ -2793,6 +3266,46 @@ export interface paths {
         get: operations["list_auto_confirmed_matching_auto_confirmed_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/matching/competing-proposal/{suggestion_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Competing Proposal
+         * @description The other match card when exactly two proposals compete with each other.
+         */
+        get: operations["competing_proposal_matching_competing_proposal__suggestion_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/matching/confirm-proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm Proposals
+         * @description Confirm both competing proposals together, optionally swapping their bank rows.
+         */
+        post: operations["confirm_proposals_matching_confirm_proposals_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2924,7 +3437,10 @@ export interface paths {
          *     nothing and writes nothing (the matching pass after each import, and the
          *     daily job, emits `transfer.candidate` and keeps the inbox cards). Pairs
          *     a person unlinked or rejected as not a transfer are left out; each pair
-         *     names its open inbox card, `suggestion_id`, when it has one.
+         *     names its open inbox card, `suggestion_id`, when it has one. `account`
+         *     keeps the pairs one register shows: those with a row on that account (a
+         *     transfer's row is on both of its accounts), the same pairs as in the
+         *     whole list.
          */
         get: operations["transfer_candidates_matching_transfer_candidates_get"];
         put?: never;
@@ -2983,6 +3499,26 @@ export interface paths {
         get: operations["transfer_partners_matching_transfer_partners_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/matching/undo-proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Undo Proposals
+         * @description Return both matches confirmed together to review in one transaction.
+         */
+        post: operations["undo_proposals_matching_undo_proposals_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3138,7 +3674,8 @@ export interface paths {
          *     plan that never reports the contribution, or history from before the
          *     feed). They stop waiting, so a brokerage's balance true-up corrects
          *     them and the account's reconciliation stops listing them. No ledger
-         *     change; `DELETE /merges/{id}` takes it back.
+         *     change; `DELETE /merges/{id}` takes it back. `account` names the account
+         *     whose lines are kept when the entries' lines book to several.
          */
         post: operations["keep_entries_merges_keep_post"];
         delete?: never;
@@ -3274,6 +3811,156 @@ export interface paths {
         get: operations["net_worth_series_networth_series_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/oauth/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Authorize
+         * @description Start a native client's sign-in (OAuth 2.1 authorization code flow).
+         *
+         *     Requires `response_type=code`, a pre-registered `client_id`, a loopback
+         *     `redirect_uri` (`http://127.0.0.1:<any port>/callback` or `[::1]`),
+         *     `state`, and PKCE with `code_challenge_method=S256`. An unknown client or
+         *     a redirect URI it may not use gets an error page; any other mistake is
+         *     sent back to the redirect URI as `error` with `state` and `iss`. A valid
+         *     request goes on to Purser's sign-in and consent page, which ends by
+         *     redirecting to the client with `code`, `state` and `iss`.
+         */
+        get: operations["authorize_oauth_authorize_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/oauth/authorize/request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Authorize Request
+         * @description The sign-in request waiting in this browser, for the consent line
+         *     ("<client> on <device> will act as you"). 404 when none is waiting.
+         */
+        get: operations["authorize_request_oauth_authorize_request_get"];
+        put?: never;
+        /**
+         * Answer Authorize Request
+         * @description Allow or refuse the waiting sign-in request. Allowing creates the
+         *     device's grant (audited `oauth.grant_create`) and an authorization code
+         *     good for 60 seconds; either way the answer names the redirect. Only the
+         *     web app's own session, in its cookie, answers: a bearer token, or a
+         *     signed-in app's token in the cookie, gets `403` (`detail.code`
+         *     `browser_sign_in_required` for the latter, decision 378).
+         */
+        post: operations["answer_authorize_request_oauth_authorize_request_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/oauth/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Grants
+         * @description The signed-in devices: every browser and app signed in as you, or, with
+         *     the admin scope, as anyone. Newest first. A person's own sign-in or an
+         *     admin-scoped token; an agent's token gets 403.
+         */
+        get: operations["list_grants_oauth_grants_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/oauth/grants/{grant_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke Grant
+         * @description Sign a device out: its refresh token and access tokens stop working and
+         *     its live connection closes. Revoking your own current device signs this
+         *     browser out. Audited `oauth.grant_revoke`.
+         */
+        delete: operations["revoke_grant_oauth_grants__grant_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Rename Grant
+         * @description Rename a signed-in device (audited `oauth.grant_rename`).
+         */
+        patch: operations["rename_grant_oauth_grants__grant_id__patch"];
+        trace?: never;
+    };
+    "/oauth/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Endpoint
+         * @description Sign a device out (RFC 7009): the grant the token belongs to is
+         *     revoked, with every token of it. 200 whether or not the token was valid.
+         */
+        post: operations["revoke_endpoint_oauth_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/oauth/token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Token Endpoint
+         * @description Exchange an authorization code, or a refresh token, for an access token
+         *     (15 minutes, a person's session: writes made with it are the person's)
+         *     and a new refresh token. Refresh tokens rotate on every use; presenting a
+         *     spent one revokes the whole grant. Errors follow RFC 6749 5.2.
+         */
+        post: operations["token_endpoint_oauth_token_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3516,7 +4203,9 @@ export interface paths {
          *
          *     On a position that tracks lots, a `sell` or `transfer_out` names the
          *     lots it draws on (`lot_method` or `lots`; 422 `allocation_required`
-         *     otherwise), a `buy` opens a lot unless `unallocated` or it links the lot
+         *     otherwise), except a `sell` whose shares are all in lots that day, which
+         *     draws by the account's `lot_method` (`fifo` unless changed,
+         *     `PATCH /accounts/{id}`); a `buy` opens a lot unless `unallocated` or it links the lot
          *     a capture already holds (`link_lot`: a purchase a statement snapshot
          *     already lists is linked: unlinked, it is refused (422 `coverage`) when a
          *     complete capture dated later already counts its shares, and otherwise
@@ -3545,6 +4234,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/positions/{position_id}/events/batch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Record Position Event Batch
+         * @description Record up to 500 events of one position all or nothing (#909, decision
+         *     368), on an account whose holdings are entered in Purser.
+         *
+         *     Items are applied in date order (events of one day in the order given),
+         *     each as `POST /positions/{id}/events` records it, its cash and the
+         *     double-count check included, and the rules over the whole history (never
+         *     below zero, the lots, buy links, positions never overlapping) are checked
+         *     once, after the last item, so history can be loaded behind a lot capture
+         *     (#908). An item with `award` records a vest of that award.
+         *
+         *     A dry run (the default) writes nothing: it answers the counts, the first
+         *     refusal (`refused`, naming the item) and `plan_hash`. Commit with
+         *     `dry_run: false` and `expect_hash`: a position changed since is 409
+         *     `preview_stale`, and any refusal writes nothing (422 or 409 with
+         *     `detail.item`). The exact request again (the same events and `note`) is a
+         *     no-op answered with the first commit (`retry`), even after its events
+         *     were reversed; send another `note` to record them again. Per-item detail
+         *     comes with `detail_offset`, 50 a page.
+         */
+        post: operations["record_position_event_batch_positions__position_id__events_batch_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/positions/{position_id}/lots": {
         parameters: {
             query?: never;
@@ -3559,11 +4285,45 @@ export interface paths {
          *     unallocated shares, known basis and shares of unknown basis, and when
          *     the broker's lots were last captured. With `show_closed`, page over
          *     open and closed lots, including closed lots from earlier positions of
-         *     the same account and symbol.
+         *     the same account and symbol. With `returns`, each lot carries its total
+         *     return and the benchmark's over its own days, from its purchase to today
+         *     or to its sale.
          */
         get: operations["list_lots_positions__position_id__lots_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/positions/{position_id}/sell-estimate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sell Estimate
+         * @description What if I sell (#1347, decision 371): what selling `quantity` shares
+         *     today would draw, at the latest close, recording nothing (read scope; a
+         *     body because the lots named are a list). By `method` it draws on the
+         *     lots only, so a holding with shares outside every lot says so
+         *     (`lots_only`, `not_in_lot`) and a quantity beyond the lots is covered up
+         *     to them (`beyond_lots`); naming `lots` (`unallocated` for shares outside
+         *     every lot) draws exactly those. Each lot piece carries the basis,
+         *     proceeds, gain and term a recorded sale would. On an account whose
+         *     holdings come from the feed the broker's own lot method decides the
+         *     real sale. Purser estimates no tax. 404 for an unknown position; 422
+         *     with `detail.code` `no_lots`, `over_count`, `more_than_held`,
+         *     `allocation`, `coverage`, `overdrawn`, `before_lot`, `hifo_unknown_basis`
+         *     or `quantity`.
+         */
+        post: operations["sell_estimate_positions__position_id__sell_estimate_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3610,8 +4370,8 @@ export interface paths {
         /**
          * Fetch Prices
          * @description Fetch now: the daily price job's body, on demand (admin). Fetches new
-         *     closes from the configured provider, re-projects every manual account,
-         *     and reports staleness.
+         *     closes from the configured provider, re-projects every account with
+         *     positions, and reports staleness.
          */
         post: operations["fetch_prices_prices_fetch_post"];
         delete?: never;
@@ -4357,7 +5117,14 @@ export interface paths {
          */
         get: operations["list_tokens_tokens_get"];
         put?: never;
-        /** Create Token */
+        /**
+         * Create Token
+         * @description Create an API token for the caller's user; the secret is in this
+         *     answer only. Needs the admin scope, from a browser signed in to the web
+         *     app or an admin API token: a signed-in app (a device signed in through
+         *     `/oauth/authorize`) gets `403` with `detail.code`
+         *     `browser_sign_in_required`, as on every admin route (decision 378).
+         */
         post: operations["create_token_tokens_post"];
         delete?: never;
         options?: never;
@@ -4667,6 +5434,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/transactions/{tx_id}/cleared": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Cleared
+         * @description Mark a posted row's side cleared, or take the mark away (decision 392),
+         *     for a row the bank will never send: a check, like the bank's, dated the
+         *     day it was marked. The bank's own row still wins when it arrives. Only a
+         *     posted row whose side shows a clearing mark can be marked (422 otherwise:
+         *     a pending or manual transaction clears when its bank row matches it, or
+         *     is voided); unmarking is always allowed. Idempotent; audited
+         *     `transaction.mark_cleared` / `transaction.unmark_cleared`. A reconcile
+         *     marks the rows its statement covered (decision 393).
+         */
+        put: operations["set_cleared_transactions__tx_id__cleared_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/transactions/{tx_id}/edit-apply": {
         parameters: {
             query?: never;
@@ -4701,6 +5495,31 @@ export interface paths {
          * @description Review posted source entries, required match removals and account deltas (read and write).
          */
         post: operations["preview_historical_edit_transactions__tx_id__edit_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transactions/{tx_id}/memo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Memo
+         * @description Set, change or remove the memo of a live row (decision 413): the
+         *     person's own note, the register's second line. Any status, either side
+         *     of a transfer, a split. An annotation: on a posted row it writes no
+         *     correction, and it stays with the row through corrections and the bank's
+         *     posted copy of a pending row. A call that changes nothing writes nothing;
+         *     a change is audited `transaction.memo`.
+         */
+        put: operations["set_memo_transactions__tx_id__memo_put"];
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -5234,6 +6053,21 @@ export interface components {
             /** External Id */
             external_id?: string | null;
             /**
+             * Holdings Source
+             * @description A brokerage account only: `manual` creates it as an account whose positions are entered in Purser, priced daily (the same as creating it and then setting `holdings_source` with PATCH, in one step and one audit row). Omitted or `feed`: its holdings come from the feed once one is mapped onto it.
+             */
+            holdings_source?: ("feed" | "manual") | null;
+            /**
+             * Investment Group
+             * @description A brokerage account only: the group it is shown under (Brokerage, Retirement, Other). The kind fills it; set another for an account outside the US, or an HSA kept as retirement money. Display and scoping only: no balance, value or net worth reads it.
+             */
+            investment_group?: ("brokerage" | "retirement" | "other") | null;
+            /**
+             * Investment Kind
+             * @description A brokerage (investment) account only (422 otherwise): what kind of account it is. `401k` covers a 403(b) too. Setting it fills `investment_group` and `tax_treatment` with the kind's own (brokerage and stock_plan: brokerage, taxable; traditional_ira and 401k: retirement, tax_deferred; roth_ira and roth_401k: retirement, tax_free; hsa and 529: other, tax_free; other: other, taxable) unless the same request sets them. Omitted: `brokerage`.
+             */
+            investment_kind?: ("brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other") | null;
+            /**
              * Min Balance
              * @description The account's floor, in ledger sign: the nightly forecast scan emits `forecast.shortfall` when the 30-day projection drops below it (e.g. `500.00` to be warned before checking goes under $500). Checking, savings and cash accounts only (422 otherwise), with at most 4 decimal places.
              */
@@ -5249,6 +6083,11 @@ export interface components {
              * @description A hand-valued asset only: how many days its value may go without an update before Purser calls it stale (`asset.stale`, `whats_new`).
              */
             revalue_after_days?: number | null;
+            /**
+             * Tax Treatment
+             * @description A brokerage account only: taxable, tax_deferred or tax_free. The kind fills it; set another where the kind's own does not apply. Display and scoping only.
+             */
+            tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
             /** Type */
             type: string;
         };
@@ -5295,6 +6134,13 @@ export interface components {
              */
             feed_balance_is_cash: boolean;
             /**
+             * Feed Cost Basis
+             * @description What the feed's cost basis is when it is neither shares x purchase price nor the purchase price itself (decision 339): `total` (the holding's whole basis, SimpleFIN's convention), `per_share` (Purser multiplies it by the shares) or `ignore` (the basis is unknown). Always `total` off brokerage. Admin-set feed configuration.
+             * @default total
+             * @enum {string}
+             */
+            feed_cost_basis: "total" | "per_share" | "ignore";
+            /**
              * Feed Invert
              * @default false
              */
@@ -5319,6 +6165,16 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * Investment Group
+             * @description A brokerage account's group (brokerage, retirement, other); null on other accounts.
+             */
+            investment_group?: ("brokerage" | "retirement" | "other") | null;
+            /**
+             * Investment Kind
+             * @description A brokerage account's kind; null on other accounts.
+             */
+            investment_kind?: ("brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other") | null;
             /** Is Virtual */
             is_virtual: boolean;
             /**
@@ -5326,6 +6182,13 @@ export interface components {
              * @description The newest date the account was reconciled to, among the reconciliations that still stand (one whose adjustment was voided, or whose value change was reversed, no longer counts). Information only (decision 215); null when the account was never reconciled.
              */
             last_reconciled_on?: string | null;
+            /**
+             * Lot Method
+             * @description A brokerage account only (422 otherwise): the lots a sale recorded in Purser draws on when it names neither `lot_method` nor `lots` and every share is in a lot that day: `fifo` (first in, the default), `lifo` (last in) or `hifo` (highest cost per share). A sale with shares outside every lot, and a transfer out, still name their lots. Always `fifo` off brokerage.
+             * @default fifo
+             * @enum {string}
+             */
+            lot_method: "fifo" | "lifo" | "hifo";
             /** Min Balance */
             min_balance: string | null;
             /** Name */
@@ -5347,6 +6210,11 @@ export interface components {
             secured_loan_ids: string[];
             /** Statement Close Day */
             statement_close_day?: number | null;
+            /**
+             * Tax Treatment
+             * @description A brokerage account's tax type (taxable, tax_deferred, tax_free); null on other accounts.
+             */
+            tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
             /** Today Balance */
             today_balance?: string | null;
             /** Type */
@@ -5411,6 +6279,13 @@ export interface components {
              */
             feed_balance_is_cash: boolean;
             /**
+             * Feed Cost Basis
+             * @description What the feed's cost basis is when it is neither shares x purchase price nor the purchase price itself (decision 339): `total` (the holding's whole basis, SimpleFIN's convention), `per_share` (Purser multiplies it by the shares) or `ignore` (the basis is unknown). Always `total` off brokerage. Admin-set feed configuration.
+             * @default total
+             * @enum {string}
+             */
+            feed_cost_basis: "total" | "per_share" | "ignore";
+            /**
              * Feed Invert
              * @default false
              */
@@ -5435,6 +6310,16 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * Investment Group
+             * @description A brokerage account's group (brokerage, retirement, other); null on other accounts.
+             */
+            investment_group?: ("brokerage" | "retirement" | "other") | null;
+            /**
+             * Investment Kind
+             * @description A brokerage account's kind; null on other accounts.
+             */
+            investment_kind?: ("brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other") | null;
             /** Is Virtual */
             is_virtual: boolean;
             /**
@@ -5442,6 +6327,13 @@ export interface components {
              * @description The newest date the account was reconciled to, among the reconciliations that still stand (one whose adjustment was voided, or whose value change was reversed, no longer counts). Information only (decision 215); null when the account was never reconciled.
              */
             last_reconciled_on?: string | null;
+            /**
+             * Lot Method
+             * @description A brokerage account only (422 otherwise): the lots a sale recorded in Purser draws on when it names neither `lot_method` nor `lots` and every share is in a lot that day: `fifo` (first in, the default), `lifo` (last in) or `hifo` (highest cost per share). A sale with shares outside every lot, and a transfer out, still name their lots. Always `fifo` off brokerage.
+             * @default fifo
+             * @enum {string}
+             */
+            lot_method: "fifo" | "lifo" | "hifo";
             /** Min Balance */
             min_balance: string | null;
             /** Name */
@@ -5463,6 +6355,11 @@ export interface components {
             secured_loan_ids: string[];
             /** Statement Close Day */
             statement_close_day?: number | null;
+            /**
+             * Tax Treatment
+             * @description A brokerage account's tax type (taxable, tax_deferred, tax_free); null on other accounts.
+             */
+            tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
             /** Type */
             type: string;
         };
@@ -5489,8 +6386,9 @@ export interface components {
          *     too; a plain bool, so absent/None simply leaves it unchanged.
          *     ``drift_basis_override`` (§7.3, decision 83) is admin-only as well, with
          *     ``feed_start``'s explicit-null-clears rule. ``holdings_source`` (§8,
-         *     decision 88) and ``feed_balance_is_cash`` (§7.3, decision 103) are
-         *     admin-only too; absent/None leaves them unchanged. ``min_balance`` (§3.4,
+         *     decision 88), ``feed_balance_is_cash`` (§7.3, decision 103) and
+         *     ``feed_cost_basis`` (§8, decision 339) are admin-only too; absent/None
+         *     leaves them unchanged. ``min_balance`` (§3.4,
          *     #466) and ``credit_limit`` are write scope, with the explicit-null-clears rule.
          */
         AccountUpdate: {
@@ -5531,6 +6429,11 @@ export interface components {
              * @description Say that this brokerage account's feed balance is its CASH, as for a cash sweep whose positions are entered in Purser (`holdings_source` `manual`; 422 otherwise). The post-sync drift check then compares that balance with the account's transactions, like a checking account's. Off by default because many brokers report the whole account value instead. Turning it off clears a drift-basis pin; switching the account back to the feed turns it off. Admin scope.
              */
             feed_balance_is_cash?: boolean | null;
+            /**
+             * Feed Cost Basis
+             * @description A brokerage account only (422 otherwise): how its feed sends a holding's cost basis. A cost basis within cent-rounding of shares x purchase price is the total, and one equal to the purchase price is per share. Otherwise this says what the feed's cost basis is: `total` (the default, SimpleFIN's convention), `per_share` (multiplied by the shares) or `ignore` (stored as unknown, so no gain is shown). With no cost basis, shares x purchase price is used, except under `ignore`. It applies from the next sync; `purser admin rederive-feed-basis` re-reads the stored history. Absent leaves it unchanged. Admin scope.
+             */
+            feed_cost_basis?: ("total" | "per_share" | "ignore") | null;
             /** Feed Invert */
             feed_invert?: boolean | null;
             /** Feed Start */
@@ -5542,6 +6445,21 @@ export interface components {
              * @description Where this brokerage account's holdings come from: `feed` (the SimpleFIN snapshots) or `manual` (positions entered in Purser, priced daily, and projected into the same snapshots). Switching to `manual` keeps every feed snapshot as history; the first manual snapshot is dated the day after the last feed one. Switching back to `feed` needs a feed mapping (422 without one) and changes no snapshot: the holdings entered in Purser stay in effect until the first sync after the switch, which ends them from its own date (a position the feed does not report ends there); positions stay, read-only. Admin scope; brokerage accounts only (422 otherwise).
              */
             holdings_source?: ("feed" | "manual") | null;
+            /**
+             * Investment Group
+             * @description A brokerage account only: the group it is shown under (Brokerage, Retirement, Other). The kind fills it; set another for an account outside the US, or an HSA kept as retirement money. Display and scoping only: no balance, value or net worth reads it. Absent leaves it unchanged. Write scope.
+             */
+            investment_group?: ("brokerage" | "retirement" | "other") | null;
+            /**
+             * Investment Kind
+             * @description A brokerage (investment) account only (422 otherwise): what kind of account it is. `401k` covers a 403(b) too. Setting it fills `investment_group` and `tax_treatment` with the kind's own (brokerage and stock_plan: brokerage, taxable; traditional_ira and 401k: retirement, tax_deferred; roth_ira and roth_401k: retirement, tax_free; hsa and 529: other, tax_free; other: other, taxable) unless the same request sets them. Absent leaves it unchanged. Write scope.
+             */
+            investment_kind?: ("brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other") | null;
+            /**
+             * Lot Method
+             * @description A brokerage account only (422 otherwise): the lots a sale recorded in Purser draws on when it names neither `lot_method` nor `lots` and every share is in a lot that day: `fifo` (first in, the default), `lifo` (last in) or `hifo` (highest cost per share). A sale with shares outside every lot, and a transfer out, still name their lots. Absent leaves it unchanged. Write scope.
+             */
+            lot_method?: ("fifo" | "lifo" | "hifo") | null;
             /**
              * Min Balance
              * @description The account's floor, in ledger sign: the nightly forecast scan emits `forecast.shortfall` when the 30-day projection drops below it (e.g. `500.00` to be warned before checking goes under $500). Checking, savings and cash accounts only (422 otherwise), with at most 4 decimal places. An explicit null clears the floor, and the account leaves the shortfall scan; absent leaves it unchanged. Write scope.
@@ -5569,6 +6487,16 @@ export interface components {
              * @description A credit card only (422 otherwise): the day of the month its statement closes, 1..31 (a day past a month's end means that month's last day). Payments to the card whose schedule sets payment_amount are then sized from the statement cycle (decision 136) and resized at once. GET /accounts/{id}/statement-cycle suggests a day from the card's history. An explicit null clears it; absent leaves it unchanged. Write scope.
              */
             statement_close_day?: number | null;
+            /**
+             * Tax Treatment
+             * @description A brokerage account only: taxable, tax_deferred or tax_free. The kind fills it; set another where the kind's own does not apply. Display and scoping only. Absent leaves it unchanged. Write scope.
+             */
+            tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
+            /**
+             * Type
+             * @description Change the account's type among `checking`, `savings` and `cash`, which behave alike: it changes the account's icon and nothing in its register, balances or forecast. Only a checking, savings or cash account takes it (422 otherwise): a credit card, loan, property or brokerage account keeps the type it was created with. Absent leaves it unchanged. Write scope.
+             */
+            type?: ("checking" | "savings" | "cash") | null;
         };
         /** ActionOut */
         ActionOut: {
@@ -5881,6 +6809,80 @@ export interface components {
             /** Warning */
             warning: string | null;
         };
+        /**
+         * AllocationAnchor
+         * @description The Allocation tab (#1345): the asset mix of a scope (every open
+         *     brokerage account, an account ``group``, a ``tax_treatment`` or one
+         *     account) on ``as_of`` (none: today). ``view``: the mix, or one
+         *     ``asset_class`` of it; where each class sits, by ``location_by`` (none:
+         *     by tax type); or what is unclassified, or one unclassified fund
+         *     (``symbol``, as holdings carry it).
+         */
+        AllocationAnchor: {
+            /** Account Id */
+            account_id?: string | null;
+            /** As Of */
+            as_of?: string | null;
+            asset_class?: components["schemas"]["AssetClassKey"] | null;
+            group?: components["schemas"]["InvestmentGroup"] | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "allocation";
+            /** Label */
+            label?: string | null;
+            /** Location By */
+            location_by?: ("tax_treatment" | "group") | null;
+            /** Symbol */
+            symbol?: string | null;
+            tax_treatment?: components["schemas"]["TaxTreatment"] | null;
+            /**
+             * View
+             * @enum {string}
+             */
+            view: "mix" | "location" | "unclassified";
+        };
+        /**
+         * AllocationHistoryOut
+         * @description A scope's asset mix over a period (#1345, decision 349), with
+         *     today's mixes applied to past holdings.
+         */
+        AllocationHistoryOut: {
+            /** Clamped From */
+            clamped_from: string | null;
+            /** End Shares */
+            end_shares: {
+                [key: string]: string | null;
+            };
+            /**
+             * Mixes
+             * @description How past days are classified: today's mixes
+             */
+            mixes: string;
+            period: components["schemas"]["MixPeriodOut"];
+            /** Points */
+            points: components["schemas"]["MixPointOut"][];
+        };
+        /**
+         * AllocationOut
+         * @description A scope's asset mix on a day (#1345, decision 349), with the scope's
+         *     own target and each class's drift from it (#1347, decision 373).
+         */
+        AllocationOut: {
+            /**
+             * As Of
+             * Format: date
+             */
+            as_of: string;
+            /** Classes */
+            classes: components["schemas"]["MixClassOut"][];
+            location: components["schemas"]["LocationOut"];
+            target: components["schemas"]["TargetOut"] | null;
+            /** Total */
+            total: string;
+            unclassified: components["schemas"]["UnclassifiedOut"];
+        };
         /** AmountEvidence */
         AmountEvidence: {
             /**
@@ -5926,9 +6928,9 @@ export interface components {
              */
             suggested_percent: string | null;
         };
-        Anchor: components["schemas"]["TransactionAnchor"] | components["schemas"]["AccountAnchor"] | components["schemas"]["BudgetAnchor"] | components["schemas"]["ScheduleAnchor"] | components["schemas"]["ChartAnchor"] | components["schemas"]["PageAnchor"];
+        Anchor: components["schemas"]["TransactionAnchor"] | components["schemas"]["AccountAnchor"] | components["schemas"]["BudgetAnchor"] | components["schemas"]["ScheduleAnchor"] | components["schemas"]["ChartAnchor"] | components["schemas"]["PageAnchor"] | components["schemas"]["FigureAnchor"] | components["schemas"]["BreakdownAnchor"] | components["schemas"]["HoldingAnchor"] | components["schemas"]["LotAnchor"] | components["schemas"]["AllocationAnchor"] | components["schemas"]["TaxSummaryAnchor"] | components["schemas"]["SaleAnchor"] | components["schemas"]["SellEstimateAnchor"];
         /** @enum {string} */
-        AnchorKind: "transaction" | "account" | "budget_line" | "schedule_item" | "chart" | "page";
+        AnchorKind: "transaction" | "account" | "budget_line" | "schedule_item" | "chart" | "page" | "figure" | "performance_breakdown" | "holding" | "lot" | "allocation" | "tax_summary" | "sale" | "sell_estimate";
         /** AnswerIn */
         AnswerIn: {
             /** Changes */
@@ -6098,6 +7100,34 @@ export interface components {
             /** Transaction Id */
             transaction_id: string;
         };
+        /** @enum {string} */
+        AssetClassKey: "us_stocks" | "international_stocks" | "bonds" | "cash" | "real_estate" | "commodities" | "crypto" | "other" | "unclassified";
+        /**
+         * AssetMixIn
+         * @description A security's asset mix (#1345, decision 348). ``symbol``: a ticker,
+         *     or the description a feed sent for a fund with none. ``mix``: each
+         *     class's percent (a class left out is 0), at most four places, adding up
+         *     to exactly 100; null clears it, and the holding is Unclassified again.
+         */
+        AssetMixIn: {
+            /** Mix */
+            mix: {
+                [key: string]: number | string;
+            } | null;
+            /** Symbol */
+            symbol: string;
+        };
+        /** AssetMixOut */
+        AssetMixOut: {
+            /** Mix */
+            mix: {
+                [key: string]: string;
+            } | null;
+            /** Origin */
+            origin: ("manual" | "agent") | null;
+            /** Symbol */
+            symbol: string;
+        };
         /**
          * AssetOut
          * @description What a hand-valued asset (type property) is (#567).
@@ -6263,7 +7293,7 @@ export interface components {
             help: string;
             /**
              * Key
-             * @description late_bills · reconciliation_adjustments · sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · possible_transfers · split_entries · uncategorized · recommended_schedules · category_rules · uncategorized_other · confirmed_automatically, or a suggestion kind added later (its own type at level decide, titled from the kind)
+             * @description late_bills · unmatched_entries · reconciliation_adjustments · sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · possible_transfers · split_entries · uncategorized · recommended_schedules · category_rules · uncategorized_other · stale_prices · confirmed_automatically, or a suggestion kind added later (its own type at level decide, titled from the kind)
              */
             key: string;
             /**
@@ -6436,6 +7466,17 @@ export interface components {
             /** Password */
             password: boolean;
         };
+        /** AuthorizeRequestOut */
+        AuthorizeRequestOut: {
+            /** Client Id */
+            client_id: string;
+            /** Client Name */
+            client_name: string;
+            /** Device Name */
+            device_name: string;
+            /** User Email */
+            user_email: string;
+        };
         /** AwardCaptureBody */
         AwardCaptureBody: {
             /**
@@ -6506,6 +7547,12 @@ export interface components {
             account_id: string;
             /** Cancelled Quantity */
             cancelled_quantity: string;
+            /**
+             * Created At
+             * Format: date-time
+             * @description When Purser recorded the award: the capture that brought it in.
+             */
+            created_at: string;
             /** Due Unrecorded */
             due_unrecorded: number;
             /** Forfeited Quantity */
@@ -6532,6 +7579,11 @@ export interface components {
             next_vest_quantity: string | null;
             /** Plan */
             plan: string | null;
+            /**
+             * Plan Source
+             * @description Who named the award (decision 337): `capture` when the capture that recorded it did (on `created_at`), `person` when it was named or cleared through PATCH /awards/{id} (a later capture keeps it), null when it has no name.
+             */
+            plan_source: ("capture" | "person") | null;
             /** Reported As Of */
             reported_as_of: string | null;
             /** Reported Vested Quantity */
@@ -6581,6 +7633,11 @@ export interface components {
             granted_quantity?: number | string | null;
             /** Note */
             note?: string | null;
+            /**
+             * Plan
+             * @description The award's name, the title of its Vesting card: the person's to set (decision 337), so a later capture keeps it. Null or blank clears it.
+             */
+            plan?: string | null;
         };
         /** AwardsOut */
         AwardsOut: {
@@ -6760,6 +7817,241 @@ export interface components {
             method: string;
             /** Path */
             path: string;
+        };
+        /** BalanceChartAlertOut */
+        BalanceChartAlertOut: {
+            /**
+             * Date
+             * Format: date
+             * @description Today when the opening balance is already past the line (`opening`), else the first forecast day the point forecast is
+             */
+            date: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "below_zero" | "below_minimum" | "over_limit";
+            /**
+             * Opening
+             * @description Today's opening balance (the live balance, before what is due today) is already past the line: 'below zero now'. /forecast reports the floor's case as opening_shortfall
+             */
+            opening: boolean;
+            /**
+             * Threshold
+             * @description Zero or the minimum balance; null on over_limit, whose threshold is the read's credit_limit (withheld with amounts)
+             */
+            threshold: string | null;
+            /**
+             * Value
+             * @description The plotted value that day (the opening balance)
+             */
+            value: string;
+        };
+        /** BalanceChartFootnoteOut */
+        BalanceChartFootnoteOut: {
+            /**
+             * Banded
+             * @description An estimate band is drawn
+             */
+            banded: boolean;
+            /** @description A cash account whose estimates at the edge of their range would take it under its minimum (or zero) though the point forecast stays above: the pessimistic low */
+            could_dip: components["schemas"]["ChartDateValue"] | null;
+            /**
+             * Flat
+             * @description No schedules and no events: the forecast is flat
+             */
+            flat: boolean;
+            /** Matches Pending */
+            matches_pending: number;
+            /**
+             * Scheduled Count
+             * @description Active schedules on the account
+             */
+            scheduled_count: number;
+            /** Suggestions Open */
+            suggestions_open: number;
+        };
+        /** BalanceChartLowestOut */
+        BalanceChartLowestOut: {
+            /**
+             * Below Minimum
+             * @description How far the lowest point is under the minimum balance; null when not under
+             */
+            below_minimum: string | null;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Forecast */
+            forecast: boolean;
+            /**
+             * Over Limit
+             * @description How far the most owed is over the credit limit; null when not over
+             */
+            over_limit: string | null;
+            /** Value */
+            value: string;
+        };
+        /** BalanceChartMarkerOut */
+        BalanceChartMarkerOut: {
+            /** Count */
+            count?: number | null;
+            /** Date */
+            date?: string | null;
+            /** Forecast */
+            forecast?: boolean | null;
+            /**
+             * Index
+             * @description The marked point's index in `points`
+             */
+            index?: number | null;
+            /**
+             * Kind
+             * @description lowest (most_owed on a card or loan): the plot's extreme, earliest on a tie; today: where history ends and the forecast begins (only with a forecast); minimum_balance: a reference line at `value`; scheduled: a forecast day with `count` scheduled transactions
+             * @enum {string}
+             */
+            kind: "lowest" | "most_owed" | "today" | "minimum_balance" | "scheduled";
+            /** Value */
+            value?: string | null;
+        };
+        /**
+         * BalanceChartOut
+         * @description Everything the account Balance chart shows (#1333).
+         */
+        BalanceChartOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Alerts */
+            alerts: components["schemas"]["BalanceChartAlertOut"][];
+            /**
+             * Credit Limit
+             * @description A card's limit, a reference line (what is owed); withheld with amounts
+             */
+            credit_limit?: string | null;
+            /** Currency */
+            currency: string;
+            /**
+             * First Activity
+             * @description Null: the account has no history yet
+             */
+            first_activity: string | null;
+            /** @description With a forecast only */
+            footnote: components["schemas"]["BalanceChartFootnoteOut"] | null;
+            /**
+             * Forecast
+             * @description Days ahead answered; null: no forecast
+             */
+            forecast: number | null;
+            /**
+             * History
+             * @description The window answered (a window the history does not cover answers as all)
+             */
+            history: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all") | null;
+            /** Markers */
+            markers: components["schemas"]["BalanceChartMarkerOut"][];
+            /**
+             * Method
+             * @description postings, or postings+holdings (cash and holdings)
+             */
+            method: string | null;
+            /**
+             * Owed
+             * @description A card or loan: values are what is owed
+             */
+            owed: boolean;
+            /** Points */
+            points: components["schemas"]["BalanceChartPointOut"][];
+            /**
+             * Ranges
+             * @description The history windows the account covers
+             */
+            ranges: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all")[];
+            tiles: components["schemas"]["BalanceChartTilesOut"];
+            /**
+             * Today
+             * Format: date
+             */
+            today: string;
+        };
+        /** BalanceChartPointOut */
+        BalanceChartPointOut: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /**
+             * Events
+             * @description Forecast days: the day's events as /forecast sends them (ledger sign)
+             */
+            events?: components["schemas"]["ForecastEventOut"][] | null;
+            /**
+             * Forecast
+             * @description A forecast day (drawn dashed); false for history and Today
+             */
+            forecast: boolean;
+            /**
+             * Gain
+             * @description Where `put_in` is given: the value less it, the gain that day
+             */
+            gain?: string | null;
+            /**
+             * High
+             * @description The band's high
+             */
+            high?: string | null;
+            /**
+             * Low
+             * @description Forecast days: the estimate band's low; null without a band
+             */
+            low?: string | null;
+            /**
+             * Put In
+             * @description A brokerage account's history and Today: the starting value plus money added (the window's first value and every deposit less withdrawal since, #1344); null on other accounts, forecast days and days before its first value
+             */
+            put_in?: string | null;
+            /**
+             * Scheduled
+             * @description Forecast days: how many scheduled transactions land that day
+             */
+            scheduled?: number | null;
+            /**
+             * Value
+             * @description The plotted value: what is owed on a card or loan.
+             */
+            value: string;
+        };
+        /** BalanceChartTilesOut */
+        BalanceChartTilesOut: {
+            /** @description The forecast's last day, when the forecast moves the balance at all */
+            at_end: components["schemas"]["ChartDateValue"] | null;
+            /**
+             * Change
+             * @description The history window's change (as owed on a card or loan); null without history
+             */
+            change: string | null;
+            /**
+             * Change Pct
+             * @description Its percent of the opening value; null at a zero opening or from 1,000%
+             */
+            change_pct: string | null;
+            /**
+             * Current
+             * @description The history's value today
+             */
+            current: string | null;
+            /**
+             * Gain
+             * @description A brokerage account: the gain over the window, today's value less the starting value plus money added (the gap between the two lines); null on other accounts
+             */
+            gain?: string | null;
+            lowest: components["schemas"]["BalanceChartLowestOut"] | null;
+            /** @description The window's first history point */
+            opening: components["schemas"]["ChartDateValue"] | null;
         };
         /**
          * BalanceHistoryOut
@@ -6944,6 +8236,11 @@ export interface components {
             /** Basis Pinned */
             basis_pinned: boolean;
             /**
+             * Cash Balance
+             * @description Investment accounts: the register's cash through the ledger day.
+             */
+            cash_balance?: string | null;
+            /**
              * Cleared Balance
              * @description The Purser balance less pending and uncleared movements.
              */
@@ -6953,6 +8250,11 @@ export interface components {
              * @description Purser balance minus online balance.
              */
             difference: string;
+            /**
+             * Holdings Value
+             * @description Investment accounts: the account's holdings valued at the market values the fetch reported. The Purser balance is the cash plus this, so a price that moved since the fetch makes no difference; a difference means the cash or the positions are wrong.
+             */
+            holdings_value?: string | null;
             /** Ledger Balance */
             ledger_balance: string;
             /**
@@ -6983,7 +8285,7 @@ export interface components {
             posted_balance: string;
             /**
              * Purser Balance
-             * @description The Purser balance through the ledger day.
+             * @description The Purser balance through the ledger day. In an investment account's comparison it is the cash plus the holdings at the market values the fetch reported (`holdings_value`), which can differ from the account's balance elsewhere, where holdings are valued at Purser's prices.
              */
             purser_balance: string;
             /** Uncleared Count */
@@ -7022,7 +8324,7 @@ export interface components {
             balance_date?: string | null;
             comparison?: components["schemas"]["BankComparison"] | null;
             /** Comparison Unavailable */
-            comparison_unavailable?: ("no_bank_balance" | "currency_unknown" | "currency_mismatch" | "account_type" | "not_connected" | "connection_disabled" | "account_closed" | "no_snapshot" | "account_missing" | "ambiguous_account") | null;
+            comparison_unavailable?: ("no_bank_balance" | "currency_mismatch" | "account_type" | "no_holdings" | "unpriced_holdings" | "not_connected" | "connection_disabled" | "account_closed" | "no_snapshot" | "account_missing" | "ambiguous_account") | null;
             /** Currency */
             currency?: string | null;
             /** Fetched At */
@@ -7054,6 +8356,90 @@ export interface components {
              */
             time_precision: "timestamp" | "date" | "unknown";
         };
+        /** BatchItemOut */
+        BatchItemOut: {
+            /** Cash */
+            cash: ("posted" | "linked") | null;
+            /** Dispositions */
+            dispositions: number;
+            /** Event Id */
+            event_id: string | null;
+            /** Item */
+            item: number;
+            /** Kind */
+            kind: string;
+            /** Lot */
+            lot: ("opened" | "linked") | null;
+            /**
+             * Occurred On
+             * Format: date
+             */
+            occurred_on: string;
+            /** Quantity */
+            quantity: string | null;
+            /** Transaction Id */
+            transaction_id: string | null;
+            /** Vest */
+            vest: ("recorded" | "already_recorded") | null;
+        };
+        /** BatchRefusalOut */
+        BatchRefusalOut: {
+            /** Code */
+            code: string;
+            /** Day */
+            day: string | null;
+            /**
+             * Item
+             * @description The item refused (its index in `events`), or the first item dated on the day a rule over the whole history breaks; null when none is dated then.
+             */
+            item: number | null;
+            /** Message */
+            message: string;
+        };
+        /** BenchmarkPriceOut */
+        BenchmarkPriceOut: {
+            /** Price As Of */
+            price_as_of: string | null;
+            /** Price Only */
+            price_only: boolean;
+            /** Symbol */
+            symbol: string;
+        };
+        /**
+         * BreakdownAnchor
+         * @description Where the change came from (``steps``) or the breakdown by account,
+         *     holding, tax type or asset class; ``row`` picks one row: a step's kind,
+         *     an account id, a symbol, a tax type, an asset class or ``other``.
+         */
+        BreakdownAnchor: {
+            /** Account Id */
+            account_id?: string | null;
+            /** Benchmark */
+            benchmark?: components["schemas"]["Symbol"][] | null;
+            by: components["schemas"]["BreakdownBy"];
+            /** End */
+            end?: string | null;
+            group?: components["schemas"]["InvestmentGroup"] | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "performance_breakdown";
+            /** Label */
+            label?: string | null;
+            /** Lot Id */
+            lot_id?: string | null;
+            /** @default 1y */
+            period: components["schemas"]["PerformancePeriod"];
+            /** Row */
+            row?: string | null;
+            /** Start */
+            start?: string | null;
+            symbol?: components["schemas"]["Symbol"] | null;
+            tax_treatment?: components["schemas"]["TaxTreatment"] | null;
+        };
+        /** @enum {string} */
+        BreakdownBy: "steps" | "account" | "holding" | "tax_treatment" | "asset_class";
         /** BreakdownItem */
         BreakdownItem: {
             /**
@@ -7100,6 +8486,115 @@ export interface components {
             label?: string | null;
             /** Period */
             period: string;
+        };
+        /** BudgetChartBarOut */
+        BudgetChartBarOut: {
+            /** Actual */
+            actual: string;
+            /** Budget */
+            budget: string;
+            /** Category */
+            category: string;
+            /**
+             * Expected To Date
+             * @description Paced periods: where spending would be at an even pace
+             */
+            expected_to_date: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income";
+            /** Name */
+            name: string;
+            /**
+             * Period
+             * @enum {string}
+             */
+            period: "monthly" | "yearly";
+            /** Scheduled Remaining */
+            scheduled_remaining: string | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "on_track" | "over" | "projected_over" | "above_plan";
+            /** Variance */
+            variance: string;
+        };
+        /** BudgetChartCountsOut */
+        BudgetChartCountsOut: {
+            /** Bars */
+            bars: number;
+            /**
+             * Over
+             * @description Expense bars over budget
+             */
+            over: number;
+            /** Projected Over */
+            projected_over: number;
+        };
+        /** BudgetChartGroupOut */
+        BudgetChartGroupOut: {
+            /** Bars */
+            bars: components["schemas"]["BudgetChartBarOut"][];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "expense" | "income" | "yearly";
+            /** Label */
+            label: string;
+        };
+        /** BudgetChartLegendOut */
+        BudgetChartLegendOut: {
+            /**
+             * Paced
+             * @description A bar has an even-pace tick
+             */
+            paced: boolean;
+            /**
+             * Scheduled
+             * @description A bar has scheduled bills still to come
+             */
+            scheduled: boolean;
+        };
+        /**
+         * BudgetChartOut
+         * @description Everything the budget-against-actual chart shows (#1333).
+         */
+        BudgetChartOut: {
+            /**
+             * Budget Id
+             * Format: uuid
+             */
+            budget_id: string;
+            counts: components["schemas"]["BudgetChartCountsOut"];
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /**
+             * Groups
+             * @description Only groups with bars
+             */
+            groups: components["schemas"]["BudgetChartGroupOut"][];
+            legend: components["schemas"]["BudgetChartLegendOut"];
+            /** Paced */
+            paced: boolean;
+            /** Period */
+            period: string | null;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+            /**
+             * View
+             * @enum {string}
+             */
+            view: "month" | "year" | "range";
         };
         /** BudgetCountsOut */
         BudgetCountsOut: {
@@ -8126,6 +9621,62 @@ export interface components {
              */
             vested_quantity?: number | string | null;
         };
+        /**
+         * CaptureClosedIn
+         * @description A closed lot from the broker's closed-lot (realized gains) report
+         *     (decision 366): recorded as a sale of its lot, never inferred.
+         */
+        CaptureClosedIn: {
+            /**
+             * Acquired On
+             * Format: date
+             */
+            acquired_on: string;
+            /** Basis Per Share */
+            basis_per_share?: number | string | null;
+            /** Cost Basis */
+            cost_basis?: number | string | null;
+            /**
+             * External Ref
+             * @description The lot's reference, when the report shows it.
+             */
+            external_ref?: string | null;
+            /**
+             * Occurrence
+             * @description Tells identical sales apart (same acquisition day, sale day and shares).
+             */
+            occurrence?: number | null;
+            /**
+             * Ordinal
+             * @description Names the lot among lots of one date and plan.
+             */
+            ordinal?: number | null;
+            /** Plan */
+            plan?: string | null;
+            /**
+             * Proceeds
+             * @description The broker's net proceeds. Omitted: the shares left with no sale (a transfer, a gift): no proceeds and no gain.
+             */
+            proceeds?: number | string | null;
+            /** Quantity */
+            quantity: number | string;
+            /**
+             * Sold On
+             * Format: date
+             * @description On or before `as_of`.
+             */
+            sold_on: string;
+            /**
+             * Term
+             * @description The broker's; derived from the dates when omitted.
+             */
+            term?: ("short" | "long") | null;
+            /**
+             * Wash Sale Adjustment
+             * @description The broker's disallowed loss: stored and shown, never applied.
+             */
+            wash_sale_adjustment?: number | string | null;
+        };
         /** CaptureLotIn */
         CaptureLotIn: {
             /**
@@ -8174,6 +9725,11 @@ export interface components {
         CaptureOut: {
             /** Applied */
             applied: boolean;
+            /**
+             * As Of
+             * Format: date
+             */
+            as_of: string;
             /** Capture Id */
             capture_id: string | null;
             /** Conflicts */
@@ -8201,8 +9757,13 @@ export interface components {
         };
         /** CapturePositionIn */
         CapturePositionIn: {
+            /**
+             * Closed
+             * @description The broker's closed lots of the symbol (decision 366), on an account whose holdings come from the feed; never stale, and a capture with closed rows only is sent `partial`. When the open list at hand is older than one already captured, send the closed rows on their own.
+             */
+            closed?: components["schemas"]["CaptureClosedIn"][];
             /** Lots */
-            lots: components["schemas"]["CaptureLotIn"][];
+            lots?: components["schemas"]["CaptureLotIn"][];
             /** Name */
             name?: string | null;
             /** Symbol */
@@ -8643,11 +10204,14 @@ export interface components {
         ChartAnchor: {
             /** Account Id */
             account_id?: string | null;
+            /** Benchmark */
+            benchmark?: components["schemas"]["Symbol"][] | null;
             /** Budget Id */
             budget_id?: string | null;
             /** Category */
             category?: string | null;
             chart: components["schemas"]["ChartKind"];
+            group?: components["schemas"]["InvestmentGroup"] | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
@@ -8655,10 +10219,24 @@ export interface components {
             kind: "chart";
             /** Label */
             label?: string | null;
+            /** Mode */
+            mode?: ("value" | "growth" | "price") | null;
             /** Range */
             range: string | components["schemas"]["ChartDates"];
             /** Series */
             series?: string[] | null;
+            symbol?: components["schemas"]["Symbol"] | null;
+            tax_treatment?: components["schemas"]["TaxTreatment"] | null;
+        };
+        /** ChartDateValue */
+        ChartDateValue: {
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Value */
+            value: string;
         };
         /** ChartDates */
         ChartDates: {
@@ -8674,11 +10252,43 @@ export interface components {
             start: string;
         };
         /** @enum {string} */
-        ChartKind: "balance_history" | "forecast" | "net_worth" | "spending" | "budget";
+        ChartKind: "balance_history" | "forecast" | "net_worth" | "spending" | "budget" | "investment_performance" | "asset_mix";
+        /**
+         * ClassBenchmarkPriceOut
+         * @description One class ETF of the blended benchmark (#1347, decision 374): its
+         *     newest provider close (null until fetched), whether it is a price-only
+         *     index, and whether a stored target weights its class (``in_use``: the
+         *     price job fetches it then).
+         */
+        ClassBenchmarkPriceOut: {
+            /** Class */
+            class: string;
+            /** In Use */
+            in_use: boolean;
+            /** Price As Of */
+            price_as_of: string | null;
+            /** Price Only */
+            price_only: boolean;
+            /** Symbol */
+            symbol: string;
+        };
         /** ClearOut */
         ClearOut: {
             /** Cleared */
             cleared: number;
+        };
+        /** ClearedIn */
+        ClearedIn: {
+            /**
+             * Account
+             * @description The side (account id or path). Omitted: the side the register row shows across accounts (the row's account, a split's own account, a transfer's outflow).
+             */
+            account?: string | null;
+            /**
+             * Cleared
+             * @description true marks the side cleared; false takes the mark away
+             */
+            cleared: boolean;
         };
         /** ClockOut */
         ClockOut: {
@@ -8824,6 +10434,25 @@ export interface components {
             /** Projected Payoff On */
             projected_payoff_on: string | null;
         };
+        /** CompetingProposalOut */
+        CompetingProposalOut: {
+            draft: components["schemas"]["MatchDraft"];
+            /**
+             * Match Id
+             * Format: uuid
+             */
+            match_id: string;
+            /**
+             * Source Match Id
+             * Format: uuid
+             */
+            source_match_id: string;
+            /**
+             * Suggestion Id
+             * Format: uuid
+             */
+            suggestion_id: string;
+        };
         /** ConfigOut */
         ConfigOut: {
             /** Ai Api Key Set */
@@ -8921,6 +10550,11 @@ export interface components {
             feed_stale_days?: number | null;
             /** Grafana Url */
             grafana_url?: string | null;
+            /**
+             * Grant Ttl Days
+             * @description How long a signed-in app (a native client) stays signed in without being used, in days: each token refresh starts the count again.
+             */
+            grant_ttl_days?: number | null;
             /** Oidc Auto Provision */
             oidc_auto_provision?: boolean | null;
             /** Oidc Client Id */
@@ -8931,6 +10565,18 @@ export interface components {
             oidc_issuer?: string | null;
             /** Price Api Key */
             price_api_key?: string | null;
+            /**
+             * Price Benchmarks
+             * @description Up to five symbols to compare investment performance with, the first the default (an ETF such as SPY gives total return; an index such as GSPC.INDX is price only). The daily price job fetches them; an empty list compares with nothing.
+             */
+            price_benchmarks?: string[] | null;
+            /**
+             * Price Class Benchmarks
+             * @description The ETF each asset class is measured by in the benchmark "Your target mix" (us_stocks, international_stocks, bonds, cash, real_estate, commodities, crypto, other): the whole map, so a class left out or given an empty symbol has none. The daily price job fetches the ETFs of the classes a stored target weights. DELETE /config/price_class_benchmarks restores the defaults.
+             */
+            price_class_benchmarks?: {
+                [key: string]: string;
+            } | null;
             /**
              * Price Crypto Provider
              * @description Daily closes for symbols typed crypto (#1211): none (default) or coinbase (public market data, no key). A crypto symbol is never sent to the securities providers, a security never to this one.
@@ -9017,6 +10663,8 @@ export interface components {
             feed_stale_days: number;
             /** Grafana Url */
             grafana_url: string | null;
+            /** Grant Ttl Days */
+            grant_ttl_days: number;
             /** Oidc Auto Provision */
             oidc_auto_provision: boolean;
             /** Oidc Client Id */
@@ -9025,6 +10673,18 @@ export interface components {
             oidc_enabled: boolean;
             /** Oidc Issuer */
             oidc_issuer: string | null;
+            /**
+             * Price Benchmarks
+             * @default []
+             */
+            price_benchmarks: string[];
+            /**
+             * Price Class Benchmarks
+             * @default {}
+             */
+            price_class_benchmarks: {
+                [key: string]: string;
+            };
             /**
              * Price Crypto Provider
              * @default none
@@ -9050,6 +10710,21 @@ export interface components {
             timezone: string;
             /** Transfer Window Days */
             transfer_window_days: number;
+        };
+        /** ConfirmProposalsRequest */
+        ConfirmProposalsRequest: {
+            /** Match Ids */
+            match_ids: [
+                string,
+                string
+            ];
+            /** Suggestion Ids */
+            suggestion_ids: [
+                string,
+                string
+            ];
+            /** Swapped */
+            swapped: boolean;
         };
         /** ConfirmTransferArgs */
         ConfirmTransferArgs: {
@@ -9090,6 +10765,30 @@ export interface components {
              * @description split loan payment (DESIGN §3.3, decision 62): an expense category id or path (e.g. expenses.fees.interest). The two bank legs keep their exact, unequal amounts (the incoming principal positive and smaller than the outgoing cash) and the difference books to this category. Omit for an ordinary transfer (opposite amounts).
              */
             remainder_category?: string | null;
+        };
+        /** ConnectLinkOut */
+        ConnectLinkOut: {
+            /**
+             * Fingerprint
+             * @description `sha256:` and the hex SHA-256 of Purser's certificate authority (its DER encoding); null with `trust` `system`.
+             */
+            fingerprint: string | null;
+            /**
+             * Link
+             * @description The purser://connect link, also shown as a QR code: `url` and either `fp` (the certificate authority to pin) or `trust=system`.
+             */
+            link: string;
+            /**
+             * Trust
+             * @description `purser_ca`: the client trusts only the certificate authority whose fingerprint is `fingerprint`. `system`: PURSER_PUBLIC_URL is already https, and the client checks the certificate against the system's trusted authorities.
+             * @enum {string}
+             */
+            trust: "purser_ca" | "system";
+            /**
+             * Url
+             * @description The HTTPS address a native client connects to.
+             */
+            url: string;
         };
         /** ConnectionCreate */
         ConnectionCreate: {
@@ -9264,6 +10963,19 @@ export interface components {
              * @default 0
              */
             voids_reapplied: number;
+        };
+        /** ConsentIn */
+        ConsentIn: {
+            /** Allow */
+            allow: boolean;
+        };
+        /** ConsentOut */
+        ConsentOut: {
+            /**
+             * Redirect To
+             * @description Where the browser goes next: the client's loopback address with `code` (or `error=access_denied`), `state` and `iss`.
+             */
+            redirect_to: string;
         };
         /** CoveringRuleOut */
         CoveringRuleOut: {
@@ -9766,6 +11478,10 @@ export interface components {
         };
         /** DispositionOut */
         DispositionOut: {
+            /** Acquired On */
+            acquired_on?: string | null;
+            /** Capture Id */
+            capture_id?: string | null;
             /** Cost Basis */
             cost_basis: string | null;
             /**
@@ -9773,11 +11489,8 @@ export interface components {
              * Format: date
              */
             disposed_on: string;
-            /**
-             * Event Id
-             * Format: uuid
-             */
-            event_id: string;
+            /** Event Id */
+            event_id: string | null;
             /** Event Kind */
             event_kind?: string | null;
             /**
@@ -9791,6 +11504,14 @@ export interface components {
             lot_id: string | null;
             /** Method */
             method: string;
+            /** Occurrence */
+            occurrence?: number | null;
+            /**
+             * Origin
+             * @default event
+             * @enum {string}
+             */
+            origin: "event" | "capture";
             /** Price */
             price?: string | null;
             /** Proceeds */
@@ -9803,6 +11524,13 @@ export interface components {
             term: ("short" | "long") | null;
             /** Transaction Id */
             transaction_id?: string | null;
+            /**
+             * Voided
+             * @default false
+             */
+            voided: boolean;
+            /** Wash Sale Adjustment */
+            wash_sale_adjustment?: string | null;
         };
         /** EditEntryOut */
         EditEntryOut: {
@@ -9901,7 +11629,7 @@ export interface components {
             kind: string;
         };
         /** @enum {string} */
-        EntityKind: "transaction" | "account" | "budget" | "schedule" | "rule" | "category" | "holding";
+        EntityKind: "transaction" | "account" | "budget" | "schedule" | "rule" | "category" | "holding" | "lot";
         /** Entry */
         Entry: {
             /**
@@ -10071,7 +11799,7 @@ export interface components {
             created_at: string;
             /**
              * End Reason
-             * @description unsubscribed, expired, revoked, removed, destination_not_allowed, retired (the event type or its arguments are no longer served) or faulted (the stored subscription could not be read)
+             * @description unsubscribed, expired, revoked, token_rotated (a signed-in app refreshed the access token it subscribed with), removed, destination_not_allowed, retired (the event type or its arguments are no longer served) or faulted (the stored subscription could not be read)
              */
             end_reason: string | null;
             /** Event */
@@ -10331,6 +12059,34 @@ export interface components {
             /** Symbols */
             symbols: number;
         };
+        /** FigureAnchor */
+        FigureAnchor: {
+            /** Account Id */
+            account_id?: string | null;
+            /** Benchmark */
+            benchmark?: components["schemas"]["Symbol"][] | null;
+            /** End */
+            end?: string | null;
+            figure: components["schemas"]["FigureKind"];
+            group?: components["schemas"]["InvestmentGroup"] | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "figure";
+            /** Label */
+            label?: string | null;
+            /** Lot Id */
+            lot_id?: string | null;
+            /** @default 1y */
+            period: components["schemas"]["PerformancePeriod"];
+            /** Start */
+            start?: string | null;
+            symbol?: components["schemas"]["Symbol"] | null;
+            tax_treatment?: components["schemas"]["TaxTreatment"] | null;
+        };
+        /** @enum {string} */
+        FigureKind: "your_gain" | "your_return" | "benchmark_return" | "investment_return" | "gain_on_holding" | "lot_return";
         /**
          * FileWarning
          * @description Something the reader met that a person should know before trusting the
@@ -10405,11 +12161,21 @@ export interface components {
             /** Label */
             label: string;
             /**
+             * Occurrence Date
+             * @description the rule slot it fills (null for a one-off expected row): with schedule_id it names the occurrence as the schedule's instances list it, and addresses a projected slot (/schedules/{schedule_id}/occurrences/{occurrence_date}/certainty); an instance's transaction_id names it as Needs attention does (#1442)
+             */
+            occurrence_date?: string | null;
+            /**
              * Overdue
              * @description dated before today and still due
              * @default false
              */
             overdue: boolean;
+            /**
+             * Payee
+             * @description the payee's name; null when there is none (a transfer). `label` is the row's description, which a schedule writes from its memo, payee or other account
+             */
+            payee?: string | null;
             /**
              * Projected
              * @description expanded from the rule; no instance row exists yet
@@ -10418,6 +12184,11 @@ export interface components {
             projected: boolean;
             /** @description an estimated amount's band; null when fixed, overridden or stated */
             range?: components["schemas"]["ForecastRangeOut"] | null;
+            /**
+             * Schedule Id
+             * @description the schedule the occurrence belongs to; null for a one-off expected row
+             */
+            schedule_id?: string | null;
             /** Transaction Id */
             transaction_id: string | null;
         };
@@ -10437,6 +12208,12 @@ export interface components {
             first_shortfall: string | null;
             /** Min Balance */
             min_balance: string | null;
+            /**
+             * Opening Shortfall
+             * @description today's opening balance (start_balance, before what is due today) is already below the floor (min_balance, else zero; not for a credit card). first_shortfall reads day 0 onward, so an account overdrawn now with a deposit due today has this and no first_shortfall
+             * @default false
+             */
+            opening_shortfall: boolean;
             /** @description the minimum of the optimistic series; null without a band */
             optimistic_low?: components["schemas"]["ForecastPointOut"] | null;
             /** @description the minimum of the pessimistic series (decision 85); null without a band. first_shortfall stays on the point series */
@@ -10560,6 +12337,44 @@ export interface components {
             /** Unreachable Before */
             unreachable_before?: string | null;
         };
+        /** GrantOut */
+        GrantOut: {
+            /** Client Id */
+            client_id: string;
+            /** Client Name */
+            client_name: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Device Name */
+            device_name: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Is Current
+             * @description The device making this request.
+             */
+            is_current: boolean;
+            /** Last Used At */
+            last_used_at: string | null;
+            /** User Email */
+            user_email: string;
+            /**
+             * User Id
+             * Format: uuid
+             */
+            user_id: string;
+        };
+        /** GrantRename */
+        GrantRename: {
+            /** Device Name */
+            device_name: string;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -10621,8 +12436,6 @@ export interface components {
             category?: string | null;
             /** Date */
             date?: string | null;
-            /** Description */
-            description?: string | null;
             /** Lines */
             lines?: components["schemas"]["EditLine"][] | null;
             /** Payee */
@@ -10652,8 +12465,6 @@ export interface components {
             category?: string | null;
             /** Date */
             date?: string | null;
-            /** Description */
-            description?: string | null;
             /** Lines */
             lines?: components["schemas"]["EditLine"][] | null;
             /** Payee */
@@ -10760,6 +12571,11 @@ export interface components {
              * Format: date-time
              */
             at: string;
+            /**
+             * Bank Text
+             * @description the original row's description (decision 413): the bank's text for a bank_feed row, the file's text for a file_import, the text entered for a person's or a token's row; null when it had none or the call withholds descriptions
+             */
+            bank_text?: string | null;
             /**
              * Channel
              * @description how it was created; null when the creating audit row is gone (retention)
@@ -10869,6 +12685,38 @@ export interface components {
              */
             name: string;
         };
+        /**
+         * HoldingAnchor
+         * @description A holding as the Holdings table shows it (#1341 step 2c): one
+         *     account's (``account_id``), or the security across an account group, a
+         *     tax type or every investment account; on ``as_of`` (none: today). With
+         *     ``period``, its gain and return over the period against ``benchmark``
+         *     (none named: the first configured; empty: none), as the Performance
+         *     columns show them; ``columns`` is the column set on screen, ``custom``
+         *     for one the person built (decision 372).
+         */
+        HoldingAnchor: {
+            /** Account Id */
+            account_id?: string | null;
+            /** As Of */
+            as_of?: string | null;
+            /** Benchmark */
+            benchmark?: components["schemas"]["Symbol"][] | null;
+            columns?: components["schemas"]["HoldingColumns"] | null;
+            group?: components["schemas"]["InvestmentGroup"] | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "holding";
+            /** Label */
+            label?: string | null;
+            period?: components["schemas"]["PerformancePeriod"] | null;
+            symbol: components["schemas"]["Symbol"];
+            tax_treatment?: components["schemas"]["TaxTreatment"] | null;
+        };
+        /** @enum {string} */
+        HoldingColumns: "simple" | "performance" | "tax" | "custom";
         /** HoldingOut */
         HoldingOut: {
             /**
@@ -10883,6 +12731,11 @@ export interface components {
             as_of: string;
             /** Cost Basis */
             cost_basis: string | null;
+            /**
+             * Cost Source
+             * @description Where `cost_basis` comes from (decision 365): `lots` (the lots hold every share), `feed` (the bank's figure), `average` (the running cost of holdings entered in Purser); null when unknown.
+             */
+            cost_source?: string | null;
             /** In Transit */
             in_transit?: string | null;
             /** Market Value */
@@ -10915,10 +12768,26 @@ export interface components {
              */
             value_out_of_range: boolean;
         };
+        /**
+         * HoldingPin
+         * @description A holding a pinned thread is about: one account's, or with no
+         *     account the security across the accounts.
+         */
+        HoldingPin: {
+            /** Account Id */
+            account_id: string | null;
+            /** Symbol */
+            symbol: string;
+        };
         /** HoldingsSummaryLineOut */
         HoldingsSummaryLineOut: {
             /** Cost Basis */
             cost_basis: string | null;
+            /**
+             * Cost Source
+             * @description Where `cost_basis` comes from (decision 365): `lots` (the lots hold every share), `feed` (the bank's figure), `average` (the running cost of holdings entered in Purser); null when unknown.
+             */
+            cost_source?: string | null;
             /** Gain Pct */
             gain_pct: string | null;
             /** In Transit */
@@ -11592,6 +13461,8 @@ export interface components {
             /** Cutoff */
             cutoff: string | null;
             cutoff_check?: components["schemas"]["InvestmentCutoffCheck"] | null;
+            /** Cutoff Notes */
+            cutoff_notes?: components["schemas"]["InvestmentCutoffNote"][];
             /** Default Cash Cutoff */
             default_cash_cutoff: string | null;
             /** Default Cutoff */
@@ -11632,6 +13503,8 @@ export interface components {
          *     the file's plus ``booked_by_overrides`` on every reported day of its cash
          *     history (``cash_unexplained`` is zero). Two file accounts
          *     mapped to one Purser account are compared as their sum.
+         *     ``cutoff_notes`` repeats the plan's notes on the join at the account's
+         *     cutoff (#1219).
          */
         InvestmentAccountReconciliation: {
             /** Account */
@@ -11640,6 +13513,8 @@ export interface components {
             balances: components["schemas"]["InvestmentBalance"][];
             /** Cash Reproduced */
             cash_reproduced: boolean;
+            /** Cutoff Notes */
+            cutoff_notes?: components["schemas"]["InvestmentCutoffNote"][];
             /** File Accounts */
             file_accounts: string[];
         };
@@ -11877,6 +13752,47 @@ export interface components {
             suggested: boolean;
         };
         /**
+         * InvestmentCutoffNote
+         * @description Where the account's ``cutoff`` joins the file's counts to Purser's
+         *     (#1219): the file's count of the security on the day before the cutoff
+         *     (``file_on``) beside Purser's first count from the cutoff on (the
+         *     feed's first holdings on a feed account, symbols read as the import
+         *     reads one; else the position's first event from the cutoff, when it is
+         *     a count: a buy or sell first continues from the file's count, with no
+         *     note). ``no_later_count``: the file still holds shares there and Purser
+         *     has no count of the symbol from the cutoff (``purser_on`` and
+         *     ``purser_quantity`` null): if Purser holds it under another symbol, map
+         *     it in ``security_map``. A feed row with no share count gives no note. ``count_differs``: the
+         *     two counts are not equal, so the value steps at the join; not when
+         *     Purser's first count is a 0 on the cutoff day (the position was ended
+         *     there, as ``no_later_count`` suggests). A note, never a
+         *     refusal: the commit writes the same with or without it.
+         */
+        InvestmentCutoffNote: {
+            /** Detail */
+            detail: string;
+            /**
+             * File On
+             * Format: date
+             */
+            file_on: string;
+            /** File Quantity */
+            file_quantity: string;
+            /**
+             * Note
+             * @enum {string}
+             */
+            note: "no_later_count" | "count_differs";
+            /** Purser On */
+            purser_on: string | null;
+            /** Purser Quantity */
+            purser_quantity: string | null;
+            /** Security */
+            security: string;
+            /** Symbol */
+            symbol: string;
+        };
+        /**
          * InvestmentDownloadedSplit
          * @description A split Quicken downloaded with a security's quotes, dated while the
          *     account held the security, with no split entered in the file. ``ratio``
@@ -11977,6 +13893,8 @@ export interface components {
             /** Message */
             message: string;
         };
+        /** @enum {string} */
+        InvestmentGroup: "brokerage" | "retirement" | "other";
         /**
          * InvestmentHistoryOut
          * @description What a Plaid sync's investment-transactions call answered and what the
@@ -12264,6 +14182,28 @@ export interface components {
             /** Within Days */
             within_days?: number | null;
         };
+        /** InvestmentPerformanceOut */
+        InvestmentPerformanceOut: {
+            /** Benchmarks */
+            benchmarks: components["schemas"]["PerfBenchmarkOut"][];
+            figures?: components["schemas"]["PerfFiguresOut"] | null;
+            holding?: components["schemas"]["PerfHoldingOut"] | null;
+            lot?: components["schemas"]["PerfLotOut"] | null;
+            period: components["schemas"]["PerfPeriodOut"];
+            /**
+             * Rows
+             * @default []
+             */
+            rows: components["schemas"]["PerfRowOut"][];
+            scope: components["schemas"]["PerfScopeOut"];
+            /**
+             * Series
+             * @default []
+             */
+            series: components["schemas"]["PerfPointOut"][];
+            /** Steps */
+            steps: components["schemas"]["PerfStepOut"][];
+        };
         /** InvestmentPreviewResponse */
         InvestmentPreviewResponse: {
             /** Accounts */
@@ -12421,6 +14361,11 @@ export interface components {
         JsonValue: unknown;
         /** KeepIn */
         KeepIn: {
+            /**
+             * Account
+             * @description the account whose lines are kept (path or id); needed when the entries' lines book to several accounts
+             */
+            account?: string | null;
             /**
              * Dry Run
              * @default false
@@ -12591,6 +14536,43 @@ export interface components {
              */
             rule_id?: string | null;
         };
+        /** LocationCellOut */
+        LocationCellOut: {
+            /** Key */
+            key: string;
+            /** Share Of Class */
+            share_of_class: string | null;
+            /** Value */
+            value: string;
+        };
+        /** LocationOut */
+        LocationOut: {
+            /** Group */
+            group: components["schemas"]["LocationRowOut"][];
+            /** Tax Treatment */
+            tax_treatment: components["schemas"]["LocationRowOut"][];
+            /** Totals */
+            totals: {
+                [key: string]: components["schemas"]["LocationTotalOut"][];
+            };
+        };
+        /** LocationRowOut */
+        LocationRowOut: {
+            /** Cells */
+            cells: components["schemas"]["LocationCellOut"][];
+            /**
+             * Class
+             * @enum {string}
+             */
+            class: "us_stocks" | "international_stocks" | "bonds" | "cash" | "real_estate" | "commodities" | "crypto" | "other" | "unclassified";
+        };
+        /** LocationTotalOut */
+        LocationTotalOut: {
+            /** Key */
+            key: string;
+            /** Value */
+            value: string;
+        };
         /** LoginRequest */
         LoginRequest: {
             /**
@@ -12620,14 +14602,48 @@ export interface components {
              */
             unallocated: boolean;
         };
+        /**
+         * LotAnchor
+         * @description One lot of an account's holding, or with no ``lot_id`` the holding's
+         *     shares in no lot (#1341 step 2c). ``benchmark`` is the one the lot's
+         *     return is compared with, as the lots read takes it (none named: the
+         *     first configured; empty: none).
+         */
+        LotAnchor: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Benchmark */
+            benchmark?: components["schemas"]["Symbol"][] | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "lot";
+            /** Label */
+            label?: string | null;
+            /** Lot Id */
+            lot_id?: string | null;
+            symbol: components["schemas"]["Symbol"];
+        };
         /** LotBasisUpdate */
         LotBasisUpdate: {
             /** Basis Per Share */
             basis_per_share?: number | string | null;
             /** Cost Basis */
             cost_basis?: number | string | null;
-            /** Note */
+            /**
+             * Note
+             * @description Why: kept in the change's audit row (the basis correction's, the name's, or both).
+             */
             note?: string | null;
+            /**
+             * Plan
+             * @description The lot's plan label, the person's to set (decision 337): a later capture keeps it. Only the label changes; the broker's next capture still matches the lot. Null or blank clears it. Sent alone, it leaves the basis as it is.
+             */
+            plan?: string | null;
         };
         /** LotCaptureBody */
         LotCaptureBody: {
@@ -12651,7 +14667,7 @@ export interface components {
             captured_at: string;
             /**
              * Completeness
-             * @description `complete`: each listed symbol's lot list is the broker's whole list (missing lots become conflicts, the share count is recounted up to the total). `partial`: only the rows given; nothing is inferred from absence, and the share count never changes.
+             * @description `complete`: each listed symbol's lot list is the broker's whole list (missing lots become conflicts, the share count is recounted up to the total; on an account whose holdings come from the feed, never: the feed is the count, and the lots must fit in it on `as_of`). `partial`: only the rows given; nothing is inferred from absence, and the share count never changes.
              * @enum {string}
              */
             completeness: "complete" | "partial";
@@ -12691,6 +14707,8 @@ export interface components {
             basis_per_share: string | null;
             /** Basis Source */
             basis_source: string | null;
+            /** @description With `returns`: the benchmark's total return over the same days */
+            benchmark_return?: components["schemas"]["PerfRateOut"] | null;
             /** Capture Id */
             capture_id: string | null;
             /** Cost Basis */
@@ -12737,6 +14755,16 @@ export interface components {
             /** Plan */
             plan: string | null;
             /**
+             * Plan Named On
+             * @description When `plan_source` is `capture`, the day of the capture that named the lot (#1343): the lot capture that adopted it, or for a vest's lot showing its award's name, the day that award was captured. Null otherwise.
+             */
+            plan_named_on?: string | null;
+            /**
+             * Plan Source
+             * @description Who named the lot (decision 337): `person` when its label was set or cleared through PATCH /lots/{id} (a later capture keeps it), `capture` when it came with the lot's record (the capture or import that adopted it, or the buy that opened it; `capture_id` names an adopting capture), null when it has no label.
+             */
+            plan_source: ("capture" | "person") | null;
+            /**
              * Position Id
              * Format: uuid
              */
@@ -12757,12 +14785,118 @@ export interface components {
              * @enum {string}
              */
             term: "short" | "long";
+            /** @description With `returns`: the lot's cost grown with the security's total return, from its purchase to today or to its sale (yearly after a year); null without `returns` */
+            total_return?: components["schemas"]["PerfRateOut"] | null;
             /** Unrealized Gain */
             unrealized_gain: string | null;
             vest: components["schemas"]["LotVestOut"] | null;
             /** Voided At */
             voided_at: string | null;
         };
+        /**
+         * LotFileProblemOut
+         * @description A lot file Purser cannot read (#625, E2): what the person does next.
+         */
+        LotFileProblemOut: {
+            /**
+             * Code
+             * @description `columns_not_found`: map the `missing` fields among `columns` (`column_map`, or `symbol` for a file of one holding); `date_order_unknown`: send `date_format`; `unreadable_file`: the cell at `row` and `column`, when there is one.
+             * @enum {string}
+             */
+            code: "columns_not_found" | "date_order_unknown" | "unreadable_file";
+            /** Column */
+            column: string | null;
+            /**
+             * Columns
+             * @description The file's own headers.
+             */
+            columns: string[];
+            /**
+             * Detected
+             * @description The fields found: field -> the file's header.
+             */
+            detected: {
+                [key: string]: string;
+            };
+            /** Message */
+            message: string;
+            /**
+             * Missing
+             * @description The fields no column was found for.
+             */
+            missing: string[];
+            /**
+             * Row
+             * @description 1 is the first row after the header.
+             */
+            row: number | null;
+        };
+        /** LotFileRefusedOut */
+        LotFileRefusedOut: {
+            detail: components["schemas"]["LotFileProblemOut"];
+        };
+        /**
+         * LotImportBody
+         * @description A broker's lot CSV for one account (#625, decision 367).
+         */
+        LotImportBody: {
+            /**
+             * As Of
+             * @description The day the file's figures are as of (default today).
+             */
+            as_of?: string | null;
+            /**
+             * Basis Policy
+             * @default keep
+             * @enum {string}
+             */
+            basis_policy: "keep" | "replace";
+            /**
+             * Column Map
+             * @description Field -> the file's header, laid over the columns found by name: the map wins for the fields it names, the others are found as without it. Fields: symbol, acquired_on, quantity, cost_basis, basis_per_share, sold_on, proceeds, term, wash_sale_adjustment, external_ref, plan, acquisition. A row with `sold_on` is a closed lot.
+             */
+            column_map?: {
+                [key: string]: string;
+            } | null;
+            /**
+             * Completeness
+             * @description Default: complete when the file has open lots, partial when it has closed lots only. Send closed lots on their own when the open list is older than one already captured.
+             */
+            completeness?: ("complete" | "partial") | null;
+            /**
+             * Content
+             * @description The file's text.
+             */
+            content: string;
+            /**
+             * Date Format
+             * @description The order of slashed dates; YYYY-MM-DD always reads. Default: read from the file, where a part above 12 is the day; a file whose dates do not settle it is a 422 asking for date_format.
+             */
+            date_format?: ("mdy" | "dmy") | null;
+            /**
+             * Dry Run
+             * @description Preview only (the default).
+             * @default true
+             */
+            dry_run: boolean;
+            /** Expect Hash */
+            expect_hash?: string | null;
+            /**
+             * Skip Conflicts
+             * @default false
+             */
+            skip_conflicts: boolean;
+            /**
+             * Symbol
+             * @description The holding every row is of, for a file with no symbol column.
+             */
+            symbol?: string | null;
+        };
+        /**
+         * LotImportRefusedOut
+         * @description A lot import's 422: the file (`detail.code`) or the request body.
+         */
+        LotImportRefusedOut: components["schemas"]["LotFileRefusedOut"] | components["schemas"]["RequestRefusedOut"];
         /**
          * LotLinkOut
          * @description The standing buy that records a captured lot's purchase (decision 167).
@@ -12868,6 +15002,11 @@ export interface components {
             /** Plan */
             plan: string | null;
             /**
+             * Plan Source
+             * @description Who named the lot (decision 337): `person` when its label was set or cleared through PATCH /lots/{id} (a later capture keeps it), `capture` when it came with the lot's record (the capture or import that adopted it, or the buy that opened it; `capture_id` names an adopting capture), null when it has no label.
+             */
+            plan_source: ("capture" | "person") | null;
+            /**
              * Position Id
              * Format: uuid
              */
@@ -12888,8 +15027,20 @@ export interface components {
         };
         /** LotPageOut */
         LotPageOut: {
+            /**
+             * Benchmark
+             * @description With `returns`: the benchmark the lots are compared with
+             */
+            benchmark?: string | null;
+            /**
+             * Closed
+             * @description With `show_closed`: the closed lots a capture recorded with no lot of Purser's (sold before Purser held it; decision 366), voided ones included.
+             */
+            closed?: components["schemas"]["DispositionOut"][];
             /** Lots */
             lots: components["schemas"]["LotReadOut"][];
+            /** @description What the open lots add up to, each valued as its row (#1324). It differs from `position` (the holding) by the shares not in a lot, or by the lots beyond the count (`summary.over_count`). */
+            lots_total: components["schemas"]["LotsTotalOut"];
             /** Next Cursor */
             next_cursor: string | null;
             position: components["schemas"]["PositionOut"];
@@ -12917,6 +15068,8 @@ export interface components {
             basis_per_share: string | null;
             /** Basis Source */
             basis_source: string | null;
+            /** @description With `returns`: the benchmark's total return over the same days */
+            benchmark_return?: components["schemas"]["PerfRateOut"] | null;
             /** Capture Id */
             capture_id: string | null;
             /** Cost Basis */
@@ -12960,6 +15113,11 @@ export interface components {
             /** Plan */
             plan: string | null;
             /**
+             * Plan Source
+             * @description Who named the lot (decision 337): `person` when its label was set or cleared through PATCH /lots/{id} (a later capture keeps it), `capture` when it came with the lot's record (the capture or import that adopted it, or the buy that opened it; `capture_id` names an adopting capture), null when it has no label.
+             */
+            plan_source: ("capture" | "person") | null;
+            /**
              * Position Id
              * Format: uuid
              */
@@ -12980,6 +15138,8 @@ export interface components {
              * @enum {string}
              */
             term: "short" | "long";
+            /** @description With `returns`: the lot's cost grown with the security's total return, from its purchase to today or to its sale (yearly after a year); null without `returns` */
+            total_return?: components["schemas"]["PerfRateOut"] | null;
             /** Unrealized Gain */
             unrealized_gain: string | null;
             /** Voided At */
@@ -12994,10 +15154,23 @@ export interface components {
             capture: components["schemas"]["FreshnessOut"] | null;
             /** Cost Basis */
             cost_basis: string | null;
+            /**
+             * Count Source
+             * @description Where the count comes from: the position's events, or the feed's set on an account whose holdings come from the feed (decision 364).
+             * @default events
+             * @enum {string}
+             */
+            count_source: "events" | "feed";
             /** Lots Quantity */
             lots_quantity: string;
             /** Open Lots */
             open_lots: number;
+            /**
+             * Over Count
+             * @description Shares the lots hold beyond the count (#1324): on an account whose holdings come from the feed, a count the feed lowered before the broker's closed lots were captured. Purser records no sale from it.
+             * @default 0
+             */
+            over_count: string;
             /**
              * Position Id
              * Format: uuid
@@ -13033,6 +15206,23 @@ export interface components {
             /** Note */
             note?: string | null;
         };
+        /**
+         * LotsTotalOut
+         * @description What a position's open lots add up to, each valued as its row is.
+         */
+        LotsTotalOut: {
+            /**
+             * Cost Basis
+             * @description Null when a lot's basis is unknown.
+             */
+            cost_basis: string | null;
+            /** Market Value */
+            market_value: string | null;
+            /** Quantity */
+            quantity: string;
+            /** Unrealized Gain */
+            unrealized_gain: string | null;
+        };
         /** ManualMatchRequest */
         ManualMatchRequest: {
             /**
@@ -13067,6 +15257,11 @@ export interface components {
              * @description Import only this bank account's rows dated on or after this day (the account's feed start). Left out on a line onto an existing account that already has rows: the later of its own feed start and the day after its last posted row, so a bank account that comes back under a new id cannot bring that history in twice (decision 207).
              */
             feed_start?: string | null;
+            /**
+             * Investment Kind
+             * @description A new brokerage account's kind: brokerage, stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa, 529 or other (decision 336). Default: the plan's `investment_kind`, from the bank's name. It fills the account's group and tax type.
+             */
+            investment_kind?: ("brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other") | null;
             /** Name */
             name?: string | null;
             /** Path */
@@ -13088,7 +15283,7 @@ export interface components {
             starting_balance?: boolean | null;
             /**
              * Type
-             * @description checking, savings, credit_card, cash, brokerage, loan or property. It cannot be changed after mapping.
+             * @description checking, savings, credit_card, cash, brokerage, loan or property. After mapping it can change only among checking, savings and cash.
              */
             type?: string | null;
         };
@@ -13150,6 +15345,83 @@ export interface components {
             type: string;
         };
         /**
+         * MatchDraft
+         * @description The typed draft a match card carries (decision 86): the proposal's
+         *     two rows as the card shows them, money as decimal strings when stored.
+         *     ``account`` is the account both rows were scored on (the expected's
+         *     perspective leg), ``label`` the bill's payee or description, and the
+         *     amounts are each row's leg there; ``variance`` is posted - expected.
+         *
+         *     Nothing is editable: the pair IS the suggestion — picking another bank
+         *     row is ``match``, not an edit. Versioned like :class:`ScheduleDraft`.
+         */
+        MatchDraft: {
+            /** Account */
+            account: string;
+            /** Account Name */
+            account_name?: string | null;
+            /**
+             * Amount Estimated
+             * @default false
+             */
+            amount_estimated: boolean;
+            /** Expected Amount */
+            expected_amount: string;
+            /**
+             * Expected Date
+             * Format: date
+             */
+            expected_date: string;
+            /**
+             * Expected Id
+             * Format: uuid
+             */
+            expected_id: string;
+            /** Label */
+            label: string;
+            /** Note */
+            note?: string | null;
+            /** Posted Amount */
+            posted_amount: string;
+            /**
+             * Posted Date
+             * Format: date
+             */
+            posted_date: string;
+            /** Posted Description */
+            posted_description?: string | null;
+            /**
+             * Posted Id
+             * Format: uuid
+             */
+            posted_id: string;
+            /** Reason */
+            reason?: string | null;
+            /** Schedule Id */
+            schedule_id?: string | null;
+            /** Variance */
+            variance: string;
+            /**
+             * Version
+             * @default 1
+             * @constant
+             */
+            version: 1;
+        };
+        /** MatchLineOut */
+        MatchLineOut: {
+            /**
+             * Amount
+             * @description the line's share of the amount, in its sign
+             */
+            amount: string;
+            /**
+             * Target
+             * @description category path, or [account path] for an account line
+             */
+            target: string;
+        };
+        /**
          * MatchMode
          * @enum {string}
          */
@@ -13158,6 +15430,11 @@ export interface components {
         MatchOut: {
             /** Expected Amount */
             expected_amount?: string | null;
+            /**
+             * Expected Category
+             * @description the expected row's category path; null for a split (see expected_lines) and for a transfer
+             */
+            expected_category?: string | null;
             /** Expected Date */
             expected_date?: string | null;
             /** Expected Description */
@@ -13167,6 +15444,11 @@ export interface components {
              * Format: uuid
              */
             expected_id: string;
+            /**
+             * Expected Lines
+             * @description the lines the bank row is split into on a match: the expected split's, or its schedule's; empty for a one-category row
+             */
+            expected_lines?: components["schemas"]["MatchLineOut"][];
             /** Expected Payee */
             expected_payee?: string | null;
             /**
@@ -13179,6 +15461,11 @@ export interface components {
              * Format: uuid
              */
             posted_id: string;
+            /**
+             * Schedule Name
+             * @description the schedule whose occurrence this is; null for an entry
+             */
+            schedule_name?: string | null;
             /** Score */
             score: number;
             /** State */
@@ -13189,6 +15476,14 @@ export interface components {
             variance_ratio: string | null;
         };
         MaterialIcon: string;
+        /** MemoIn */
+        MemoIn: {
+            /**
+             * Memo
+             * @description The person's own note on the row (Memo, decision 413), at most 500 characters; null or empty removes it.
+             */
+            memo: string | null;
+        };
         /**
          * MergeCoverOut
          * @description One split entry a merge's record covers (#1042).
@@ -13359,8 +15654,166 @@ export interface components {
              */
             transaction_id: string;
         };
+        /**
+         * MixClassOut
+         * @description A class of the mix. With a target for the scope, a class the target
+         *     names that nothing is in is listed at value 0 with no parts, and every
+         *     class but unclassified has its drift; without one, the three are null.
+         */
+        MixClassOut: {
+            /** Bar Share */
+            bar_share: string | null;
+            /**
+             * Class
+             * @enum {string}
+             */
+            class: "us_stocks" | "international_stocks" | "bonds" | "cash" | "real_estate" | "commodities" | "crypto" | "other" | "unclassified";
+            /** Drift Points */
+            drift_points: string | null;
+            /** Drift Value */
+            drift_value: string | null;
+            /** Holdings */
+            holdings: number;
+            /** Parts */
+            parts: components["schemas"]["MixPartOut"][];
+            /** Share */
+            share: string | null;
+            /** Target Share */
+            target_share: string | null;
+            /** Value */
+            value: string;
+        };
+        /**
+         * MixPartOut
+         * @description A security's value counted in a class, summed over the accounts
+         *     holding it; account cash is one part with no symbol.
+         */
+        MixPartOut: {
+            /** Account Id */
+            account_id: string | null;
+            /** Name */
+            name: string | null;
+            /** Origin */
+            origin: ("manual" | "agent") | null;
+            /** Share */
+            share: string | null;
+            /** Source */
+            source: ("set" | "crypto" | "cash") | null;
+            /** Symbol */
+            symbol: string | null;
+            /** Value */
+            value: string;
+            /** Weight */
+            weight: string;
+        };
+        /** MixPeriodOut */
+        MixPeriodOut: {
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /**
+             * Opening Date
+             * Format: date
+             */
+            opening_date: string;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+        };
+        /** MixPointClassOut */
+        MixPointClassOut: {
+            /** Bar Share */
+            bar_share: string | null;
+            /** Share */
+            share: string | null;
+            /** Value */
+            value: string;
+        };
+        /** MixPointOut */
+        MixPointOut: {
+            /** Classes */
+            classes: {
+                [key: string]: components["schemas"]["MixPointClassOut"];
+            };
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Total */
+            total: string;
+        };
         /** @enum {string} */
         Mode: "question" | "change";
+        /**
+         * NetWorthChartOut
+         * @description Everything the Overview's Net worth chart shows (#1333).
+         */
+        NetWorthChartOut: {
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /**
+             * History Start
+             * @description The ledger's first day; null: no history
+             */
+            history_start: string | null;
+            /** Points */
+            points: components["schemas"]["ChartDateValue"][];
+            /**
+             * Range
+             * @description The window answered
+             * @enum {string}
+             */
+            range: "1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all";
+            /**
+             * Ranges
+             * @description The windows the history covers; empty: none
+             */
+            ranges: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all")[];
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+            tiles: components["schemas"]["NetWorthChartTilesOut"];
+            /**
+             * Today
+             * Format: date
+             */
+            today: string;
+        };
+        /** NetWorthChartTilesOut */
+        NetWorthChartTilesOut: {
+            /** Assets */
+            assets: string;
+            /**
+             * Change
+             * @description The window's change
+             */
+            change: string;
+            /**
+             * Change Pct
+             * @description Null at zero opening or from 1,000% either way
+             */
+            change_pct: string | null;
+            /**
+             * Liabilities
+             * @description Signed as net worth adds it: negative, owed
+             */
+            liabilities: string;
+            /**
+             * Net Worth
+             * @description Today's net worth, as GET /networth
+             */
+            net_worth: string;
+        };
         /**
          * NetWorthHistoryOut
          * @description Net worth for a chart (#1208): sampled points, the change worked out
@@ -13514,6 +15967,13 @@ export interface components {
              * @description This request carried a proxy's forwarded headers (X-Forwarded-For, X-Forwarded-Proto or Forwarded).
              */
             via_proxy: boolean;
+        };
+        /** OAuthErrorOut */
+        OAuthErrorOut: {
+            /** Error */
+            error: string;
+            /** Error Description */
+            error_description: string;
         };
         /** OriginalOut */
         OriginalOut: {
@@ -13724,6 +16184,11 @@ export interface components {
             /** Follow Up */
             follow_up: boolean;
             /**
+             * Holdings
+             * @default []
+             */
+            holdings: components["schemas"]["HoldingPin"][];
+            /**
              * Id
              * Format: uuid
              */
@@ -13925,6 +16390,325 @@ export interface components {
             /** Year */
             year: number;
         };
+        /**
+         * PerfBenchmarkOut
+         * @description The benchmark given the same dated deposits and withdrawals (decision
+         *     324). ``price_only``: an index with no dividends (for the blend: any
+         *     leg). ``as_of``: its newest stored close (for the blend: its slowest
+         *     leg's). ``reason`` when it has no figures: no_provider, pending (asked,
+         *     not fetched yet), no_closes (none that early), no_total_return (a gap in
+         *     its data); for ``mix:target`` also no_target (the scope has no target),
+         *     no_class_benchmark (a weighted class has no class ETF: its leg's symbol
+         *     is null) and scope_only (a holding or a lot: the target measures a whole
+         *     scope). ``name``, ``legs`` and ``note`` are the blend's (decision 374),
+         *     null for a symbol.
+         */
+        PerfBenchmarkOut: {
+            /** As Of */
+            as_of: string | null;
+            /** Difference Points */
+            difference_points?: string | null;
+            /** Difference Value */
+            difference_value?: string | null;
+            /** End Value */
+            end_value?: string | null;
+            /** Gain */
+            gain?: string | null;
+            /** Legs */
+            legs?: components["schemas"]["PerfLegOut"][] | null;
+            /** Name */
+            name?: string | null;
+            /** Note */
+            note?: string | null;
+            /** Price Only */
+            price_only: boolean;
+            /** Reason */
+            reason?: string | null;
+            return?: components["schemas"]["PerfRateOut"] | null;
+            /** Symbol */
+            symbol: string;
+        };
+        /** PerfChangeOut */
+        PerfChangeOut: {
+            /** Amount */
+            amount: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+        };
+        /** PerfFiguresOut */
+        PerfFiguresOut: {
+            /** End Value */
+            end_value: string;
+            /** Fees */
+            fees: string;
+            /** Gain */
+            gain: string;
+            /** Income */
+            income: string;
+            investment_return: components["schemas"]["PerfInvestmentReturnOut"];
+            /** Joined */
+            joined: string;
+            /** Market Gain */
+            market_gain: string;
+            /** Money Added */
+            money_added: string;
+            /** Start Value */
+            start_value: string;
+            uncategorized: components["schemas"]["PerfUncategorizedOut"];
+            your_return: components["schemas"]["PerfRateOut"];
+        };
+        /**
+         * PerfHoldingOut
+         * @description A holding's own figures (decision 344): the gain on the shares held,
+         *     with what they paid out to cash as the return counts it; what was put
+         *     in or taken out on the days the count changed; what the shares paid out
+         *     to cash (dividends; null without total-return data, and the gain is
+         *     then the price's alone); the security's own total return; and the
+         *     holding's return with what it paid out (the figure compared with the
+         *     benchmark).
+         */
+        PerfHoldingOut: {
+            /** @description The first benchmark's own total return over the holding's span (no deposits): the security against the market */
+            benchmark_return?: components["schemas"]["PerfRateOut"] | null;
+            /**
+             * Changes
+             * @description The days in the period its share count changed (or its account joined or left tracking), with what was put in (+) or taken out (-): the chart's buy and sell marks
+             * @default []
+             */
+            changes: components["schemas"]["PerfChangeOut"][];
+            /** Gain On It */
+            gain_on_it: string;
+            /** Money Added */
+            money_added: string;
+            /** Paid Out */
+            paid_out: string | null;
+            /** Price Only */
+            price_only: boolean;
+            /** Reason */
+            reason?: string | null;
+            return: components["schemas"]["PerfRateOut"];
+            security_return: components["schemas"]["PerfRateOut"];
+            /**
+             * Security Vs Benchmark Points
+             * @description The security's return less `benchmark_return`, in points
+             */
+            security_vs_benchmark_points?: string | null;
+        };
+        /**
+         * PerfInvestmentReturnOut
+         * @description The time-weighted return (decision 322): the whole period's, and its
+         *     yearly rate when the period is over a year.
+         */
+        PerfInvestmentReturnOut: {
+            /** On */
+            on?: string | null;
+            /** Reason */
+            reason?: string | null;
+            /** Value */
+            value: string | null;
+            /** Yearly */
+            yearly?: string | null;
+        };
+        /**
+         * PerfLegOut
+         * @description One class of the blended benchmark: its target percent and its class
+         *     ETF (null: the class has none, ``no_class_benchmark``).
+         */
+        PerfLegOut: {
+            /** Class */
+            class: string;
+            /** Symbol */
+            symbol: string | null;
+            /** Weight */
+            weight: string;
+        };
+        /**
+         * PerfLotOut
+         * @description A lot since it was acquired: the unrealized gain in dollars (price
+         *     and tax basis) and the total return on its cost, against the
+         *     benchmark's total return over the same days.
+         */
+        PerfLotOut: {
+            /**
+             * Acquired On
+             * Format: date
+             */
+            acquired_on: string;
+            benchmark_return: components["schemas"]["PerfRateOut"] | null;
+            /** Remaining */
+            remaining: string;
+            /** Remaining Basis */
+            remaining_basis: string | null;
+            total_return: components["schemas"]["PerfRateOut"];
+            /** Unrealized Gain */
+            unrealized_gain: string | null;
+        };
+        /** PerfPeriodOut */
+        PerfPeriodOut: {
+            /** Clamped From */
+            clamped_from?: string | null;
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /**
+             * Opening Date
+             * Format: date
+             */
+            opening_date: string;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+            /** Yearly */
+            yearly: boolean;
+        };
+        /** PerfPointOut */
+        PerfPointOut: {
+            /** Benchmarks */
+            benchmarks: [
+                string | null,
+                string | null
+            ][];
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Gain */
+            gain: string;
+            /** Growth */
+            growth: string | null;
+            /**
+             * Price
+             * @description A holding: the security's close in effect that day, raw; null elsewhere
+             */
+            price?: string | null;
+            /** Put In */
+            put_in: string;
+            /**
+             * Security Growth
+             * @description A holding: the security's own total return since the opening, a fraction (its Growth % line); null elsewhere or without total-return data
+             */
+            security_growth?: string | null;
+            /** Value */
+            value: string;
+        };
+        /**
+         * PerfRateOut
+         * @description A rate as a percentage to two places (``7.34`` is 7.34%), or null
+         *     with why. ``basis``: the whole period, or a yearly rate (a period over
+         *     a year).
+         */
+        PerfRateOut: {
+            /**
+             * Basis
+             * @enum {string}
+             */
+            basis: "whole_period" | "yearly";
+            /** On */
+            on?: string | null;
+            /** Reason */
+            reason?: string | null;
+            /** Value */
+            value: string | null;
+        };
+        /**
+         * PerfRowOut
+         * @description One row of the breakdown by account, holding, tax type or asset
+         *     class; ``other`` is the cash and everything the holdings do not carry,
+         *     so the rows add up to the scope (by asset class, that is in the ``cash``
+         *     row). Each row's figures are its own, rounded on their own.
+         */
+        PerfRowOut: {
+            /** Account Id */
+            account_id?: string | null;
+            /** End Value */
+            end_value: string;
+            /** Gain */
+            gain: string;
+            /**
+             * Joined
+             * @default 0
+             */
+            joined: string;
+            /** Key */
+            key: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "account" | "holding" | "tax_treatment" | "asset_class" | "other";
+            /** Money Added */
+            money_added: string;
+            /** Name */
+            name: string;
+            /** Paid Out */
+            paid_out?: string | null;
+            /** Reason */
+            reason?: string | null;
+            return?: components["schemas"]["PerfRateOut"] | null;
+            /** Since */
+            since?: string | null;
+            /** Start Value */
+            start_value: string;
+            /** Vs Benchmark Points */
+            vs_benchmark_points?: string | null;
+        };
+        /** PerfScopeOut */
+        PerfScopeOut: {
+            /** Account Id */
+            account_id?: string | null;
+            /** Account Ids */
+            account_ids: string[];
+            /** Group */
+            group?: string | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "all" | "group" | "tax_treatment" | "account" | "holding" | "lot";
+            /** Lot Id */
+            lot_id?: string | null;
+            /** Symbol */
+            symbol?: string | null;
+            /** Tax Treatment */
+            tax_treatment?: string | null;
+        };
+        /**
+         * PerfStepOut
+         * @description One row of "Where the change came from": cents, summing exactly.
+         */
+        PerfStepOut: {
+            /** Amount */
+            amount: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "start" | "joined" | "added" | "market" | "income" | "fees" | "end";
+        };
+        /**
+         * PerfUncategorizedOut
+         * @description Rows on these accounts with no category, counted as return (decision
+         *     343): the sum of those that brought money in and of those that took it
+         *     out, and how many rows.
+         */
+        PerfUncategorizedOut: {
+            /** Money In */
+            money_in: string;
+            /** Money Out */
+            money_out: string;
+            /** Rows */
+            rows: number;
+        };
+        /** @enum {string} */
+        PerformancePeriod: "1m" | "3m" | "6m" | "ytd" | "1y" | "3y" | "5y" | "all";
         PersonText: string;
         /** PlaidConfirmIn */
         PlaidConfirmIn: {
@@ -14113,9 +16897,9 @@ export interface components {
             balance_owed: string;
             /**
              * Cumulative Interest
-             * @description Cumulative interest since the loan began. Null for Original schedule.
+             * @description Cumulative interest since the loan began; the Original schedule's runs from 0 at the start to its lifetime interest.
              */
-            cumulative_interest: string | null;
+            cumulative_interest: string;
             /**
              * Date
              * Format: date
@@ -14133,12 +16917,34 @@ export interface components {
             as_of: string | null;
             /** Cash */
             cash: string;
+            /** Cash Weight Pct */
+            cash_weight_pct?: string | null;
+            /**
+             * Closed
+             * @default false
+             */
+            closed: boolean;
             /** Cost Basis */
             cost_basis: string | null;
             /** Currency */
             currency: string;
+            /**
+             * Feed Provider
+             * @description The provider of the account's bank connection (simplefin, plaid), or null with none: a feed set says it came from that provider (decision 140).
+             */
+            feed_provider?: string | null;
             /** Gain Pct */
             gain_pct: string | null;
+            /**
+             * Investment Group
+             * @enum {string}
+             */
+            investment_group: "brokerage" | "retirement" | "other";
+            /**
+             * Investment Kind
+             * @enum {string}
+             */
+            investment_kind: "brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other";
             /** Lines */
             lines: components["schemas"]["PortfolioLineOut"][];
             /** Market Value */
@@ -14147,8 +16953,14 @@ export interface components {
             name: string;
             /** Path */
             path: string;
+            performance?: components["schemas"]["PortfolioPerformanceOut"] | null;
             /** Source */
             source: string;
+            /**
+             * Tax Treatment
+             * @enum {string}
+             */
+            tax_treatment: "taxable" | "tax_deferred" | "tax_free";
             /** Total */
             total: string;
             /** Unrealized Gain */
@@ -14156,10 +16968,96 @@ export interface components {
             /** Unvested */
             unvested?: components["schemas"]["UnvestedOut"][];
         };
+        /**
+         * PortfolioBenchmarkOut
+         * @description The benchmark the Performance columns compare with (#1344), and why a
+         *     column is empty: ``no_provider`` (no price provider set), ``pending``
+         *     (not fetched yet), ``no_closes`` (none at the period's start) or
+         *     ``scope_only`` (``mix:target``: the target mix compares a whole scope on
+         *     the Performance tab, never a line). ``name``: the target mix's, null for
+         *     a symbol.
+         */
+        PortfolioBenchmarkOut: {
+            /** As Of */
+            as_of: string | null;
+            /** Name */
+            name?: string | null;
+            /** Reason */
+            reason: string | null;
+            /** Symbol */
+            symbol: string;
+        };
+        /**
+         * PortfolioHoldingOut
+         * @description One security across the accounts of a section (#1343).
+         */
+        PortfolioHoldingOut: {
+            /** Account Ids */
+            account_ids: string[];
+            /** Cost Basis */
+            cost_basis: string | null;
+            /** Currency */
+            currency: string;
+            /** Gain Pct */
+            gain_pct: string | null;
+            /** Kind */
+            kind: string;
+            /** Long Term Gain */
+            long_term_gain: string | null;
+            /** Manual Price */
+            manual_price: boolean;
+            /** Market Value */
+            market_value: string | null;
+            /**
+             * Mix From
+             * @description group_by=asset_class: where its mix comes from, a mix set by the person or their agent, a symbol typed crypto, or `cash` for a row in the cash section only by its trade cash in transit (part_pct null); null when unclassified
+             */
+            mix_from?: ("set" | "crypto" | "cash") | null;
+            /**
+             * Mix Origin
+             * @description group_by=asset_class: who set its mix, the person (`manual`) or their agent; null unless mix_from is `set`
+             */
+            mix_origin?: ("manual" | "agent") | null;
+            /** Name */
+            name: string | null;
+            /** No Price */
+            no_price: boolean;
+            /**
+             * Part Pct
+             * @description group_by=asset_class: the security's percent in this class (100 for a single class); its figures are scaled to it, its price and return are not
+             */
+            part_pct?: string | null;
+            /** Parts */
+            parts: components["schemas"]["PortfolioPartOut"][];
+            performance?: components["schemas"]["PortfolioPerformanceOut"] | null;
+            /** Price */
+            price: string | null;
+            /** Quantity */
+            quantity: string;
+            /** Short Term Gain */
+            short_term_gain: string | null;
+            /** Stale Price */
+            stale_price: boolean;
+            /** Symbol */
+            symbol: string;
+            /** Unpriceable */
+            unpriceable: boolean;
+            /** Unrealized Gain */
+            unrealized_gain: string | null;
+            /** Value Out Of Range */
+            value_out_of_range: boolean;
+            /** Weight Pct */
+            weight_pct: string | null;
+        };
         /** PortfolioLineOut */
         PortfolioLineOut: {
             /** Cost Basis */
             cost_basis: string | null;
+            /**
+             * Cost Source
+             * @description Where `cost_basis` comes from (decision 365): `lots` (the lots hold every share), `feed` (the bank's figure), `average` (the running cost of holdings entered in Purser); null when unknown.
+             */
+            cost_source?: string | null;
             /** Gain Pct */
             gain_pct: string | null;
             /** In Transit */
@@ -14170,6 +17068,11 @@ export interface components {
              * @enum {string}
              */
             kind: "security" | "crypto";
+            /**
+             * Long Term Gain
+             * @description Unrealized gain of the line's open lots held more than a year; null as for short_term_gain.
+             */
+            long_term_gain?: string | null;
             /**
              * Manual Price
              * @default false
@@ -14183,6 +17086,7 @@ export interface components {
             no_price: boolean;
             /** Open Lots */
             open_lots?: number | null;
+            performance?: components["schemas"]["PortfolioPerformanceOut"] | null;
             /** Position Id */
             position_id: string | null;
             /** Price */
@@ -14193,6 +17097,11 @@ export interface components {
             price_source: string | null;
             /** Quantity */
             quantity: string | null;
+            /**
+             * Short Term Gain
+             * @description Unrealized gain of the line's open lots held a year or less (#1343). Null when the line has no open lots (a feed line, a position that tracks none: shares outside lots have no term) or one of those lots has no known gain.
+             */
+            short_term_gain?: string | null;
             /** Source */
             source: string;
             /** Stale Price */
@@ -14211,7 +17120,8 @@ export interface components {
         /**
          * PortfolioOut
          * @description Every open brokerage account's newest holdings (#684), largest
-         *     account first, lines largest first. All figures are computed here.
+         *     account first, lines largest first, with the Holdings tab's sections
+         *     (#1343). All figures are computed here.
          */
         PortfolioOut: {
             /** Accounts */
@@ -14221,16 +17131,99 @@ export interface components {
              * Format: date
              */
             as_of: string;
+            benchmark?: components["schemas"]["PortfolioBenchmarkOut"] | null;
+            /**
+             * Group By
+             * @enum {string}
+             */
+            group_by: "account" | "holding" | "tax_treatment" | "asset_class";
+            /** Groups */
+            groups: ("brokerage" | "retirement" | "other")[];
             /** Lines */
             lines: number;
             /** No Price */
             no_price: number;
+            /** Sections */
+            sections: components["schemas"]["PortfolioSectionOut"][];
             /** Stale Price */
             stale_price: number;
             /** Totals */
             totals: components["schemas"]["PortfolioTotalOut"][];
             /** Unpriceable */
             unpriceable: number;
+        };
+        /**
+         * PortfolioPartOut
+         * @description One account line of a summed security.
+         */
+        PortfolioPartOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Line */
+            line: number;
+            /** @description group_by=asset_class: the account line scaled to its part in the class (shares, value, basis and gains; the Performance figures but the return); null in the other groupings */
+            scaled?: components["schemas"]["PortfolioLineOut"] | null;
+            /** Weight Pct */
+            weight_pct: string | null;
+        };
+        /**
+         * PortfolioPerformanceOut
+         * @description A holding's gain and return over the period asked, against the
+         *     benchmark (#1344, the Holdings tab's Performance columns): both count
+         *     what its shares paid out to cash (``paid_out``); with no total-return
+         *     data there is no comparison (``reason``).
+         */
+        PortfolioPerformanceOut: {
+            /**
+             * Added
+             * @description an account: money added less withdrawals over the period; a line or holding: put into the holding less taken out, trades included
+             */
+            added: string;
+            /**
+             * Basis
+             * @description the starting value plus the money added
+             */
+            basis: string;
+            /** Gain */
+            gain: string | null;
+            /**
+             * Paid Out
+             * @description what the shares paid out to cash, inside the gain
+             */
+            paid_out?: string | null;
+            /** Reason */
+            reason?: string | null;
+            return: components["schemas"]["PerfRateOut"];
+            /** Vs Benchmark Points */
+            vs_benchmark_points?: string | null;
+        };
+        /**
+         * PortfolioSectionOut
+         * @description A heading of the Holdings tab: an account group (`group_by=account`),
+         *     a tax type (`tax_treatment`), an asset class (`asset_class`, then
+         *     `unclassified`), or `all` (`holding`).
+         */
+        PortfolioSectionOut: {
+            /** Account Ids */
+            account_ids: string[];
+            /**
+             * Cash
+             * @description group_by=asset_class, the cash section only: the accounts' cash, inside its total; null, like the total, when its accounts mix currencies
+             */
+            cash?: string | null;
+            /** Currency */
+            currency: string;
+            /** Holdings */
+            holdings: components["schemas"]["PortfolioHoldingOut"][];
+            /** Key */
+            key: string;
+            /** Total */
+            total: string | null;
+            /** Unrealized Gain */
+            unrealized_gain: string | null;
         };
         /** PortfolioTotalOut */
         PortfolioTotalOut: {
@@ -14280,6 +17273,217 @@ export interface components {
              */
             symbol: string;
         };
+        /** PositionEventBatch */
+        PositionEventBatch: {
+            /**
+             * Detail Offset
+             * @description Return the per-item detail from this item (50 a page); omitted, none.
+             */
+            detail_offset?: number | null;
+            /**
+             * Dry Run
+             * @description Preview only (the default).
+             * @default true
+             */
+            dry_run: boolean;
+            /**
+             * Events
+             * @description Applied in date order; events of one day keep the order given.
+             */
+            events: components["schemas"]["PositionEventBatchItem"][];
+            /**
+             * Expect Hash
+             * @description Commit: the `plan_hash` of the dry run being committed.
+             */
+            expect_hash?: string | null;
+            /**
+             * Note
+             * @description About the batch (its audit row and capture). Part of the request: the same events with another note are another batch.
+             */
+            note?: string | null;
+        };
+        /**
+         * PositionEventBatchItem
+         * @description One event of a batch: the body of `POST /positions/{id}/events`, or a
+         *     vest of an award (`kind` `vest` with `award`).
+         */
+        PositionEventBatchItem: {
+            /**
+             * Award
+             * @description `vest` only: the award it vests (its id or grant reference), recorded as `POST /awards/{id}/vests` records it: `gross_quantity`, `withheld_quantity`, `price` as the fair market value, `quantity` as the net shares when given (a check), `link_lot` to link a lot the position already holds, `lot.external_ref` and `lot.plan` for the lot it opens.
+             */
+            award?: string | null;
+            /**
+             * Cash In Lieu
+             * @description `split` only: the cash the broker paid for the fractional share the split left. The fraction leaves in a `sell` recorded with the split (its proceeds are this amount) and reversed with it; `settle_on`, `transaction_id`, `force_cash`, `lot_method` and `lots` apply to that sale.
+             */
+            cash_in_lieu?: number | string | null;
+            /**
+             * Cost Basis
+             * @description `set_quantity` only: the total basis after it. Omitted, a re-count of the count held just before keeps the basis, a changed count makes it unknown, and a count of 0 has a basis of 0.
+             */
+            cost_basis?: number | string | null;
+            /**
+             * Fees
+             * @description `buy`/`sell` only.
+             */
+            fees?: number | string | null;
+            /**
+             * Force Cash
+             * @description Post the trade's cash even though the account already shows a row of exactly that amount around the settlement date (the 409 `cash_already_recorded` names it): for a true coincidence, a different payment that is not this trade's cash. The trade's audit row records the override and the row it posted over. Not with `transaction_id`, nor on a trade that moves no cash.
+             */
+            force_cash?: boolean | null;
+            /**
+             * Funded From
+             * @description `buy` only. `cash`: the cost (quantity x price + fees, rounded half up to the cent) leaves the account's cash on the trade date (or `settle_on`). `none` (the default): the money came from outside the account, e.g. a payroll plan purchase.
+             */
+            funded_from?: ("cash" | "none") | null;
+            /**
+             * Gross Quantity
+             * @description `vest` only: the gross units that vested (net `quantity` + withheld).
+             */
+            gross_quantity?: number | string | null;
+            /**
+             * Kind
+             * @description `set_quantity` (the absolute share count on that date), `buy` or `sell` (a change by `quantity`), `vest` (the NET shares an award vest delivered; `price` is the fair market value per share), `transfer_out` (shares that left with no price and no cash) or `split` (every share becomes `split_numerator` / `split_denominator` shares at the start of `occurred_on`, the effective date).
+             * @enum {string}
+             */
+            kind: "set_quantity" | "buy" | "sell" | "vest" | "transfer_out" | "split";
+            /**
+             * Link Lot
+             * @description `buy` only: this purchase IS a lot the position already holds, adopted from a capture: its lot id or the broker's lot reference. No second lot opens; the cash moves as for any buy. The lot must be live, acquired on `occurred_on` (or `lot.acquired_on`, the only `lot` field allowed with it), hold the bought shares (fewer when some were sold before the capture) and be linked by no other buy and no vest; a known basis must agree with the buy's cost per share (409 `basis_differs`), an unknown one takes it. The shares count from `occurred_on`, and the capture's recount must already include them: a buy no recount on or before the lot's first day absorbs is refused (409 `link_not_absorbed`). On the capture's own day the buy is ordered before the capture's recount.
+             */
+            link_lot?: string | null;
+            /** @description `buy`/`vest`: the lot it opens. A vest always opens one; a buy opens one when this is given or the position already tracks lots. On a position that tracks no lots this starts lot tracking (the answer's `lot_tracking_started`): its earlier shares then sit outside every lot, its basis becomes unknown, and later sales name lots. */
+            lot?: components["schemas"]["LotOpenIn"] | null;
+            /**
+             * Lot Method
+             * @description `sell`/`transfer_out` on a position that tracks lots: draw on its lots first in, first out (`fifo`, by acquisition date), last in (`lifo`) or highest basis per share first (`hifo`; refused while a candidate lot has no basis). A method never takes unallocated shares. Give this or `lots`. A `sell` with neither, whose shares are all in lots that day, uses the account's `lot_method`.
+             */
+            lot_method?: ("fifo" | "lifo" | "hifo") | null;
+            /**
+             * Lots
+             * @description `sell`/`transfer_out`: specific identification. The quantities add up to `quantity`; each lot gives at most what it has left after every disposal recorded so far.
+             */
+            lots?: components["schemas"]["LotAllocationIn"][] | null;
+            /** Note */
+            note?: string | null;
+            /**
+             * Occurred On
+             * Format: date
+             * @description Today or earlier; a future date is refused.
+             */
+            occurred_on: string;
+            /**
+             * Ordinal
+             * @description With `award`: which of the award's vests on that date (default 1).
+             */
+            ordinal?: number | null;
+            /**
+             * Price
+             * @description Per share, `buy`/`sell` only. A buy's price adds to the cost basis; without one the basis becomes unknown.
+             */
+            price?: number | string | null;
+            /**
+             * Proceeds To
+             * @description `sell` only. `cash` (the default): the net proceeds (quantity x price - fees, rounded half up to the cent) land on the account, balanced against the system account `equity.securities`, on the trade date (or `settle_on`). `none`: no cash moves, e.g. shares withheld for tax. Refused with 409 when the account already shows that cash.
+             */
+            proceeds_to?: ("cash" | "none") | null;
+            /**
+             * Quantity
+             * @description Required for every kind but `split`, which takes a ratio instead.
+             */
+            quantity?: number | string | null;
+            /**
+             * Replaces
+             * @description A reversed event of this position, on the same date, that this one corrects. The correction takes that event's place in the day's order; without `replaces` a new event goes after every event already recorded that day.
+             */
+            replaces?: string | null;
+            /**
+             * Settle On
+             * @description When the cash posts: by default the trade date, the day the shares leave the holdings (so net worth does not dip); a later date posts it at settlement instead. The double-count check looks from the trade to five days after `settle_on`, or after the next business day (T+1) when it is not given. A trade that links its cash (`transaction_id`) settles on that row's date, and its window comes from the trade alone (next business day + 5 days).
+             */
+            settle_on?: string | null;
+            /** Source Note */
+            source_note?: string | null;
+            /**
+             * Split Denominator
+             * @description `split` only: the old shares that become `split_numerator` new ones.
+             */
+            split_denominator?: number | null;
+            /**
+             * Split Numerator
+             * @description `split` only: new shares for every `split_denominator` old ones (2 for a 2:1 forward split, 1 for a 1:10 reverse split).
+             */
+            split_numerator?: number | null;
+            /**
+             * Transaction Id
+             * @description Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may settle a bill; any other row is a 422.
+             */
+            transaction_id?: string | null;
+            /**
+             * Unallocated
+             * @description `buy` only: keep its shares outside every lot on a position that tracks lots.
+             */
+            unallocated?: boolean | null;
+            /**
+             * Withheld Quantity
+             * @description `vest` only: units withheld for tax (default 0).
+             */
+            withheld_quantity?: number | string | null;
+        };
+        /** PositionEventBatchOut */
+        PositionEventBatchOut: {
+            /** Applied */
+            applied: boolean;
+            /** Capture Id */
+            capture_id: string | null;
+            /** Cash Linked */
+            cash_linked: number;
+            /** Cash Posted */
+            cash_posted: number;
+            /** Counts */
+            counts: {
+                [key: string]: number;
+            };
+            /**
+             * Detail
+             * @default []
+             */
+            detail: components["schemas"]["BatchItemOut"][];
+            /** Detail Offset */
+            detail_offset?: number | null;
+            /** Dispositions */
+            dispositions: number;
+            /** Dry Run */
+            dry_run: boolean;
+            /** First Date */
+            first_date: string | null;
+            /** Items */
+            items: number;
+            /** Last Date */
+            last_date: string | null;
+            /** Lots Linked */
+            lots_linked: number;
+            /** Lots Opened */
+            lots_opened: number;
+            /** Next Detail Offset */
+            next_detail_offset?: number | null;
+            /** Plan Hash */
+            plan_hash: string | null;
+            /** Position Id */
+            position_id: string | null;
+            /** Quantity Held */
+            quantity_held: string | null;
+            refused: components["schemas"]["BatchRefusalOut"] | null;
+            /**
+             * Retry
+             * @description The exact request was committed before: its answer.
+             */
+            retry: boolean;
+            /** Vests */
+            vests: number;
+        };
         /** PositionEventCreate */
         PositionEventCreate: {
             /**
@@ -14327,7 +17531,7 @@ export interface components {
             lot?: components["schemas"]["LotOpenIn"] | null;
             /**
              * Lot Method
-             * @description `sell`/`transfer_out` on a position that tracks lots: draw on its lots first in, first out (`fifo`, by acquisition date), last in (`lifo`) or highest basis per share first (`hifo`; refused while a candidate lot has no basis). A method never takes unallocated shares. Give this or `lots`.
+             * @description `sell`/`transfer_out` on a position that tracks lots: draw on its lots first in, first out (`fifo`, by acquisition date), last in (`lifo`) or highest basis per share first (`hifo`; refused while a candidate lot has no basis). A method never takes unallocated shares. Give this or `lots`. A `sell` with neither, whose shares are all in lots that day, uses the account's `lot_method`.
              */
             lot_method?: ("fifo" | "lifo" | "hifo") | null;
             /**
@@ -14506,6 +17710,18 @@ export interface components {
             closed_at: string | null;
             /** Cost Basis */
             cost_basis: string | null;
+            /**
+             * Cost Source
+             * @description Where `cost_basis` comes from (decision 365): `lots`, `feed` or `average`; null when unknown.
+             */
+            cost_source?: string | null;
+            /**
+             * Count Source
+             * @description Where `quantity` comes from: the position's events, or the feed's set on an account whose holdings come from the feed (decision 364).
+             * @default events
+             * @enum {string}
+             */
+            count_source: "events" | "feed";
             /** Events */
             events: number;
             /** Gain Pct */
@@ -14733,6 +17949,16 @@ export interface components {
         /** PriceStatusOut */
         PriceStatusOut: {
             /**
+             * Benchmarks
+             * @default []
+             */
+            benchmarks: components["schemas"]["BenchmarkPriceOut"][];
+            /**
+             * Class Benchmarks
+             * @default []
+             */
+            class_benchmarks: components["schemas"]["ClassBenchmarkPriceOut"][];
+            /**
              * Crypto Provider
              * @default none
              */
@@ -14815,6 +18041,8 @@ export interface components {
             confident: boolean;
             /** Duplicate Of */
             duplicate_of?: string | null;
+            /** Investment Kind */
+            investment_kind?: ("brokerage" | "stock_plan" | "traditional_ira" | "roth_ira" | "401k" | "roth_401k" | "hsa" | "529" | "other") | null;
             /** Name */
             name: string;
             /** Note */
@@ -15469,6 +18697,11 @@ export interface components {
             ledger_balance: string;
             /** Reconciliation Id */
             reconciliation_id: string | null;
+            /**
+             * Rows Cleared
+             * @description Posted rows dated on or before as_of that no bank row backs, which the reconcile marks cleared (or, with dry_run, would mark).
+             */
+            rows_cleared: number;
             /** Statement Balance */
             statement_balance: string;
             /** Target Balance */
@@ -15662,7 +18895,7 @@ export interface components {
             pending_at_bank_total: string;
             /**
              * Purser Balance
-             * @description The Purser balance through the ledger day.
+             * @description The Purser balance through the ledger day. In an investment account's comparison it is the cash plus the holdings at the market values the fetch reported (`holdings_value`), which can differ from the account's balance elsewhere, where holdings are valued at Purser's prices.
              */
             purser_balance: string;
             /** Uncleared Count */
@@ -15759,6 +18992,15 @@ export interface components {
             /** Note */
             note: string;
         };
+        /** RequestErrorOut */
+        RequestErrorOut: {
+            /** Loc */
+            loc: (string | number)[];
+            /** Msg */
+            msg: string;
+            /** Type */
+            type: string;
+        };
         /** RequestOut */
         RequestOut: {
             /** Anchors */
@@ -15808,6 +19050,14 @@ export interface components {
             /** Text Preview */
             text_preview: string | null;
             view: components["schemas"]["View"] | null;
+        };
+        /**
+         * RequestRefusedOut
+         * @description A request body FastAPI refused (its validation error).
+         */
+        RequestRefusedOut: {
+            /** Detail */
+            detail: components["schemas"]["RequestErrorOut"][];
         };
         /** @enum {string} */
         RequestStatus: "queued" | "claimed" | "answered" | "expired" | "cleared";
@@ -15896,6 +19146,12 @@ export interface components {
              */
             clearing_date?: string | null;
             /**
+             * Clearing Marked
+             * @description The cleared mark is a person's, an agent's or a reconcile's, not the bank's: PUT /transactions/{tx_id}/cleared with cleared=false takes it away.
+             * @default false
+             */
+            clearing_marked: boolean;
+            /**
              * Clearing Status
              * @description Bank clearing mark for this account, or null when no mark applies.
              */
@@ -15914,7 +19170,10 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
+            /**
+             * Description
+             * @description Bank text: the text the bank or the import gave the row (decision 413); the register shows it in the row's History, not on the row.
+             */
             description: string | null;
             /**
              * Has Linked Originals
@@ -15928,6 +19187,11 @@ export interface components {
             id: string;
             /** Is Transfer */
             is_transfer: boolean;
+            /**
+             * Memo
+             * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
+             */
+            memo?: string | null;
             /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
@@ -15969,6 +19233,8 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
             /**
@@ -16001,14 +19267,16 @@ export interface components {
              * @description A split's lines, largest first (#1080): the register names the row by its largest line in the row's direction and lists the rest on hover. Filled by the list (GET /transactions; the detail's split has the full lines); empty elsewhere and on every other row.
              */
             split_brief?: components["schemas"]["SplitBriefLine"][];
+            /** @description That card's lines and where they were copied from (#1486), for the register's preview. Filled by the list; null elsewhere. */
+            split_card?: components["schemas"]["SplitCardOut"] | null;
             /**
              * Split Card Id
-             * @description An open 'split like last time?' card for this bank row (a split suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.
+             * @description An open split card for this bank row (a split suggestion, not snoozed, the register's Recommended split; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Not offered while a match is proposed for the row (#1486). Filled by the list; null elsewhere.
              */
             split_card_id?: string | null;
             /**
              * Split Entry
-             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed or imported. Filled by the register list; null elsewhere.
+             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed, follows_balance (a loan or property whose feed reports its balance: nothing there waits for a bank row) or imported. Filled by the register list; null elsewhere.
              */
             split_entry?: string | null;
             /**
@@ -16037,6 +19305,8 @@ export interface components {
             suggestion_id?: string | null;
             /** Transfer Account Path */
             transfer_account_path: string | null;
+            /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
+            transfer_card?: components["schemas"]["RowTransferCard"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -16223,6 +19493,66 @@ export interface components {
             total: string;
             /** Transaction Count */
             transaction_count: number;
+        };
+        /**
+         * RowTransferCard
+         * @description A row's open transfer_pair card (#1491, decision 417), in the shape
+         *     GET /matching/transfer-candidates gives its pair: the row is one side,
+         *     the other side is the row its bank line is on now.
+         */
+        RowTransferCard: {
+            /**
+             * Amount
+             * @description the amount moved (positive)
+             */
+            amount: string;
+            /** Date Gap Days */
+            date_gap_days: number;
+            /** Incoming Account Name */
+            incoming_account_name?: string | null;
+            /**
+             * Incoming Date
+             * Format: date
+             */
+            incoming_date: string;
+            /**
+             * Incoming Description
+             * @description the incoming row's bank text
+             */
+            incoming_description: string | null;
+            /**
+             * Incoming Id
+             * Format: uuid
+             * @description the row the money arrived on
+             */
+            incoming_id: string;
+            /**
+             * Outgoing Account Name
+             * @description the account the outgoing side stands for (a transfer waiting for a row: its account other than the row's)
+             */
+            outgoing_account_name?: string | null;
+            /**
+             * Outgoing Date
+             * Format: date
+             */
+            outgoing_date: string;
+            /**
+             * Outgoing Description
+             * @description the outgoing row's bank text
+             */
+            outgoing_description: string | null;
+            /**
+             * Outgoing Id
+             * Format: uuid
+             * @description the row the money left
+             */
+            outgoing_id: string;
+            /**
+             * Suggestion Id
+             * Format: uuid
+             * @description the card: POST /suggestions/{suggestion_id}/decide accepts (links the pair) or rejects it ('not a transfer')
+             */
+            suggestion_id: string;
         };
         /**
          * RuleConfirmedOut
@@ -16541,6 +19871,27 @@ export interface components {
              */
             window_days?: number | null;
         };
+        /**
+         * SaleAnchor
+         * @description One row of "Sold in <year>" (#1346, decisions 331 and 369): a
+         *     disposition (a lot sold by a sell recorded in Purser, or the broker's
+         *     closed lot), or a sell with no live disposition (``event_id``), and the
+         *     tax year it was picked in.
+         */
+        SaleAnchor: {
+            /** Disposition Id */
+            disposition_id?: string | null;
+            /** Event Id */
+            event_id?: string | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "sale";
+            /** Label */
+            label?: string | null;
+            year?: components["schemas"]["TaxYear"] | null;
+        };
         /** SaleGainOut */
         SaleGainOut: {
             /** Gain */
@@ -16578,6 +19929,12 @@ export interface components {
              */
             clearing_date?: string | null;
             /**
+             * Clearing Marked
+             * @description The cleared mark is a person's, an agent's or a reconcile's, not the bank's: PUT /transactions/{tx_id}/cleared with cleared=false takes it away.
+             * @default false
+             */
+            clearing_marked: boolean;
+            /**
              * Clearing Status
              * @description Bank clearing mark for this account, or null when no mark applies.
              */
@@ -16596,7 +19953,10 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
+            /**
+             * Description
+             * @description Bank text: the text the bank or the import gave the row (decision 413); the register shows it in the row's History, not on the row.
+             */
             description: string | null;
             /**
              * Has Linked Originals
@@ -16610,6 +19970,11 @@ export interface components {
             id: string;
             /** Is Transfer */
             is_transfer: boolean;
+            /**
+             * Memo
+             * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
+             */
+            memo?: string | null;
             /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
@@ -16640,6 +20005,8 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
             /**
@@ -16672,14 +20039,16 @@ export interface components {
              * @description A split's lines, largest first (#1080): the register names the row by its largest line in the row's direction and lists the rest on hover. Filled by the list (GET /transactions; the detail's split has the full lines); empty elsewhere and on every other row.
              */
             split_brief?: components["schemas"]["SplitBriefLine"][];
+            /** @description That card's lines and where they were copied from (#1486), for the register's preview. Filled by the list; null elsewhere. */
+            split_card?: components["schemas"]["SplitCardOut"] | null;
             /**
              * Split Card Id
-             * @description An open 'split like last time?' card for this bank row (a split suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.
+             * @description An open split card for this bank row (a split suggestion, not snoozed, the register's Recommended split; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Not offered while a match is proposed for the row (#1486). Filled by the list; null elsewhere.
              */
             split_card_id?: string | null;
             /**
              * Split Entry
-             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed or imported. Filled by the register list; null elsewhere.
+             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed, follows_balance (a loan or property whose feed reports its balance: nothing there waits for a bank row) or imported. Filled by the register list; null elsewhere.
              */
             split_entry?: string | null;
             /**
@@ -16713,6 +20082,8 @@ export interface components {
              * @description rows this one may be the other side of a transfer with, nearest first, at most 3 (decision 242): the same pairs GET /matching/transfer-candidates lists for it. Empty for a transfer, a split, a schedule's occurrence and a row with none
              */
             transfer_candidates?: components["schemas"]["SavedTransferCandidateOut"][];
+            /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
+            transfer_card?: components["schemas"]["RowTransferCard"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -16792,6 +20163,25 @@ export interface components {
              * Format: uuid
              */
             schedule_id: string;
+        };
+        /**
+         * ScheduleBrief
+         * @description The schedule a register row belongs to (#1485): the occurrence's own
+         *     schedule, or the one whose occurrence the bank row settled.
+         */
+        ScheduleBrief: {
+            /**
+             * Cadence
+             * @description how often it repeats, in words: 'monthly', 'every 2 weeks'
+             */
+            cadence: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
         };
         /** ScheduleCreate */
         ScheduleCreate: {
@@ -17428,14 +20818,22 @@ export interface components {
              * @description on a search of one word that matched nothing: the query with that word replaced by a word one typo away that does occur (the search itself stays exact; `word~` asks for typo tolerance)
              */
             did_you_mean?: string | null;
+            /**
+             * Has More
+             * @description rows follow this page (offset + limit)
+             */
+            has_more: boolean;
             /** Items */
             items: components["schemas"]["TransactionOut"][];
             /** Limit */
             limit: number;
             /** Offset */
             offset: number;
-            /** Total */
-            total: number;
+            /**
+             * Total
+             * @description every row the filters select; null with include_total=false
+             */
+            total: number | null;
         };
         /** SecuredBy */
         SecuredBy: {
@@ -17455,6 +20853,233 @@ export interface components {
              */
             answer_id: string;
         };
+        /**
+         * SellEstimateAnchor
+         * @description A "What if I sell" scenario (#1347, decisions 331 and 371): a
+         *     position, the shares and a method (none: the account's) or the lots
+         *     named. The scenario, never a figure: Purser estimates again when the
+         *     request is sent.
+         */
+        SellEstimateAnchor: {
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "sell_estimate";
+            /** Label */
+            label?: string | null;
+            /** Lots */
+            lots?: components["schemas"]["SellEstimatePiece"][] | null;
+            /** Method */
+            method?: ("fifo" | "lifo" | "hifo") | null;
+            /**
+             * Position Id
+             * Format: uuid
+             */
+            position_id: string;
+            quantity: components["schemas"]["Shares"];
+        };
+        /** SellEstimateIn */
+        SellEstimateIn: {
+            /**
+             * Lots
+             * @description the pieces the person names, adding up to `quantity`; not with `method`
+             */
+            lots?: components["schemas"]["SellEstimateLotIn"][] | null;
+            /**
+             * Method
+             * @description first in, last in or highest cost, from the lots only; with neither `method` nor `lots`, the account's `lot_method`
+             */
+            method?: ("fifo" | "lifo" | "hifo") | null;
+            /**
+             * Quantity
+             * @description shares to sell
+             */
+            quantity: number | string;
+        };
+        /**
+         * SellEstimateLotIn
+         * @description A piece of a sale the person names: a lot, or `unallocated` for
+         *     shares outside every lot.
+         */
+        SellEstimateLotIn: {
+            /** Lot Id */
+            lot_id: string | "unallocated";
+            /** Quantity */
+            quantity: number | string;
+        };
+        /** SellEstimateLotOut */
+        SellEstimateLotOut: {
+            /**
+             * Acquired On
+             * Format: date
+             */
+            acquired_on: string;
+            /** Cost Basis */
+            cost_basis: string | null;
+            /** Gain */
+            gain: string | null;
+            /**
+             * Long From
+             * Format: date
+             */
+            long_from: string;
+            /**
+             * Lot Id
+             * Format: uuid
+             */
+            lot_id: string;
+            /** Lot Quantity Left */
+            lot_quantity_left: string;
+            /** Plan */
+            plan: string | null;
+            /** Proceeds */
+            proceeds: string | null;
+            /** Quantity */
+            quantity: string;
+            /**
+             * Term
+             * @enum {string}
+             */
+            term: "short" | "long";
+        };
+        /**
+         * SellEstimateOut
+         * @description What a sale would draw today, recording nothing (decision 371).
+         */
+        SellEstimateOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /**
+             * As Of
+             * Format: date
+             */
+            as_of: string;
+            /**
+             * Beyond Lots
+             * @description shares a method could not draw: the lots hold fewer than asked
+             */
+            beyond_lots: string;
+            /**
+             * Cost Basis
+             * @description over the lot pieces whose gain is known
+             */
+            cost_basis: string | null;
+            /**
+             * Count
+             * @description the holding's shares today
+             */
+            count: string;
+            /**
+             * Estimated
+             * @description the shares the estimate covers
+             */
+            estimated: string;
+            /**
+             * From Tomorrow
+             * @description shares in lots a capture adopted today: a sale can draw on them tomorrow
+             */
+            from_tomorrow: string;
+            /**
+             * Gain
+             * @description over the lot pieces whose gain is known
+             */
+            gain: string | null;
+            /**
+             * Holdings Source
+             * @description `feed`: the broker's own lot method decides which shares a sale uses
+             * @enum {string}
+             */
+            holdings_source: "feed" | "manual";
+            /**
+             * Lot Shares
+             * @description the shares its lots can be drawn on for today
+             */
+            lot_shares: string;
+            /** Lots */
+            lots: components["schemas"]["SellEstimateLotOut"][];
+            /**
+             * Lots Only
+             * @description the holding has shares outside every lot: a method draws on lots only, and a sale recorded in Purser names which shares it sells
+             */
+            lots_only: boolean;
+            /**
+             * Method
+             * @enum {string}
+             */
+            method: "fifo" | "lifo" | "hifo" | "specific";
+            /** No Basis Lots */
+            no_basis_lots: number;
+            /**
+             * Not In Lot
+             * @description the holding's shares outside every lot
+             */
+            not_in_lot: string;
+            /**
+             * Position Id
+             * Format: uuid
+             */
+            position_id: string;
+            /** Price */
+            price: string | null;
+            /** Price As Of */
+            price_as_of: string | null;
+            /**
+             * Proceeds
+             * @description the whole estimate's, with no fees
+             */
+            proceeds: string | null;
+            /** Quantity */
+            quantity: string;
+            /** Reason */
+            reason: "no_price" | null;
+            /** Symbol */
+            symbol: string;
+            /** @description the lot pieces whose gain is known, by term; null with no close */
+            terms: components["schemas"]["SellEstimateTermsOut"] | null;
+            unallocated: components["schemas"]["SellEstimateUnallocatedOut"] | null;
+        };
+        /**
+         * SellEstimatePiece
+         * @description A piece of a sale the person names: a lot, or ``unallocated`` for
+         *     shares outside every lot.
+         */
+        SellEstimatePiece: {
+            /** Lot Id */
+            lot_id: string | "unallocated";
+            quantity: components["schemas"]["Shares"];
+        };
+        /**
+         * SellEstimateTermOut
+         * @description A term's lot pieces whose gain is known, summed.
+         */
+        SellEstimateTermOut: {
+            /** Cost Basis */
+            cost_basis: string;
+            /** Gain */
+            gain: string;
+            /** Proceeds */
+            proceeds: string;
+            /** Quantity */
+            quantity: string;
+        };
+        /** SellEstimateTermsOut */
+        SellEstimateTermsOut: {
+            long: components["schemas"]["SellEstimateTermOut"];
+            short: components["schemas"]["SellEstimateTermOut"];
+        };
+        /** SellEstimateUnallocatedOut */
+        SellEstimateUnallocatedOut: {
+            /** Proceeds */
+            proceeds: string | null;
+            /** Quantity */
+            quantity: string;
+        };
         /** SeriesPoint */
         SeriesPoint: {
             /**
@@ -17468,6 +21093,43 @@ export interface components {
             liabilities: string;
             /** Net Worth */
             net_worth: string;
+        };
+        /** ServerMetadata */
+        ServerMetadata: {
+            /** Authorization Endpoint */
+            authorization_endpoint: string;
+            /** Authorization Response Iss Parameter Supported */
+            authorization_response_iss_parameter_supported: boolean;
+            /** Code Challenge Methods Supported */
+            code_challenge_methods_supported: string[];
+            /** Grant Types Supported */
+            grant_types_supported: string[];
+            /** Issuer */
+            issuer: string;
+            /**
+             * Purser Oldest Client Version
+             * @description The oldest client release this server accepts: the previous release's. A client older than this, or newer than `purser_version`, tells the person which side needs an update.
+             */
+            purser_oldest_client_version: string;
+            /**
+             * Purser Version
+             * @description This server's release (CalVer).
+             */
+            purser_version: string;
+            /** Response Modes Supported */
+            response_modes_supported: string[];
+            /** Response Types Supported */
+            response_types_supported: string[];
+            /** Revocation Endpoint */
+            revocation_endpoint: string;
+            /** Revocation Endpoint Auth Methods Supported */
+            revocation_endpoint_auth_methods_supported: string[];
+            /** Service Documentation */
+            service_documentation: string;
+            /** Token Endpoint */
+            token_endpoint: string;
+            /** Token Endpoint Auth Methods Supported */
+            token_endpoint_auth_methods_supported: string[];
         };
         /** SettleIn */
         SettleIn: {
@@ -17518,6 +21180,7 @@ export interface components {
              */
             setup_code: string;
         };
+        Shares: string;
         /** SharingSummary */
         SharingSummary: {
             /** Accounts */
@@ -17594,6 +21257,116 @@ export interface components {
              * @description the instance filling the slot; null = projected
              */
             transaction_id: string | null;
+        };
+        /** SpendingChartBarOut */
+        SpendingChartBarOut: {
+            /**
+             * Change
+             * @description total less previous
+             */
+            change: string | null;
+            /** Has Children */
+            has_children: boolean;
+            /**
+             * Key
+             * @description The top-level category path
+             */
+            key: string;
+            /** Name */
+            name: string;
+            /**
+             * Previous
+             * @description With previous_start/previous_end: the earlier total; null when unknown
+             */
+            previous: string | null;
+            /**
+             * Share Pct
+             * @description Whole percent of the total, half up; null when the total is not positive
+             */
+            share_pct: number | null;
+            /** Total */
+            total: string;
+            /** Transaction Count */
+            transaction_count: number;
+        };
+        /**
+         * SpendingChartOut
+         * @description Everything the spending-by-category chart shows (#1333).
+         */
+        SpendingChartOut: {
+            balance_adjustments: components["schemas"]["BalanceAdjustmentsOut"] | null;
+            /**
+             * Bars
+             * @description The largest categories first
+             */
+            bars: components["schemas"]["SpendingChartBarOut"][];
+            /**
+             * End
+             * Format: date
+             */
+            end: string;
+            /** @description The categories past `limit`, as one bar; null when none or zero */
+            everything_else: components["schemas"]["SpendingChartRestOut"] | null;
+            /**
+             * Group Count
+             * @description Categories with spending, before `limit`
+             */
+            group_count: number;
+            /** Previous End */
+            previous_end: string | null;
+            /** Previous Start */
+            previous_start: string | null;
+            /**
+             * Start
+             * Format: date
+             */
+            start: string;
+            tiles: components["schemas"]["SpendingChartTilesOut"];
+            /** Total */
+            total: string;
+        };
+        /** SpendingChartPreviousOut */
+        SpendingChartPreviousOut: {
+            /** Income */
+            income: string;
+            /** Income Change */
+            income_change: string;
+            /** Left Over */
+            left_over: string;
+            /** Left Over Change */
+            left_over_change: string;
+            /** Spending */
+            spending: string;
+            /** Spending Change */
+            spending_change: string;
+        };
+        /** SpendingChartRestOut */
+        SpendingChartRestOut: {
+            /** Share Pct */
+            share_pct: number | null;
+            /** Total */
+            total: string;
+        };
+        /** SpendingChartTilesOut */
+        SpendingChartTilesOut: {
+            /**
+             * Income
+             * @description Money received (positive)
+             */
+            income: string;
+            /**
+             * Left Over
+             * @description income less spending
+             */
+            left_over: string;
+            /**
+             * Left Over Pct
+             * @description left_over as a whole percent of income; null unless both are positive
+             */
+            left_over_pct: number | null;
+            previous: components["schemas"]["SpendingChartPreviousOut"] | null;
+            /** Spending */
+            spending: string;
         };
         /** SpendingGroupOut */
         SpendingGroupOut: {
@@ -17715,6 +21488,54 @@ export interface components {
              * @default false
              */
             unbacked: boolean;
+        };
+        /** SplitCardLineOut */
+        SplitCardLineOut: {
+            /**
+             * Amount
+             * @description the line's share of the row's amount, in its sign
+             */
+            amount: string;
+            /**
+             * Target
+             * @description category path, or [account path] for an account line
+             */
+            target: string;
+        };
+        /**
+         * SplitCardOut
+         * @description What an open split card for the row would do (#1486): its lines,
+         *     which add up to the row's amount, and where they were copied from.
+         */
+        SplitCardOut: {
+            /**
+             * Copied From Amount
+             * @description that split's amount on this account; null for a schedule's card
+             */
+            copied_from_amount: string | null;
+            /**
+             * Copied From Date
+             * @description the date of the split the lines were copied from; null for a schedule's card
+             */
+            copied_from_date: string | null;
+            /**
+             * Id
+             * Format: uuid
+             * @description the card (GET /suggestions/{id}, POST .../decide)
+             */
+            id: string;
+            /** Lines */
+            lines: components["schemas"]["SplitCardLineOut"][];
+            /**
+             * Payee
+             * @description the payee whose split was copied
+             */
+            payee: string | null;
+            /**
+             * Schedule
+             * @description the schedule whose lines the card applies (decision 189); null otherwise
+             */
+            schedule: string | null;
         };
         /**
          * SplitEntriesOut
@@ -17952,6 +21773,17 @@ export interface components {
             status: "set" | "unchanged" | "removed" | "none";
             /** Transaction Id */
             transaction_id: string | null;
+        };
+        /**
+         * StartingQuestions
+         * @description Text the popover offers for a kind, per mode, to send or edit
+         *     (decision 331): shipped beside the prompt templates.
+         */
+        StartingQuestions: {
+            /** Change */
+            change: string[];
+            /** Question */
+            question: string[];
         };
         /** StateChange */
         StateChange: {
@@ -18310,7 +22142,7 @@ export interface components {
             id: string;
             /**
              * Kind
-             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: split like last time? A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept settles the entry with them, reject remembers they are not its row). A certain row is settled on its own, recorded already accepted, source automatic.
+             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept settles the entry with them, reject remembers they are not its row). A certain row is settled on its own, recorded already accepted, source automatic.
              * @enum {string}
              */
             kind: "schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing";
@@ -18380,6 +22212,7 @@ export interface components {
             /** Queued */
             queued: number;
         };
+        Symbol: string;
         /** SymbolPlanOut */
         SymbolPlanOut: {
             /** Changes */
@@ -18645,6 +22478,471 @@ export interface components {
              */
             preset: "daily" | "every_12h" | "every_6h" | "hourly";
         };
+        /**
+         * TargetMixIn
+         * @description A scope's target asset mix (#1347, decision 373): no key for all
+         *     investment accounts, ``group`` for an account group, or ``account_id``
+         *     for one open investment account, never both. ``mix``: each class's
+         *     percent (a class left out is 0), at most four places, adding up to
+         *     exactly 100; null clears it.
+         */
+        TargetMixIn: {
+            /** Account Id */
+            account_id?: string | null;
+            /** Group */
+            group?: ("brokerage" | "retirement" | "other") | null;
+            /** Mix */
+            mix: {
+                [key: string]: number | string;
+            } | null;
+        };
+        /**
+         * TargetOut
+         * @description A scope's target asset mix (#1347, decision 373). Both keys null: all
+         *     investment accounts. ``mix``: each non-zero class's percent, adding up to
+         *     100; null when the scope has none.
+         */
+        TargetOut: {
+            /** Account Id */
+            account_id: string | null;
+            /** Group */
+            group: ("brokerage" | "retirement" | "other") | null;
+            /** Mix */
+            mix: {
+                [key: string]: string;
+            } | null;
+            /** Origin */
+            origin: ("manual" | "agent") | null;
+            /** Updated At */
+            updated_at: string | null;
+        };
+        /** TaxAccountOut */
+        TaxAccountOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Name */
+            name: string;
+            /**
+             * Tax Treatment
+             * @enum {string}
+             */
+            tax_treatment: "taxable" | "tax_deferred" | "tax_free";
+        };
+        /**
+         * TaxFeedAccountOut
+         * @description A covered account whose holdings come from its bank feed: its sales
+         *     exist only as the broker's closed lots, so this says when its lots were
+         *     last imported (the latest lot capture's as-of day), null before any.
+         */
+        TaxFeedAccountOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Lots As Of */
+            lots_as_of: string | null;
+            /** Name */
+            name: string;
+        };
+        /**
+         * TaxHoldingOut
+         * @description One holding of a taxable account (#1346): its value as the Holdings
+         *     tab shows it, and its counted lots' basis, value and gain by term,
+         *     summed over the lots whose gain is known (null with no counted lot).
+         *     ``not_in_lot``: shares outside every lot; ``over_count``: shares its
+         *     lots hold beyond the account's count, whose lots are then left out;
+         *     ``lots_without_gain``: its counted lots with no cost or no price, which
+         *     the row's figures leave out (the row is incomplete when not 0).
+         *     Its lots: ``GET /positions/{position_id}/lots``.
+         */
+        TaxHoldingOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /** Long Term Gain */
+            long_term_gain: string | null;
+            /** Lot Count */
+            lot_count: number;
+            /** Lots Cost Basis */
+            lots_cost_basis: string | null;
+            /** Lots Value */
+            lots_value: string | null;
+            /** Lots Without Gain */
+            lots_without_gain: number;
+            /** Market Value */
+            market_value: string | null;
+            /** Name */
+            name: string | null;
+            /** Not In Lot */
+            not_in_lot: string;
+            /** Over Count */
+            over_count: string;
+            /** Position Id */
+            position_id: string | null;
+            /** Quantity */
+            quantity: string | null;
+            /** Short Term Gain */
+            short_term_gain: string | null;
+            /** Symbol */
+            symbol: string;
+        };
+        /**
+         * TaxIncomeOut
+         * @description Dividends and interest in the year (``income.dividends`` and
+         *     ``income.interest`` and their children), and the rows that brought
+         *     money in with no category (counted, never added). ``total``: the two
+         *     together, the tile's figure.
+         */
+        TaxIncomeOut: {
+            /** Dividends */
+            dividends: string;
+            /** Interest */
+            interest: string;
+            /** Total */
+            total: string;
+            /** Uncategorized Rows */
+            uncategorized_rows: number;
+        };
+        /** TaxLeftOutHoldingOut */
+        TaxLeftOutHoldingOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Quantity */
+            quantity: string;
+            /** Symbol */
+            symbol: string;
+        };
+        /**
+         * TaxLotOut
+         * @description One counted open lot of a taxable account, valued at the holding's
+         *     price: its remaining shares and basis (null unknown), value (null with
+         *     no price), gain (null unless both are known), its term today and the
+         *     day it is long from (the day after its anniversary).
+         */
+        TaxLotOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /**
+             * Acquired On
+             * Format: date
+             */
+            acquired_on: string;
+            /** Cost Basis */
+            cost_basis: string | null;
+            /** Gain */
+            gain: string | null;
+            /**
+             * Long From
+             * Format: date
+             */
+            long_from: string;
+            /**
+             * Lot Id
+             * Format: uuid
+             */
+            lot_id: string;
+            /**
+             * Position Id
+             * Format: uuid
+             */
+            position_id: string;
+            /** Quantity */
+            quantity: string;
+            /** Symbol */
+            symbol: string;
+            /**
+             * Term
+             * @enum {string}
+             */
+            term: "short" | "long";
+            /** Value */
+            value: string | null;
+        };
+        /**
+         * TaxLotsTileOut
+         * @description Today's counted lots (not sold yet) or those below cost (losses you
+         *     could use): their gain by term, of the lots whose gain is known, both
+         *     terms' together (the tile's figure), and how many lots.
+         */
+        TaxLotsTileOut: {
+            /** Gain */
+            gain: string;
+            /** Long Term Gain */
+            long_term_gain: string;
+            /** Lots */
+            lots: number;
+            /** Short Term Gain */
+            short_term_gain: string;
+        };
+        /** @enum {string} */
+        TaxPart: "sold" | "unsold" | "income" | "losses" | "turning_long" | "sold_table" | "unsold_table" | "unsold_holding";
+        /**
+         * TaxSaleOut
+         * @description One lot sold (or a sale with no lot), the unit of Form 8949. ``id``
+         *     is the disposition's, or the sell event's when it has no live
+         *     disposition. ``origin``: ``event`` (recorded in Purser) or ``capture``
+         *     (the broker's closed lot). ``cost_source``: ``lot``, ``broker``,
+         *     ``average`` (the running average cost of a position without lots), or
+         *     null when the cost is unknown. ``wash_sale_adjustment`` is the broker's,
+         *     shown and never applied.
+         */
+        TaxSaleOut: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /** Acquired On */
+            acquired_on: string | null;
+            /** Capture Id */
+            capture_id: string | null;
+            /** Cost Basis */
+            cost_basis: string | null;
+            /** Cost Source */
+            cost_source: ("lot" | "broker" | "average") | null;
+            /**
+             * Disposed On
+             * Format: date
+             */
+            disposed_on: string;
+            /** Disposition Id */
+            disposition_id: string | null;
+            /** Event Id */
+            event_id: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Lot Id */
+            lot_id: string | null;
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "event" | "capture";
+            /**
+             * Position Id
+             * Format: uuid
+             */
+            position_id: string;
+            /** Proceeds */
+            proceeds: string | null;
+            /** Quantity */
+            quantity: string;
+            /** Realized Gain */
+            realized_gain: string | null;
+            /** Symbol */
+            symbol: string;
+            /** Term */
+            term: ("short" | "long") | null;
+            /** Wash Sale Adjustment */
+            wash_sale_adjustment: string | null;
+        };
+        /** TaxSalesOut */
+        TaxSalesOut: {
+            /** Accounts */
+            accounts: components["schemas"]["TaxAccountOut"][];
+            /** Feed Accounts */
+            feed_accounts: components["schemas"]["TaxFeedAccountOut"][];
+            /** Left Out */
+            left_out: components["schemas"]["TaxAccountOut"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** Rows */
+            rows: components["schemas"]["TaxSaleOut"][];
+            /** Sales */
+            sales: number;
+            /** Total */
+            total: number;
+            /** Totals */
+            totals: {
+                [key: string]: components["schemas"]["TaxTermTotalOut"];
+            };
+            /** Year */
+            year: number;
+        };
+        /**
+         * TaxSoldTileOut
+         * @description Sold in the year: the gain by term of the sales with both a proceeds
+         *     and a cost; ``unknown_term_gain`` that of the sales with no term (at the
+         *     running average cost); ``sales`` the sell events plus closed lots;
+         *     ``without_gain`` the lots sold with no proceeds or no cost, and
+         *     ``without_term`` those with no term.
+         */
+        TaxSoldTileOut: {
+            /** Gain */
+            gain: string;
+            /** Long Term Gain */
+            long_term_gain: string;
+            /** Sales */
+            sales: number;
+            /** Short Term Gain */
+            short_term_gain: string;
+            /** Unknown Term Gain */
+            unknown_term_gain: string;
+            /** Without Gain */
+            without_gain: number;
+            /** Without Term */
+            without_term: number;
+        };
+        /**
+         * TaxSummaryAnchor
+         * @description The Tax tab (#1346, decisions 331 and 369): the taxable accounts of a
+         *     scope (every investment account, an account ``group`` or one account)
+         *     and the tax ``year`` (none: this one). ``part`` is a tile (``sold``,
+         *     ``unsold``, ``income``, ``losses``), the "Turning long-term soon" card,
+         *     a table's totals (``sold_table``; ``unsold_table`` in its ``view``) or
+         *     one By holding row of Not sold yet (``unsold_holding``: an account's
+         *     ``symbol``); none is the whole tab.
+         */
+        TaxSummaryAnchor: {
+            /** Account Id */
+            account_id?: string | null;
+            group?: components["schemas"]["InvestmentGroup"] | null;
+            /**
+             * @description discriminator enum property added by openapi-typescript
+             * @enum {string}
+             */
+            kind: "tax_summary";
+            /** Label */
+            label?: string | null;
+            part?: components["schemas"]["TaxPart"] | null;
+            symbol?: components["schemas"]["Symbol"] | null;
+            /** View */
+            view?: ("holding" | "lot" | "losses") | null;
+            year?: components["schemas"]["TaxYear"] | null;
+        };
+        /** TaxSummaryOut */
+        TaxSummaryOut: {
+            /** Accounts */
+            accounts: components["schemas"]["TaxAccountOut"][];
+            /**
+             * As Of
+             * Format: date
+             */
+            as_of: string;
+            excluded: components["schemas"]["TaxUnsoldLeftOutOut"];
+            income: components["schemas"]["TaxIncomeOut"];
+            /** Left Out */
+            left_out: components["schemas"]["TaxAccountOut"][];
+            losses: components["schemas"]["TaxLotsTileOut"];
+            not_sold: components["schemas"]["TaxLotsTileOut"];
+            sold: components["schemas"]["TaxSoldTileOut"];
+            /** Turning Long */
+            turning_long: components["schemas"]["TaxLotOut"][];
+            /** Year */
+            year: number;
+            /** Years */
+            years: number[];
+        };
+        /**
+         * TaxTermTotalOut
+         * @description One term's sales: ``rows`` and ``quantity`` count every one;
+         *     ``proceeds``, ``cost_basis`` and ``realized_gain`` sum those with both
+         *     figures, the rest counted in ``without_gain``. Aggregates: they stay
+         *     under ``withhold=amount``.
+         */
+        TaxTermTotalOut: {
+            /** Cost Basis */
+            cost_basis: string;
+            /** Proceeds */
+            proceeds: string;
+            /** Quantity */
+            quantity: string;
+            /** Realized Gain */
+            realized_gain: string;
+            /** Rows */
+            rows: number;
+            /** Wash Sale Adjustment */
+            wash_sale_adjustment: string;
+            /** Without Gain */
+            without_gain: number;
+        };
+        /** @enum {string} */
+        TaxTreatment: "taxable" | "tax_deferred" | "tax_free";
+        /**
+         * TaxUnsoldLeftOutOut
+         * @description What the lots' figures leave out: shares not in a lot, holdings whose
+         *     lots exceed the account's count, holdings with no lots, and lots with no
+         *     cost or no price.
+         */
+        TaxUnsoldLeftOutOut: {
+            /** No Cost Lots */
+            no_cost_lots: number;
+            /** No Price Lots */
+            no_price_lots: number;
+            /** Not In Lot */
+            not_in_lot: components["schemas"]["TaxLeftOutHoldingOut"][];
+            /** Over Count */
+            over_count: components["schemas"]["TaxLeftOutHoldingOut"][];
+            /** Without Lots */
+            without_lots: number;
+        };
+        /** TaxUnsoldOut */
+        TaxUnsoldOut: {
+            /** Accounts */
+            accounts: components["schemas"]["TaxAccountOut"][];
+            /**
+             * As Of
+             * Format: date
+             */
+            as_of: string;
+            excluded: components["schemas"]["TaxUnsoldLeftOutOut"];
+            /** Holdings */
+            holdings: components["schemas"]["TaxHoldingOut"][];
+            /** Left Out */
+            left_out: components["schemas"]["TaxAccountOut"][];
+            /** Lots */
+            lots: components["schemas"]["TaxLotOut"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+            /** Total */
+            total: number;
+            totals: components["schemas"]["TaxUnsoldTotalsOut"];
+            /**
+             * View
+             * @enum {string}
+             */
+            view: "holding" | "lot" | "losses";
+        };
+        /**
+         * TaxUnsoldTotalsOut
+         * @description The view's rows, and the basis, value and gain by term of its lots
+         *     whose gain is known, over every page. Aggregates: they stay under
+         *     ``withhold=amount``.
+         */
+        TaxUnsoldTotalsOut: {
+            /** Cost Basis */
+            cost_basis: string;
+            /** Long Term Gain */
+            long_term_gain: string;
+            /** Rows */
+            rows: number;
+            /** Short Term Gain */
+            short_term_gain: string;
+            /** Value */
+            value: string;
+        };
+        TaxYear: number;
         /** TermOut */
         TermOut: {
             /** Cost Basis */
@@ -18837,6 +23135,22 @@ export interface components {
             /** Scopes */
             scopes: string[];
         };
+        /** TokenResponse */
+        TokenResponse: {
+            /** Access Token */
+            access_token: string;
+            /** Expires In */
+            expires_in: number;
+            /** Refresh Token */
+            refresh_token: string;
+            /** Scope */
+            scope: string;
+            /**
+             * Token Type
+             * @default Bearer
+             */
+            token_type: string;
+        };
         /** TransactionAnchor */
         TransactionAnchor: {
             /** Account Id */
@@ -18880,8 +23194,11 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
-            description?: string | null;
+            /**
+             * Memo
+             * @description The person's own note on the row (Memo, decision 413): at most 500 characters; empty clears it. An annotation: setting it on a posted row writes no correction.
+             */
+            memo?: string | null;
             /** Payee */
             payee?: string | null;
             /**
@@ -18923,6 +23240,12 @@ export interface components {
              */
             clearing_date?: string | null;
             /**
+             * Clearing Marked
+             * @description The cleared mark is a person's, an agent's or a reconcile's, not the bank's: PUT /transactions/{tx_id}/cleared with cleared=false takes it away.
+             * @default false
+             */
+            clearing_marked: boolean;
+            /**
              * Clearing Status
              * @description Bank clearing mark for this account, or null when no mark applies.
              */
@@ -18941,7 +23264,10 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
+            /**
+             * Description
+             * @description Bank text: the text the bank or the import gave the row (decision 413); the register shows it in the row's History, not on the row.
+             */
             description: string | null;
             /**
              * Has Linked Originals
@@ -18955,6 +23281,11 @@ export interface components {
             id: string;
             /** Is Transfer */
             is_transfer: boolean;
+            /**
+             * Memo
+             * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
+             */
+            memo?: string | null;
             /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
@@ -18985,6 +23316,8 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
             /**
@@ -19017,14 +23350,16 @@ export interface components {
              * @description A split's lines, largest first (#1080): the register names the row by its largest line in the row's direction and lists the rest on hover. Filled by the list (GET /transactions; the detail's split has the full lines); empty elsewhere and on every other row.
              */
             split_brief?: components["schemas"]["SplitBriefLine"][];
+            /** @description That card's lines and where they were copied from (#1486), for the register's preview. Filled by the list; null elsewhere. */
+            split_card?: components["schemas"]["SplitCardOut"] | null;
             /**
              * Split Card Id
-             * @description An open 'split like last time?' card for this bank row (a split suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.
+             * @description An open split card for this bank row (a split suggestion, not snoozed, the register's Recommended split; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Not offered while a match is proposed for the row (#1486). Filled by the list; null elsewhere.
              */
             split_card_id?: string | null;
             /**
              * Split Entry
-             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed or imported. Filled by the register list; null elsewhere.
+             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed, follows_balance (a loan or property whose feed reports its balance: nothing there waits for a bank row) or imported. Filled by the register list; null elsewhere.
              */
             split_entry?: string | null;
             /**
@@ -19053,6 +23388,8 @@ export interface components {
             suggestion_id?: string | null;
             /** Transfer Account Path */
             transfer_account_path: string | null;
+            /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
+            transfer_card?: components["schemas"]["RowTransferCard"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -19159,6 +23496,12 @@ export interface components {
              */
             clearing_date?: string | null;
             /**
+             * Clearing Marked
+             * @description The cleared mark is a person's, an agent's or a reconcile's, not the bank's: PUT /transactions/{tx_id}/cleared with cleared=false takes it away.
+             * @default false
+             */
+            clearing_marked: boolean;
+            /**
              * Clearing Status
              * @description Bank clearing mark for this account, or null when no mark applies.
              */
@@ -19173,7 +23516,10 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
+            /**
+             * Description
+             * @description Bank text: the text the bank or the import gave the row (decision 413); the register shows it in the row's History, not on the row.
+             */
             description: string | null;
             /**
              * Has Linked Originals
@@ -19187,6 +23533,11 @@ export interface components {
             id: string;
             /** Is Transfer */
             is_transfer: boolean;
+            /**
+             * Memo
+             * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
+             */
+            memo?: string | null;
             /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
@@ -19215,6 +23566,8 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
             /**
@@ -19244,14 +23597,16 @@ export interface components {
              * @description A split's lines, largest first (#1080): the register names the row by its largest line in the row's direction and lists the rest on hover. Filled by the list (GET /transactions; the detail's split has the full lines); empty elsewhere and on every other row.
              */
             split_brief?: components["schemas"]["SplitBriefLine"][];
+            /** @description That card's lines and where they were copied from (#1486), for the register's preview. Filled by the list; null elsewhere. */
+            split_card?: components["schemas"]["SplitCardOut"] | null;
             /**
              * Split Card Id
-             * @description An open 'split like last time?' card for this bank row (a split suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.
+             * @description An open split card for this bank row (a split suggestion, not snoozed, the register's Recommended split; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Not offered while a match is proposed for the row (#1486). Filled by the list; null elsewhere.
              */
             split_card_id?: string | null;
             /**
              * Split Entry
-             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed or imported. Filled by the register list; null elsewhere.
+             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed, follows_balance (a loan or property whose feed reports its balance: nothing there waits for a bank row) or imported. Filled by the register list; null elsewhere.
              */
             split_entry?: string | null;
             /**
@@ -19275,6 +23630,8 @@ export interface components {
             status: string;
             /** Transfer Account Path */
             transfer_account_path: string | null;
+            /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
+            transfer_card?: components["schemas"]["RowTransferCard"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -19315,8 +23672,11 @@ export interface components {
             category?: string | null;
             /** Date */
             date?: string | null;
-            /** Description */
-            description?: string | null;
+            /**
+             * Memo
+             * @description The person's own note on the row (decision 413); null or empty clears it, absent leaves it. A memo alone is an annotation: it writes no correction on a posted row, whatever the row's status.
+             */
+            memo?: string | null;
             /** Payee */
             payee?: string | null;
             /**
@@ -19371,10 +23731,13 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
-            description?: string | null;
             /** From Account */
             from_account: string;
+            /**
+             * Memo
+             * @description The person's own note on the row (Memo, decision 413): at most 500 characters; empty clears it. An annotation: setting it on a posted row writes no correction.
+             */
+            memo?: string | null;
             /** Payee */
             payee?: string | null;
             /**
@@ -19514,6 +23877,24 @@ export interface components {
              */
             q: string;
         };
+        /** UnclassifiedOut */
+        UnclassifiedOut: {
+            /** Share */
+            share: string | null;
+            /** Symbols */
+            symbols: components["schemas"]["UnclassifiedSymbolOut"][];
+            /** Value */
+            value: string;
+        };
+        /** UnclassifiedSymbolOut */
+        UnclassifiedSymbolOut: {
+            /** Name */
+            name: string | null;
+            /** Symbol */
+            symbol: string;
+            /** Value */
+            value: string;
+        };
         /**
          * UnclearedOlderThan
          * @description What to do with rows the file marks uncleared that are dated before
@@ -19547,6 +23928,14 @@ export interface components {
             };
             /** Tool */
             tool: string;
+        };
+        /** UndoProposalsRequest */
+        UndoProposalsRequest: {
+            /** Match Ids */
+            match_ids: [
+                string,
+                string
+            ];
         };
         /** UndoneOut */
         UndoneOut: {
@@ -19588,7 +23977,7 @@ export interface components {
             amount_estimated?: boolean | null;
             /**
              * Attention
-             * @description the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted
+             * @description the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), or for an occurrence its schedule entered that still waits for its bank row past the same wait (#1453), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted
              */
             attention?: ("late_bill" | "unmatched_entry") | null;
             /**
@@ -20145,6 +24534,12 @@ export interface components {
              */
             clearing_date?: string | null;
             /**
+             * Clearing Marked
+             * @description The cleared mark is a person's, an agent's or a reconcile's, not the bank's: PUT /transactions/{tx_id}/cleared with cleared=false takes it away.
+             * @default false
+             */
+            clearing_marked: boolean;
+            /**
              * Clearing Status
              * @description Bank clearing mark for this account, or null when no mark applies.
              */
@@ -20163,7 +24558,10 @@ export interface components {
              * Format: date
              */
             date: string;
-            /** Description */
+            /**
+             * Description
+             * @description Bank text: the text the bank or the import gave the row (decision 413); the register shows it in the row's History, not on the row.
+             */
             description: string | null;
             /**
              * Dry Run
@@ -20182,6 +24580,11 @@ export interface components {
             id: string;
             /** Is Transfer */
             is_transfer: boolean;
+            /**
+             * Memo
+             * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
+             */
+            memo?: string | null;
             /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
@@ -20212,6 +24615,8 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
             /**
@@ -20244,14 +24649,16 @@ export interface components {
              * @description A split's lines, largest first (#1080): the register names the row by its largest line in the row's direction and lists the rest on hover. Filled by the list (GET /transactions; the detail's split has the full lines); empty elsewhere and on every other row.
              */
             split_brief?: components["schemas"]["SplitBriefLine"][];
+            /** @description That card's lines and where they were copied from (#1486), for the register's preview. Filled by the list; null elsewhere. */
+            split_card?: components["schemas"]["SplitCardOut"] | null;
             /**
              * Split Card Id
-             * @description An open 'split like last time?' card for this bank row (a split suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.
+             * @description An open split card for this bank row (a split suggestion, not snoozed, the register's Recommended split; #1080): GET /suggestions/{id} reads it and POST /suggestions/{id}/decide decides it. Not offered while a match is proposed for the row (#1486). Filled by the list; null elsewhere.
              */
             split_card_id?: string | null;
             /**
              * Split Entry
-             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed or imported. Filled by the register list; null elsewhere.
+             * @description Seen from an account a split's [Account] line books to (#1042): waiting (for that account's own bank row), kept (the feed will not send it), covered_by_starting_balance (dated before the account's starting balance, which counts it), before_feed, no_feed, follows_balance (a loan or property whose feed reports its balance: nothing there waits for a bank row) or imported. Filled by the register list; null elsewhere.
              */
             split_entry?: string | null;
             /**
@@ -20280,6 +24687,8 @@ export interface components {
             suggestion_id?: string | null;
             /** Transfer Account Path */
             transfer_account_path: string | null;
+            /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
+            transfer_card?: components["schemas"]["RowTransferCard"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank row backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank rows and not a bank row converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -20540,6 +24949,26 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    authorization_server_metadata__well_known_oauth_authorization_server_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerMetadata"];
+                };
+            };
+        };
+    };
     list_accounts_accounts_get: {
         parameters: {
             query?: {
@@ -20881,7 +25310,7 @@ export interface operations {
     list_captures_accounts__account_id__captures_get: {
         parameters: {
             query?: {
-                kind?: ("lots" | "awards") | null;
+                kind?: ("lots" | "awards" | "events") | null;
                 limit?: number;
             };
             header?: never;
@@ -20909,6 +25338,51 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
                 };
+            };
+        };
+    };
+    balance_chart_accounts__account_id__charts_balance_get: {
+        parameters: {
+            query?: {
+                /** @description the history window ending today, or off for the forecast alone */
+                history?: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all") | "off";
+                /** @description days ahead; omit for no forecast */
+                forecast?: number | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BalanceChartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description The forecast is updating after a bank sync. */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -21263,6 +25737,48 @@ export interface operations {
             };
         };
     };
+    import_lots_accounts__account_id__lot_imports_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["LotImportBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CaptureOut"];
+                };
+            };
+            /** @description `preview_stale` or `capture_conflicts` (detail.code). */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A file Purser cannot read (`detail.code`), or a request body it refuses. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LotImportRefusedOut"];
+                };
+            };
+        };
+    };
     get_loan_payoff_accounts__account_id__payoff_get: {
         parameters: {
             query?: {
@@ -21501,7 +26017,7 @@ export interface operations {
                     "application/json": components["schemas"]["StartingBalanceResult"];
                 };
             };
-            /** @description The bank's balance cannot be used. `detail.code` names why: `account_type` (not a checking, savings, cash or credit-card account), `not_connected`, `connection_disabled`, `account_closed`, `no_snapshot`, `account_missing`, `ambiguous_account`, `no_bank_balance`, `currency_unknown`, `currency_mismatch`, `stale_balance` (sync the connection first). */
+            /** @description The bank's balance cannot be used. `detail.code` names why: `account_type` (not a checking, savings, cash or credit-card account), `not_connected`, `connection_disabled`, `account_closed`, `no_snapshot`, `account_missing`, `ambiguous_account`, `no_bank_balance`, `currency_mismatch`, `stale_balance` (sync the connection first). */
             422: {
                 headers: {
                     [name: string]: unknown;
@@ -21625,7 +26141,7 @@ export interface operations {
                 status?: components["schemas"]["RequestStatus"] | null;
                 limit?: number;
                 before?: string | null;
-                /** @description For sign-ins, transaction threads eligible for a row pin, newest first. */
+                /** @description For sign-ins, transaction and holding threads eligible for a row pin, newest first. */
                 for_pins?: boolean;
                 /** @description For sign-ins, break a pagination tie on creation time. */
                 before_id?: string | null;
@@ -21709,6 +26225,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClearOut"];
+                };
+            };
+        };
+    };
+    starting_questions_agent_requests_questions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: components["schemas"]["StartingQuestions"];
+                    };
                 };
             };
         };
@@ -23050,6 +27588,47 @@ export interface operations {
             };
         };
     };
+    budget_chart_budgets__budget_id__charts_actual_get: {
+        parameters: {
+            query?: {
+                /** @description YYYY-MM (default the current ledger month) or YYYY. */
+                period?: string | null;
+                /** @description A range's first day, with end. */
+                start?: string | null;
+                /** @description A range's last day, with start. */
+                end?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                /** @description A budget id, or active */
+                budget_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetChartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     budget_history_budgets__budget_id__history_get: {
         parameters: {
             query?: {
@@ -23399,6 +27978,84 @@ export interface operations {
             };
         };
     };
+    net_worth_chart_charts_net_worth_get: {
+        parameters: {
+            query?: {
+                /** @description default 1y when history covers it, else all */
+                range?: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all") | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NetWorthChartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    spending_chart_charts_spending_get: {
+        parameters: {
+            query: {
+                /** @description First day counted. */
+                start: string;
+                /** @description Last day counted. */
+                end: string;
+                limit?: number;
+                /** @description With previous_end: the period each change is from. */
+                previous_start?: string | null;
+                previous_end?: string | null;
+                /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
+                include_accounts?: string[] | null;
+                /** @description Repeated owning account UUIDs to exclude. */
+                exclude_accounts?: string[] | null;
+                /** @description Repeated real account types. Omit for all or send one blank for none. */
+                include_account_types?: string[] | null;
+                /** @description Repeated real account types to exclude. */
+                exclude_account_types?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SpendingChartOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_clock_clock_get: {
         parameters: {
             query?: never;
@@ -23605,6 +28262,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    connect_link_connect_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectLinkOut"];
                 };
             };
         };
@@ -24588,7 +29265,20 @@ export interface operations {
     };
     holdings_portfolio_holdings_portfolio_get: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description only the accounts of this account group */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description only this brokerage account, closed or not */
+                account?: string | null;
+                /** @description the sections: the account groups, every holding across the accounts, the tax types with their holdings, or the asset classes with each holding scaled to its part */
+                group_by?: "account" | "holding" | "tax_treatment" | "asset_class";
+                /** @description add each line's and holding's performance over this period */
+                period?: ("1m" | "3m" | "6m" | "ytd" | "1y" | "3y" | "5y" | "all") | null;
+                /** @description compare with this benchmark (default: the first configured; empty or `none` for no benchmark) */
+                benchmark?: string | null;
+                /** @description value every account from its set at or before this past day */
+                as_of?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -24602,6 +29292,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PortfolioOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -24866,6 +29565,361 @@ export interface operations {
             };
         };
     };
+    get_allocation_investments_allocation_get: {
+        parameters: {
+            query?: {
+                /** @description One brokerage account, closed or not */
+                account?: string | null;
+                /** @description An account group's accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description The accounts of one tax type */
+                tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
+                /** @description The mix on this past day, from the holdings then; they are counted with today's mixes */
+                as_of?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllocationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_allocation_history_investments_allocation_history_get: {
+        parameters: {
+            query?: {
+                /** @description One brokerage account, closed or not */
+                account?: string | null;
+                /** @description An account group's accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description The accounts of one tax type */
+                tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
+                period?: "1m" | "3m" | "6m" | "ytd" | "1y" | "3y" | "5y" | "all";
+                /** @description A custom period's first day */
+                start?: string | null;
+                /** @description The period's last day (as of) */
+                end?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AllocationHistoryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_asset_mix_investments_allocation_mix_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AssetMixIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssetMixOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    put_target_mix_investments_allocation_target_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TargetMixIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TargetOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    investment_performance_investments_performance_get: {
+        parameters: {
+            query?: {
+                /** @description One investment account */
+                account?: string | null;
+                /** @description An account group's accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description The accounts of one tax type */
+                tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
+                /** @description A holding: this security */
+                symbol?: string | null;
+                /** @description One lot, since it was acquired */
+                lot?: string | null;
+                period?: "1m" | "3m" | "6m" | "ytd" | "1y" | "3y" | "5y" | "all";
+                /** @description A custom period's first day */
+                start?: string | null;
+                /** @description The period's last day (as of) */
+                end?: string | null;
+                /** @description Up to two benchmark symbols, or `mix:target` for the scope's target mix (one ETF per class, today's target applied to the whole period); default: the first configured; empty or `none` for no benchmark */
+                benchmark?: string[] | null;
+                breakdown?: ("account" | "holding" | "tax_treatment" | "asset_class") | null;
+                /** @description Add the sampled chart series */
+                chart?: boolean;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvestmentPerformanceOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tax_summary_investments_tax_get: {
+        parameters: {
+            query?: {
+                /** @description One brokerage account, closed or not */
+                account?: string | null;
+                /** @description An account group's taxable accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description The calendar year of the sales (by trade date); none: this year */
+                year?: number | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxSummaryOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tax_sales_investments_tax_sales_get: {
+        parameters: {
+            query?: {
+                /** @description One brokerage account, closed or not */
+                account?: string | null;
+                /** @description An account group's taxable accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description The calendar year of the sales (by trade date); none: this year */
+                year?: number | null;
+                /** @description next_cursor from the previous page; omit for the first */
+                cursor?: string | null;
+                limit?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxSalesOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tax_sales_csv_investments_tax_sales_csv_get: {
+        parameters: {
+            query?: {
+                /** @description One brokerage account, closed or not */
+                account?: string | null;
+                /** @description An account group's taxable accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description The calendar year of the sales (by trade date); none: this year */
+                year?: number | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The year's sales in Form 8949 column order (UTF-8 with a byte-order mark) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/csv": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_tax_unsold_investments_tax_unsold_get: {
+        parameters: {
+            query?: {
+                /** @description One brokerage account, closed or not */
+                account?: string | null;
+                /** @description An account group's taxable accounts */
+                group?: ("brokerage" | "retirement" | "other") | null;
+                /** @description By holding, every lot by gain, or the lots worth less than cost */
+                view?: "holding" | "lot" | "losses";
+                /** @description next_cursor from the previous page; omit for the first */
+                cursor?: string | null;
+                limit?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TaxUnsoldOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     llms_txt_llms_txt_get: {
         parameters: {
             query?: never;
@@ -24882,6 +29936,41 @@ export interface operations {
                 };
                 content: {
                     "text/plain": string;
+                };
+            };
+        };
+    };
+    void_closed_lot_lot_dispositions__disposition_id__void_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                disposition_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["LotVoid"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DispositionOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -25013,6 +30102,73 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RuleConfirmedOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    competing_proposal_matching_competing_proposal__suggestion_id__get: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                suggestion_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CompetingProposalOut"] | null;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    confirm_proposals_matching_confirm_proposals_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmProposalsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchOut"][];
                 };
             };
             /** @description Validation Error */
@@ -25189,6 +30345,10 @@ export interface operations {
             query?: {
                 /** @description only pairs whose newer leg is at most this many days old (0 = dated today, at most 36500); omit for the whole history */
                 lookback_days?: number | null;
+                /** @description only pairs with a row on this account, id or path (one register's); omit for every account */
+                account?: string | null;
+                /** @description only pairs this transaction is a side of, over its whole history (a register row's Find transfer); omit for every row */
+                transaction?: string | null;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
             };
@@ -25275,6 +30435,37 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TransferPartnersOut"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    undo_proposals_matching_undo_proposals_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UndoProposalsRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -25783,6 +30974,291 @@ export interface operations {
             };
         };
     };
+    authorize_oauth_authorize_get: {
+        parameters: {
+            query?: {
+                response_type?: string | null;
+                client_id?: string | null;
+                redirect_uri?: string | null;
+                state?: string | null;
+                code_challenge?: string | null;
+                code_challenge_method?: string | null;
+                /** @description Ignored: a grant carries the person's own authority. */
+                scope?: string | null;
+                /** @description The device's name, shown on the consent line and in Signed-in devices (editable there). */
+                device_name?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            303: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    authorize_request_oauth_authorize_request_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizeRequestOut"];
+                };
+            };
+        };
+    };
+    answer_authorize_request_oauth_authorize_request_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConsentIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConsentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_grants_oauth_grants_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GrantOut"][];
+                };
+            };
+        };
+    };
+    revoke_grant_oauth_grants__grant_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    rename_grant_oauth_grants__grant_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                grant_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GrantRename"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GrantOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_endpoint_oauth_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": {
+                    /** @description The client the grant was issued to. */
+                    client_id: string;
+                    /** @description A refresh token or an access token of the grant. */
+                    token: string;
+                    /** @description Optional: `refresh_token` or `access_token`. */
+                    token_type_hint?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorOut"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorOut"];
+                };
+            };
+        };
+    };
+    token_endpoint_oauth_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/x-www-form-urlencoded": {
+                    /** @description The pre-registered client, e.g. `purser-linux`. */
+                    client_id: string;
+                    /** @description authorization_code: the code from the redirect. */
+                    code?: string;
+                    /** @description authorization_code: the PKCE verifier. */
+                    code_verifier?: string;
+                    /** @description `authorization_code` or `refresh_token`. */
+                    grant_type: string;
+                    /** @description authorization_code: the redirect_uri of the authorize request. */
+                    redirect_uri?: string;
+                    /** @description refresh_token: the newest refresh token. */
+                    refresh_token?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenResponse"];
+                };
+            };
+            /** @description Bad Request */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorOut"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OAuthErrorOut"];
+                };
+            };
+        };
+    };
     plaid_status_plaid_get: {
         parameters: {
             query?: never;
@@ -26215,6 +31691,46 @@ export interface operations {
             };
         };
     };
+    record_position_event_batch_positions__position_id__events_batch_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                position_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PositionEventBatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PositionEventBatchOut"];
+                };
+            };
+            /** @description `preview_stale` (the position changed since the dry run; `detail.plan_hash` is the new one), or an item's 409 (`cash_already_recorded`, a buy link's code) with `detail.item`. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description An item or the whole history refused: `detail.item` names it. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     list_lots_positions__position_id__lots_get: {
         parameters: {
             query?: {
@@ -26222,6 +31738,10 @@ export interface operations {
                 limit?: number;
                 cursor?: string | null;
                 show_closed?: boolean;
+                /** @description Add each lot's total return and the benchmark's (#1344) */
+                returns?: boolean;
+                /** @description With `returns`: the benchmark symbol; default the first configured; empty or `none` for none */
+                benchmark?: string | null;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
             };
@@ -26240,6 +31760,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LotPageOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    sell_estimate_positions__position_id__sell_estimate_post: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                position_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SellEstimateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SellEstimateOut"];
                 };
             };
             /** @description Validation Error */
@@ -27669,12 +33227,14 @@ export interface operations {
                 status?: string[] | null;
                 /** @description also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing */
                 include_voided?: boolean;
-                /** @description fill category_source from the audit trail (register badges) */
+                /** @description fill category_source from the audit trail on every row; without it only a pending bank row's is filled */
                 with_category_provenance?: boolean;
                 /** @description true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row */
                 needs_review?: boolean | null;
                 limit?: number;
                 offset?: number;
+                /** @description false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history */
+                include_total?: boolean;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
                 /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
@@ -28115,6 +33675,41 @@ export interface operations {
             };
         };
     };
+    set_cleared_transactions__tx_id__cleared_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tx_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClearedIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransactionDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     apply_historical_edit_transactions__tx_id__edit_apply_post: {
         parameters: {
             query?: never;
@@ -28172,6 +33767,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HistoricalEditPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_memo_transactions__tx_id__memo_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tx_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MemoIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransactionDetail"];
                 };
             };
             /** @description Validation Error */

@@ -146,14 +146,19 @@ On an inert copy:
 - **Off:** every scheduled job (`serve` starts no scheduler, and `purser
   worker` stays up idle), and every outbound call: bank syncs and new
   connections, price fetches and the price key test, the AI provider (asking
-  it, testing it), the webhook test and **Deliver now**, and agents' event
+  it, testing it), the webhook test and manual webhook delivery, and agents' event
   callbacks. Asking for one answers `409` with code `inert` (an agent's event
   callback over MCP answers error `-32026` with the same words), and nothing
   is written or marked failed: no failed price, no counted test, and the
   delivery queue restored from the backup stays exactly as it was. Ending an
   agent's event subscription works and notifies no receiver.
-- **Categorize now** runs its rules and payee memory for every row and
+- Manual categorization runs its rules and payee memory for every row and
   skips the AI step, as when no AI provider is set.
+- **No HTTPS port.** The copy serves no HTTPS for the native Purser apps, so
+  a paired app cannot reach it by mistake. Keep in mind that a restored copy
+  holds the same certificate authority, with its private key (encrypted with
+  the same key), as the original: an app paired with the original would trust
+  it. Keep backups as safe as the instance.
 - **Works:** the web app, the API, every read, and hand edits: transactions,
   categories, rules, reconciliations, file imports and settings, so you can
   check the copy or rehearse a change on it. Events your edits produce are

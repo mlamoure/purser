@@ -50,8 +50,8 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from purser import audit
-from purser.admin import security, service, setup_code
-from purser.models import ApiToken, PasswordReset, User
+from purser.admin import grants, security, service, setup_code
+from purser.models import ApiToken, OAuthGrant, PasswordReset, User
 
 # The rule a new password meets, the same as when a user is created
 # (``SetupRequest`` and ``UserCreate``).
@@ -126,15 +126,23 @@ def code_hash(code: str) -> str:
 
 
 def end_sessions(session: Session, user_id: uuid.UUID, *, keep: uuid.UUID | None = None) -> int:
-    """Sign out every live browser session of a user, except ``keep``. Stamps
-    them expired (the way a revoke does), so the hourly cleanup removes the
-    ones nothing references. API tokens are not sessions and are untouched."""
+    """Sign out every signed-in device of a user (#1330, decision 314), browser
+    or native app, except the one whose session is ``keep``. Each device's
+    grant is revoked, which expires its tokens (the hourly cleanup removes
+    the ones nothing references) and closes its live sockets. A session from
+    before grants with no grant is stamped expired the way a revoke does.
+    API tokens are not sessions and are untouched. Returns how many ended."""
     now = datetime.now(UTC)
+    kept = session.get(ApiToken, keep) if keep is not None else None
+    ended = grants.end_for_user(
+        session, user_id, keep_grant_id=kept.grant_id if kept is not None else None
+    )
     stmt = (
         update(ApiToken)
         .where(
             ApiToken.user_id == user_id,
             ApiToken.kind == "session",
+            ApiToken.grant_id.is_(None),
             or_(ApiToken.expires_at.is_(None), ApiToken.expires_at > now),
         )
         .values(expires_at=now)
@@ -142,7 +150,7 @@ def end_sessions(session: Session, user_id: uuid.UUID, *, keep: uuid.UUID | None
     )
     if keep is not None:
         stmt = stmt.where(ApiToken.id != keep)
-    return int(session.execute(stmt).rowcount or 0)  # type: ignore[attr-defined]
+    return ended + int(session.execute(stmt).rowcount or 0)  # type: ignore[attr-defined]
 
 
 def _new_hash(new_password: str) -> str:
@@ -225,8 +233,12 @@ def change(
         entity_id=user.id,
         after={"sessions_ended": others, "session_replaced": True},
     )
+    # The replacement session is this device's again, under its name (#1330).
+    device = session.get(OAuthGrant, token.grant_id) if token.grant_id else None
     end_sessions(session, user.id)
-    raw = service._mint_session(session, user, "password")
+    raw = service._mint_session(
+        session, user, "password", device_name=device.device_name if device else None
+    )
     return others, raw
 
 

@@ -51,10 +51,21 @@ function exactMoney(amount: string, currency: string, signed = false): string {
   return formatMoney(amount, { currency, places: Math.max(2, fraction.length), signDisplay: signed ? "always" : "auto" });
 }
 
-export function EditReview({ txId, body, preview, onBack, onDone, onReload }: {
+/** Save a row's memo (decision 413): an annotation, no correction. */
+async function saveMemo(txId: string, memo: string) {
+  const { error } = await api.PUT("/transactions/{tx_id}/memo", {
+    params: { path: { tx_id: txId } },
+    body: { memo: memo.trim() || null },
+  });
+  if (error) throw new Error(errorDetail(error));
+}
+
+export function EditReview({ txId, body, preview, memo, onBack, onDone, onReload }: {
   txId: string;
   body: Edit;
   preview: Preview;
+  /** A changed memo, saved once the correction is applied; undefined when unchanged. */
+  memo?: string;
   onBack: () => void;
   onReload: () => void;
   onDone: (receipt: EditReceipt) => void;
@@ -69,6 +80,7 @@ export function EditReview({ txId, body, preview, onBack, onDone, onReload }: {
         body: { ...body, preview_token: preview.preview_token, retry_key: retryKey, remove_matches: breaksMatch },
       });
       if (error) throw editError(error, response);
+      if (memo !== undefined) await saveMemo(data.transaction_id, memo);
       return data;
     },
     onSuccess: onDone,
@@ -108,24 +120,39 @@ export function EditReview({ txId, body, preview, onBack, onDone, onReload }: {
   );
 }
 
-export function EditPosted({ t, accountPath, initialCategory, onDone, onCancel, onReload }: {
-  t: Transaction; accountPath: string; initialCategory?: string; onDone: (receipt: EditReceipt) => void; onCancel: () => void; onReload: () => void;
+/** Edit a posted row (#1172): its ledger fields go through a reviewed
+ * correction; its memo (decision 413) is an annotation, saved on its own with
+ * no correction and no review. */
+export function EditPosted({ t, accountPath, initialCategory, onDone, onMemoSaved, onCancel, onReload }: {
+  t: Transaction; accountPath: string; initialCategory?: string; onDone: (receipt: EditReceipt) => void;
+  onMemoSaved: () => void; onCancel: () => void; onReload: () => void;
 }) {
-  const original = { amount: moneyEditText(t.amount ?? ""), date: t.date, payee: t.payee ?? "", description: t.description ?? "" };
+  const original = { amount: moneyEditText(t.amount ?? ""), date: t.date, payee: t.payee ?? "" };
+  const [memo, setMemo] = useState(t.memo ?? "");
+  const memoChanged = memo.trim() !== (t.memo ?? "");
   const originalCategory = t.is_transfer && t.transfer_account_path ? `[${t.transfer_account_path}]` : (t.category_path ?? "");
   const [category, setCategory] = useState(initialCategory ?? originalCategory);
   const [draft, setDraft] = useState(original);
   const body: Edit = { account: t.split_account_path ?? accountPath };
   if (category !== originalCategory) body.category = category;
   if (draft.date !== original.date) body.date = draft.date;
-  if (draft.description !== original.description) body.description = draft.description;
   if (draft.payee !== original.payee) body.payee = draft.payee;
   if (draft.amount !== original.amount) body.amount = draft.amount;
+  const ledgerChanged = Object.keys(body).length > 1;
   const review = useMutation({
-    mutationFn: async (edit: Edit) => ({ body: edit, preview: await previewEdit(t.id, edit) }),
+    mutationFn: async (edit: Edit) => {
+      // With a ledger change the memo is saved when the reviewed edit is applied.
+      if (ledgerChanged) return { body: edit, preview: await previewEdit(t.id, edit) };
+      await saveMemo(t.id, memo);
+      return null;
+    },
+    onSuccess: (reviewed) => {
+      if (!reviewed) onMemoSaved();
+    },
   });
   if (review.data) return (
-    <EditReview txId={t.id} {...review.data} onBack={review.reset} onDone={onDone} onReload={onReload} />
+    <EditReview txId={t.id} {...review.data} memo={memoChanged ? memo : undefined}
+      onBack={review.reset} onDone={onDone} onReload={onReload} />
   );
   return (
     <form className="space-y-2 text-sm" onSubmit={(e) => { e.preventDefault(); review.mutate(body); }}>
@@ -138,10 +165,12 @@ export function EditPosted({ t, accountPath, initialCategory, onDone, onCancel, 
             aria-label="Edited category or transfer account" onChange={setCategory} />
         </label>}
         <label>Payee<Input value={draft.payee} onChange={(e) => setDraft({ ...draft, payee: e.target.value })} /></label>
-        <label>Description<Input value={draft.description} onChange={(e) => setDraft({ ...draft, description: e.target.value })} /></label>
+        <label>Memo<Input maxLength={500} value={memo} onChange={(e) => setMemo(e.target.value)} /></label>
       </fieldset>
       {review.error && <EditFailure error={review.error} onReload={onReload} />}
-      <Button size="sm" type="submit" disabled={review.isPending || Object.keys(body).length === 1}>Review edit</Button>
+      <Button size="sm" type="submit" disabled={review.isPending || (!ledgerChanged && !memoChanged)}>
+        {ledgerChanged ? "Review edit" : "Save memo"}
+      </Button>
       <Button size="sm" variant="ghost" type="button" disabled={review.isPending} onClick={onCancel}>Cancel</Button>
     </form>
   );

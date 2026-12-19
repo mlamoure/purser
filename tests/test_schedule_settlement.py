@@ -406,18 +406,18 @@ class TestUndoRestoresTheCategory:
         _unmatch(client, match_id)
         assert _detail(client, _head(bank))["category_path"] == DINING
 
-    def test_a_description_edit_after_the_match_is_no_change_of_category(
+    def test_a_memo_after_the_match_is_no_change_of_category(
         self, seeded: None, client: TestClient
     ) -> None:
         _, occurrence = _schedule(client)
         bank = _bank_for_today()
         match_id = _settle(client, "auto", occurrence, bank)
-        resp = client.patch(f"/transactions/{_head(bank)}", json={"description": "Power bill"})
+        resp = client.patch(f"/transactions/{_head(bank)}", json={"memo": "Power bill"})
         assert resp.status_code == 200, resp.text
         _unmatch(client, match_id)
         head = _detail(client, _head(bank))
         assert head["category_path"] == UNCATEGORIZED
-        assert head["description"] == "Power bill"
+        assert head["memo"] == "Power bill"
 
     def test_the_category_already_there_drops_the_person_s_provenance(
         self, seeded: None, client: TestClient

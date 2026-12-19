@@ -104,6 +104,11 @@ export function InvestmentsStep({
             {c.detail}
           </div>
         ))}
+        {(plan?.cutoff_notes ?? []).map((c) => (
+          <div key={`${c.symbol}-${c.note}`} className="mt-0.5 text-xs text-warning">
+            At the cutoff, {c.detail}
+          </div>
+        ))}
       </>
     );
   }

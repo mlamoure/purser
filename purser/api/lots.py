@@ -11,12 +11,14 @@ index).
 """
 
 import uuid
+from collections.abc import Iterable
 from datetime import date as date_type
 from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Discriminator, Field, RootModel, Tag
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -24,14 +26,17 @@ from purser import appsettings, clock, ledger, networth
 from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
+from purser.api.investments import PerfRateOut, no_benchmark
 from purser.core import holdings as holdings_core
 from purser.core import lots as lots_core
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
 from purser.holdings import awards as award_service
-from purser.holdings import captures, lots, service
+from purser.holdings import captures, lot_import, lots, service
 from purser.holdings import cash as trade_cash
 from purser.holdings.summary import percent
+from purser.investments import performance
+from purser.live.topics import HOLDINGS, LEDGER, SETTINGS, live
 from purser.models import (
     ApiToken,
     Award,
@@ -46,6 +51,13 @@ from purser.models import (
 from .positions import Acquisition, PositionOut, UnvestedOut, _handle
 
 router = APIRouter(tags=["lots"])
+
+
+def _plan_source(plan: str | None, set_by_person: bool) -> Literal["capture", "person"] | None:
+    """Who named an award or a lot (decision 337)."""
+    if set_by_person:
+        return "person"
+    return "capture" if plan is not None else None
 
 
 def _withhold(token: ApiToken) -> bool:
@@ -99,6 +111,12 @@ class LotOut(BaseModel):
     effective_on: date_type  # counts from this day (an adopted lot: from its end)
     acquisition: str
     plan: str | None
+    plan_source: Literal["capture", "person"] | None = Field(
+        description="Who named the lot (decision 337): `person` when its label was set or "
+        "cleared through PATCH /lots/{id} (a later capture keeps it), `capture` when it came "
+        "with the lot's record (the capture or import that adopted it, or the buy that "
+        "opened it; `capture_id` names an adopting capture), null when it has no label."
+    )
     external_ref: str | None
     external_ref_withheld: bool
     ordinal: int
@@ -127,6 +145,7 @@ class LotOut(BaseModel):
             effective_on=lot.effective_on,
             acquisition=lot.acquisition,
             plan=lot.plan,
+            plan_source=_plan_source(lot.plan, lot.plan_set_by_person),
             external_ref=None if withhold else lot.external_ref,
             external_ref_withheld=withhold and lot.external_ref_bidx is not None,
             ordinal=lot.ordinal,
@@ -164,6 +183,17 @@ class LotReadOut(LotOut):
     gain_pct: PlainDecimal | None
     term: Literal["short", "long"]
     long_on: date_type | None
+    total_return: PerfRateOut | None = Field(
+        default=None,
+        description=(
+            "With `returns`: the lot's cost grown with the security's total return, from its "
+            "purchase to today or to its sale (yearly after a year); null without `returns`"
+        ),
+    )
+    benchmark_return: PerfRateOut | None = Field(
+        default=None,
+        description="With `returns`: the benchmark's total return over the same days",
+    )
 
     @classmethod
     def from_current(
@@ -177,9 +207,16 @@ class LotReadOut(LotOut):
         value = holdings_core.valued(lot.remaining, close).value
         gain = holdings_core.unrealized_gain(value, lot.remaining_basis)
         short = lots_core.term(lot.lot.acquired_on, today) == "short"
+        # A vest's lot with no label of its own shows its award's name.
+        from_award = base.plan_source is None and lot.award_plan is not None
         return cls(
-            **base.model_dump(exclude={"plan"}),
-            plan=base.plan if base.plan is not None else lot.award_plan,
+            **base.model_dump(exclude={"plan", "plan_source"}),
+            plan=lot.award_plan if from_award else base.plan,
+            plan_source=(
+                _plan_source(lot.award_plan, lot.award_plan_set_by_person)
+                if from_award
+                else base.plan_source
+            ),
             current_basis_per_share=lot.current_basis_per_share,
             opened_quantity=lot.opened_quantity,
             market_value=value,
@@ -194,7 +231,12 @@ class LotReadOut(LotOut):
         )
 
 
+# A closed lot's figures (decision 366): withheld with amounts.
+_CLOSED_AMOUNTS = ("cost_basis", "proceeds", "realized_gain", "wash_sale_adjustment", "price")
+
 _LOT_AMOUNTS = (
+    "total_return",
+    "benchmark_return",
     "remaining_basis",
     "basis_per_share",
     "cost_basis",
@@ -227,6 +269,17 @@ class LotSummaryOut(BaseModel):
     basis_unknown_quantity: PlainDecimal
     cost_basis: PlainDecimal | None
     capture: FreshnessOut | None
+    over_count: PlainDecimal = Field(
+        default=Decimal(0),
+        description="Shares the lots hold beyond the count (#1324): on an account whose "
+        "holdings come from the feed, a count the feed lowered before the broker's closed "
+        "lots were captured. Purser records no sale from it.",
+    )
+    count_source: Literal["events", "feed"] = Field(
+        default="events",
+        description="Where the count comes from: the position's events, or the feed's set on "
+        "an account whose holdings come from the feed (decision 364).",
+    )
 
     @classmethod
     def from_summary(cls, s: lots.LotSummary) -> "LotSummaryOut":
@@ -242,6 +295,46 @@ class LotSummaryOut(BaseModel):
             basis_unknown_quantity=s.basis_unknown_quantity,
             cost_basis=s.cost_basis,
             capture=FreshnessOut(**s.freshness.__dict__) if s.freshness else None,
+            over_count=s.over_count,
+            count_source="feed" if s.count_source == "feed" else "events",
+        )
+
+
+class LotsTotalOut(BaseModel):
+    """What a position's open lots add up to, each valued as its row is."""
+
+    quantity: PlainDecimal
+    cost_basis: PlainDecimal | None = Field(description="Null when a lot's basis is unknown.")
+    market_value: PlainDecimal | None
+    unrealized_gain: PlainDecimal | None
+
+    @classmethod
+    def of(
+        cls, views: Iterable[lots.LotView], close: holdings_core.PricePoint | None
+    ) -> "LotsTotalOut":
+        quantity, basis, value, gain = Decimal(0), Decimal(0), Decimal(0), Decimal(0)
+        basis_known = value_known = gain_known = True
+        for view in views:
+            worth = holdings_core.valued(view.remaining, close).value
+            quantity += view.remaining
+            if view.remaining_basis is None:
+                basis_known = False
+            else:
+                basis += view.remaining_basis
+            if worth is None:
+                value_known = False
+            else:
+                value += worth
+            lot_gain = holdings_core.unrealized_gain(worth, view.remaining_basis)
+            if lot_gain is None:
+                gain_known = False
+            else:
+                gain += lot_gain
+        return cls(
+            quantity=quantity,
+            cost_basis=basis if basis_known else None,
+            market_value=value if value_known else None,
+            unrealized_gain=gain if gain_known else None,
         )
 
 
@@ -252,6 +345,19 @@ class LotPageOut(BaseModel):
     next_cursor: str | None
     position: PositionOut
     unallocated_value: PlainDecimal | None
+    lots_total: LotsTotalOut = Field(
+        description="What the open lots add up to, each valued as its row (#1324). It differs "
+        "from `position` (the holding) by the shares not in a lot, or by the lots beyond "
+        "the count (`summary.over_count`)."
+    )
+    closed: list["DispositionOut"] = Field(
+        default_factory=list,
+        description="With `show_closed`: the closed lots a capture recorded with no lot of "
+        "Purser's (sold before Purser held it; decision 366), voided ones included.",
+    )
+    benchmark: str | None = Field(
+        default=None, description="With `returns`: the benchmark the lots are compared with"
+    )
 
 
 @router.get(
@@ -260,11 +366,21 @@ class LotPageOut(BaseModel):
         disclose(
             Emits(
                 description=("lots[].plan",),
-                amount=tuple(f"lots[].{field}" for field in _LOT_AMOUNTS),
+                amount=(
+                    *(f"lots[].{field}" for field in _LOT_AMOUNTS),
+                    *(f"closed[].{field}" for field in _CLOSED_AMOUNTS),
+                ),
+                # An aggregate of the lots: one lot's figures by subtraction.
+                balance=tuple(
+                    f"lots_total.{field}"
+                    for field in ("cost_basis", "market_value", "unrealized_gain")
+                ),
             )
         )
     ],
 )
+# SETTINGS: with `returns`, the default benchmark is the first configured.
+@live(HOLDINGS, LEDGER, SETTINGS)
 def list_lots(
     position_id: uuid.UUID,
     token: ReadToken,
@@ -275,13 +391,25 @@ def list_lots(
     limit: Annotated[int, Query(ge=1, le=lots.MAX_PAGE)] = 50,
     cursor: str | None = None,
     show_closed: bool = False,
+    returns: Annotated[
+        bool, Query(description="Add each lot's total return and the benchmark's (#1344)")
+    ] = False,
+    benchmark: Annotated[
+        str | None,
+        Query(
+            description="With `returns`: the benchmark symbol; default the first configured; "
+            "empty or `none` for none"
+        ),
+    ] = None,
 ) -> LotPageOut:
     """A position's lots in FIFO order (acquisition date, then ordinal), a
     page at a time, with the position's lot summary: shares in lots,
     unallocated shares, known basis and shares of unknown basis, and when
     the broker's lots were last captured. With `show_closed`, page over
     open and closed lots, including closed lots from earlier positions of
-    the same account and symbol."""
+    the same account and symbol. With `returns`, each lot carries its total
+    return and the benchmark's over its own days, from its purchase to today
+    or to its sale."""
     consistent_read(session)
     today = clock.ledger_today()
     try:
@@ -303,20 +431,270 @@ def list_lots(
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     withhold = _withhold(token)
+    lots_out = [LotReadOut.from_current(v, state.price, today, withhold) for v in page.lots]
+    chosen: str | None = None
+    if returns:
+        if benchmark is None:
+            chosen = next(iter(appsettings.effective().price_benchmarks), None)
+        elif not no_benchmark(benchmark):
+            if benchmark.strip().lower() == performance.TARGET_MIX:
+                raise HTTPException(
+                    422,
+                    f"{performance.TARGET_MIX} is not a ticker; the target mix compares a "
+                    "whole scope",
+                )
+            try:
+                chosen = holdings_core.normalize_symbol(benchmark)
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+        found = performance.lot_returns(
+            session, page.summary.position.symbol, page.lots, chosen, today
+        )
+        for out in lots_out:
+            figures = found[out.id]
+            out.total_return = PerfRateOut.of(figures.total_return)
+            if figures.benchmark_return is not None:
+                out.benchmark_return = PerfRateOut.of(figures.benchmark_return)
     return LotPageOut(
         summary=LotSummaryOut.from_summary(page.summary),
-        lots=[LotReadOut.from_current(v, state.price, today, withhold) for v in page.lots],
+        lots=lots_out,
         total=page.total,
         next_cursor=page.next_cursor,
         position=PositionOut.from_state(state),
         unallocated_value=holdings_core.valued(page.summary.unallocated, state.price).value,
+        lots_total=LotsTotalOut.of(page.open_lots, state.price),
+        closed=[
+            DispositionOut.from_model(row, live=row.voided_at is None)
+            for row in (lots.closed_records(session, page.summary.position) if show_closed else [])
+        ],
+        benchmark=chosen,
     )
+
+
+# ---------------------------------------------------------------------------
+# What if I sell (#1347, decision 371)
+# ---------------------------------------------------------------------------
+
+
+class SellEstimateLotIn(BaseModel):
+    """A piece of a sale the person names: a lot, or `unallocated` for
+    shares outside every lot."""
+
+    lot_id: uuid.UUID | Literal["unallocated"]
+    quantity: PlainDecimal = Field(gt=0)
+
+
+class SellEstimateIn(BaseModel):
+    quantity: PlainDecimal = Field(gt=0, description="shares to sell")
+    method: Literal["fifo", "lifo", "hifo"] | None = Field(
+        default=None,
+        description="first in, last in or highest cost, from the lots only; with neither "
+        "`method` nor `lots`, the account's `lot_method`",
+    )
+    lots: list[SellEstimateLotIn] | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+        description="the pieces the person names, adding up to `quantity`; not with `method`",
+    )
+
+
+class SellEstimateLotOut(BaseModel):
+    lot_id: uuid.UUID
+    acquired_on: date_type
+    long_from: date_type  # the day it is long-term from (the day after its anniversary)
+    plan: str | None
+    lot_quantity_left: PlainDecimal  # what the lot has before the sale
+    quantity: PlainDecimal
+    cost_basis: PlainDecimal | None
+    proceeds: PlainDecimal | None
+    gain: PlainDecimal | None
+    term: Literal["short", "long"]
+
+
+class SellEstimateTermOut(BaseModel):
+    """A term's lot pieces whose gain is known, summed."""
+
+    quantity: PlainDecimal
+    proceeds: PlainDecimal
+    cost_basis: PlainDecimal
+    gain: PlainDecimal
+
+
+class SellEstimateTermsOut(BaseModel):
+    short: SellEstimateTermOut
+    long: SellEstimateTermOut
+
+
+class SellEstimateUnallocatedOut(BaseModel):
+    quantity: PlainDecimal
+    proceeds: PlainDecimal | None
+
+
+class SellEstimateOut(BaseModel):
+    """What a sale would draw today, recording nothing (decision 371)."""
+
+    position_id: uuid.UUID
+    account_id: uuid.UUID
+    account_name: str
+    holdings_source: Literal["feed", "manual"] = Field(
+        description="`feed`: the broker's own lot method decides which shares a sale uses"
+    )
+    symbol: str
+    as_of: date_type
+    method: Literal["fifo", "lifo", "hifo", "specific"]
+    quantity: PlainDecimal
+    estimated: PlainDecimal = Field(description="the shares the estimate covers")
+    beyond_lots: PlainDecimal = Field(
+        description="shares a method could not draw: the lots hold fewer than asked"
+    )
+    count: PlainDecimal = Field(description="the holding's shares today")
+    lot_shares: PlainDecimal = Field(description="the shares its lots can be drawn on for today")
+    not_in_lot: PlainDecimal = Field(description="the holding's shares outside every lot")
+    from_tomorrow: PlainDecimal = Field(
+        description="shares in lots a capture adopted today: a sale can draw on them tomorrow"
+    )
+    lots_only: bool = Field(
+        description="the holding has shares outside every lot: a method draws on lots only, "
+        "and a sale recorded in Purser names which shares it sells"
+    )
+    price: PlainDecimal | None
+    price_as_of: date_type | None
+    reason: Literal["no_price"] | None
+    proceeds: PlainDecimal | None = Field(description="the whole estimate's, with no fees")
+    cost_basis: PlainDecimal | None = Field(description="over the lot pieces whose gain is known")
+    gain: PlainDecimal | None = Field(description="over the lot pieces whose gain is known")
+    terms: SellEstimateTermsOut | None = Field(
+        description="the lot pieces whose gain is known, by term; null with no close"
+    )
+    unallocated: SellEstimateUnallocatedOut | None
+    no_basis_lots: int
+    lots: list[SellEstimateLotOut]
+
+    @classmethod
+    def of(cls, found: Any) -> "SellEstimateOut":
+        def term(t: Any) -> SellEstimateTermOut:
+            return SellEstimateTermOut(
+                quantity=t.quantity, proceeds=t.proceeds, cost_basis=t.cost_basis, gain=t.gain
+            )
+
+        return cls(
+            position_id=found.position.id,
+            account_id=found.account.id,
+            account_name=found.account.name,
+            holdings_source=found.holdings_source,
+            symbol=found.position.symbol,
+            as_of=found.as_of,
+            method=found.method,
+            quantity=found.quantity,
+            estimated=found.estimated,
+            beyond_lots=found.beyond_lots,
+            count=found.count,
+            lot_shares=found.lot_shares,
+            not_in_lot=found.not_in_lot,
+            from_tomorrow=found.from_tomorrow,
+            lots_only=found.lots_only,
+            price=found.price,
+            price_as_of=found.price_as_of,
+            reason=found.reason,
+            proceeds=found.proceeds,
+            cost_basis=found.cost_basis,
+            gain=found.gain,
+            terms=(
+                SellEstimateTermsOut(
+                    short=term(found.terms["short"]), long=term(found.terms["long"])
+                )
+                if found.terms is not None
+                else None
+            ),
+            unallocated=(
+                SellEstimateUnallocatedOut(
+                    quantity=found.unallocated.quantity, proceeds=found.unallocated.proceeds
+                )
+                if found.unallocated is not None
+                else None
+            ),
+            no_basis_lots=found.no_basis_lots,
+            lots=[
+                SellEstimateLotOut(
+                    lot_id=p.lot_id,
+                    acquired_on=p.acquired_on,
+                    long_from=p.long_from,
+                    plan=p.plan,
+                    lot_quantity_left=p.lot_quantity_left,
+                    quantity=p.quantity,
+                    cost_basis=p.cost_basis,
+                    proceeds=p.proceeds,
+                    gain=p.gain,
+                    term=p.term,
+                )
+                for p in found.lots
+            ],
+        )
+
+
+@router.post(
+    "/positions/{position_id}/sell-estimate",
+    dependencies=[
+        disclose(
+            Emits(
+                description=("lots[].plan",),
+                # A lot piece's figures are single amounts; the totals and
+                # the terms are aggregates and stay, as on /tax/unsold.
+                amount=(
+                    "lots[].cost_basis",
+                    "lots[].proceeds",
+                    "lots[].gain",
+                    "unallocated.proceeds",
+                ),
+            )
+        )
+    ],
+)
+def sell_estimate(
+    position_id: uuid.UUID, body: SellEstimateIn, token: ReadToken, session: DbSession
+) -> SellEstimateOut:
+    """What if I sell (#1347, decision 371): what selling `quantity` shares
+    today would draw, at the latest close, recording nothing (read scope; a
+    body because the lots named are a list). By `method` it draws on the
+    lots only, so a holding with shares outside every lot says so
+    (`lots_only`, `not_in_lot`) and a quantity beyond the lots is covered up
+    to them (`beyond_lots`); naming `lots` (`unallocated` for shares outside
+    every lot) draws exactly those. Each lot piece carries the basis,
+    proceeds, gain and term a recorded sale would. On an account whose
+    holdings come from the feed the broker's own lot method decides the
+    real sale. Purser estimates no tax. 404 for an unknown position; 422
+    with `detail.code` `no_lots`, `over_count`, `more_than_held`,
+    `allocation`, `coverage`, `overdrawn`, `before_lot`, `hifo_unknown_basis`
+    or `quantity`."""
+    from purser.investments import tax
+
+    consistent_read(session)
+    pairs = (
+        [(None if p.lot_id == "unallocated" else p.lot_id, p.quantity) for p in body.lots]
+        if body.lots
+        else None
+    )
+    try:
+        position = service.get_position(session, position_id)
+        found = tax.sell_estimate(
+            session, position, quantity=body.quantity, method=body.method, lots=pairs
+        )
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    return SellEstimateOut.of(found)
 
 
 class DispositionOut(BaseModel):
     id: uuid.UUID
-    event_id: uuid.UUID
-    lot_id: uuid.UUID | None  # null: the unallocated shares
+    event_id: uuid.UUID | None  # null: a closed lot a capture recorded (decision 366)
+    capture_id: uuid.UUID | None = None  # the capture that recorded a closed lot
+    origin: Literal["event", "capture"] = "event"
+    acquired_on: date_type | None = None  # a closed lot's own acquisition day
+    occurrence: int | None = None
+    wash_sale_adjustment: PlainDecimal | None = None  # the broker's, never applied
+    voided: bool = False  # a closed lot voided
+    lot_id: uuid.UUID | None  # null: the unallocated shares, or a closed lot of its own
     disposed_on: date_type
     quantity: PlainDecimal
     cost_basis: PlainDecimal | None
@@ -334,6 +712,12 @@ class DispositionOut(BaseModel):
         return cls(
             id=d.id,
             event_id=d.event_id,
+            capture_id=d.capture_id,
+            origin="capture" if d.capture_id is not None else "event",
+            acquired_on=d.acquired_on,
+            occurrence=d.occurrence,
+            wash_sale_adjustment=d.wash_sale_adjustment,
+            voided=d.voided_at is not None,
             lot_id=d.lot_id,
             disposed_on=d.disposed_on,
             quantity=d.quantity,
@@ -366,6 +750,12 @@ class LotDetailOut(LotReadOut):
     disposition_rows: list[DispositionOut]
     opening: LotOpeningOut | None
     vest: LotVestOut | None
+    plan_named_on: date_type | None = Field(
+        default=None,
+        description="When `plan_source` is `capture`, the day of the capture that named the "
+        "lot (#1343): the lot capture that adopted it, or for a vest's lot showing its "
+        "award's name, the day that award was captured. Null otherwise.",
+    )
 
 
 @router.get(
@@ -383,11 +773,13 @@ class LotDetailOut(LotReadOut):
                     "disposition_rows[].cost_basis",
                     "disposition_rows[].proceeds",
                     "disposition_rows[].realized_gain",
+                    "disposition_rows[].wash_sale_adjustment",
                 ),
             )
         )
     ],
 )
+@live(HOLDINGS, LEDGER)
 def get_lot(lot_id: uuid.UUID, token: ReadToken, session: DbSession) -> LotDetailOut:
     """One lot with every disposition that drew on it (reversed ones
     included, `live: false`)."""
@@ -409,7 +801,7 @@ def get_lot(lot_id: uuid.UUID, token: ReadToken, session: DbSession) -> LotDetai
     opening_id = view.lot.opened_by_event_id
     if opening_id is None and view.linked_by is not None:
         opening_id = view.linked_by.event_id
-    event_ids = {row.event_id for row, _live in detail.dispositions}
+    event_ids = {row.event_id for row, _live in detail.dispositions if row.event_id is not None}
     if opening_id is not None:
         event_ids.add(opening_id)
     events = (
@@ -422,6 +814,14 @@ def get_lot(lot_id: uuid.UUID, token: ReadToken, session: DbSession) -> LotDetai
     )
     opener = events.get(opening_id) if opening_id is not None else None
     vest = session.get(AwardVest, view.award_vest_id) if view.award_vest_id is not None else None
+    named_on = None
+    if base.plan_source == "capture":
+        if view.lot.plan is None and vest is not None:
+            award = session.get(Award, vest.award_id)
+            named_on = clock.ledger_date(award.created_at) if award is not None else None
+        elif view.lot.capture_id is not None:
+            capture = session.get(HoldingsCapture, view.lot.capture_id)
+            named_on = capture.as_of if capture is not None else None
     vest_details = None
     if vest is not None:
         vest_details = LotVestOut(
@@ -453,14 +853,17 @@ def get_lot(lot_id: uuid.UUID, token: ReadToken, session: DbSession) -> LotDetai
         else {}
     )
     dispositions = []
-    for disposition, live in detail.dispositions:
-        row = DispositionOut.from_model(disposition, live)
+    for disposition, standing in detail.dispositions:
+        row = DispositionOut.from_model(disposition, standing)
+        if disposition.event_id is None:  # a closed lot: no event, no cash
+            dispositions.append(row)
+            continue
         event = events[disposition.event_id]
         row.event_kind = event.kind
         row.price = event.price
         tx = (
             cash_rows.get(event.transaction_id)
-            if live and event.transaction_id is not None
+            if standing and event.transaction_id is not None
             else None
         )
         if tx is not None:
@@ -479,6 +882,7 @@ def get_lot(lot_id: uuid.UUID, token: ReadToken, session: DbSession) -> LotDetai
         if opener is not None
         else None,
         vest=vest_details,
+        plan_named_on=named_on,
     )
 
 
@@ -486,12 +890,48 @@ class LotVoid(BaseModel):
     note: str | None = Field(default=None, max_length=500)
 
 
+@router.post("/lot-dispositions/{disposition_id}/void")
+def void_closed_lot(
+    disposition_id: uuid.UUID,
+    token: WriteToken,
+    session: DbSession,
+    background_tasks: BackgroundTasks,
+    body: LotVoid | None = None,
+) -> DispositionOut:
+    """Void a closed lot a capture recorded (decision 366): it counts for
+    nothing from now on and stays as history; the lot it drew on has its
+    shares back. A sale recorded as an event is undone by reversing that
+    event instead. Capturing the same closed lot again records it afresh."""
+    try:
+        row = lots.void_closed(
+            session, disposition_id=disposition_id, note=body.note if body else None, token=token
+        )
+        out = DispositionOut.from_model(row, live=False)
+    except ledger.LedgerError as exc:
+        raise _handle_capture(exc) from exc
+    session.commit()
+    background_tasks.add_task(networth.consume_watermark)
+    return out
+
+
 class LotBasisUpdate(BaseModel):
     basis_per_share: PlainDecimal | None = Field(
         default=None, ge=0, decimal_places=10, max_digits=24
     )
     cost_basis: PlainDecimal | None = Field(default=None, ge=0, decimal_places=4, max_digits=20)
-    note: str | None = Field(default=None, max_length=500)
+    note: str | None = Field(
+        default=None,
+        max_length=500,
+        description="Why: kept in the change's audit row (the basis correction's, the "
+        "name's, or both).",
+    )
+    plan: str | None = Field(
+        default=None,
+        max_length=200,
+        description="The lot's plan label, the person's to set (decision 337): a later "
+        "capture keeps it. Only the label changes; the broker's next capture still matches "
+        "the lot. Null or blank clears it. Sent alone, it leaves the basis as it is.",
+    )
 
 
 def _lot_out(session: Session, lot: Lot, token: ApiToken) -> LotOut:
@@ -530,17 +970,23 @@ def correct_lot_basis(
     background_tasks: BackgroundTasks,
 ) -> LotOut:
     """Set or correct a lot's basis (per share, total, or both agreeing;
-    neither sets it back to unknown). Refused (422 `basis_locked`) while a
-    disposition drew on the lot: its basis came from it."""
+    neither sets it back to unknown), or name it (`plan`). Refused (422
+    `basis_locked`) while a disposition drew on the lot: its basis came from
+    it; naming it is not refused then. A body with `plan` and no basis field
+    names the lot only. Both audited."""
+    fields = body.model_fields_set
     try:
-        lot = lots.correct_basis(
-            session,
-            lot_id=lot_id,
-            basis_per_share=body.basis_per_share,
-            cost_basis=body.cost_basis,
-            note=body.note,
-            token=token,
-        )
+        if "plan" in fields:
+            lot = lots.name_lot(session, lot_id=lot_id, plan=body.plan, note=body.note, token=token)
+        if "plan" not in fields or fields & {"basis_per_share", "cost_basis"}:
+            lot = lots.correct_basis(
+                session,
+                lot_id=lot_id,
+                basis_per_share=body.basis_per_share,
+                cost_basis=body.cost_basis,
+                note=body.note,
+                token=token,
+            )
         out = _lot_out(session, lot, token)
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
@@ -587,10 +1033,59 @@ class CaptureLotIn(BaseModel):
     acquisition: Acquisition = "unknown"
 
 
+class CaptureClosedIn(BaseModel):
+    """A closed lot from the broker's closed-lot (realized gains) report
+    (decision 366): recorded as a sale of its lot, never inferred."""
+
+    acquired_on: date_type
+    sold_on: date_type = Field(description="On or before `as_of`.")
+    quantity: PlainDecimal = Field(gt=0, decimal_places=10, max_digits=24)
+    proceeds: PlainDecimal | None = Field(
+        default=None,
+        decimal_places=4,
+        max_digits=20,
+        description="The broker's net proceeds. Omitted: the shares left with no sale (a "
+        "transfer, a gift): no proceeds and no gain.",
+    )
+    cost_basis: PlainDecimal | None = Field(default=None, ge=0, decimal_places=4, max_digits=20)
+    basis_per_share: PlainDecimal | None = Field(
+        default=None, ge=0, decimal_places=10, max_digits=24
+    )
+    external_ref: str | None = Field(
+        default=None, max_length=200, description="The lot's reference, when the report shows it."
+    )
+    plan: str | None = Field(default=None, max_length=200)
+    ordinal: int | None = Field(
+        default=None, ge=1, description="Names the lot among lots of one date and plan."
+    )
+    occurrence: int | None = Field(
+        default=None,
+        ge=1,
+        description="Tells identical sales apart (same acquisition day, sale day and shares).",
+    )
+    term: Literal["short", "long"] | None = Field(
+        default=None, description="The broker's; derived from the dates when omitted."
+    )
+    wash_sale_adjustment: PlainDecimal | None = Field(
+        default=None,
+        decimal_places=4,
+        max_digits=20,
+        description="The broker's disallowed loss: stored and shown, never applied.",
+    )
+
+
 class CapturePositionIn(BaseModel):
     symbol: str = Field(min_length=1, max_length=15)
     name: str | None = Field(default=None, max_length=200)
-    lots: list[CaptureLotIn] = Field(max_length=captures.MAX_ROWS)
+    lots: list[CaptureLotIn] = Field(default_factory=list, max_length=captures.MAX_ROWS)
+    closed: list[CaptureClosedIn] = Field(
+        default_factory=list,
+        max_length=captures.MAX_ROWS,
+        description="The broker's closed lots of the symbol (decision 366), on an account "
+        "whose holdings come from the feed; never stale, and a capture with closed rows only "
+        "is sent `partial`. When the open list at hand is older than one already captured, "
+        "send the closed rows on their own.",
+    )
 
 
 class LotCaptureBody(BaseModel):
@@ -598,7 +1093,9 @@ class LotCaptureBody(BaseModel):
     captured_at: datetime = Field(description="When the figures were read (an ISO instant).")
     completeness: Literal["complete", "partial"] = Field(
         description="`complete`: each listed symbol's lot list is the broker's whole list "
-        "(missing lots become conflicts, the share count is recounted up to the total). "
+        "(missing lots become conflicts, the share count is recounted up to the total; on an "
+        "account whose holdings come from the feed, never: the feed is the count, and the lots "
+        "must fit in it on `as_of`). "
         "`partial`: only the rows given; nothing is inferred from absence, and the share "
         "count never changes."
     )
@@ -636,6 +1133,7 @@ class LotCaptureBody(BaseModel):
                         )
                         for r in p.lots
                     ),
+                    closed=tuple(captures.ClosedIn(**r.model_dump()) for r in p.closed),
                 )
                 for p in self.positions
             ),
@@ -672,6 +1170,9 @@ class CaptureOut(BaseModel):
     repeat_of: uuid.UUID | None  # same holdings observed again: freshness only
     plan_hash: str
     capture_id: uuid.UUID | None
+    # The capture's as-of day; on a retry the first capture's, whatever the
+    # request sent.
+    as_of: date_type
     conflicts: int
     symbols: list[SymbolPlanOut]
     skipped_symbols: list[str] = []
@@ -710,7 +1211,11 @@ def capture_lots(
     session: DbSession,
     background_tasks: BackgroundTasks,
 ) -> CaptureOut:
-    """Bulk, idempotent lot input: a broker's lot list as of a day. A dry run
+    """Bulk, idempotent lot input: a broker's lot list as of a day, on any
+    brokerage account. Where the holdings come from the feed, the feed stays
+    the share count: the capture never recounts, and its lots must fit in
+    the feed's count on `as_of` (`insufficient_unallocated`); shares beyond
+    them are not in a lot (decision 365). A dry run
     (the default) returns the plan and its `plan_hash`; commit with
     `dry_run: false` and `expect_hash`. A commit whose state changed since
     the preview is 409 `preview_stale`; one with conflicts is 409
@@ -737,6 +1242,9 @@ def capture_lots(
                 repeat_of=preview.repeat_of,
                 plan_hash=preview.plan_hash,
                 capture_id=preview.already_applied.id if preview.already_applied else None,
+                as_of=preview.already_applied.as_of
+                if preview.already_applied
+                else preview.capture.as_of,
                 conflicts=preview.conflicts,
                 symbols=[_symbol_out(s) for s in preview.symbols],
             )
@@ -760,6 +1268,198 @@ def capture_lots(
         repeat_of=applied.capture.repeat_of,
         plan_hash=applied.preview.plan_hash,
         capture_id=applied.capture.id,
+        as_of=applied.capture.as_of,
+        conflicts=applied.preview.conflicts,
+        symbols=[_symbol_out(s) for s in applied.preview.symbols],
+        skipped_symbols=list(applied.skipped_symbols),
+        created_lots=list(applied.created_lots),
+    )
+
+
+class LotImportBody(BaseModel):
+    """A broker's lot CSV for one account (#625, decision 367)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(min_length=1, max_length=5_000_000, description="The file's text.")
+    column_map: dict[str, str] | None = Field(
+        default=None,
+        description="Field -> the file's header, laid over the columns found by name: the "
+        "map wins for the fields it names, the others are found as without it. "
+        "Fields: symbol, acquired_on, quantity, cost_basis, basis_per_share, sold_on, "
+        "proceeds, term, wash_sale_adjustment, external_ref, plan, acquisition. A row with "
+        "`sold_on` is a closed lot.",
+    )
+    date_format: Literal["mdy", "dmy"] | None = Field(
+        default=None,
+        description="The order of slashed dates; YYYY-MM-DD always reads. Default: read "
+        "from the file, where a part above 12 is the day; a file whose dates do not "
+        "settle it is a 422 asking for date_format.",
+    )
+    symbol: str | None = Field(
+        default=None,
+        max_length=15,
+        description="The holding every row is of, for a file with no symbol column.",
+    )
+    as_of: date_type | None = Field(
+        default=None, description="The day the file's figures are as of (default today)."
+    )
+    completeness: Literal["complete", "partial"] | None = Field(
+        default=None,
+        description="Default: complete when the file has open lots, partial when it has "
+        "closed lots only. Send closed lots on their own when the open list is older than "
+        "one already captured.",
+    )
+    basis_policy: Literal["keep", "replace"] = "keep"
+    dry_run: bool = Field(default=True, description="Preview only (the default).")
+    expect_hash: str | None = None
+    skip_conflicts: bool = False
+
+    def data(self, account_id: uuid.UUID) -> lot_import.ImportIn:
+        return lot_import.ImportIn(
+            account=str(account_id),
+            content=self.content,
+            column_map=self.column_map,
+            date_format=self.date_format,
+            symbol=self.symbol,
+            as_of=self.as_of,
+            completeness=self.completeness,
+            basis_policy=self.basis_policy,
+        )
+
+
+class LotFileProblemOut(BaseModel):
+    """A lot file Purser cannot read (#625, E2): what the person does next."""
+
+    code: Literal["columns_not_found", "date_order_unknown", "unreadable_file"] = Field(
+        description="`columns_not_found`: map the `missing` fields among `columns` "
+        "(`column_map`, or `symbol` for a file of one holding); `date_order_unknown`: send "
+        "`date_format`; `unreadable_file`: the cell at `row` and `column`, when there is one."
+    )
+    message: str
+    row: int | None = Field(description="1 is the first row after the header.")
+    column: str | None
+    missing: list[str] = Field(description="The fields no column was found for.")
+    columns: list[str] = Field(description="The file's own headers.")
+    detected: dict[str, str] = Field(description="The fields found: field -> the file's header.")
+
+
+class LotFileRefusedOut(BaseModel):
+    detail: LotFileProblemOut
+
+
+class RequestErrorOut(BaseModel):
+    loc: list[str | int]
+    msg: str
+    type: str
+
+
+class RequestRefusedOut(BaseModel):
+    """A request body FastAPI refused (its validation error)."""
+
+    detail: list[RequestErrorOut]
+
+
+def _import_refusal(value: Any) -> str:
+    detail = value.get("detail") if isinstance(value, dict) else getattr(value, "detail", None)
+    return "request" if isinstance(detail, list) else "file"
+
+
+class LotImportRefusedOut(
+    RootModel[
+        Annotated[
+            Annotated[LotFileRefusedOut, Tag("file")]
+            | Annotated[RequestRefusedOut, Tag("request")],
+            Discriminator(_import_refusal),
+        ]
+    ]
+):
+    """A lot import's 422: the file (`detail.code`) or the request body."""
+
+
+@router.post(
+    "/accounts/{account_id}/lot-imports",
+    responses={
+        409: {"description": "`preview_stale` or `capture_conflicts` (detail.code)."},
+        422: {
+            "model": LotImportRefusedOut,
+            "description": "A file Purser cannot read (`detail.code`), or a request body "
+            "it refuses.",
+        },
+    },
+)
+def import_lots(
+    account_id: uuid.UUID,
+    body: LotImportBody,
+    token: WriteToken,
+    session: DbSession,
+    background_tasks: BackgroundTasks,
+) -> CaptureOut:
+    """Import a broker's lot CSV (#625, decision 367): open lots and closed
+    lots (a row with a sale date) as the capture an agent would send, with
+    the same plan, conflicts and `plan_hash`. A dry run (the default) is the
+    preview; commit with `dry_run: false` and `expect_hash`. The file is
+    archived raw-first. Importing the same file again with the same mapping,
+    completeness and basis policy, on any day, is a retry (`retry`): nothing
+    is written, a new `as_of` is ignored and the answer's `as_of` is the
+    first capture's. A file committed with `skip_conflicts` that skipped a
+    symbol is planned again when imported again. A file Purser cannot read
+    is a 422 whose `detail.code` is `columns_not_found` (`missing` names the
+    fields, `columns` the file's headers, to send `column_map` or `symbol`)
+    or `unreadable_file` (the `row`, 1 being the first after the header, and
+    `column` of the cell when there is one)."""
+    data = body.data(account_id)
+    try:
+        if body.dry_run:
+            planned = lot_import.preview(session, data)
+            session.rollback()
+            return CaptureOut(
+                dry_run=True,
+                applied=False,
+                retry=planned.already_applied is not None,
+                repeat_of=planned.repeat_of,
+                plan_hash=planned.plan_hash,
+                capture_id=planned.already_applied.id if planned.already_applied else None,
+                as_of=planned.already_applied.as_of
+                if planned.already_applied
+                else planned.capture.as_of,
+                conflicts=planned.conflicts,
+                symbols=[_symbol_out(s) for s in planned.symbols],
+            )
+        if not body.expect_hash:
+            raise ledger.LedgerError("a commit needs expect_hash: the plan_hash of its preview")
+        applied = lot_import.commit(
+            session,
+            data,
+            expect_hash=body.expect_hash,
+            skip_conflicts=body.skip_conflicts,
+            token=token,
+        )
+    except lot_import.LotFileError as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=LotFileProblemOut(
+                code=exc.code,
+                message=str(exc),
+                row=exc.row,
+                column=exc.column,
+                missing=list(exc.missing),
+                columns=list(exc.headers),
+                detected=dict(exc.detected),
+            ).model_dump(),
+        ) from exc
+    except ledger.LedgerError as exc:
+        raise _handle_capture(exc) from exc
+    session.commit()
+    background_tasks.add_task(networth.consume_watermark)
+    return CaptureOut(
+        dry_run=False,
+        applied=not applied.retry,
+        retry=applied.retry,
+        repeat_of=applied.capture.repeat_of,
+        plan_hash=applied.preview.plan_hash,
+        capture_id=applied.capture.id,
+        as_of=applied.capture.as_of,
         conflicts=applied.preview.conflicts,
         symbols=[_symbol_out(s) for s in applied.preview.symbols],
         skipped_symbols=list(applied.skipped_symbols),
@@ -782,11 +1482,12 @@ class CaptureRecordOut(BaseModel):
 
 
 @router.get("/accounts/{account_id}/captures", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS, LEDGER)
 def list_captures(
     account_id: uuid.UUID,
     token: ReadToken,
     session: DbSession,
-    kind: Literal["lots", "awards"] | None = None,
+    kind: Literal["lots", "awards", "events"] | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 20,
 ) -> list[CaptureRecordOut]:
     """The account's applied captures, newest first: provenance and capture
@@ -856,6 +1557,14 @@ class AwardOut(BaseModel):
     grant_ref_withheld: bool
     granted_on: date_type
     plan: str | None
+    plan_source: Literal["capture", "person"] | None = Field(
+        description="Who named the award (decision 337): `capture` when the capture that "
+        "recorded it did (on `created_at`), `person` when it was named or cleared through "
+        "PATCH /awards/{id} (a later capture keeps it), null when it has no name."
+    )
+    created_at: datetime = Field(
+        description="When Purser recorded the award: the capture that brought it in."
+    )
     granted_quantity: PlainDecimal
     cancelled_quantity: PlainDecimal
     # The broker's reported vested baseline plus the vests Purser recorded
@@ -889,6 +1598,8 @@ class AwardOut(BaseModel):
             grant_ref_withheld=withhold,
             granted_on=a.granted_on,
             plan=a.plan,
+            plan_source=_plan_source(a.plan, a.plan_set_by_person),
+            created_at=a.created_at,
             granted_quantity=a.granted_quantity,
             cancelled_quantity=a.cancelled_quantity,
             vested_quantity=v.vested,
@@ -939,6 +1650,7 @@ def _awards_freshness(session: Session, account_id: uuid.UUID) -> FreshnessOut |
         )
     ],
 )
+@live(HOLDINGS, LEDGER)
 def list_awards(
     account_id: uuid.UUID,
     token: ReadToken,
@@ -974,6 +1686,7 @@ def list_awards(
     "/awards/{award_id}",
     dependencies=[disclose(Emits(description=("plan",), amount=("vests[].vested_fmv",)))],
 )
+@live(HOLDINGS, LEDGER)
 def get_award(award_id: uuid.UUID, token: ReadToken, session: DbSession) -> AwardOut:
     """One award with its whole vest schedule."""
     try:
@@ -995,6 +1708,12 @@ class AwardUpdate(BaseModel):
         default=None, ge=0, decimal_places=10, max_digits=24
     )
     note: str | None = Field(default=None, max_length=500)
+    plan: str | None = Field(
+        default=None,
+        max_length=200,
+        description="The award's name, the title of its Vesting card: the person's to set "
+        "(decision 337), so a later capture keeps it. Null or blank clears it.",
+    )
 
 
 def _award_out(session: Session, award: Award, token: ApiToken) -> AwardOut:
@@ -1007,7 +1726,8 @@ def _award_out(session: Session, award: Award, token: ApiToken) -> AwardOut:
 def update_award(
     award_id: uuid.UUID, body: AwardUpdate, token: WriteToken, session: DbSession
 ) -> AwardOut:
-    """Correct an award's granted or cancelled units (audited)."""
+    """Correct an award's granted or cancelled units, or name it (`plan`;
+    audited)."""
     try:
         award = award_service.update_award(
             session,
@@ -1015,6 +1735,8 @@ def update_award(
             cancelled_quantity=body.cancelled_quantity,
             granted_quantity=body.granted_quantity,
             note=body.note,
+            plan=body.plan,
+            plan_set="plan" in body.model_fields_set,
             token=token,
         )
         out = _award_out(session, award, token)
@@ -1370,6 +2092,7 @@ class RealizedGainsOut(BaseModel):
 
 
 @router.get("/accounts/{account_id}/realized-gains", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS, LEDGER)
 def realized_gains(
     account_id: uuid.UUID,
     token: ReadToken,

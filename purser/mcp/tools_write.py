@@ -15,10 +15,20 @@ from typing import Any, Literal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import transaction_identity
+from purser import memos, transaction_identity
 from purser.admin import security
 from purser.mcp import asking
-from purser.mcp._registry import Principal, _amount, _principal, _run, _token_row, audited_tool
+from purser.mcp._registry import (
+    BROWSER_ONLY,
+    McpAuthError,
+    Principal,
+    _acts_as_admin,
+    _amount,
+    _principal,
+    _run,
+    _token_row,
+    audited_tool,
+)
 from purser.models import Schedule, Suggestion
 from purser.privacy import NOTHING, Emits
 
@@ -30,13 +40,17 @@ async def create_transaction(
     amount: str,
     date_: str,
     payee: str | None = None,
-    description: str | None = None,
     status: str = "pending",
+    memo: str | None = None,
 ) -> dict[str, Any]:
     """Create a transaction in the flat form, with the requested status
     (pending = the bank has not posted it yet; posted is immutable after).
-    When the row may be one side of a transfer, transfer_candidates lists
-    the rows it may pair with, nearest first; confirm_transfer links one."""
+    memo is the person's own note on the row (what the register shows under
+    the payee, at most 500 characters). A row's description is bank text, the
+    text a bank or an import gave it: reads return it, nothing writes it by
+    hand. When the row may be one side of a transfer,
+    transfer_candidates lists the rows it may pair with, nearest first;
+    confirm_transfer links one."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -50,10 +64,10 @@ async def create_transaction(
             amount=Decimal(amount),
             date=date_type.fromisoformat(date_),
             payee_name=payee,
-            description=description,
             requested_status=core.Status(status),
-            token=_token_row(session, principal),
+            token=(token := _token_row(session, principal)),
         )
+        memos.set_memo(session, tx=tx, memo=memo, token_id=token.id)
         return {"id": str(tx.id), "status": tx.status, **_transfer_candidates(session, tx)}
 
     return await _run(op)
@@ -88,12 +102,15 @@ async def update_transaction(
     amount: str | None = None,
     category: str | None = None,
     payee: str | None = None,
-    description: str | None = None,
     account: str | None = None,
     securities_trade: bool | None = None,
+    memo: str | None = None,
 ) -> dict[str, Any]:
     """Edit a transaction. pending/expected edit in place; posted becomes an
-    atomic reversal+replacement pair.
+    atomic reversal+replacement pair. memo is the person's own note ("" clears
+    it): a memo alone is an annotation and writes no correction (set_memo
+    does the same). The description is bank text (the bank's or the import's
+    words for the row) and is not edited.
 
     Transfers ride the category field: category='[account path]' converts the
     row into a transfer to that account (absorbing or confirming it with the
@@ -105,7 +122,7 @@ async def update_transaction(
     sign and moves both legs; a posted or bank-linked transfer is refused,
     and the error says how to correct it. On a schedule instance an amount,
     date or category edit pins it (the rule stops re-estimating it; undo
-    with reset_instance); a description or payee edit is a label and does
+    with reset_instance); a payee edit is a label and does
     not.
 
     securities_trade=true (in place of category) marks a row on a brokerage
@@ -128,22 +145,29 @@ async def update_transaction(
         principal = _principal()
         token = _token_row(session, principal)
         supplied = uuid.UUID(transaction_id)
-        tx = transaction_identity.write(
-            session,
-            supplied,
-            lambda exact: ledger_service.update_transaction(
+        edits = (amount, category, payee, account, securities_trade)
+        if memo is not None and all(value is None for value in edits):
+            tx = ledger_service.get_transaction(
+                session, transaction_identity.resolve(session, supplied)
+            )
+        else:
+            tx = transaction_identity.write(
                 session,
-                tx_id=exact,
-                token=token,
-                amount=Decimal(amount) if amount else None,
-                category_ref=category,
-                payee_name=payee,
-                description=description,
-                account_ref=account,
-                securities_trade=securities_trade,
-                addressed_as=supplied,
-            ),
-        )
+                supplied,
+                lambda exact: ledger_service.update_transaction(
+                    session,
+                    tx_id=exact,
+                    token=token,
+                    amount=Decimal(amount) if amount else None,
+                    category_ref=category,
+                    payee_name=payee,
+                    account_ref=account,
+                    securities_trade=securities_trade,
+                    addressed_as=supplied,
+                ),
+            )
+        if memo is not None:
+            memos.set_memo(session, tx=tx, memo=memo, token_id=token.id)
         out: dict[str, Any] = {
             "id": str(tx.id),
             "status": tx.status,
@@ -154,6 +178,82 @@ async def update_transaction(
             out["securities_trade"] = True
             out["suggestion_id"] = str(proposed.id) if proposed is not None else None
         return out
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="transaction", scope="write", emits=Emits(description=("memo",)))
+async def set_memo(transaction_id: str, memo: str | None = None) -> dict[str, Any]:
+    """Set, change or remove (memo omitted or "") the memo of a live row:
+    the person's own note, which the register shows under the payee (at most
+    500 characters). Any status, either side of a transfer, a split. An
+    annotation: on a posted row it writes no correction, and it stays with
+    the row through corrections and the bank's posted copy of a pending row.
+    The row's description is bank text, the bank's or the import's words, and
+    is not changed here."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import ledger as ledger_service
+
+        token = _token_row(session, _principal())
+        exact = transaction_identity.resolve(session, uuid.UUID(transaction_id))
+        row = ledger_service.get_transaction(session, exact)
+        changed = memos.set_memo(session, tx=row, memo=memo, token_id=token.id)
+        return {
+            "id": str(row.stable_id),
+            "memo": memos.own(session, row.stable_id),
+            "changed": changed,
+        }
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
+async def mark_cleared(
+    transaction_id: str,
+    cleared: bool = True,
+    account: str | None = None,
+) -> dict[str, Any]:
+    """Mark a posted row's side cleared, or take the mark away
+    (cleared=false), for a row the bank will never send: a transaction
+    rebuilt from a statement, a refund restored by hand. The register shows a
+    check dated the day it was marked; the bank's own row still wins when it
+    arrives. account names the side; omitted, it is the side the register
+    row shows across accounts (a split's own account, a transfer's outflow),
+    so pass the account whose Not cleared lists the row. Only a posted row
+    whose side has a clearing mark can be marked: a pending or manual
+    transaction clears when its bank row matches it, or is voided; a split's
+    account line waiting for its bank row is merged (merge_split_entries) or,
+    when that row will never come, kept (keep_split_entries) first.
+    Unmarking is always allowed; repeating a call changes nothing.
+    reconcile_account marks the rows its statement covered."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import clearing, clock
+        from purser import ledger as ledger_service
+
+        token = _token_row(session, _principal())
+        exact = transaction_identity.resolve(session, uuid.UUID(transaction_id))
+        today = clock.ledger_today()
+        account_id = clearing.set_mark(
+            session,
+            tx_id=exact,
+            account_id=ledger_service.resolve_account(session, account).id if account else None,
+            cleared=cleared,
+            token_id=token.id,
+            today=today,
+        )
+        session.flush()
+        row = ledger_service.get_transaction(session, exact)
+        side = clearing.classify(session, [row], today).get((row.id, account_id))
+        mark = side.mark if side is not None else None
+        return {
+            "id": str(row.stable_id),
+            "account_id": str(account_id),
+            "clearing_status": mark.status if mark else None,
+            "clearing_date": mark.date.isoformat() if mark else None,
+            **({"clearing_marked": True} if mark and mark.marked else {}),
+        }
 
     return await _run(op)
 
@@ -640,7 +740,7 @@ async def unmerge(merge_id: str, dry_run: bool = False) -> dict[str, Any]:
 
 @audited_tool(kind="write", entity="merge", scope="write", emits=_MERGE_EMITS)
 async def keep_split_entries(
-    entries: list[dict[str, Any]], dry_run: bool = False
+    entries: list[dict[str, Any]], account: str | None = None, dry_run: bool = False
 ) -> dict[str, Any]:
     """Keep split entries as they are (write scope): the account's feed will
     never send their row (a plan that does not report contributions, or
@@ -649,7 +749,9 @@ async def keep_split_entries(
     free to correct them, and the account's reconciliation in the Purser UI
     stops listing them. Changes no balance. Only when
     the person says the row will not come; unmerge with the returned
-    merge_id takes it back. entries as for merge_split_entries.
+    merge_id takes it back. entries as for merge_split_entries; account
+    (path or id) names the account whose lines are kept, needed when the
+    entries' lines book to several accounts.
     A preview requires read scope. A write-only caller receives a merge receipt."""
 
     def op(session: Session) -> dict[str, Any]:
@@ -662,6 +764,7 @@ async def keep_split_entries(
                 entries=_entries_arg(session, entries),
                 token=_token_row(session, principal),
                 dry_run=dry_run,
+                account_ref=account,
             )
         if not can_read:
             return _merge_receipt(result)
@@ -1373,9 +1476,30 @@ async def update_account(
     revalue_after_days: int | None = None,
     balance_true_up: bool | None = None,
     statement_close_day: int | None = None,
+    investment_kind: str | None = None,
+    investment_group: str | None = None,
+    tax_treatment: str | None = None,
+    feed_cost_basis: str | None = None,
+    lot_method: str | None = None,
+    type: str | None = None,
 ) -> dict[str, Any]:
     """Rename, re-describe or hide a real account, or set its floor (write
-    scope); only the fields sent change. asset_kind sets what a hand-valued
+    scope); only the fields sent change. type changes a checking, savings or
+    cash account to another of those three (they behave alike: only its icon
+    changes); a credit card, loan, property or brokerage account keeps its
+    type. Set it when the person says an account is really savings, say.
+    investment_kind, on a brokerage (investment) account, says what it is: brokerage, stock_plan,
+    traditional_ira, roth_ira, 401k (a 403(b) too), roth_401k, hsa, 529 or
+    other. It fills investment_group (brokerage, retirement, other: the
+    heading the account sits under) and tax_treatment (taxable,
+    tax_deferred, tax_free) with the kind's own unless you send them too;
+    send either alone to change just that (an account outside the US, an HSA
+    kept as retirement money). Set the kind when the person tells you what
+    an account is; they show in list_accounts. lot_method, on a brokerage
+    account, is the lots a record_sale that names none draws on when every
+    share is in a lot that day: fifo (first in, the default), lifo (last in)
+    or hifo (highest cost per share); set it when the person says which lots
+    their broker sells first. asset_kind sets what a hand-valued
     asset (type property) is: house, land, car, boat, rv, jewelry, art,
     equipment or other (a label and an icon only). secured_by, on a loan,
     names the hand-valued asset that secures it (its path or id; "" clears
@@ -1388,6 +1512,14 @@ async def update_account(
     the account's cash plus holdings equal the balance the broker reported
     in the same fetch (it covers a buy row the broker never sent). false
     stops future adjustments; past ones stay.
+    feed_cost_basis, on a brokerage account, says what its feed's cost basis
+    is when it is neither shares x purchase price nor the purchase price
+    itself: total (the default), per_share (Purser multiplies it by the
+    shares) or ignore (stored as unknown, so no gain is shown). Set it when the person
+    says the bank's basis is per share or wrong, e.g. a gain near 100% on
+    every line. It needs an admin token (ask the person to set it under
+    Account options -> Bank feed settings otherwise) and applies from the
+    next sync.
     name is the display name only: the account's path, which tools, rules
     and outside integrations use to find it, never changes, so a rename breaks
     nothing that refers to the account. The name is also
@@ -1431,11 +1563,27 @@ async def update_account(
             revalue_after_days,
             balance_true_up,
             statement_close_day,
+            investment_kind,
+            investment_group,
+            tax_treatment,
+            feed_cost_basis,
+            lot_method,
+            type,
         )
         if all(v is None for v in sent):
             raise ValueError(
                 "nothing to change: pass name, description, hidden, min_balance, credit_limit, "
-                "asset_kind, secured_by, revalue_after_days, balance_true_up or statement_close_day"
+                "asset_kind, secured_by, revalue_after_days, balance_true_up, "
+                "statement_close_day, investment_kind, investment_group, tax_treatment, "
+                "feed_cost_basis, lot_method or type"
+            )
+        if feed_cost_basis is not None and security.is_admin(list(principal.scopes)):
+            if not principal.may_administer:
+                raise McpAuthError(BROWSER_ONLY)
+        elif feed_cost_basis is not None:
+            raise ValueError(
+                "feed_cost_basis is feed configuration and needs an admin token: ask the person "
+                "to set it in Purser (Account options -> Bank feed settings)"
             )
         if name is not None and not name.strip():
             raise ValueError("name must not be empty")
@@ -1465,8 +1613,14 @@ async def update_account(
             else None,
             credit_limit_set=credit_limit is not None,
             balance_true_up=balance_true_up,
+            feed_cost_basis=feed_cost_basis,
             statement_close_day=statement_close_day or None,
             statement_close_day_set=statement_close_day is not None,
+            investment_kind=investment_kind,
+            investment_group=investment_group,
+            tax_treatment=tax_treatment,
+            lot_method=lot_method,
+            account_type=type.strip().lower() if type is not None else None,
             actor_token_id=principal.token_id,
         )
         from purser import assets as assets_service
@@ -1475,11 +1629,17 @@ async def update_account(
             "id": str(updated.id),
             "path": updated.path,
             "name": updated.name,
+            "type": updated.type,
             "hidden": updated.hidden_at is not None,
             "min_balance": _amount(updated.min_balance),
         }
         if updated.type == "brokerage":
             out["balance_true_up"] = updated.balance_true_up
+            out["investment_kind"] = updated.investment_kind
+            out["investment_group"] = updated.investment_group
+            out["tax_treatment"] = updated.tax_treatment
+            out["feed_cost_basis"] = updated.feed_cost_basis
+            out["lot_method"] = updated.lot_method
         if updated.type == "credit_card":
             out["statement_close_day"] = updated.statement_close_day
             out["credit_limit"] = _amount(updated.credit_limit)
@@ -1594,7 +1754,10 @@ async def reconcile_account(
     statement_balance must be cash only, excluding securities and unvested
     awards. Holdings and prices never change. Other accounts use the default
     component="balance". Results identify which component was reconciled;
-    list_accounts gives last_reconciled_on.
+    list_accounts gives last_reconciled_on. Every posted row on the account
+    dated on or before as_of that no bank row backs is marked cleared
+    (rows_cleared; a dry run counts them); mark_cleared with cleared=false
+    takes one mark away.
     A hand-valued asset (type property: a house, a car) reconciles to its
     value: statement_balance is what it is worth on as_of, and the difference
     posts against the system account equity.revaluation as a change in value
@@ -1641,6 +1804,7 @@ async def reconcile_account(
             "category": outcome.category_path,
             "balance_today": _amount(outcome.balance_today),
             "last_reconciled_on": outcome.last_reconciled_on.isoformat(),
+            "rows_cleared": len(outcome.cleared),
             "dry_run": outcome.dry_run,
         }
 
@@ -1793,7 +1957,9 @@ async def map_feed_accounts(
     offered as checking). A line with confident=false needs the person's
     answer; its note says so when the bank names a cash product but also
     lists holdings in it (ask whether it is an investment account, which is
-    type brokerage). A line with action=ignore is
+    type brokerage). A brokerage line also carries investment_kind, from the
+    same words of the bank's name (ira, roth, 401k/403b; otherwise
+    brokerage). A line with action=ignore is
     the same account arriving through a second login at the same bank
     (duplicate_of names the first); action=blocked cannot be mapped yet.
     Show the person the plan and get their yes before applying it: AN
@@ -1802,7 +1968,9 @@ async def map_feed_accounts(
     Then call it with accounts=[{"ref": ...}, ...], one line per account to
     act on. A line with only ref takes the proposal. Override any of name,
     type (checking, savings, credit_card, cash, brokerage, loan, property),
-    path, starting_balance; give account (a path or id) to map onto an
+    path, starting_balance, investment_kind (a new brokerage account: brokerage,
+    stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa, 529,
+    other); give account (a path or id) to map onto an
     existing open account instead of a new one (refused, naming its feed,
     when that account already takes a feed: replacing one, replace_feed=true,
     needs an admin token, so ask the person to do it in Purser). A line
@@ -1819,18 +1987,20 @@ async def map_feed_accounts(
     bank's account ids and balances are never shown."""
 
     def op(session: Session) -> dict[str, Any]:
-        from purser.admin import security
         from purser.feed import proposals
 
         principal = _principal()
         if accounts is None:
             return {"plan": [p.as_dict() for p in proposals.plan(session)]}
+        replacing = any(isinstance(a, dict) and a.get("replace_feed") for a in accounts)
+        if replacing and security.is_admin(list(principal.scopes)) and not principal.may_administer:
+            raise McpAuthError(BROWSER_ONLY)
         results = proposals.apply(
             session,
             items=accounts,
             actor_token_id=principal.token_id,
             dry_run=dry_run,
-            may_replace=security.is_admin(list(principal.scopes)),
+            may_replace=_acts_as_admin(principal),
         )
         return {"results": results, "dry_run": dry_run}
 

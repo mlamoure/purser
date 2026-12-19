@@ -593,6 +593,7 @@ def test_audit_rows_and_event_payload(
             "adjustment": "-25.0000",
             "adjustment_tx_id": result["adjustment_tx_id"],
             "last_reconciled_on": _statement().isoformat(),
+            "cleared": [],
         }
         # The adjustment itself went through the create funnel's audit row.
         created = session.execute(

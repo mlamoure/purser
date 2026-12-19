@@ -444,6 +444,40 @@ class TestHalfway:
         )
         assert all(not s.plan.changes for s in captures.preview(db_session, again).symbols)
 
+    def test_a_name_the_person_gave_a_bare_lot_survives_the_halfway_match(
+        self, db_session: Session
+    ) -> None:
+        """Decision 337: the person named the buy's lot; the capture meeting it
+        halfway still gives it the broker's plan as its identity, and the
+        label stays the person's."""
+        day, _as_of = _days()
+        account, symbol = _holding(db_session)
+        _buy(db_session, account, symbol, lot=service.LotSpec())
+        [bare] = [x for x in _live_lots(db_session, account, symbol) if x.acquired_on == day]
+        lots.name_lot(db_session, lot_id=bare.id, plan="My first buy", token=None)
+        row = _lot("SYN-B1", "4", day, "25.25", plan="Plan A")
+        capture = _capture(account, symbol, [_opening_row(), row])
+        preview = captures.preview(db_session, capture)
+        [plan] = [s.plan for s in preview.symbols]
+        assert not plan.conflicts
+        assert sorted(c.kind for c in plan.changes) == ["assign_plan", "assign_ref", "new_lot"]
+        captures.commit(db_session, capture, expect_hash=preview.plan_hash, token=None)
+        db_session.refresh(bare)
+        assert bare.plan == "My first buy" and bare.plan_set_by_person
+        assert bare.plan_bidx is not None and bare.external_ref == "SYN-B1"
+        [by_capture] = [
+            row.before_after["after"]
+            for row in db_session.execute(
+                select(AuditLog).where(AuditLog.action == "lot.plan", AuditLog.entity_id == bare.id)
+            ).scalars()
+            if "capture_id" in row.before_after["after"]
+        ]
+        assert (by_capture["plan"], by_capture["identity"]) == ("kept_persons_label", "set")
+        again = _capture(
+            account, symbol, [_opening_row(), row], captured_at=now() + timedelta(minutes=1)
+        )
+        assert all(not s.plan.changes for s in captures.preview(db_session, again).symbols)
+
     def test_quantity_guards_and_two_matches_are_ambiguous(self, db_session: Session) -> None:
         day, _as_of = _days()
         account, symbol = _holding(db_session)

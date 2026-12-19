@@ -413,7 +413,10 @@ class TestAfterTheSyncsOwnSteps:
     ) -> None:
         """A plain hand entry, or a scheduled bill's occurrence, on the loan
         that matching settles against the lender's own row. The sync's
-        value change leaves the pending payment for the match to settle."""
+        value change leaves the pending payment for the match to settle,
+        and the row takes the entry's category: the loan default for the
+        lender's payment row is automation's, never a person's (decision
+        403)."""
         from purser import matching
 
         lender, connection = self._lender_with_payment(harness)
@@ -460,10 +463,13 @@ class TestAfterTheSyncsOwnSteps:
         matching.run_matching_job()  # as the scheduled sync runs it, right after
         settled = client.get(f"/transactions/{expected_id}").json()
         assert settled["status"] == "posted", settled
+        assert settled["category_path"] == "expenses.loan_pay", settled
         assert _balance(client, LOAN) == Decimal("-198800.00")
 
-    def test_a_split_line_waits_for_the_lenders_own_receipt(self, harness: FeedHarness) -> None:
-        """A reported balance leaves an uncleared principal line in the register."""
+    def test_a_split_line_lands_on_the_lender_at_every_sync(self, harness: FeedHarness) -> None:
+        """A principal line waiting for the lender's own row counts like any
+        entry (decision 390): the register equals the lender's figure at
+        every sync, and the row, when it comes, settles the line."""
         client = harness.client
         bank = TwoAccounts("-200000.00")
         harness.use_transport(bank.transport())
@@ -494,18 +500,20 @@ class TestAfterTheSyncsOwnSteps:
         assert resp.status_code == 201, resp.text
         bank.balance = "-199200.00"
         bank.checking = [_lender_row(0, "-1200.00") | {"description": "MORTGAGE CO"}]
-        # The matching pass that follows the sync runs after its row (decision
-        # 237; the test client runs the response's background task before it returns), as after
-        # the scheduled sync: the line lands on top.
         harness.sync(connection)
-        assert _balance(client, LOAN) == Decimal("-198400.00")
+        assert _balance(client, LOAN) == Decimal("-199200.00")
         harness.sync(connection)  # no lender receipt yet
-        assert _balance(client, LOAN) == Decimal("-198400.00")
+        assert _balance(client, LOAN) == Decimal("-199200.00")
         bank.loan = [_lender_row(0, "800.00")]
         harness.sync(connection)
         assert _balance(client, LOAN) == Decimal("-199200.00")
+        reported = [r for r in _rows(client, LOAN) if r["description"] == NOTE]
+        assert len(reported) == 1  # the opening only
 
-    def test_a_corrected_file_payment_waits_until_kept(self, harness: FeedHarness) -> None:
+    def test_a_corrected_file_payment_lands_on_the_lender(self, harness: FeedHarness) -> None:
+        """Lines from editing a file-imported payment count like any entry
+        (decision 390): the sync lands on the lender's figure, and nothing on
+        the loan waits for the lender's row (decision 406)."""
         client = harness.client
         connection = _connect_loan(harness, "-200000.00")
         _checking(client)
@@ -534,49 +542,17 @@ class TestAfterTheSyncsOwnSteps:
         )
         assert split.status_code == 200, split.text
         assert _balance(client, LOAN) == Decimal("-199000.00")
-        split_id = split.json()["transaction_id"]
         harness.use_payload(_loan_payload("-199000.00"))
         harness.sync(connection)
-        assert _balance(client, LOAN) == Decimal("-198000.00")
+        assert _balance(client, LOAN) == Decimal("-199000.00")
 
-        def waiting_group() -> dict[str, Any]:
-            response = client.get("/merges", params={"account": LOAN})
-            assert response.status_code == 200, response.text
-            (group,) = response.json()
-            return group
-
-        group = waiting_group()
-        assert group["reconcile_count"] == 2
-        first, remaining = group["entries"]
-        assert [Decimal(e["amount"]) for e in (first, remaining)] == [
-            Decimal("400.00"),
-            Decimal("600.00"),
-        ]
-        assert all(
-            e["transaction_id"] == split_id and e["no_counterpart"] for e in (first, remaining)
-        )
-        for entry, expected in ((first, "-198400.00"), (remaining, "-199000.00")):
-            result = client.post(
-                "/merges/keep",
-                json={"entries": [{"transaction_id": split_id, "line": entry["line"]}]},
-            )
-            assert result.status_code == 200, result.text
-            assert result.json()["kind"] == "kept"
-            harness.sync(connection)
-            assert _balance(client, LOAN) == Decimal(expected)
-            if entry == first:
-                group = waiting_group()
-                assert group["reconcile_count"] == 1
-                assert group["entries"] == [remaining]
-                unmatched = client.get(
-                    "/transactions", params={"account": LOAN, "status": "unmatched"}
-                )
-                (row,) = unmatched.json()["items"]
-                assert row["split_entry"] == "waiting"
-                assert row["unmatched"] == "split_entry"
-
+        # Nothing on a loan waits for the lender (decision 406, amending 306):
+        # no Keep listing, no Unmatched row, and a later sync posts nothing.
         assert client.get("/merges", params={"account": LOAN}).json() == []
+        unmatched = client.get("/transactions", params={"account": LOAN, "status": "unmatched"})
+        assert unmatched.json()["items"] == []
         assert all(row["split_entry"] != "waiting" for row in _rows(client, LOAN))
+        assert "follows_balance" in {row["split_entry"] for row in _rows(client, LOAN)}
         before = _rows(client, LOAN)
         harness.sync(connection)
         assert _balance(client, LOAN) == Decimal("-199000.00")

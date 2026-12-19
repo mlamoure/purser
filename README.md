@@ -5,11 +5,13 @@
 <h1 align="center">Purser</h1>
 
 <p align="center">
-  <strong>The privately hosted finance back-end, designed for use by your personal AI Agent.</strong>
+  <strong>Self-hosted personal finance, with a web app, a Linux preview and room for your own AI agent.</strong>
 </p>
 
 <p align="center">
   <a href="https://mlamoure.github.io/purser/">Documentation</a>
+  ·
+  <a href="#choose-your-client">Choose your client</a>
   ·
   <a href="#get-started">Get started</a>
   ·
@@ -24,12 +26,30 @@
   <a href="https://github.com/mlamoure/purser/pkgs/container/purser"><img src="https://img.shields.io/badge/image-linux%2Famd64%20%7C%20arm64-blue" alt="Container image for linux/amd64 and linux/arm64"></a>
 </p>
 
-Ask the AI agent you already use about your money and get exact answers.
-Purser is the finance engine behind that: it syncs your bank accounts,
-categorizes transactions, tracks bills, reconciles statements, forecasts cash
-flow, keeps budgets and values investments, all on your own hardware. Your
-agent reaches it over MCP or REST. A web UI covers setup, access and looking
-at your records.
+Track spending, reconcile statements and see whether your next paycheck
+will cover the bills. Purser keeps your accounts, budgets and investments
+on a server you control. Work directly in the app or ask your own AI agent
+questions about the same records over MCP or REST.
+
+## Choose your client
+
+[Set up the server](#get-started) once. Your apps share the same accounts
+and balances, so you can switch between them without importing anything again.
+
+| App | How to get started |
+| --- | --- |
+| **Web** | Open your Purser server in a browser. The web app is included and handles first-time setup. |
+| **[Purser for Linux](https://github.com/mlamoure/purser-desktop-linux)** | **Early preview.** [Download the Flatpak](https://github.com/mlamoure/purser-desktop-linux/releases) for keyboard shortcuts and live updates on your desktop. |
+| **Purser for Mac** | **Coming soon.** You can already run the server and use the web app on a Mac. |
+
+On Linux, we recommend trying the preview after setup. Sign-in requires
+[HTTPS](https://mlamoure.github.io/purser/how-to/reverse-proxy/) with a
+certificate your desktop and browser trust. Open **Settings →
+Agents & API → Signed-in devices → Connect a device** in the web app.
+[Follow the pairing guide](https://mlamoure.github.io/purser/how-to/clients/)
+to check the server address and sign in.
+
+## Ask your agent about your money
 
 <p align="center">
   <img src="docs/public/screenshots/conversation.png" width="720" alt="An example conversation with an agent connected to Purser. Asked for net worth, it answers with the total, assets and liabilities from the net_worth tool. Asked whether checking will stay above $500 for the next month, it answers yes with the lowest projected balance from forecast_balance. Asked whether anything needs a decision, it answers one problem to settle and one recommendation: a reconciliation adjustment to accept or categorize, and a monthly charge Purser detected and offers to add to the forecast, with a link to open both in Purser.">
@@ -40,9 +60,9 @@ at your records.
   Purser's tools returned; your agent words the answers its own way.</em>
 </p>
 
-Purser does the arithmetic and your agent does the talking. Purser is not an
-AI and needs no AI subscription. An optional integration can call a model you
-configure to categorize transactions; it is off by default.
+Purser calculates the figures. You can use it without an AI subscription.
+If you want a model to help categorize transactions, you can configure one
+separately. That option is off by default.
 
 ## Ask your agent in the Purser UI
 
@@ -79,12 +99,11 @@ Give your agent this instruction and it installs Purser for you:
 Set up Purser for me by following https://mlamoure.github.io/purser/tutorials/ai-setup/
 ```
 
-You stay in charge of the parts that matter: in Purser's setup page you create
-the admin account, store your encryption key, connect your bank and create the
-agent's access token. The page shows the steps for your client (Claude Code,
-Claude Desktop, Codex, Gemini, OpenClaw and others).
+In the web app, create the admin account and save your encryption key.
+You can connect your bank, import records and give an agent access now
+or later. Then [choose your client](#choose-your-client).
 
-Purser runs with Docker on Linux (amd64 or arm64) and on Macs with Apple
+The Purser server runs with Docker on Linux (amd64 or arm64) and on Macs with Apple
 Silicon, or on Kubernetes with its Helm chart. With Docker, you use it on
 that machine or from other machines on your home
 network. On a Mac without Docker, the guide's script installs it first; on
@@ -108,9 +127,9 @@ Purser is a good fit if you:
 - are coming from Quicken or a spreadsheet and want to bring your history
   along (a Quicken for Mac file read directly, or QIF and CSV imports).
 
-It is probably not for you if you want a budgeting app you click through
-every day or a mobile app: the Purser UI covers setup, access and looking at
-your records, and the day-to-day work happens in your agent.
+You can manage your records directly in the browser. If you prefer a
+native app, check the [client guide](https://mlamoure.github.io/purser/how-to/clients/)
+for the features available in the Linux preview.
 
 Bank sync is optional and uses [SimpleFIN Bridge](https://bridge.simplefin.org/),
 a separate paid service; check that it covers your banks. Without it you can
@@ -167,6 +186,7 @@ How it works, with examples:
 - [QIF and CSV imports](https://mlamoure.github.io/purser/how-to/import-qif-csv/) with a preview and duplicate detection.
 - [Quicken for Mac import](https://mlamoure.github.io/purser/how-to/move-from-quicken-mac/) that reads the data file directly and brings over every account, split and transfer, with a report that compares each balance to Quicken's.
 - [Investments](https://mlamoure.github.io/purser/how-to/manual-holdings/) priced daily and counted in net worth, with [tax lots and equity awards](https://mlamoure.github.io/purser/how-to/lots-and-awards/): each lot's cost, gain and term, and the vests still to come.
+- Portfolio performance, target allocations and a preview of gains by lot before you sell.
 - [Mortgages and loans](https://mlamoure.github.io/purser/how-to/track-a-loan/) with their terms, interest paid and still to pay, a payoff comparison of your payments against the required ones, and the equity they leave in your home.
 - [Property and other assets](https://mlamoure.github.io/purser/how-to/hand-valued-assets/) you value yourself.
 - A [balance check](https://mlamoure.github.io/purser/how-to/reconcile-an-account/#preview-then-reconcile) of the Purser balance against the bank's online balance, and optional [card credit limits](https://mlamoure.github.io/purser/explanation/forecasting/#credit-limit).
@@ -195,10 +215,9 @@ How it works, with examples:
 
 ## The Purser UI
 
-Day-to-day work happens through your agent. The web UI is for setup,
-connections, settings, tokens and auditing, and for looking at accounts and
-records directly. It follows your system's light or dark appearance, or the
-one you choose. These screenshots use synthetic demonstration data.
+Review transactions, adjust a budget or compare your portfolio with a
+benchmark in the web app. It follows your system's light or dark appearance,
+or the one you choose. These screenshots use synthetic demonstration data.
 
 The [agent panel](#ask-your-agent-in-the-purser-ui) brings your agent into
 these pages.
@@ -286,7 +305,7 @@ received, with the lines that went over.
 **Home equity:** what the loans a property secures leave of its value, over
 time, and what built it.
 
-![Settings, Agents & API, with its Tokens, Sign-ins, Events, Ask me before and Agent Purser UI integration tabs: where agents connect, creating a token with its scopes, and the list of API tokens](docs/public/screenshots/tokens.png)
+![Creating a scoped API token under Settings, Agents & API](docs/public/screenshots/tokens.png)
 
 **Access:** create scoped agent tokens under Settings, Agents & API.
 

@@ -368,7 +368,7 @@ override whose `category` is that Quicken account's name in brackets:
 The matching rows and split lines become transfers to `Example Card`, as if
 Quicken had linked them: a row of the opposite amount in that account's
 register, sent back the other way by its own override and dated up to
-`within_days` away (3 by default, the transfer auto-link window; each bank
+`within_days` away (5 by default, the transfer auto-link window; each bank
 posts the payment on its own day), pairs with it into one transfer, booked on
 the earlier date; with none, the transfer books both sides. The preview's
 entry says how many lines paired and which did not
@@ -719,6 +719,7 @@ above on its own: `account_map`, `security_map`, `category_map`,
 | --- | --- |
 | The shares an account held of a security, on every day the count changed | The position's share count on that day |
 | A stock split entered in Quicken | A split on the position |
+| Shares Added or Shares Removed (shares that came or went with no cash) | Shares added from outside (a buy funded from outside, with no price) or shares transferred out, before that day's count, so [investment performance](../../explanation/performance/) counts them as money added or taken out |
 | The file's closing prices for the securities held | Prices you recorded, on those dates |
 | The cash side of a day's buys and sells | One transaction that day, "Securities trades", outside spending and income |
 | A dividend or interest payment | An income transaction, one per Quicken row |
@@ -847,7 +848,7 @@ a transfer. When Quicken never linked the two sides, send each to the other
 account: the register line to `[Example Brokerage]`, the brokerage row to
 `[Example Bank Checking]`. The register half then writes the transfer, both
 sides, and the investment row of the same amount dated up to `within_days`
-away (3 by default; nearest date first, each row once) is that transfer
+away (5 by default; nearest date first, each row once) is that transfer
 (`paired`, with `most_days_apart`), not a second deposit; the transfer keeps
 the register line's date. An investment row sent to an account with no such
 register line keeps its own category (`unpaired`, with `unpaired_dates`).
@@ -872,7 +873,8 @@ needs your attention:
 | `cash.handover` | See [Accounts that have a feed](#investment-accounts-that-have-a-feed). |
 | `cash.register_planned` | In one request: the rows the register half adds to this account in the same commit (rows and total). |
 | `cash.carries` | The account holds cash rows of its own after the file's cash ends and gets no handover: the file's cash on `as_of` carries into every later balance. |
-| `later_counts` | Share counts Purser holds for a day after the file's last count that differ from it: the position reads the file's count until then and Purser's from that day. |
+| `later_counts` | Share counts Purser holds for a day after the file's last count that differ from it: the position reads the file's count until then and Purser's from that day. A buy or sale recorded first continues from the file's count and is not listed. The count where a `cutoff` joins the two is in `cutoff_notes` instead. |
+| `cutoff_notes` | On an account with a `cutoff`: where the file's counts meet Purser's. `no_later_count`: the file still holds the security on the cutoff day and Purser has no count of its symbol from then on. `count_differs`: the file's count on the day before the cutoff is not Purser's first count from it. See [Where the cutoff joins two records](#where-the-cutoff-joins-two-records). |
 | `cutoff_check` | For an account with a feed: the numbers behind the cash cutoff, as for a register. |
 | `closing` | What `close_closed` does with an account Quicken marks closed: `closes` on `closed_on`, or stays open for `reason` (`cutoff`, `balance`, `uncleared_rows`, `refused`). |
 
@@ -923,6 +925,38 @@ you decide whether to stop it with a `cash_cutoff` or correct it by hand.
 Likewise `later_counts` lists the share counts you recorded for a later day
 that differ from the file's last one.
 
+### Where the cutoff joins two records
+
+With a `cutoff`, the file gives the days before it and Purser already holds
+the days from it on: the feed's holdings, or counts recorded in Purser. The
+plan compares the two at the join, per security, in `cutoff_notes` (the
+reconciliation repeats them, in the preview and after the commit):
+
+- `no_later_count`: the file still holds shares on the cutoff day and Purser
+  has no count of that symbol from then on. On an account whose holdings
+  are entered in Purser, the file's count then carries into every later
+  day. Often it is the same fund under another name: the file knows it by
+  its ticker (`EXFND`, say) and Purser by a plan's fund number
+  (`FUND0412`). Map the security to Purser's symbol in `security_map` and
+  preview again; if the position really ended, record a count of 0 for it on
+  the cutoff date, and the note clears. On a feed account the feed's holdings
+  replace it from the feed's first holdings, so the mapping is what matters:
+  the note lists the feed's symbols that no security of the file takes
+  (leaving out lines with no share count, such as cash, and holdings the
+  feed could not name). A fund the feed names by a description rather than
+  a ticker cannot be a `security_map` target, and the note says so.
+- `count_differs`: the file's count on the day before the cutoff is not
+  Purser's first count from it (`file_quantity` against `purser_quantity`
+  on `purser_on`), so the value steps by the difference there. When Purser's
+  first entry after the cutoff is a buy or a sale, it continues from the
+  file's count and there is no note; a feed row with no share count is not
+  compared. Counts are
+  compared exactly: shares reinvested on the cutoff day show as a
+  difference, which they are. An "Add Shares" entry standing in for
+  purchases the file never recorded is a common cause.
+
+These are notes: the commit records the same with or without them.
+
 Choosing where an account's holdings come from is an admin's decision
 everywhere in Purser. A commit that switches an account, or creates one
 (created with holdings entered in Purser), therefore needs a token with the
@@ -972,7 +1006,10 @@ Purser records it as a split, so an older price is read in the shares of its
 day and the position's value does not jump on the split date.
 
 On an account whose holdings come from the feed, the history before the feed
-is valued from the file's prices as they are at the import.
+is valued like a holding you entered in Purser: a price stored later for one
+of those days (one you record, a later import's, or one the daily price job
+fetches) values it again from that day, and net worth follows. The days from
+the feed's first holdings on stay the feed's.
 
 A feed that sends a fund with no value (a plan's own fund no provider prices)
 is valued from the stored price in effect, so the file's prices can give such

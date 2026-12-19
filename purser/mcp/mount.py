@@ -18,6 +18,7 @@ Send = Callable[[MutableMapping[str, Any]], Awaitable[None]]
 
 
 def _authenticate(raw: str) -> Principal | None:
+    from purser.admin import grants
     from purser.admin import service as admin_service
     from purser.db import get_sessionmaker
     from purser.sharing import identity
@@ -32,6 +33,8 @@ def _authenticate(raw: str) -> Principal | None:
             name=token.name,
             scopes=tuple(token.scopes),
             identity=identity(session, token),
+            token_hash=token.token_hash,
+            may_administer=grants.from_browser(session, token),
         )
         session.commit()  # persist last_used_at
         return principal

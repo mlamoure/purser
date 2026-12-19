@@ -489,7 +489,7 @@ def _suggestions_block(session: Session) -> dict[str, Any]:
     rows = suggestions.list_suggestions(session, limit=SUGGESTIONS_CAP)
     names = suggestions.AccountNames(session)
     return {
-        "open": suggestions.open_count(session),
+        "open": sum(suggestions.open_counts(session).values()),
         "top": [
             {
                 "id": str(r.id),

@@ -63,20 +63,18 @@ describe("acrossAccountsRow", () => {
   });
 });
 
-describe("transferSecondLine (#1186)", () => {
-  const under = (payee: string | null, description: string | null) =>
-    transferSecondLine({ payee, description }, "Transfer to Savings");
+describe("transferSecondLine (#1186, decision 413)", () => {
+  const under = (payee: string | null, memo: string | null) =>
+    transferSecondLine({ payee, memo }, "Transfer to Savings");
 
-  it("gives the payee and the description, each once", () => {
-    expect(under("Example Bank", "ONLINE TRANSFER 4471")).toBe("Example Bank · ONLINE TRANSFER 4471");
+  it("gives the payee and the memo, each once", () => {
+    expect(under("Example Bank", "Vacation fund")).toBe("Example Bank · Vacation fund");
     expect(under(null, "Monthly saving")).toBe("Monthly saving");
     expect(under("Monthly saving", "monthly saving")).toBe("Monthly saving");
   });
 
-  it("leaves out the description Purser writes and text that repeats the name", () => {
-    expect(under(null, "Transfer Checking -> Savings")).toBeNull();
+  it("leaves out text that repeats the name", () => {
     expect(under("Transfer to Savings", " transfer to savings ")).toBeNull();
-    expect(under("Example Bank", "Transfer Checking -> Savings")).toBe("Example Bank");
     expect(under(null, null)).toBeNull();
     expect(under("", "")).toBeNull();
   });

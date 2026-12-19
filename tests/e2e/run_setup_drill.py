@@ -36,8 +36,11 @@ Supported setups, and so the scenarios (decided 2026-11-21):
           the drill is the same. Needs `--host ssh:USER@MAC`.
 
 Not tested, on purpose: access from outside the home network, reverse
-proxies, TLS certificates of any kind, and Linux hosts without Docker (the
-guide stops there and tells the person to install it).
+proxies, certificates of the operator's own, and Linux hosts without Docker
+(the guide stops there and tells the person to install it). Purser's own
+HTTPS port for native clients (#1332) is tested: step 1 checks that its port
+is free, and from the second machine a client pins the certificate authority
+the "Connect a device" link names and connects (L10).
 
 Run (from the repository root):
 
@@ -92,6 +95,8 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+
+from https_pin import pinned_get, unpinned_refused
 
 REPO = Path(__file__).resolve().parents[2]
 GUIDE = REPO / "docs/src/content/docs/tutorials/ai-setup.md"
@@ -808,12 +813,13 @@ class Drill:
         out = host.sh(self.block(guide.step("1")[0])).out
         lines = [x.strip() for x in out.splitlines() if x.strip()]
         ready = (
-            len(lines) >= 4
+            len(lines) >= 5
             and re.fullmatch(r"linux/(amd64|arm64)", lines[0]) is not None
             and "Docker Compose version" in lines[1]
             and lines[2].startswith("curl ")
             and lines[3] == "000"
-            and len(lines) == 4
+            and lines[4] == "000"
+            and len(lines) == 5
         )
         if not r.add("A1", "step 1: a ready host passes every prerequisite check", ready, out):
             return False
@@ -1450,6 +1456,7 @@ class Drill:
             f"HTTP {status}: {body[:160]}",
         )
         self.other_names()
+        self.native_client()
 
         from playwright.sync_api import sync_playwright
 
@@ -1477,6 +1484,35 @@ class Drill:
                 )
             finally:
                 browser.close()
+
+    def native_client(self) -> None:
+        """#1332: a native client on the second machine pairs with the link
+        the person reads while signed in, connects to the HTTPS port Compose
+        publishes beside the HTTP one, and trusts only the certificate
+        authority the link pins; a client using the system's trust is refused."""
+        cookie = session_cookie(self.lan, ADMIN_EMAIL, ADMIN_PASSWORD)
+        status, body = http_json(
+            self.lan + "/connect", headers={"Cookie": f"purser_session={cookie}"}
+        )
+        detail = f"HTTP {status}: {body[:200]}"
+        ok = False
+        try:
+            link = json.loads(body) if status == 200 else {}
+            host = re.sub(r"^http://|:\d+$", "", self.lan)
+            ok = (
+                link.get("url", "").startswith(f"https://{host}:")
+                and pinned_get(link).get("database") == "ok"
+                and unpinned_refused(link)
+            )
+            detail = f"{detail}; pinned connection ok: {ok}"
+        except Exception as exc:
+            detail = f"{detail}; {exc!r}"[:400]
+        self.report.add(
+            "L10",
+            "a native client on a second machine connects over HTTPS by the Connect a device link",
+            ok,
+            detail,
+        )
 
     def reach_card(self, page: Any) -> None:
         """#632: Compose tells Purser how it is published, so Settings says

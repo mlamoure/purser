@@ -689,7 +689,7 @@ def test_posting_a_pending_bank_transfer_by_hand_does_not_clear_its_bank_side(
         client.post(f"/transactions/{card_side['id']}/post").raise_for_status()
     if entry == "corrected":
         correction = client.patch(
-            f"/transactions/{card_side['id']}", json={"description": "Corrected payment memo"}
+            f"/transactions/{card_side['id']}", json={"payee": "Corrected payment memo"}
         )
         correction.raise_for_status()
         card_side = correction.json()

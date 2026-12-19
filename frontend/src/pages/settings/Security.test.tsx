@@ -18,8 +18,12 @@ describe("Settings, Security: labelled fields (#538)", () => {
     expect(screen.getByLabelText("Client ID")).toHaveValue("");
     expect(screen.getByLabelText("Client secret")).toHaveValue("");
     expect(screen.getByLabelText("Unknown users")).toHaveValue("deny");
-    // Session lifetime sits here; each person's sign-ins list is under Agents & API.
-    expect(screen.getByRole("link", { name: "Agents & API" })).toHaveAttribute("href", "/settings/agents");
+    expect(screen.getByLabelText("App lifetime when unused (days)")).toHaveValue(90);
+    // Lifetimes sit here; each person's devices are listed under Agents & API.
+    expect(screen.getByRole("link", { name: "Signed-in devices" })).toHaveAttribute(
+      "href",
+      "/settings/agents/devices",
+    );
   });
 
   it("saves session lifetimes with their own Save", async () => {
@@ -32,7 +36,7 @@ describe("Settings, Security: labelled fields (#538)", () => {
     await user.click(within(card).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
-        body: { session_ttl_days: 14, session_idle_hours: 8 },
+        body: { session_ttl_days: 14, session_idle_hours: 8, grant_ttl_days: 90 },
       }),
     );
   });

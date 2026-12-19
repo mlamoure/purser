@@ -34,6 +34,18 @@ curl -X PATCH https://purser.example.com/accounts/<id> \
 In the Purser UI the switch is **Holdings…** under **Account options** on the
 account page (admins only).
 
+A brokerage account that has no feed yet can start this way: create it with
+`"holdings_source": "manual"` (`POST /accounts`, write scope) and enter its
+positions at once, in one request and one audit row:
+
+```bash
+curl -X POST https://purser.example.com/accounts \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"name": "Example Stock Plan", "type": "brokerage", "path": "assets.stock_plan",
+       "holdings_source": "manual", "investment_kind": "stock_plan"}'
+```
+
 - The feed keeps importing the account's **cash** transactions. It stops
   recording **holdings** for it: those rows are counted as
   `holdings_skipped_manual` in the sync result, and they stay in the archived
@@ -80,7 +92,8 @@ curl -X POST https://purser.example.com/accounts/<id>/positions \
 ```
 
 In the Purser UI, the account page gains a **Positions** tab with
-**+ position** and a **Set quantity** editor on every row.
+**+ position**, and each row's **⋯** menu offers **Set quantity…**, **Record
+buy…**, **Record split…** and, for a position that holds nothing, **Close**.
 
 - `quantity` is a decimal string, up to 10 places (a coin's eight fit; see
   [Track cryptocurrency](../crypto/)). REST answers give a stored figure at
@@ -131,7 +144,7 @@ event's place in that day. Without `replaces`, a new event goes after every
 event already recorded that day: re-recording an opening count after a buy on
 the same day would apply the count last and drop the buy. A position
 that holds nothing can be closed (`PATCH /positions/<id>` with
-`{"closed": true}`, or **Close** on its row in the Positions tab); a closed
+`{"closed": true}`, or **Close** on its row under **Edit positions**); a closed
 position is read-only history. A position that holds nothing is not fetched,
 flagged stale or listed in the price status even before you close it. A new position
 in the same symbol starts after the closed one's last date (an earlier date
@@ -155,6 +168,49 @@ The reopen is refused (409) while another position in the same symbol is open
 on the account, or when a later position in the symbol exists: its history
 follows this one's, so correct that one instead.
 
+## Load a history in one call
+
+A broker's history of one holding (years of purchases, sales, counts, splits
+and vests) goes in with one call, all or nothing:
+`POST /positions/<id>/events/batch` with `events`, a list of what
+`POST /positions/<id>/events` takes, or `record_position_events(account, symbol,
+events)` from an agent. Record a vest of an award with `award` (its id or
+grant reference) and, when the award has two vests on that date, `ordinal`:
+the award's vest is then marked vested. A `vest` event without `award` adds
+the shares and their lot but leaves the award's schedule as it was.
+
+- Events are applied in date order; events of one day keep the order you list
+  them in, so put a purchase before the sale it funds.
+- Each event moves its cash as a single call would, including the check that
+  the account does not already show that cash.
+- The rules over the whole history (never below zero, the lots, linked
+  purchases) are checked once, after the last event. So a purchase and the
+  sale that emptied it can be loaded behind a lot list you captured earlier.
+- The default is a dry run: it writes nothing and answers the counts, the
+  first refusal (`refused`, with the index of the event it names) and a
+  `plan_hash`. Commit with `"dry_run": false` and `"expect_hash"` set to that
+  hash; if the position changed in between, the commit is refused with
+  `preview_stale` and the new hash.
+- A refused commit writes nothing; its answer names the event (`detail.item`).
+- Sending the exact same batch again answers the first commit (`retry`) and
+  writes nothing, even after you reversed its events. To record the same
+  events again on purpose, change `note`.
+- `detail_offset` returns the per-event detail (event ids), 50 at a time.
+
+```json
+{
+  "events": [
+    {"kind": "buy", "occurred_on": "2025-02-05", "quantity": "30", "price": "50.00"},
+    {"kind": "sell", "occurred_on": "2025-09-01", "quantity": "30", "price": "55.00",
+     "proceeds_to": "none", "lot_method": "fifo"}
+  ],
+  "note": "history from the broker's statements"
+}
+```
+
+The batch works on an account whose holdings are entered in Purser. Committed
+batches are listed by `GET /accounts/<id>/captures?kind=events`.
+
 ## Record a stock split
 
 When a stock splits, record a `split` event with its ratio, as new shares for
@@ -168,8 +224,8 @@ curl -X POST https://purser.example.com/positions/<position id>/events \
   -d '{"kind": "split", "occurred_on": "2026-06-10", "split_numerator": 2, "split_denominator": 1}'
 ```
 
-In the Purser UI, use **Record split** on the position's row in the
-Positions tab. An agent calls
+In the Purser UI, use **Record split…** in the position's **⋯** menu under **Edit
+positions**. An agent calls
 `record_split(account, symbol, ratio="2:1", effective_date="2026-06-10")`.
 
 - **Shares.** Every share held the day before becomes that many shares, at
@@ -205,8 +261,9 @@ The cash works like any sale's ([below](#sales-and-purchases-move-cash)). It
 lands on the account's cash against `equity.securities`. If the account
 already shows that cash, the call is refused, and you can link the broker's
 row with `transaction_id` or override with `force_cash`. `settle_on` posts
-the cash later. A position that tracks lots names the lots the fraction
-comes from (`lot_method` or `lots`), and the realized gain is the cash less
+the cash later. A position that tracks lots draws the fraction from the lots
+named (`lot_method` or `lots`), or by the account's method when every share
+is in a lot, and the realized gain is the cash less
 that fraction's share of the basis. A split that leaves a whole number of
 shares has no fraction, so `cash_in_lieu` is refused.
 
@@ -348,7 +405,10 @@ proceeds positive, a cash-funded buy's cost negative). Net worth therefore
 stays the same across a sale at the market price, on every day, including
 weekends between a Friday trade and a Monday bank row. After a sale of every
 share, the position still shows a zero-share line worth the cash until the
-cash date. `unrealized_gain` covers the shares only.
+cash date. `unrealized_gain` covers the shares only. The cash counts once:
+until it lands, the account's cash line on the Holdings tab leaves it out and
+the line carries it. When the shares left after a sale have no price, the line
+still counts its cash in transit; the unpriced shares count as nothing.
 
 ## Pay held for a purchase plan
 
@@ -459,8 +519,9 @@ connected through SimpleFIN; SimpleFIN accounts are valued by the bank on
 each sync. The page shows when the daily job last ran and runs next, and
 names the symbols whose price is stale or missing. Every holding of every
 brokerage account, with its price, is on the **Investments** page
-(`GET /holdings/portfolio`); a price entered by hand is marked
-**manual price** (`manual_price`). The settings:
+(`GET /holdings/portfolio`; see [View your investments](#view-your-investments));
+a price entered by hand is marked **manual price** (`manual_price`). The
+settings:
 
 - **Provider** (Stocks and funds): `none` (the default: no provider; enter
   closes by hand), `tiingo` or `eodhd`, both end-of-day closes with a free
@@ -501,13 +562,49 @@ brokerage account, with its price, is on the **Investments** page
 The fetch runs daily at 06:40 UTC. It fetches every date your positions hold
 shares (from a week before each position's first day, so a weekend start
 gets the Friday close) that the provider has not answered yet, including
-positions you have closed, and later only what is new. When the history
+positions you have closed, and later only what is new. It also fetches, for
+performance, every ticker a SimpleFIN account holds (over the dates it held
+it) and the benchmarks; it asks for these after the symbols that value your
+holdings today, so a provider's daily or hourly limit only ever delays them.
+Besides the close, Purser keeps each day's total return as the provider
+states it (from its split- and dividend-adjusted close), which performance
+uses for a security's own return and for benchmarks. A request that
+continues the closes already stored starts a week earlier, so its first day
+has the day before it in the same answer; it is still one request. When the history
 grows (you backdate an event, or another account held the symbol at another
 time), the next run fetches the missing dates, wherever they fall. Dates the
 provider has nothing for (before a symbol listed, a weekend) are asked for
 once. **Fetch now** runs the same job on demand. One failing ticker, or one
 failing date range, never blocks the others: it records a
 `price.fetch_failed` event and the rest carry on.
+
+Benchmarks are up to five symbols that investment performance is compared
+with, the first the default: `SPY` unless you change the list in Settings,
+Market data, **Benchmarks** (an admin; the presets are the S&P 500, the total
+US market, the total world, US bonds and the Nasdaq-100, through `SPY`,
+`VTI`, `VT`, `BND` and `QQQ`), set `PURSER_PRICE_BENCHMARKS`, or send
+`PUT /config` `price_benchmarks` (a list). A fund such as `SPY`, `VTI`,
+`VT`, `BND` or `QQQ` compares total return with total return; an index on
+EODHD's `INDX` exchange (`GSPC.INDX`) has no dividends and is labelled
+"price only". Benchmarks are fetched only while a provider is set, and
+`GET /prices/status` lists them with their newest close.
+
+**Your target mix** compares a scope with its own target mix (set on the
+Allocation tab): one fund per asset class the target gives a share. Settings,
+Market data, **Class ETFs** (an admin) sets the fund for each class: VTI for
+US stocks, VXUS for international stocks, BND for bonds, BIL for cash and VNQ
+for real estate unless you change them, none for commodities, crypto and other.
+Clear a field to leave its class without one; **Restore defaults** brings the
+five back. The price job fetches the funds of the classes a target weights, and
+the status on the same page lists each one with its newest close. See
+[Investment performance](../../explanation/performance/#your-target-mix-as-a-benchmark).
+
+On EODHD, a symbol's history older than a year is asked after its last year,
+and EODHD's refusal of it (the free plan serves one year) is remembered, so it
+is not asked again every day. After upgrading to a plan with more history, ask
+for it again by clearing the symbol's provider closes
+(`DELETE /prices/symbols/{symbol}/provider-closes`; your own closes stay): the
+next run fetches the whole history.
 
 Tiingo spells share classes with a dash, so a position recorded as `BRK.B` is
 fetched as `BRK-B`. EODHD adds the exchange: a bare ticker is a US listing
@@ -599,17 +696,310 @@ curl -X POST https://purser.example.com/prices \
   error: the run lists it under `not_covered`, and its price comes from the
   plan's site, recorded as above.
 
+## View your investments
+
+**Investments** in the sidebar shows every open brokerage account's newest
+holdings, from the bank feed or entered in Purser, on its **Holdings** tab,
+what they earned on its **Performance** tab, what they hold by asset
+class on its **Allocation** tab, and the gains of your taxable accounts on
+its **Tax** tab.
+
+The **Holdings** tab opens with the total value, what it gained over the
+period after the money you added, and a chart of the value beside a dashed
+line, **Starting value plus money added**: the gap between the two is your
+gain, labelled at the right edge. The period buttons (1M to All) choose the
+period for this chart, the Performance columns and the Performance tab, and
+are remembered in your browser.
+
+- **Scope**: the button at the top right shows all accounts, or the accounts
+  of one group (Brokerage, Retirement, Other) when you have more than one.
+- **Group by**: **Account** lists each account under its group, with its kind,
+  tax type, where its holdings come from (**From SimpleFIN** or the bank
+  connection's other provider, or **Entered in Purser**), gain and total,
+  then its holdings and cash; select an account's
+  arrow to fold it. **Holding** lists each security once, summed across the
+  accounts, and opens to the accounts that hold it, each with its share of
+  the scope. **Tax type** does the same
+  under Taxable, Tax-deferred and Tax-free. **Asset class** does the same
+  under each class, then Unclassified: a fund that is a blend is listed under
+  each of its classes with only its part ("54% of it"), and says where its
+  mix came from, as on the Allocation tab; the Cash class ends with **Cash in
+  your accounts**. The classes add up to the total.
+- **Columns**: **Simple** shows shares, price, value, total gain and weight
+  (a share of the account, or of the scope when grouped by holding). **Tax**
+  shows shares, cost basis, value, and the gain of the shares held a year or
+  less (short-term) and longer (long-term). The term comes from lots, so a
+  holding without lots (one from the feed, say), or with shares outside every
+  lot, shows it as unknown, never 0. **Performance** shows value, the money
+  you added less withdrawals, the gain and your return over the period, and
+  the points by which it beat or trailed the benchmark; an account's row
+  covers the whole account, cash included. A dash means
+  Purser cannot work the figure out; point at it to see why. **Customize…**
+  builds your own set: see [Choose your columns](#choose-your-columns).
+- **As of** re-values the table and the chart from your holdings on a past
+  day.
+- A holding with lots opens to them, in the same columns (under
+  **Performance**, each lot's return since it was bought), then **Not in a
+  lot**: shares outside every lot, whose gain is never guessed.
+- **Find a holding** filters by symbol or name. The scope, grouping and
+  column set are remembered in your browser.
+
+Every total, subtotal, gain and weight comes from
+`GET /holdings/portfolio` (read scope), which takes `group` (an account
+group), `account` (one account, closed or not) and `group_by` (`account`,
+`holding` or `tax_treatment`). Its `sections` carry each heading's accounts
+and subtotal, and for `holding` and `tax_treatment` each security summed
+across them; a line with open lots carries `short_term_gain` and
+`long_term_gain`. With `period` (`1m` to `all`) each account, each line and
+each summed security also carries `performance` (an account's covers its cash
+too, as the breakdown by account does): its gain over the period, its return
+with what the shares paid out to cash, what was added (`added`: for an
+account the money added less withdrawals, for a holding what was put into it
+less taken out, trades included), its basis (the starting value plus the money added) and the points against `benchmark` (the first configured
+one by default; empty or `none` for no comparison), and the answer's `benchmark` says which one it is, its newest
+close and why a comparison is empty (`no_provider`: no price provider set;
+`pending`: not fetched yet; `no_closes`); see
+[Investment performance](../../explanation/performance/).
+`as_of` (a past day) values every account from its holdings on that day,
+and lists the accounts open then: one closed later is listed, one whose
+history in Purser starts later is not.
+
+The **Performance** tab shows, for the scope and period:
+
+- **Custom** sets a start and an end date. An end date alone shows the chosen
+  period as of that day.
+- **Compare with** lists the benchmarks shown (up to two); **Add** offers the
+  others from Settings, Market data, then **Your target mix**, and the cross on
+  a benchmark removes it. Your target mix names its funds and their shares,
+  today's target applied to the whole period; a scope with no target says so,
+  with a way to the Allocation tab, and a class in the target with no fund is
+  named. It compares the whole scope: the rows of **Who did the work** show no
+  points against it. A holding's page does not offer it.
+- Three figures: **Your gain** (after the money you added), **Your return**
+  (on the money you had invested) and the benchmark's return given the same
+  deposits, with how many points better or worse you did.
+- The chart: **Value** draws your value, each benchmark given the same
+  deposits, and the dashed starting value plus money added; **Growth %**
+  draws the time-weighted growth of your investments and of each benchmark.
+- **Where the change came from**: the value at the start, accounts that
+  joined or left tracking, money added less withdrawals, market gain,
+  dividends and other income, fees, and the value at the end.
+- **Who did the work**: the same figures by account, by holding (with a
+  **Cash and other** row, so the rows add up to the account), by tax type or
+  by asset class (the cash and everything else outside the holdings in the
+  **Cash** row).
+
+The figures come from `GET /investments/performance`; how they are worked
+out is in [Investment performance](../../explanation/performance/).
+
+The **Allocation** tab shows, for the scope on the **As of** day (the same
+day as on Holdings) and over the period, what your holdings hold by asset class (see
+[A security's asset mix](#a-securitys-asset-mix)):
+
+- **Your asset mix**: one bar of the classes, then each class with its value,
+  its share of the total and how many holdings are behind it. Select a class
+  to see them: a fund that is a blend shows the part counted there ("54% of
+  it"), and **From** says where its mix came from: **set by you**, **set by
+  your agent**, **crypto** (a symbol you made crypto) or **account cash**.
+  Negative account cash (margin, a trade not yet settled) is a negative Cash
+  row and is left off the bar. With a target for the scope, the table also
+  has **Target** and **Drift** and a target bar sits under the mix bar (see
+  [Set a target mix](#set-a-target-mix)).
+- **Unclassified**, when anything is: its value and share, **Classify** for
+  the six largest, and **N more**, which opens the Unclassified row of the
+  table, where each holding has **Classify**. **Have Agent classify them**
+  (your agent's name) opens a change request with each of them as an item,
+  for your agent to set each from the fund's fact sheet (see
+  [Ask your agent](../agent-ui/)).
+- **Classify** asks "What does it hold?": **All US stocks**, **All
+  international stocks**, **All bonds** or **All cash** in one click, or **A
+  blend…** with a share for each class, adding up to exactly 100%. The mix
+  applies wherever the security is held. Select **set by you**, **set by your
+  agent** or **crypto** to change it, and **Clear** to make it Unclassified
+  again.
+- **Where each class sits**: each class's value by tax type (Taxable,
+  Tax-deferred, Tax-free) or by account group, and the part of the class held
+  there. The choice is remembered in your browser.
+- **Mix over time**: each class's share of your investments on each day of
+  the period you choose with the period buttons, up to the **As of** day,
+  with the shares at the end of the period beside it. Point at a day to see
+  each class's value and share that day. Past days are counted with today's
+  mixes: Purser keeps one mix per security, so a fund you reclassify is
+  reclassified on every day. Negative account cash is listed on a day but not
+  drawn. A day's figures come from a separate read from the table above, so
+  a class can differ between the two by a cent.
+
+The **Tax** tab covers the taxable accounts in the scope (an account's tax
+type is under **Kind and tax type**). Accounts in the scope that are not
+taxable are named on one line, **Left out**. The year buttons choose the year
+of the sales and the dividends; what is not sold yet is always today's.
+
+- **Sold in** the year: the gain of the year's sales, by term. Short-term is
+  held a year or less; long-term only after the one-year anniversary.
+- **Not sold yet**: what selling every lot today would realize, by term.
+- **Dividends and interest**: the year's rows in the Dividends and Interest
+  categories. Record a reinvested dividend as the dividend plus a buy paid
+  from the account's cash. Rows with no category are counted, not added.
+- **Losses you could use**: the lots worth less than they cost.
+- **Turning long-term soon**: lots that turn long-term within 90 days, each
+  with the day it does.
+- **Not sold yet**: **By holding** lists each holding with its lots' cost,
+  value and gain by term; open one to see its lots and its shares not in a
+  lot. **By lot** lists every lot from the largest loss down, and **Losses
+  only** the lots worth less than they cost. A holding row says when some of
+  its shares are not in a lot or some lots have no cost or price; a holding
+  with no lots offers **Import lots**. A line under the table names what the
+  totals leave out.
+- **Sold in** the year, the card: every lot sold, with its proceeds, cost,
+  gain, term and the day it was bought, then totals by term. A sale recorded
+  without lots shows its average cost and no term. The broker's wash-sale
+  adjustment shows in its own column when there is one; Purser never works
+  one out. An account whose holdings come from the feed lists its sales only
+  once the broker's closed lots are imported: its line says when its lots
+  were last imported, with **Import lots**.
+- **Export CSV** downloads the year's sales in Form 8949 column order.
+
+Purser estimates no tax: your broker's 1099-B is the record to file from.
+
+A brokerage account's own page opens on the same **Holdings** tab, scoped to
+that account, under its value chart: its securities, total gain and cash,
+then the table, in any of the three column sets, with **As of**. Its value
+chart also draws the dashed **Starting value plus money added**, the gap
+labelled with the gain. **Performance** is the Investments Performance tab
+for that account, broken down by holding with a **Cash and other** row, or
+by asset class.
+**Allocation** is the Investments Allocation tab for that account, without
+**Where each class sits**. **Tax**, on a taxable account only, is the
+Investments Tax tab for that account. **Register** is the account's register. On an account whose holdings you
+enter in Purser, **Edit positions** opens its positions.
+
+Select a symbol to open the holding: its shares, value, cost basis and gain,
+and the other accounts that hold the same security. Its **Performance** card
+draws **Price**, **Growth %** (the security's own total return beside each
+benchmark's) or **My value** over the period, with a ring on each day you
+bought or sold, and shows the security's return, the benchmark's and how far
+ahead or behind the security is, your gain on it (after what you put in;
+point at it for what it paid out to cash) and your return since you first
+held it. A holding entered in Purser also lists its lots, each with its
+unrealized gain, its total return and the benchmark's over the same days,
+and, with equity awards, its vest schedule.
+
+### Choose your columns
+
+Beside **Simple**, **Performance** and **Tax**, the Holdings tab (on the
+Investments page and an investment account's page) shows the column sets you
+build, in the menu next to them: **Your sets**, or the name of your set on
+screen. **New set…** in that menu starts a set with the columns on screen;
+**Customize…** edits your set on screen.
+
+- Give the set a name and tick two to eight columns: **Shares**, **Price**,
+  **Price date**, **Value**, **Cost basis**, **Total gain**, **Total gain %**,
+  **Weight**, **Short-term**, **Long-term**, **Lots**, and for the period
+  chosen above the table **You added**, **Gain**, **Paid out**, **Your
+  return** and the comparison with the benchmark. **Value** is in every set:
+  the cash rows and the account rows show their figure there.
+- The arrows beside a ticked column move it left or right in the table;
+  the line under the list says where it went ("Shares moved to 2 of 5").
+- **Save** adds the set after the built-in ones and shows it; **Delete**
+  removes it and goes back to **Simple**.
+
+Every column is a figure Purser already works out; a set only chooses and
+orders them. A figure a row does not have shows a dash: a security summed
+across accounts has no single price date, an account row no shares or
+weight, a lot no price date or period figures (under **Your return** a lot
+shows its return since it was bought). With a period column, an account's
+row shows its own figures in the same columns, and the period buttons apply.
+On a phone the table keeps **Value** and the first two of a set's **Total
+gain**, **Your return**, **Short-term** and **Long-term** columns.
+
+The sets are kept in this browser, up to 12, like the rest of the Holdings
+choices: another browser or device starts with the built-in sets. Asking
+your agent about a holding under your own set tells it the columns are
+`custom`; the holding's figures are the same whatever columns are shown.
+
+### A security's asset mix
+
+A security's asset mix says what it holds: its share of US stocks,
+international stocks, bonds, cash, real estate, commodities, crypto and
+other, adding up to exactly 100%. It is for counting a holding's value by
+asset class: a single stock is all one class, a target-date fund a blend.
+Without one, a symbol you made crypto counts as crypto, an account's cash as
+cash, and anything else as **Unclassified** until you or your agent set it;
+Purser never guesses a mix.
+
+- **Set it** with `PUT /investments/allocation/mix` (write scope), for
+  example `{"symbol": "SYNTD", "mix": {"us_stocks": "54", "international_stocks":
+  "36", "bonds": "9", "cash": "1"}}`. A class left out is 0; each share takes
+  up to four decimal places. `"mix": null` clears it. An agent sets it with
+  `set_symbol_settings(symbol, mix=...)`, and `{}` clears it.
+- **One mix per security**: it applies wherever the security is held and to
+  every date. No download replaces it.
+- **A fund the bank names by a description** (a plan's collective trust with
+  no ticker) takes a mix too: give the description as `symbol`.
+- **A feed holding with neither a symbol nor a description** is stored as
+  `UNKNOWN` (Plaid: `UNKNOWN #` and a tag). A mix set for `UNKNOWN` applies to
+  every such holding in every account.
+- **Read the mix** with `GET /investments/allocation` (read scope; `account`,
+  `group` or `tax_treatment` for a scope, `as_of` for a past day): the total,
+  which is the Holdings total for the same scope and day, each class's value and
+  share with the holdings behind it, what is unclassified, and where each class
+  sits by tax type and by account group. An agent reads it with `asset_mix`.
+- **Read the mix over time** with `GET /investments/allocation/history`
+  (read scope; the same scopes, and `period` or `start` and `end`): on the
+  Performance chart's days, each class's value and share, adding up to that
+  day's value. Each day counts the holdings held that day in the accounts
+  tracked that day, classified by **today's** mixes: one mix is kept per
+  security, so changing a fund's mix changes its past days too. An agent
+  reads every day through `asset_mix`'s `series_uri`.
+
+### Set a target mix
+
+A target mix is your own asset mix for a scope: all investment accounts, an
+account group, or one account. Each scope has its own target; none inherits
+another's, so an account you invest by another plan can have its own or
+none. Purser shows how far the mix is from it and never says what to buy or
+sell.
+
+- **On the Allocation tab**, **Set a target** in the **Your asset mix**
+  card opens **Target for** the scope (All accounts, an account group, or
+  the account on its own page): a share for each class, the total added up
+  as you type, and **Save**. Purser saves it only when the shares add up to
+  exactly 100% and says why otherwise. With a target, the table gains
+  **Target** and **Drift** ("+3.2 pts · +$12,400.00": the class's share less
+  its target, and its value less the target's share of the total), a thin
+  **Target** bar sits under the mix bar, and **Edit target** opens the
+  dialog again, with **Clear target**. The tab offers no target for a tax
+  type or on a past **As of** day, and a closed account's target is shown
+  but cannot be changed.
+- **Set it** with `PUT /investments/allocation/target` (write scope), for
+  example `{"group": "retirement", "mix": {"us_stocks": "60", "bonds":
+  "40"}}`: no `account_id` or `group` for all accounts. The shares follow a
+  security's mix rules: a class left out is 0, up to four decimal places,
+  adding up to exactly 100%. `"mix": null` clears it. An agent sets it with
+  `set_target_mix(mix, account, group)`, only with the shares you give it,
+  and `{}` clears it. A closed account keeps its target, but it can no longer
+  be changed.
+- **Read the drift** with `GET /investments/allocation` for the same scope:
+  `target` is the scope's target, and each class has its target share, its
+  drift in points (its share less its target share, both as shown) and in
+  dollars (its value less the target's share of the total). A class the
+  target names that you hold nothing in is listed at 0. **Unclassified** has
+  no target, so the drifts in dollars and the unclassified value add up to
+  0. A tax type has no target, and neither has a past day (`as_of`): Purser
+  keeps only today's target. An agent reads the same through `asset_mix`.
+
 ## Tax lots and equity awards
 
-In the Purser UI, select a symbol on **Investments** or the account's
-**Holdings** card to open its lots. For an account that has equity awards,
+In the Purser UI, open a holding on **Investments** or on the account's
+**Holdings** tab to open its lots. For an account that has equity awards,
 the **Unvested** line also links to the vest schedule. These units stay
 outside the holdings and net worth totals.
 
 A position entered in Purser can also track its tax lots (acquisition date,
 remaining shares, basis), and the account its equity awards and vest
 schedule. A position's basis then comes from its lots, never an average, and
-a sale names the lots it draws on. Lot lists and award schedules load in bulk
+a sale draws on lots: the ones it names, or by the account's method
+(first in unless changed) when every share is in a lot. Lot lists and award schedules load in bulk
 with a previewed, idempotent capture. See
 [Track tax lots and equity awards](../../how-to/lots-and-awards/).
 
@@ -645,5 +1035,5 @@ figures combine, and [Events and webhooks](../../reference/events-webhooks/) for
 purchases with `record_buy`, sales with `record_sale` and splits with
 `record_split`, and undo a wrong one with `reverse_position_event`
 (reopening a closed position first with `reopen_position`); closing a
-position is REST (or the Purser UI's Positions tab, which also records share
+position is REST (or the Purser UI's **Edit positions**, which also records share
 counts, purchases and splits).

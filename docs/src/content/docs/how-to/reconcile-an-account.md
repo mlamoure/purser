@@ -121,6 +121,7 @@ runs the same computation and writes nothing:
   "category": "expenses.reconciliation_adjustments",
   "balance_today": "1310.0000",
   "last_reconciled_on": "2026-09-30",
+  "rows_cleared": 2,
   "dry_run": true
 }
 ```
@@ -162,8 +163,18 @@ nothing else is.
   is the newest date among its reconciliations that still stand. Voiding a
   reconciliation's adjustment takes it out, so that date moves back. It is
   information only: nothing is refused or checked because of it.
+- **The rows the statement covered are cleared.** On an account with a bank
+  feed, every posted transaction dated on or before the statement date that
+  no bank row backs is marked cleared, as you would tick it off in Quicken:
+  it leaves **Not cleared** and shows a check. `rows_cleared` counts them (a
+  dry run counts what it would mark). Pending transactions and manual
+  transactions still waiting for their bank row stay as they are; so does a
+  split's account line waiting for its bank row. Voiding the adjustment
+  leaves the marks: click a row's check to take its mark away (see
+  [Register views](../../explanation/matching/#register-views)).
 - **An audit row and an event.** Every reconciliation writes an audit row and
-  emits [`account.reconciled`](../../reference/events-webhooks/).
+  emits [`account.reconciled`](../../reference/events-webhooks/). The audit
+  row lists the rows it marked cleared.
 
 ## Reconcile oldest first
 
@@ -271,4 +282,4 @@ of an amount owed. Here too, never flip the sign yourself.
 
 The design and its trade-offs are in
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-section 3.7 and decisions 61 and 215.
+section 3.7 and decisions 61, 215 and 393.

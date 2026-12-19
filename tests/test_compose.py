@@ -88,7 +88,10 @@ def test_compose_publishes_a_configurable_local_port() -> None:
     """Purser answers on this machine only by default; PURSER_HOST_PORT moves it
     off a taken port and the default public URL follows (#581)."""
     purser = _service("docker-compose.yml", "purser")
-    assert purser["ports"] == ["${PURSER_BIND_ADDRESS:-127.0.0.1}:${PURSER_HOST_PORT:-8000}:8000"]
+    assert purser["ports"] == [
+        "${PURSER_BIND_ADDRESS:-127.0.0.1}:${PURSER_HOST_PORT:-8000}:8000",
+        "${PURSER_BIND_ADDRESS:-127.0.0.1}:${PURSER_HTTPS_HOST_PORT:-8443}:8443",
+    ]
     environment = purser["environment"]
     assert isinstance(environment, dict)
     assert (
@@ -117,6 +120,18 @@ def test_compose_passes_the_allowed_host_names() -> None:
     assert environment["PURSER_ALLOWED_HOSTS"] == "${PURSER_ALLOWED_HOSTS:-}"
 
 
+def test_compose_tells_purser_the_https_port_it_publishes() -> None:
+    """The HTTPS port for native clients (#1332) is published beside the HTTP
+    one, on the same address; the connection link names the published port,
+    which the app cannot see from inside its container, so Compose passes it
+    with the same default as the mapping."""
+    purser = _service("docker-compose.yml", "purser")
+    environment = purser["environment"]
+    assert isinstance(environment, dict)
+    assert environment["PURSER_HTTPS_HOST_PORT"] == "${PURSER_HTTPS_HOST_PORT:-8443}"
+    assert "PURSER_HTTPS_PORT" not in environment  # the container listens on the default
+
+
 def test_compose_tells_purser_the_address_it_publishes_on() -> None:
     """Settings shows how Purser is reached (#632), but the app cannot see the
     host's port mapping from inside its container: Compose passes the same
@@ -127,7 +142,7 @@ def test_compose_tells_purser_the_address_it_publishes_on() -> None:
     assert environment["PURSER_BIND_ADDRESS"] == "${PURSER_BIND_ADDRESS:-127.0.0.1}"
     ports = purser["ports"]
     assert isinstance(ports, list)
-    assert ports[0].startswith(environment["PURSER_BIND_ADDRESS"] + ":")
+    assert all(port.startswith(environment["PURSER_BIND_ADDRESS"] + ":") for port in ports)
 
 
 @pytest.mark.parametrize(

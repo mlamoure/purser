@@ -66,7 +66,7 @@ own email. Purser keeps each email as it was entered.
 
 When someone's identity at your provider changes (a recreated account, a new
 subject), Purser refuses it until an admin unlinks the old one. On the
-**Users** page, choose **Unlink SSO** on that user's row; over the API it is
+**Users** page, choose **Unlink SSO…** in that user's **⋯** menu; over the API it is
 `DELETE /users/{user_id}/oidc` with an admin token. The account, its password
 if it has one, and its history stay; the next SSO sign-in that asserts the
 account's verified email links it again. The unlink is audited

@@ -40,11 +40,18 @@ spec:
           ports:
             - name: http
               containerPort: 8000
+            - name: https
+              containerPort: 8443
           envFrom:
             - secretRef:
                 name: {{ include "purser.secretName" . }}
           env:
             {{- include "purser.env" . | trim | nindent 12 }}
+            {{- /* The "Connect a device" link names the published HTTPS port (#1332). */}}
+            {{- if not (hasKey (.Values.env | default dict) "PURSER_HTTPS_HOST_PORT") }}
+            - name: PURSER_HTTPS_HOST_PORT
+              value: {{ .Values.service.httpsPort | toString | quote }}
+            {{- end }}
             {{- /* The worker Deployment owns the scheduler (issue #160). */}}
             {{- if and .Values.worker.enabled (not (hasKey (.Values.env | default dict) "PURSER_DISABLE_SCHEDULER")) }}
             - name: PURSER_DISABLE_SCHEDULER
@@ -57,7 +64,9 @@ spec:
           # /healthz answers 200 only when the database answers. The server
           # listens only after startup migrations finish, so the startup probe
           # gives them time; liveness checks the process alone, so a database
-          # outage marks the pod unready instead of restarting it.
+          # outage marks the pod unready instead of restarting it. The HTTPS
+          # port serves the same app from the same process, so the HTTP probes
+          # cover it.
           startupProbe:
             httpGet: { path: /healthz, port: http }
             periodSeconds: {{ .Values.api.startupProbe.periodSeconds }}

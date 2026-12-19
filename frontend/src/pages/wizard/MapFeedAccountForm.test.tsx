@@ -128,7 +128,7 @@ describe("MapFeedAccountForm", () => {
     expect(screen.getByLabelText("Account type")).toHaveValue("credit_card");
     expect(screen.getByLabelText("Ledger path")).toHaveValue("liabilities.platinum");
     expect(screen.getByText(/because the account owes money/)).toBeInTheDocument();
-    expect(screen.getByText("The account type cannot be changed after mapping.")).toBeInTheDocument();
+    expect(screen.getByText("After mapping, the type can change only among checking, savings and cash.")).toBeInTheDocument();
     // The reason belongs to the proposed type: another choice drops it.
     await user.selectOptions(screen.getByLabelText("Account type"), "loan");
     expect(screen.queryByText(/because the account owes money/)).not.toBeInTheDocument();

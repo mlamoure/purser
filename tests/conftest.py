@@ -15,7 +15,9 @@ import httpx2
 import pytest
 from fastapi.testclient import TestClient
 from hypothesis import strategies as st
+from psycopg.errors import LockNotAvailable
 from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from testcontainers.postgres import PostgresContainer
 
@@ -23,6 +25,11 @@ import purser.clock
 import purser.config
 import purser.db
 from purser.admin.setup_code import generate as _generate_setup_code
+
+# The per-test time limit's handler (#1444): a hang fails the test, Hypothesis
+# examples included. The limit itself is in pyproject.toml; pytester runs the
+# handler's own test (tests/test_timeouts.py).
+pytest_plugins = ("tests.timeouts", "pytester")
 
 # The suite runs with the default household time zone (UTC, decision 105).
 # Pin the test process to UTC as well, so that anything host-local agrees
@@ -162,6 +169,18 @@ def migrated_engine(database_url: str) -> Iterator[Engine]:
 
 
 @pytest.fixture
+def no_benchmarks(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """No performance benchmark to fetch (#1344): the price job then asks
+    only for what holdings need, as the price tests that count its calls
+    expect. The default (SPY) is tested on its own."""
+    monkeypatch.setenv("PURSER_PRICE_BENCHMARKS", "")
+    purser.config.get_settings.cache_clear()
+    yield
+    monkeypatch.undo()
+    purser.config.get_settings.cache_clear()
+
+
+@pytest.fixture
 def db_session(migrated_engine: Engine) -> Iterator[Session]:
     with purser.db.get_sessionmaker()() as session:
         yield session
@@ -204,9 +223,36 @@ RESET_TABLES = (
     "security_prices",
     "price_answered",
     "security_settings",
+    "security_mixes",  # asset mixes (#1345)
+    "target_mixes",  # target mixes (#1347); a scope's may have no account
     # References connections, which reset_db keeps (#560).
     "ignored_feed_accounts",
+    # Keyed by stable_id, no foreign key (#1487).
+    "transaction_memos",
 )
+
+
+# How long reset_db's TRUNCATE waits for a lock before it fails (#1419). An
+# emptying takes milliseconds; a wait this long is a connection left open.
+RESET_LOCK_TIMEOUT = "10s"
+
+
+def _open_transactions(engine: Engine) -> list[str]:
+    """The state and last statement of every other connection to this
+    database inside a transaction: what holds the locks reset_db waits on."""
+    from sqlalchemy import text
+
+    with engine.connect() as conn:
+        return [
+            f"{state}: {query}"
+            for state, query in conn.execute(
+                text(
+                    "SELECT state, query FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND pid <> pg_backend_pid()"
+                    " AND xact_start IS NOT NULL"
+                )
+            )
+        ]
 
 
 def reset_db(engine: Engine) -> None:
@@ -226,7 +272,20 @@ def reset_db(engine: Engine) -> None:
     import purser.appsettings
 
     with engine.begin() as conn:
-        conn.execute(text(f"TRUNCATE {', '.join(RESET_TABLES)} CASCADE"))
+        # TRUNCATE waits for every lock on these tables. A connection an
+        # earlier test left idle in transaction holds one until it is closed,
+        # which can be never: the wait stalled a whole run (#1419). Give up
+        # after RESET_LOCK_TIMEOUT and name the holders instead.
+        conn.execute(text(f"SET LOCAL lock_timeout = '{RESET_LOCK_TIMEOUT}'"))
+        try:
+            conn.execute(text(f"TRUNCATE {', '.join(RESET_TABLES)} CASCADE"))
+        except OperationalError as exc:
+            if not isinstance(exc.orig, LockNotAvailable):
+                raise
+            raise RuntimeError(
+                f"reset_db waited {RESET_LOCK_TIMEOUT} for a lock another connection holds;"
+                f" open transactions: {_open_transactions(engine)}"
+            ) from exc
         # A pristine instance also has no dirty balance cursors (#146): the
         # post-write consumers may have materialized days for a PRIOR test's
         # ledger, and a stale cursor would smear into the next test.

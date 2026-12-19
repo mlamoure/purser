@@ -61,9 +61,7 @@ def test_fragments_preview_retry_and_restore(client, migrated_engine, monkeypatc
     assert result["transaction_id"] == anchor
     assert result == _ok(apply(client, anchor, body, p, retry_key=retry))
     assert (
-        apply(
-            client, anchor, {**body, "description": "another edit"}, p, retry_key=retry
-        ).status_code
+        apply(client, anchor, {**body, "payee": "Another edit"}, p, retry_key=retry).status_code
         == 409
     )
     assert apply(client, anchor, body, p).status_code == 409
@@ -165,7 +163,7 @@ def test_transfer_detach_selected_side_and_restore(client, migrated_engine):
     anchor = _ok(
         client.post("/matching/confirm-transfer", json={"outgoing_id": out, "incoming_id": inc})
     )["merged_transaction_id"]
-    labels = {"description": "Savings"}
+    labels = {"payee": "Savings"}
     p = preview(client, anchor, labels)
     assert p["remove_matches"] == []
     edited = _ok(apply(client, anchor, labels, p))["transaction_id"]
@@ -177,7 +175,7 @@ def test_transfer_detach_selected_side_and_restore(client, migrated_engine):
     kept = _ok(client.get(f"/transactions/{_head(inc)}"))
     assert Decimal(kept["amount"]) == Decimal("20") and kept["date"] == today().isoformat()
     restored = _ok(client.get(f"/transactions/{undo(client, result)['transaction_id']}"))
-    assert restored["is_transfer"] and restored["description"] == "Savings"
+    assert restored["is_transfer"] and restored["payee"] == "Savings"
     assert dict(_postings(migrated_engine, restored["id"]))[CHECKING] == Decimal("-20")
 
 
@@ -211,7 +209,7 @@ def test_flattening_a_matched_transfer_previews_and_restores_both_links(
     ).json()["id"]
     _ok(client.post("/matching/match", json={"expected_id": expected, "posted_id": transfer}))
     if label_first:
-        label = {"description": "Earlier label"}
+        label = {"payee": "Earlier label"}
         transfer = _ok(apply(client, transfer, label, preview(client, transfer, label)))[
             "transaction_id"
         ]
@@ -239,7 +237,7 @@ def test_settlement_preserved_on_memo_and_released_explicitly(client, migrated_e
     ).json()["id"]
     m = _ok(client.post("/matching/match", json={"expected_id": expected, "posted_id": source}))
     source = _head(source)
-    label = {"description": "A corrected memo", "payee": ""}
+    label = {"payee": ""}
     p = preview(client, source, label)
     assert p["remove_matches"] == []
     source = _ok(apply(client, source, label, p))["transaction_id"]
@@ -385,7 +383,7 @@ def test_edit_releases_converted_transfer_back_to_both_bank_sides(
             signal="explicit",
             actor_token_id=None,
         )
-    labels = {"description": "Labeled transfer"}
+    labels = {"payee": "Labeled transfer"}
     transfer = _ok(apply(client, transfer, labels, preview(client, transfer, labels)))[
         "transaction_id"
     ]

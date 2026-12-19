@@ -2,7 +2,7 @@ import { screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { formatMoney } from "../lib/money";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
-import { accountOut, budgetDetail, budgetLineOut, budgetOut, budgetStatus, statusLine } from "../test/fixtures";
+import { accountOut, budgetChartOut, budgetDetail, budgetLineOut, budgetOut, budgetStatus, statusLine } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import { closeTip, focusTip, hoverTip } from "../test/tooltip";
 import Budgets from "./Budgets";
@@ -56,6 +56,19 @@ const DETAIL = budgetDetail({
   ],
 });
 
+/** The status the server answers for the budget a call names. */
+function statusFor(init: CallInit, list: BudgetOutT[], status: BudgetStatusT): BudgetStatusT {
+  const id = init.params?.path?.budget_id as string;
+  const header = list.find((b) => b.id === id)!;
+  return {
+    ...(id === "b-1" ? status : budgetStatus()),
+    budget: { id, name: header.name, is_active: header.is_active, starts_on: header.starts_on },
+  };
+}
+
+type BudgetOutT = ReturnType<typeof budgetOut>;
+type BudgetStatusT = ReturnType<typeof budgetStatus>;
+
 function mockBudgets(list = [HOUSEHOLD, TIGHT], status = STATUS) {
   mockApi({
     "GET /categories": ok(CATEGORIES),
@@ -64,14 +77,9 @@ function mockBudgets(list = [HOUSEHOLD, TIGHT], status = STATUS) {
       const id = init.params?.path?.budget_id as string;
       return ok({ ...DETAIL, ...list.find((b) => b.id === id), lines: id === "b-1" ? DETAIL.lines : [] });
     },
-    "GET /budgets/{budget_id}/status": (init: CallInit) => {
-      const id = init.params?.path?.budget_id as string;
-      const header = list.find((b) => b.id === id)!;
-      return ok({
-        ...(id === "b-1" ? status : budgetStatus()),
-        budget: { id, name: header.name, is_active: header.is_active, starts_on: header.starts_on },
-      });
-    },
+    "GET /budgets/{budget_id}/status": (init: CallInit) => ok(statusFor(init, list, status)),
+    "GET /budgets/{budget_id}/charts/actual": (init: CallInit) =>
+      ok(budgetChartOut(statusFor(init, list, status), (path) => CATEGORIES.find((c) => c.path === path)?.name ?? path)),
   });
 }
 
@@ -117,6 +125,23 @@ describe("Budgets page", () => {
     expect(strip).toHaveTextContent("Scheduled bills to come$150.00");
     expect(strip).toHaveTextContent("Left to spend$260.00$18.57 a day for 14 days");
     expect(statusCalls()[0]).toEqual({ params: { path: { budget_id: "b-1" }, query: { period: "2026-11" } } });
+  });
+
+  it("draws no chart for another period than the table's, and says when the chart fails", async () => {
+    mockBudgets();
+    // A chart read for the month before (a placeholder that outlived its period).
+    const stale = budgetChartOut({ ...STATUS, start: "2026-10-01", end: "2026-10-31", period: "2026-10" });
+    mockApi({ "GET /budgets/{budget_id}/charts/actual": ok(stale) });
+    const { unmount } = renderWithProviders(<Budgets />);
+    await screen.findByRole("row", { name: /Dining out/ });
+    expect(document.querySelector('[data-testid="budget-bar"]')).toBeNull();
+    unmount();
+
+    mockBudgets();
+    mockApi({ "GET /budgets/{budget_id}/charts/actual": fail(500, "database unavailable") });
+    renderWithProviders(<Budgets />);
+    expect(await screen.findByText("Could not load the chart: database unavailable")).toBeInTheDocument();
+    expect(await screen.findByRole("row", { name: /Dining out/ })).toBeInTheDocument();
   });
 
   it("draws the same amounts in the chart as the table lists", async () => {

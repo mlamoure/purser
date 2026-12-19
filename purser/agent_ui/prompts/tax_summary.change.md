@@ -1,0 +1,1 @@
+  To change it: bring lots up to date from the broker or add missing ones, open lots and the broker's closed lots (upsert_lots); set an account's tax type or which lots its sales draw first, lot_method (update_account). List every change in your answer.

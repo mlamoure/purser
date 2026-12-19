@@ -78,7 +78,8 @@ ENV PURSER_BUILD_COMMIT=$PURSER_BUILD_COMMIT \
 
 ENV PATH="/app/.venv/bin:$PATH"
 USER purser
-EXPOSE 8000
+# 8000: HTTP for browsers and agents; 8443: HTTPS for native clients (#1332).
+EXPOSE 8000 8443
 
 ENTRYPOINT ["purser"]
 CMD ["serve"]

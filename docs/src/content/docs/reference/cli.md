@@ -5,7 +5,7 @@ description: "One image, multiple roles: purser serve, worker and migrate, plus 
 
 The `purser` command is the single entrypoint for every role. `purser
 --version` prints the version, the commit the build was made from and when
-(`purser 2026.12.5 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
+(`purser 2026.12.6 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
 `unknown` for a build that was not stamped, such as a plain `docker build` or
 a source checkout); `GET /healthz` reports the same of a running instance. All role
 commands **fail fast without a valid `PURSER_ENCRYPTION_KEY`** (or
@@ -14,6 +14,9 @@ anything serves. A setting they cannot use stops them with one `error:` line
 before they bind a port or touch the database: for example a
 [secret file](../../reference/configuration/#secrets-in-files) that is missing, unreadable,
 empty or not a regular file, or a secret set both as a variable and as a file.
+`serve` and `worker` write their log lines to stdout; every other command
+writes them to stderr, so its stdout holds only its answer (`--json` output
+parses as one document).
 
 ## Role commands
 
@@ -21,9 +24,20 @@ empty or not a regular file, or a secret set both as a variable and as a file.
 
 Apply migrations, then serve the API, the MCP endpoint, the Purser UI, and
 the in-process job scheduler. The default single-process deployment. With
-`PURSER_INERT=true` it starts no scheduler and makes no outbound call but
-the OIDC sign-in (see
+`PURSER_INERT=true` it starts no scheduler, serves no HTTPS port and makes no
+outbound call but the OIDC sign-in (see
 [Test a restore without touching your bank](../../how-to/backup-restore/#test-a-restore-without-touching-your-bank)).
+
+It serves the same API on two ports: `PURSER_PORT` (8000, plain HTTP, for
+browsers and agents) and `PURSER_HTTPS_PORT` (8443, HTTPS, for the native
+Purser apps; `0` turns it off). The first start creates Purser's own
+certificate authority, which signs the HTTPS port's certificate. Nothing about
+the HTTPS port stops the HTTP one: if it cannot be served (the port is taken,
+the authority cannot be read), the log has an `https port not served` error
+naming `PURSER_HTTPS_PORT` and the cause (for example `Address already in
+use`), HTTP serves as usual, and "Connect a device" shows that reason instead
+of a link. See
+[HTTPS for the Purser apps](../../how-to/docker-compose/#https-for-the-purser-apps).
 
 While no account exists, `serve` prints the one-time **setup code** the
 first-run wizard asks for, as one JSON log line at every start (whatever
@@ -228,8 +242,7 @@ it cannot convert, which it keeps as it is, with the reason
 (`closed_account`: its account or the split's is closed; `backing_changed`;
 `error`). A kept line's balances do not change; it no longer waits for a
 bank row. On an upgraded database it reports the lines still in the old
-model. Changes nothing. This command is retired in the release after the
-one that ships merges.
+model. It makes no changes. This command may be removed in a later release.
 
 ## Guarded admin commands
 
@@ -358,6 +371,30 @@ reported balance and a brokerage's holdings describe the moment each fetch was
 made, and the live sync already recorded them, so a replay records no
 "Balance the lender reported" or "Balance the bank reported" rows and no
 holdings snapshots.
+
+### purser admin rederive-feed-basis
+
+```bash
+purser admin rederive-feed-basis                          # every brokerage account, counts only
+purser admin rederive-feed-basis assets.brokerage         # one account, counts only
+purser admin rederive-feed-basis assets.brokerage --yes   # write
+```
+
+Re-derive the cost basis of an account's feed holdings snapshots from the
+archived fetches, as a sync would store it today: the feed's total, shares
+times purchase price when it sent no cost basis (unless the setting is
+**not to be used**), a cost basis equal to the
+purchase price times the shares, otherwise as the account's **Cost basis from
+the feed is** setting (`feed_cost_basis`) reads it (see
+[Cost basis from the feed](../../how-to/simplefin/#cost-basis-from-the-feed)).
+Run it after changing that setting, so the holdings already synced read the
+same way as the next sync. Only the basis changes; quantities and values stay
+as recorded, and the archive is only read. A snapshot whose fetch no longer
+names the account (its feed was replaced or removed) keeps its basis and is
+counted. Prints, per account, the feed rows and how many would change; nothing
+is written without `--yes`, which writes in one transaction and records one
+`account.rederive_feed_basis` audit row per account it changed. Re-running
+changes nothing.
 
 ### purser admin purge-retired-rows
 
@@ -493,13 +530,39 @@ Each run is audited on every account it touches and emits
 `account.retired_rows_purged` per account; the raw archive is never touched.
 See [Replace an earlier import](../../how-to/import-qif-csv/#replace-an-earlier-import).
 
+### purser admin connect-link
+
+Print the "Connect a device" link for the native Purser apps: the HTTPS
+address, the fingerprint of Purser's own certificate authority, and the link
+as a QR code to scan from the terminal (`--no-qr` leaves it out; the code is
+drawn for a dark terminal background, `--invert` draws it for a light one,
+or copy the link instead). Before printing, it connects to the HTTPS port on
+this machine and checks that the certificate served there comes from the
+authority whose fingerprint it prints; otherwise it stops with an `error:`
+line saying why (nothing answers, or another certificate). It is the
+link **Settings**, **Agents & API**, **Signed-in devices** shows, read on the host
+instead, so pairing, or checking the fingerprint an app shows, does not depend
+on the network between your browser and Purser:
+
+```bash
+docker compose exec purser purser admin connect-link
+```
+
+Read only. It stops with an `error:` line when HTTPS is off
+(`PURSER_HTTPS_PORT=0`) or before the first `purser serve` has created the
+authority.
+
 ### purser admin rotate-key
 
 Re-encrypt every encrypted column under a new primary key. Run with both
 keys configured — `PURSER_ENCRYPTION_KEY="<new>,<old>"`, or `<new>,<old>` in
 the file `PURSER_ENCRYPTION_KEY_FILE` names — and ciphertexts re-wrap without
 exposing plaintext; blind indexes and content hashes stay byte-identical.
-Drop the old key afterwards.
+Drop the old key afterwards. It re-encrypts the private key of Purser's own
+certificate authority with the rest, but does not replace the authority:
+paired apps keep working, and a compromised authority is replaced as
+[Replace Purser's certificate authority](../../explanation/security/#replace-pursers-certificate-authority)
+says.
 
 **Every running Purser process must hold both keys before you run it.**
 Restart `serve` (and `worker`, if you run one) with the two-key value first,

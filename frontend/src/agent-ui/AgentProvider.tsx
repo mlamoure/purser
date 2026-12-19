@@ -16,8 +16,8 @@ import { revealTarget, targetElement, type Target } from "./AgentChip";
 import type { AgentPresence } from "./AgentGroup";
 import { AgentPanel, type PanelSelection, type PanelView } from "./AgentPanel";
 import { AskPopover } from "./AskPopover";
-import { presentSummary } from "./client";
-import { useAgentLive, type Changed, type LiveMessage } from "./live";
+import { notifyUnauthorized } from "../lib/api";
+import { liveBridge, useLiveConnected, type Changed } from "../lib/live";
 import { captureChangedRows, refreshLedgerNotice, type HighlightRow } from "./liveHighlights";
 import { ConnectSteps } from "./ConnectSteps";
 import { ChangeRequestStatus } from "./ChangeRequestStatus";
@@ -32,6 +32,8 @@ import {
   type PageView,
   type PickedItem,
   type SendRequest,
+  type StartingQuestions,
+  startingQuestions,
 } from "./types";
 
 export type AgentSummary = {
@@ -47,22 +49,33 @@ export type AgentUiClient = {
   send: (request: SendRequest) => Promise<{ id: string }>;
   clear: () => Promise<void>;
   save: (changes: Partial<AgentSettings>) => Promise<void>;
+  /** Starting questions per kind and mode, shipped with Purser. */
+  getQuestions: (signal?: AbortSignal) => Promise<StartingQuestions>;
 };
 
 const SUMMARY_KEY = ["agent-requests", "summary"] as const;
 const SETTINGS_KEY = ["agent-ui", "settings"] as const;
+const QUESTIONS_KEY = ["agent-ui", "questions"] as const;
 const REFETCH_MS = 30_000;
+// A row notice whose write changed nothing a subscription shows still glows
+// its named rows, once this long has passed without an update.
+const NAMED_ONLY_MS = 1_000;
 const NO_ITEMS: PickedItem[] = [];
-const LEDGER_QUERIES = new Set([
-  "account", "accounts", "attention", "audit", "audit-activity", "auto-confirmed", "awards",
-  "balance-history", "budget-status", "budgets", "categories", "expected", "forecast",
-  "holdings-portfolio", "holdings-summary", "late-bills", "link-preview", "lot", "lots", "merges",
-  "needs-review", "networth", "paid-candidates", "position-lots", "positions", "proposed-matches",
-  "realized-gains", "register", "rules", "schedule", "schedule-lines-from", "schedules", "search",
-  "selection", "spending", "spending-summary", "split-candidates", "statement-cycle", "suggestion",
-  "suggestions", "transaction", "transaction-history", "transactions", "transfer-candidates",
-  "void-candidates",
-]);
+
+function mergeChanged(messages: Changed[]): Changed {
+  const entities = new Map<string, Changed["entities"][number]>();
+  const requests = new Set<string>();
+  for (const message of messages) {
+    message.entities.forEach((entity) => entities.set(`${entity.type}\n${entity.id}`, entity));
+    message.request_ids?.forEach((id) => requests.add(id));
+  }
+  return {
+    type: "changed",
+    entities: [...entities.values()],
+    token_id: messages.find((message) => message.token_id)?.token_id,
+    request_ids: requests.size ? [...requests] : undefined,
+  };
+}
 
 type AgentUi = {
   summary: AgentSummary | undefined;
@@ -164,6 +177,8 @@ export function AgentProvider({
   const [pickMode, setPickMode] = useState<AgentMode | null>(null);
   const [picked, setPicked] = useState(NO_ITEMS);
   const [composer, setComposer] = useState<Composer | null>(null);
+  // "Add another item": the composer waits while the person picks (#1341 2c).
+  const [adding, setAdding] = useState<Composer | null>(null);
   const [draft, setDraft] = useState("");
   const draftRevision = useRef(0);
   const [sending, setSending] = useState(false);
@@ -186,52 +201,67 @@ export function AgentProvider({
     await queryClient.cancelQueries(filters);
     await queryClient.invalidateQueries(filters);
   }, [queryClient]);
-  const onLiveMessage = useCallback((message: LiveMessage) => {
-    if (message.type === "summary") {
-      // A poll that started before this snapshot may still be in flight.
-      void queryClient.cancelQueries({ queryKey: SUMMARY_KEY });
-      queryClient.setQueryData(SUMMARY_KEY, presentSummary(message));
-      void refreshAfterNotice({ queryKey: SETTINGS_KEY });
-    } else if (message.type === "request") {
-      void refreshAfterNotice({
-        queryKey: ["agent-requests"],
-        predicate: (query) => query.queryKey[1] !== "summary" &&
-          (query.queryKey[2] === undefined || query.queryKey[2] === message.id),
-      });
-    } else {
-      const view = highlightView.current;
-      const prepare = message.bulk ? undefined : captureChangedRows(highlightRows.current, message);
-      changeListeners.current.forEach((listener) => listener(message));
-      if (!message.bulk && message.request_ids?.length) {
-        void refreshAfterNotice({
-          queryKey: ["agent-requests", "changes"],
-          predicate: (query) => message.request_ids!.includes(String(query.queryKey[2])),
-        });
-      }
-      const refresh = async () => {
-        if (view.controller.signal.aborted) return;
-        if (!prepare) {
-          await refreshAfterNotice({ type: "active" });
-          return;
-        }
-        await refreshLedgerNotice(queryClient, {
-          predicate: (query) => LEDGER_QUERIES.has(String(query.queryKey[0])),
-        }, view.controller.signal, prepare);
-      };
-      // Keep one independent refetch per notice. Concurrent ledger notices
-      // must not cancel one another's reads or share their attribution.
-      const next = view.pending ? view.pending.then(refresh, refresh) : refresh();
-      view.pending = next;
-      const release = () => {
-        if (view.pending === next) view.pending = null;
-      };
-      void next.then(release, release);
+  // Row notices wait for the updates of the same write: the glow compares
+  // what the rows showed before those updates with what they show after.
+  const recentChanges = useRef<{ messages: Changed[]; timer?: number }>({ messages: [] });
+  const takeChanges = useCallback(() => {
+    const recent = recentChanges.current;
+    window.clearTimeout(recent.timer);
+    const messages = recent.messages;
+    recentChanges.current = { messages: [] };
+    return messages.filter((message) => !message.bulk);
+  }, []);
+  const onChanged = useCallback((message: Changed) => {
+    changeListeners.current.forEach((listener) => listener(message));
+    const recent = recentChanges.current;
+    recent.messages.push(message);
+    window.clearTimeout(recent.timer);
+    recent.timer = window.setTimeout(() => {
+      const named = takeChanges();
+      if (named.length) captureChangedRows(highlightRows.current, mergeChanged(named))()(false, false);
+    }, NAMED_ONLY_MS);
+  }, [takeChanges]);
+  const onUpdates = useCallback((hashes: Set<string>) => {
+    const named = takeChanges();
+    const filters: QueryFilters = { predicate: (query) => hashes.has(query.queryHash) };
+    if (!named.length) {
+      // A refresh with no row notice (an ID-free change, the agent queue,
+      // time passing) updates the page without a glow.
+      void refreshAfterNotice(filters);
+      return;
     }
-  }, [queryClient, refreshAfterNotice]);
+    const view = highlightView.current;
+    const prepare = captureChangedRows(highlightRows.current, mergeChanged(named));
+    const refresh = async () => {
+      if (view.controller.signal.aborted) return;
+      await refreshLedgerNotice(queryClient, filters, view.controller.signal, prepare);
+    };
+    // Keep one independent refresh per burst. Concurrent bursts must not
+    // cancel one another's reads or share their attribution.
+    const next = view.pending ? view.pending.then(refresh, refresh) : refresh();
+    view.pending = next;
+    const release = () => {
+      if (view.pending === next) view.pending = null;
+    };
+    void next.then(release, release);
+  }, [queryClient, refreshAfterNotice, takeChanges]);
   const onLiveOpen = useCallback(() => {
+    // Reads made over HTTP while the socket was closed become subscriptions.
     void refreshAfterNotice({ type: "active" });
   }, [refreshAfterNotice]);
-  const connected = useAgentLive(live, onLiveMessage, onLiveOpen);
+  const handlers = useRef({ onChanged, onUpdates, onOpen: onLiveOpen });
+  handlers.current = { onChanged, onUpdates, onOpen: onLiveOpen };
+  useEffect(() => {
+    if (!live) return;
+    liveBridge.start(queryClient, {
+      onChanged: (message) => handlers.current.onChanged(message),
+      onUpdates: (hashes) => handlers.current.onUpdates(hashes),
+      onOpen: () => handlers.current.onOpen(),
+    }, notifyUnauthorized);
+    return () => liveBridge.stop();
+  }, [live, queryClient]);
+  const connected = useLiveConnected() && live;
+  useEffect(() => () => window.clearTimeout(recentChanges.current.timer), []);
   useEffect(() => {
     if (!live || connected) return;
     const timer = window.setInterval(() => {
@@ -252,6 +282,14 @@ export function AgentProvider({
     queryKey: SETTINGS_KEY,
     queryFn: ({ signal }) => client.getSettings(signal),
     refetchInterval: connected ? false : REFETCH_MS,
+  });
+
+  const questions = useQuery({
+    queryKey: QUESTIONS_KEY,
+    queryFn: ({ signal }) => client.getQuestions(signal),
+    // They change only with Purser itself.
+    staleTime: Infinity,
+    enabled: composer != null,
   });
 
   const visible = !!summary.data && settings.data?.enabled === true;
@@ -295,6 +333,7 @@ export function AgentProvider({
       setPickMode(null);
       setPicked(NO_ITEMS);
       setComposer(null);
+      setAdding(null);
       setConnect(null);
       if (location.current.pathname !== pathname) setDraft("");
       location.current = { key, pathname };
@@ -306,6 +345,7 @@ export function AgentProvider({
       setPickMode(null);
       setPicked(NO_ITEMS);
       setComposer(null);
+      setAdding(null);
     }
   }, [canAsk]);
 
@@ -313,14 +353,18 @@ export function AgentProvider({
     if (!canAsk) return;
     focusReturn.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setComposer(null);
+    setAdding(null);
     setPicked(NO_ITEMS);
     setPickMode((previous) => previous === mode ? null : mode);
   }, [canAsk]);
   const cancelPick = useCallback(() => {
     setPickMode(null);
     setPicked(NO_ITEMS);
-    focusReturn.current?.focus();
-  }, []);
+    // Cancelling "add another item" goes back to the request as it was.
+    if (adding) setComposer(adding);
+    else focusReturn.current?.focus();
+    setAdding(null);
+  }, [adding]);
   const currentView = useCallback((): PageView => ({
     route: pathname,
     title: document.title.replace(/ · Purser$/, "") || page.current?.querySelector("h1")?.textContent || "Purser",
@@ -329,6 +373,7 @@ export function AgentProvider({
   const begin = useCallback((items: PickedItem[], mode: AgentMode, text?: string) => {
     setPickMode(null);
     setPicked(NO_ITEMS);
+    setAdding(null);
     // Opening another composer starts a new edit, even with the retained text.
     draftRevision.current += 1;
     if (text !== undefined) setDraft(text);
@@ -344,6 +389,15 @@ export function AgentProvider({
     const selection = pickItems(picked, item);
     if (extend) setPicked(selection);
     else begin(selection, activePick);
+  };
+  /** Back to pick mode with the request's items picked, its mode and its
+   * words kept: the next pick joins them (#1341 2c). */
+  const addItem = () => {
+    if (!activeCompose) return;
+    setAdding(activeCompose);
+    setComposer(null);
+    setPicked(activeCompose.items);
+    setPickMode(activeCompose.mode);
   };
   const askPage = (anchor: HTMLElement) => {
     const view = currentView();
@@ -454,7 +508,7 @@ export function AgentProvider({
           />
         )}
         {activePick && summary.data && (
-          <PickStrip mode={activePick} name={summary.data.agent.name} cancel={cancelPick} />
+          <PickStrip mode={activePick} name={summary.data.agent.name} cancel={cancelPick} adding={!!adding} />
         )}
         {visible && summary.data && trackedChanges.map(({ id, afterSeq }) => (
           <ChangeRequestStatus key={id} id={id} afterSeq={afterSeq} name={summary.data!.agent.name} resultTarget={changeResults} untrack={dismissChange} />
@@ -480,6 +534,7 @@ export function AgentProvider({
         <AskPopover
           compose={activeCompose}
           agent={summary.data.agent}
+          questions={startingQuestions(questions.data, activeCompose)}
           draft={draft}
           setDraft={(text) => {
             draftRevision.current += 1;
@@ -494,6 +549,7 @@ export function AgentProvider({
             draftRevision.current += 1;
             setComposer({ ...activeCompose, items: activeCompose.items.filter((pickedItem) => pickedItem !== item) });
           }}
+          onAddItem={activeCompose.items.length < MAX_ANCHORS ? addItem : undefined}
           onClose={() => setComposer(null)}
           onSend={() => void send()}
           pending={sending}

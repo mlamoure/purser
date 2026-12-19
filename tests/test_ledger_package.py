@@ -59,6 +59,7 @@ PUBLIC = {
     "lock_transaction",
     "ltree_input_refusal",
     "CONCURRENT_CONFLICT_MESSAGE",
+    "INVESTMENT_KINDS",
     "concurrent_conflict",
     "move_account",
     "lock_rows",

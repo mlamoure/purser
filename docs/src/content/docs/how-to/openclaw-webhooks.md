@@ -80,7 +80,7 @@ As an admin, open **Settings -> Agents & API -> Events**, scroll to
    looks at is not sent: with an amount filter, only events that have an
    amount are sent.
 
-Select **Add**, then **Send test** on the new row. The test starts one agent
+Select **Add**, then **Send test** in the new row's **⋯** menu. The test starts one agent
 turn with a message saying no event happened; the row shows what OpenClaw
 answered (`200` when it admitted the turn).
 
@@ -145,10 +145,10 @@ start a second turn.
 
 ## Change or stop it
 
-On the same tab, **Edit** changes the address, events, filters or options
+On the same tab, the webhook's **⋯** menu holds its actions: **Edit…** changes the address, events, filters or options
 (the token field starts empty: leave it empty to keep the stored token;
 moving the webhook to another gateway host asks for the token again),
-**Deliveries** shows the recent deliveries and what was answered, and
+**Show deliveries** lists the recent deliveries and what was answered, and
 **Turn off** stops it. The same actions are REST routes with the admin
 scope: see [Events and webhooks](../../reference/events-webhooks/#webhooks).
 

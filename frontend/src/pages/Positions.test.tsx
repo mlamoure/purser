@@ -1,9 +1,17 @@
+import { hoverTip } from "../test/tooltip";
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { renderWithProviders } from "../test/render";
+import { rowMenuItems } from "../test/rowMenu";
 import PositionsPanel, { fmtQuantity } from "./Positions";
+
+/** Choose an item from a position's ⋯ menu (#1498). */
+async function choose(user: ReturnType<typeof renderWithProviders>["user"], symbol: string, item: string) {
+  await user.click(await screen.findByRole("button", { name: `More actions for ${symbol}` }));
+  await user.click(await screen.findByRole("menuitem", { name: item }));
+}
 
 type PositionOut = components["schemas"]["PositionOut"];
 type LotOut = components["schemas"]["LotOut"];
@@ -27,6 +35,7 @@ const position = (over: Partial<PositionOut> = {}): PositionOut => ({
   price_as_of: "2026-10-14",
   price_source: "tiingo",
   market_value: "5090.2500",
+  count_source: "events",
   value_out_of_range: false,
   unrealized_gain: "4090.2500",
   stale_price: false,
@@ -89,7 +98,7 @@ describe("PositionsPanel (#390)", () => {
       "POST /positions/{position_id}/events": ok({}),
     });
     const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
-    await user.click(await screen.findByRole("button", { name: "Set quantity" }));
+    await choose(user, "ACME", "Set quantity…");
     const basis = screen.getByLabelText("Cost basis of ACME (total, optional)");
     expect(basis).toHaveValue("");
     expect(basis).toHaveAttribute("placeholder", "Basis (now 1000)");
@@ -117,7 +126,7 @@ describe("PositionsPanel (#390)", () => {
       "POST /positions/{position_id}/events": ok({}),
     });
     const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
-    await user.click(await screen.findByRole("button", { name: "Set quantity" }));
+    await choose(user, "ACME", "Set quantity…");
     const input = screen.getByLabelText("Quantity of ACME");
     await user.clear(input);
     await user.type(input, "420");
@@ -146,15 +155,40 @@ describe("PositionsPanel (#390)", () => {
       "PATCH /positions/{position_id}": ok({}),
     });
     const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
-    const close = await screen.findByRole("button", { name: "Close SOLD" });
-    expect(screen.queryByRole("button", { name: "Close ACME" })).not.toBeInTheDocument();
-    await user.click(close);
+    // Close is in the ⋯ menu of a position that holds nothing, only there (#1498).
+    await screen.findByRole("button", { name: "More actions for SOLD" });
+    expect(await rowMenuItems(user, screen.getByText("ACME").closest("tr")!)).toEqual([
+      "Set quantity…",
+      "Record buy…",
+      "Record split…",
+    ]);
+    await choose(user, "SOLD", "Close");
     await waitFor(() =>
       expect(apiMock.PATCH).toHaveBeenCalledWith("/positions/{position_id}", {
         params: { path: { position_id: "pos-0" } },
         body: { closed: true },
       }),
     );
+  });
+
+  it("opens a form from the ⋯ menu with focus in it, and hands focus back on Cancel (#1498)", async () => {
+    mockApi({ ...CLOCK, "GET /accounts/{account_id}/positions": ok([position()]) });
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    const more = await screen.findByRole("button", { name: "More actions for ACME" });
+    more.focus();
+    await user.keyboard("{Enter}");
+    const buy = await screen.findByRole("menuitem", { name: "Record buy…" });
+    await user.click(buy);
+    await waitFor(() => expect(screen.getByLabelText("Shares bought of ACME")).toHaveFocus());
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "More actions for ACME" })).toHaveFocus());
+    // Esc closes the menu, focus back on its button. The focused item's hint
+    // is a layer of its own: the first Esc closes it, as any tooltip's does.
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("menuitem", { name: "Set quantity…" })).toBeInTheDocument();
+    await user.keyboard("{Escape}{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.getByRole("button", { name: "More actions for ACME" })).toHaveFocus());
   });
 
   it("records a split: new for old shares, and cash in lieu with its lots", async () => {
@@ -164,7 +198,7 @@ describe("PositionsPanel (#390)", () => {
       "POST /positions/{position_id}/events": ok({}),
     });
     const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
-    await user.click(await screen.findByRole("button", { name: "Record split of ACME" }));
+    await choose(user, "ACME", "Record split…");
     const record = screen.getByRole("button", { name: "Record split" });
     expect(record).toBeDisabled(); // a ratio of whole numbers first
     await user.type(screen.getByLabelText("New shares for ACME"), "1");
@@ -197,15 +231,18 @@ describe("PositionsPanel (#390)", () => {
       "POST /positions/{position_id}/events": ok({}),
     });
     const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
-    await user.click(
-      await screen.findByRole("button", { name: "Record buy of ACME" }),
-    );
+    await choose(user, "ACME", "Record buy…");
     const record = screen.getByRole("button", { name: "Record buy" });
     expect(record).toBeDisabled();
     await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
     await user.type(screen.getByLabelText("Price per share of ACME"), "25.00");
     await user.type(screen.getByLabelText("Fees for ACME (optional)"), "1");
-    await user.click(screen.getByLabelText("Paid from this account's cash"));
+    const paid = screen.getByLabelText("Paid with cash in this account");
+    expect(paid).not.toBeChecked(); // the default: shares from outside, money added
+    expect(await hoverTip(paid.closest("label")!)).toHaveTextContent(
+      "Untick for shares that came in without this account's cash. They count as money you added.",
+    );
+    await user.click(paid);
     expect(screen.queryByText("This purchase is lot…")).not.toBeInTheDocument();
     await user.click(record);
     await waitFor(() =>
@@ -235,6 +272,7 @@ describe("PositionsPanel (#390)", () => {
       effective_on: LEDGER_DAY,
       acquisition: "plan_purchase",
       plan: "Plan A",
+      plan_source: "capture",
       external_ref: null,
       external_ref_withheld: false,
       ordinal: 1,
@@ -266,6 +304,7 @@ describe("PositionsPanel (#390)", () => {
       })),
       position: position(),
       unallocated_value: null,
+      lots_total: { quantity: "4.000000", cost_basis: null, market_value: null, unrealized_gain: null },
       total: lots.length,
       next_cursor: null,
       summary: {
@@ -280,6 +319,8 @@ describe("PositionsPanel (#390)", () => {
         basis_unknown_quantity: "4.000000",
         cost_basis: null,
         capture: null,
+        over_count: "0",
+        count_source: "events",
       },
     });
     const tracked = position({ tracks_lots: true, open_lots: 1 });
@@ -307,9 +348,7 @@ describe("PositionsPanel (#390)", () => {
       const { user } = renderWithProviders(
         <PositionsPanel accountId="acct-1" />,
       );
-      await user.click(
-        await screen.findByRole("button", { name: "Record buy of ACME" }),
-      );
+      await choose(user, "ACME", "Record buy…");
       const picker = await screen.findByLabelText("This purchase is lot…");
       expect(picker).toHaveValue("lot-1");
       expect(screen.getAllByRole("option")).toHaveLength(2); // the lot and "A new lot"
@@ -346,9 +385,7 @@ describe("PositionsPanel (#390)", () => {
       const { user } = renderWithProviders(
         <PositionsPanel accountId="acct-1" />,
       );
-      await user.click(
-        await screen.findByRole("button", { name: "Record buy of ACME" }),
-      );
+      await choose(user, "ACME", "Record buy…");
       const picker = await screen.findByLabelText("This purchase is lot…");
       expect(picker).toHaveValue("choose");
       expect(screen.getByRole("option", { name: "Choose…" })).toBeDisabled();
@@ -392,7 +429,7 @@ describe("PositionsPanel (#390)", () => {
         }),
       });
       const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
-      await user.click(await screen.findByRole("button", { name: "Record buy of ACME" }));
+      await choose(user, "ACME", "Record buy…");
       await screen.findByLabelText("This purchase is lot…");
       await user.type(screen.getByLabelText("Shares bought of ACME"), "4");
       await user.type(screen.getByLabelText("Price per share of ACME"), "25");
@@ -416,9 +453,7 @@ describe("PositionsPanel (#390)", () => {
       const { user } = renderWithProviders(
         <PositionsPanel accountId="acct-1" />,
       );
-      await user.click(
-        await screen.findByRole("button", { name: "Record buy of ACME" }),
-      );
+      await choose(user, "ACME", "Record buy…");
       await user.selectOptions(
         await screen.findByLabelText("This purchase is lot…"),
         "",
@@ -456,9 +491,13 @@ describe("PositionsPanel (#390)", () => {
         position({ id: "pos-0", symbol: "SOLD", quantity: "0.000000", market_value: "0.0000" }),
       ]),
     });
-    renderWithProviders(<PositionsPanel accountId="acct-1" />);
-    expect(await screen.findByRole("button", { name: "Close SOLD" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Record split of SOLD" })).not.toBeInTheDocument();
+    const { user } = renderWithProviders(<PositionsPanel accountId="acct-1" />);
+    await screen.findByRole("button", { name: "More actions for SOLD" });
+    expect(await rowMenuItems(user, screen.getByText("SOLD").closest("tr")!)).toEqual([
+      "Set quantity…",
+      "Record buy…",
+      "Close",
+    ]);
   });
 
   it("adds a position and shows the server's refusal", async () => {

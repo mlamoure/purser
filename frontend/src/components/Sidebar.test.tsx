@@ -76,7 +76,7 @@ describe("Sidebar", () => {
     expect(href("Transactions")).toBe("/transactions");
     expect(href("Spending")).toBe("/spending");
     expect(href("Bills & income")).toBe("/schedules");
-    expect(href("Investments")).toBe("/holdings");
+    expect(href("Investments")).toBe("/investments");
     expect(href("All accounts")).toBe("/accounts");
     expect(href("Import")).toBe("/import");
     expect(href("Settings")).toBe("/settings");
@@ -117,6 +117,34 @@ describe("Sidebar", () => {
     expect(apiMock.GET).toHaveBeenCalledWith("/accounts", {
       params: { query: { include_balances: true, include_hidden: false, include_closed: false } },
     });
+  });
+
+  it("puts investment accounts under Brokerage, Retirement and Other when they span groups (#1343)", async () => {
+    const brokerage = { type: "brokerage", investment_kind: "brokerage", investment_group: "brokerage", tax_treatment: "taxable" } as const;
+    renderShell("/", ok([
+      accountOut({ id: "i-ira", name: "Example IRA", ...brokerage, investment_kind: "traditional_ira",
+        investment_group: "retirement", tax_treatment: "tax_deferred", path: "assets.ira", balance: "2000.00" }),
+      accountOut({ id: "i-tax", name: "Example Brokerage", ...brokerage, path: "assets.brokerage", balance: "1000.50" }),
+      accountOut({ id: "i-hsa", name: "Example HSA", ...brokerage, investment_kind: "hsa", investment_group: "other",
+        tax_treatment: "tax_free", path: "assets.hsa", balance: "300.00" }),
+    ]));
+    const investments = await within(sidebar()).findByRole("list", { name: "Investments" });
+    expect(within(sidebar()).getByRole("button", { name: "Investments, $3,300.50" })).toBeInTheDocument();
+    const heads = within(investments).getAllByRole("list").map((list) => list.getAttribute("aria-label"));
+    expect(heads).toEqual(["Brokerage", "Retirement", "Other"]);
+    expect(within(investments).getByText("Retirement").parentElement).toHaveTextContent("Retirement, $2,000.00");
+    expect(within(within(investments).getByRole("list", { name: "Retirement" })).getByRole("link"))
+      .toHaveAccessibleName("Example IRA, $2,000.00");
+  });
+
+  it("keeps one group of investment accounts without sub-headings", async () => {
+    renderShell("/", ok([
+      accountOut({ id: "i-1", name: "Example Brokerage", type: "brokerage", investment_group: "brokerage", path: "assets.b1" }),
+      accountOut({ id: "i-2", name: "Example Stock Plan", type: "brokerage", investment_group: "brokerage", path: "assets.b2" }),
+    ]));
+    const investments = await within(sidebar()).findByRole("list", { name: "Investments" });
+    expect(within(investments).queryAllByRole("list")).toHaveLength(0);
+    expect(within(investments).getAllByRole("link")).toHaveLength(2);
   });
 
   it("says when the accounts could not load, or there are none", async () => {

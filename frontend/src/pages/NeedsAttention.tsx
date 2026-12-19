@@ -32,6 +32,7 @@ import {
   ProblemMarker,
   ReviewAccountLinks,
   reviewAccounts,
+  StalePricesList,
   SuggestionCards,
   TypeHeading,
   UncategorizedCounts,
@@ -42,6 +43,7 @@ import {
   ClosedTargetRulesList,
   useLateBills,
   useReviewSummary,
+  useStalePrices,
   useUnmatchedEntries,
   type Sort,
 } from "../components/AttentionTypes";
@@ -304,11 +306,31 @@ function TypeBody({
           }
         </BodyState>
       );
+    case "stale_prices":
+      return <StalePricesBody account={account} focus={focus} nothing={nothing} />;
     case "suggestions":
       return <SuggestionCards type={type} account={account} sort={sort} focus={focus} />;
     default:
       return null;
   }
+}
+
+/** Holdings valued at a stale price (#1457), one account at a time. */
+function StalePricesBody({
+  account,
+  focus,
+  nothing,
+}: {
+  account: string;
+  focus: string | null;
+  nothing: React.ReactNode;
+}) {
+  const read = useStalePrices(account);
+  return (
+    <BodyState query={read} what="the holdings">
+      {(rows) => (rows.length ? <StalePricesList accounts={rows} focus={focus} /> : nothing)}
+    </BodyState>
+  );
 }
 
 function ClosedTargetRulesBody({ nothing }: { nothing: React.ReactNode }) {

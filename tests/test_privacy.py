@@ -30,7 +30,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from tests import plaid_fake
+from tests import bank_text, plaid_fake
 from tests.conftest import MCP_HTTP_TIMEOUT, PinnedClock, now, today
 from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     LiveServer,
@@ -256,7 +256,8 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
         assert r.status_code in ok, r.text
     tx_ids = []
     for i, (payee, category, amount, description, status) in enumerate(ROWS):
-        r = c.post(
+        r = bank_text.post(
+            c,
             "/transactions",
             json={
                 "account": "assets.checking",
@@ -305,7 +306,8 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
         },
     )
     assert r.status_code in ok, r.text
-    r = c.post(
+    r = bank_text.post(
+        c,
         "/transactions",
         json={
             "account": "assets.checking",
@@ -419,7 +421,8 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
         (SALE_ROW[0], today() - timedelta(days=1), SALE_ROW[1]),
         (BUY_ROW[0], today() - timedelta(days=1), BUY_ROW[1]),
     ):
-        r = c.post(
+        r = bank_text.post(
+            c,
             "/transactions",
             json={
                 "account": "assets.broker",
@@ -432,6 +435,10 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
         )
         assert r.status_code in ok, r.text
     _seed_purchases(c, broker)
+    # A lot, for one lot's performance (its figures are amounts, #1344).
+    lines = c.get("/holdings/portfolio", params={"account": broker}).json()["accounts"][0]["lines"]
+    cnrb = next(line["position_id"] for line in lines if line["symbol"] == "CNRB")
+    a_lot = c.get(f"/positions/{cnrb}/lots").json()["lots"][0]["id"]
     # A hand-valued asset (#566): its purchase and one later change, which
     # the canary's reverse_value_change undoes.
     r = c.post("/accounts", json={"name": "House", "type": "property", "path": "assets.house"})
@@ -462,6 +469,7 @@ def seeded(admin_client: TestClient) -> dict[str, Any]:
     agent = c.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]}).json()
     return {
         "token": agent["token"],
+        "lot": a_lot,
         "value_change": value_changes[-1],
         "tx_ids": tx_ids,
         "late_bill": late_bill,
@@ -882,7 +890,15 @@ def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         ("detect_schedules", {}),
         # Lots and awards (#393): refs are external ids, plan labels narrative.
         ("list_lots", {"account": "assets.broker", "symbol": "CNRY", "status": "all"}),
+        ("investment_performance", {"lot": seeded["lot"]}),
         ("list_awards", {"account": "assets.broker"}),
+        # The tax picture (#1346): its tiles, the year's sales and the lots.
+        ("tax_summary", {}),
+        ("tax_summary", {"section": "sales"}),
+        ("tax_summary", {"section": "unsold"}),
+        ("tax_summary", {"section": "losses"}),
+        # What if I sell (#1347): a lot piece's basis, proceeds, gain and plan.
+        ("sell_estimate", {"account": "assets.broker", "symbol": "CNRB", "quantity": "1"}),
         # Budgets (#706): names and notes are narrative, a line's own
         # figures single amounts; actuals and totals are aggregates.
         ("list_budgets", {}),
@@ -933,6 +949,8 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             },
         ),
         ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
+        # A memo (decision 413): the answer echoes it, withheld with descriptions.
+        ("set_memo", {"transaction_id": seeded["tx_ids"][0], "memo": DESCRIPTIONS[0]}),
         # The matched bank row's history (#981): the settlement as a change.
         ("get_transaction_history", {"transaction_id": seeded["tx_ids"][5]}),
         # A manual pending row splits in place (its id stays), then un-splits
@@ -1056,7 +1074,7 @@ def _assert_clean(
 
 
 # Free text that quotes its row's amount (#981): a history renders a
-# description edit and a void's note itself, so ``withhold=amount`` must
+# memo (decision 413) and a void's note itself, so ``withhold=amount`` must
 # scrub the number from them and name ``amount`` in ``withheld``.
 QUOTED_AMOUNT = "-42.17"
 QUOTING_DESCRIPTION = "refund of 42.17 pending"
@@ -1066,7 +1084,7 @@ QUOTING_NOTE = "charged 42.17 twice"
 @pytest.fixture
 def quoting(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
     """Two rows of QUOTED_AMOUNT whose history quotes it in free text: one
-    whose description the agent token changed to QUOTING_DESCRIPTION, one
+    whose memo the agent token set to QUOTING_DESCRIPTION, one
     the person voided with QUOTING_NOTE. ``{"edited": the edited row's
     head, "zero": the void row}``."""
     out: dict[str, str] = {}
@@ -1085,7 +1103,7 @@ def quoting(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
         out[key] = resp.json()["id"]
     resp = admin_client.patch(
         f"/transactions/{out['edited']}",
-        json={"description": QUOTING_DESCRIPTION},
+        json={"memo": QUOTING_DESCRIPTION},
         headers={"Authorization": f"Bearer {seeded['token']}"},
     )
     assert resp.status_code == 200, resp.text
@@ -1109,9 +1127,10 @@ def assert_quoted_amount_withheld(history: dict[str, Any]) -> None:
 
 
 # A transaction's history whose change details quote everything a call can
-# withhold (#1003): an agent's edit of its amount, payee and description, the
-# new description quoting the new amount as a whole number, and a person's
-# void whose note quotes it too. Voided, so no aggregate holds its amounts.
+# withhold (#1003): an imported row whose bank text is planted (decision 413:
+# History's created.bank_text), an agent's edit of its amount and payee with a
+# memo quoting the new amount as a whole number, and a person's void whose
+# note quotes it too. Voided, so no aggregate holds its amounts.
 HISTORY_AMOUNTS = ("-2381.47", "-13579.00")
 HISTORY_WHOLE = ("13579", "13,579")
 HISTORY_PAYEES = ("Brindlewood Movers", "Cobaltine Storage")
@@ -1121,25 +1140,29 @@ HISTORY_TEXTS = ("CANARY-HIST-LIMA", "CANARY-HIST-MIKE", "CANARY-HIST-NOTE")
 @pytest.fixture
 def history_row(seeded: dict[str, Any], admin_client: TestClient) -> str:
     """The head of the seeded history (HISTORY_*)."""
-    resp = admin_client.post(
-        "/transactions",
-        json={
-            "account": "assets.checking",
-            "category": "expenses.groceries",
-            "amount": HISTORY_AMOUNTS[0],
-            "date": max(today() - timedelta(days=2), today().replace(day=1)).isoformat(),
-            "payee": HISTORY_PAYEES[0],
-            "description": HISTORY_TEXTS[0],
-            "status": "posted",
-        },
-    )
-    assert resp.status_code in (200, 201), resp.text
+    from purser import db, ledger
+    from purser.core import ledger as core
+
+    with db.get_sessionmaker().begin() as session:
+        row = ledger.create_flat_transaction(
+            session,
+            account_ref="assets.checking",
+            category_ref="expenses.groceries",
+            amount=Decimal(HISTORY_AMOUNTS[0]),
+            date=max(today() - timedelta(days=2), today().replace(day=1)),
+            payee_name=HISTORY_PAYEES[0],
+            description=HISTORY_TEXTS[0],
+            requested_status=core.Status.POSTED,
+            origin=core.Origin.IMPORT,
+            token=None,
+        )
+        first = str(row.stable_id)
     resp = admin_client.patch(
-        f"/transactions/{resp.json()['id']}",
+        f"/transactions/{first}",
         json={
             "amount": HISTORY_AMOUNTS[1],
             "payee": HISTORY_PAYEES[1],
-            "description": f"{HISTORY_TEXTS[1]} paid {HISTORY_WHOLE[0]}",
+            "memo": f"{HISTORY_TEXTS[1]} paid {HISTORY_WHOLE[0]}",
         },
         headers={"Authorization": f"Bearer {seeded['token']}"},
     )
@@ -1158,8 +1181,13 @@ def assert_history_withheld(history: dict[str, Any], fields: list[str]) -> None:
     edit and void are there, and no detail repeats a withheld value, an
     amount in any spelling included; ``withheld`` names each one."""
     actions = [c["action"] for c in history["changes"]]
-    assert actions == ["voided", "edited"], history
-    details = json.dumps([c.get("detail") for c in history["changes"]], ensure_ascii=False)
+    # The void, the memo (decision 413) and the edit.
+    assert actions == ["voided", "edited", "edited"], history
+    details = json.dumps(
+        [c.get("detail") for c in history["changes"]]
+        + [(history.get("created") or {}).get("bank_text")],
+        ensure_ascii=False,
+    )
     leaks: list[str] = []
     if "amount" in fields:
         leaks += [a for a in HISTORY_AMOUNTS if _amount_at(details, a) >= 0]
@@ -1168,6 +1196,9 @@ def assert_history_withheld(history: dict[str, Any], fields: list[str]) -> None:
         leaks += [p for p in HISTORY_PAYEES if p in details]
     if "description" in fields:
         leaks += [t for t in HISTORY_TEXTS if t in details]
+    elif history.get("created") is not None:
+        # The bank text is read in History when descriptions are not withheld.
+        assert history["created"].get("bank_text") == HISTORY_TEXTS[0], history
     assert not leaks, (leaks, details)
     assert set(fields) <= set(history["withheld"]), history
     if fields == ["amount"]:
@@ -1292,7 +1323,9 @@ class TestCanary:
 
         by_tool = {a["tool"]: a for a in answers}
         search = by_tool["search_transactions"]["structured"]
-        assert search["withheld"] == ["amount", "payee"]
+        # A row's memo (decision 413) is withheld with descriptions.
+        assert search["withheld"] == ["amount", "description", "payee"]
+        assert all("memo" not in i for i in search["items"])
         assert all(i["payee"].startswith("py_") for i in search["items"] if i["payee"])
         assert all("amount" not in i for i in search["items"])
 
@@ -1562,7 +1595,7 @@ class TestReferences:
                         "category": "expenses.dining",
                         "amount": "-1.00",
                         "date_": today().isoformat(),
-                        "description": f"lunch at {ref}",
+                        "memo": f"lunch at {ref}",
                     },
                 ),
                 (
@@ -1898,6 +1931,28 @@ class TestIdentifiersSurvive:
             s.text("Rent: monthly on assets.checking") == "[withheld]: monthly on assets.checking"
         )
         assert s.text("76") == "py_dddddddddd"  # a number-like payee is still a payee
+
+    def test_a_date_keeps_its_day_when_an_amount_is_withheld(self) -> None:
+        """#1427: a dropped -15.00 is spelled ``15`` too, and the day of
+        ``2026-12-15`` must not be taken for it."""
+        from purser import privacy
+
+        s = privacy.Scrubber(
+            withheld={"amount"},
+            emits=privacy.Emits(amount=("amount",)),
+            dictionary=privacy.Dictionary(),
+        )
+        out = privacy.scrub(
+            {
+                "amount": "-15.0000",
+                "date": "2026-12-15",
+                "at": "2026-12-15T10:15:00+00:00",
+                "note": "refund of 15",
+            },
+            s,
+        )
+        assert out["date"] == "2026-12-15" and out["at"] == "2026-12-15T10:15:00+00:00"
+        assert "amount" not in out and out["note"] == "refund of [withheld]"
 
     def test_an_account_named_like_a_payee_keeps_its_path_end_to_end(
         self, seeded: dict[str, Any], live_server: LiveServer, admin_client: TestClient

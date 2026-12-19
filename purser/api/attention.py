@@ -17,6 +17,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
+from purser.live.topics import BUDGETS, FEEDS, FINANCE, SETTINGS, live
 
 # Not a path the web app uses as a page: a browser loading a REST path
 # directly reaches the route, not the app (the page is /needs-attention).
@@ -40,10 +41,11 @@ class AttentionKindOut(BaseModel):
 
 class AttentionTypeOut(BaseModel):
     key: str = Field(
-        description="late_bills · reconciliation_adjustments · sign_changes · "
-        "bank_connections · rules_to_closed_accounts · payment_variations · "
+        description="late_bills · unmatched_entries · reconciliation_adjustments · "
+        "sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · "
         "possible_transfers · split_entries · uncategorized · recommended_schedules · "
-        "category_rules · uncategorized_other · confirmed_automatically, or a suggestion "
+        "category_rules · uncategorized_other · stale_prices · confirmed_automatically, "
+        "or a suggestion "
         "kind added later (its own type at level decide, titled from the kind)"
     )
     title: str
@@ -87,6 +89,7 @@ class AttentionSummaryOut(BaseModel):
 
 
 @router.get("/summary", dependencies=[disclose(NOTHING)])
+@live(*FINANCE, BUDGETS, FEEDS, SETTINGS)
 def attention_summary(
     token: ReadToken, session: DbSession, account: str | None = None
 ) -> AttentionSummaryOut:

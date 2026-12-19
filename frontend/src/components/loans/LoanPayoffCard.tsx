@@ -50,17 +50,17 @@ function curveLines(id: Exclude<Series, "history">, curve: PayoffCurve): TrendLi
     redraw: id === "what_if",
     stepped: true,
   };
-  const balance = { id, ...style, points: chartPoints(curve.points), color: stroke(id) };
-  return id === "original" ? [balance] : [balance, { ...interestLine(id, curve.points), ...style }];
+  return [
+    { id, ...style, points: chartPoints(curve.points), color: stroke(id) },
+    { ...interestLine(id, curve.points), ...style },
+  ];
 }
 
-function interestLine(id: Exclude<Series, "original">, points: LoanPoint[]): TrendLine {
+function interestLine(id: Series, points: LoanPoint[]): TrendLine {
   return {
     id: `${id}-interest`,
     color: stroke(id, true),
-    points: points.flatMap(({ date, cumulative_interest }) => cumulative_interest == null
-      ? []
-      : [{ date, balance: cumulative_interest }]),
+    points: points.map(({ date, cumulative_interest }) => ({ date, balance: cumulative_interest })),
   };
 }
 
@@ -189,14 +189,18 @@ export function LoanPayoffCard({
   const comparisonSummary = scenarioSummary(payoff);
 
   const money = (amount: string | null) => formatMoney(amount, { currency: payoff.currency });
-  const hoverRows = (date: string) => (date <= payoff.as_of ? ["history"] as Series[] : chartKeys.slice(1)).map((id) => {
+  // Up to today: what was recorded against what the original schedule would
+  // have been (decision 350); after it, every projection.
+  const hoverRows = (date: string) => (date <= payoff.as_of ? ["history", "original"] as Series[] : chartKeys.slice(1)).map((id) => {
     const curve = id === "history" ? null : payoff.curves[id];
+    // The original schedule's interest counts from the loan's start, not from today.
+    const paid = id === "original" ? "0" : payoff.interest_paid_to_date;
     const point = id === "history" ? payoff.history.find((p) => p.date === date)
-      : curve ? valueOn(curve, date, payoff.interest_paid_to_date) : undefined;
+      : curve ? valueOn(curve, date, paid) : undefined;
     return {
       label: STYLE[id].label,
       balance: money(point?.balance_owed ?? null),
-      interest: id === "original" ? "" : money(point?.cumulative_interest ?? null),
+      interest: money(point?.cumulative_interest ?? null),
     };
   });
   const datedBalance = `From the balance on ${formatDate(payoff.as_of)} (${money(payoff.balance_owed)}).`;
@@ -221,11 +225,12 @@ export function LoanPayoffCard({
         drawKey={payoff.account_id}
         todayLine
         height={288}
+        valueSteps
         header={(point) => point && (
           <span className="text-xs text-muted-foreground">
             {formatDate(point.date)}
             <span className="sr-only">
-              {hoverRows(point.date).map((row) => ` ${row.label}, balance ${row.balance}${row.interest ? `, interest ${row.interest}` : ""}.`).join("")}
+              {hoverRows(point.date).map((row) => ` ${row.label}, balance ${row.balance}, interest ${row.interest}.`).join("")}
             </span>
           </span>
         )}
@@ -256,7 +261,7 @@ export function LoanPayoffCard({
       />
       <div aria-label="Chart legend" role="group" className="space-y-2 text-xs text-muted-foreground">
         <PayoffLegend label="Balance" series={chartKeys} />
-        <PayoffLegend label="Interest" series={chartKeys.filter((id) => id !== "original")} interest />
+        <PayoffLegend label="Interest" series={chartKeys} interest />
       </div>
       <PayoffComparison payoff={payoff} whatIfRow={whatIfRow} whatIfCurve={whatIfCurve} onceAmount={payoff.what_if?.once_amount} />
       <section aria-labelledby={summaryId} className="space-y-3 rounded-lg bg-loan-scenario/10 p-3 sm:p-4">

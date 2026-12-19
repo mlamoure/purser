@@ -5,8 +5,8 @@ import { useFormatTimestamp } from "../../lib/clock";
 import { meQuery } from "../../lib/me";
 import { QueryState } from "../../components/QueryState";
 import type { components } from "../../api/schema";
-import { Hint } from "../../components/Tooltip";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
+import { RowMenu } from "../../components/RowMenu";
 import { CopyButton } from "../wizard/CopyButton";
 
 type UserOut = components["schemas"]["UserOut"];
@@ -187,44 +187,49 @@ export default function Users() {
                       {u.password_reset_expires_at && <Badge variant="amber">reset code out</Badge>}
                     </Td>
                     <Td className="whitespace-nowrap">{formatTimestamp(u.created_at)}</Td>
-                    <Td className="space-x-1 space-y-1">
-                      {u.has_password && u.id !== myId && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={reset.isPending}
-                          onClick={() => confirmReset(u)}
-                        >
-                          Reset password
-                        </Button>
-                      )}
-                      {u.password_reset_expires_at && (
-                        <Hint text={`The code works until ${formatTimestamp(u.password_reset_expires_at)}`}>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={cancelReset.isPending}
-                            onClick={() => {
-                              setResetError(null);
-                              cancelReset.mutate(u);
-                            }}
-                          >
-                            Cancel reset code
-                          </Button>
-                        </Hint>
-                      )}
-                      {u.has_oidc && (
-                        <Hint text={u.oidc_issuer && `Linked through ${u.oidc_issuer}`}>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={unlink.isPending}
-                            onClick={() => confirmUnlink(u)}
-                          >
-                            Unlink SSO
-                          </Button>
-                        </Hint>
-                      )}
+                    <Td className="text-right">
+                      {/* The user's own actions in one ⋯ menu (#1498, decision 418). */}
+                      <RowMenu
+                        name={u.email}
+                        actions={[
+                          ...(u.has_password && u.id !== myId
+                            ? [
+                                {
+                                  key: "reset",
+                                  label: "Reset password…",
+                                  disabled: reset.isPending,
+                                  onSelect: () => confirmReset(u),
+                                },
+                              ]
+                            : []),
+                          ...(u.password_reset_expires_at
+                            ? [
+                                {
+                                  key: "cancel-reset",
+                                  label: "Cancel reset code",
+                                  hint: `The code works until ${formatTimestamp(u.password_reset_expires_at)}`,
+                                  disabled: cancelReset.isPending,
+                                  onSelect: () => {
+                                    setResetError(null);
+                                    cancelReset.mutate(u);
+                                  },
+                                },
+                              ]
+                            : []),
+                          ...(u.has_oidc
+                            ? [
+                                {
+                                  key: "unlink",
+                                  label: "Unlink SSO…",
+                                  hint: u.oidc_issuer ? `Linked through ${u.oidc_issuer}` : undefined,
+                                  destructive: true,
+                                  disabled: unlink.isPending,
+                                  onSelect: () => confirmUnlink(u),
+                                },
+                              ]
+                            : []),
+                        ]}
+                      />
                     </Td>
                   </tr>
                 ))}

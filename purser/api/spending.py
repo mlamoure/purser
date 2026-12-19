@@ -20,6 +20,7 @@ from purser.api.disclosure import Emits, disclose
 from purser.api.posting_accounts import PostingAccountsQuery
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
+from purser.live.topics import BUDGETS, LEDGER, SCHEDULES, live
 
 router = APIRouter(prefix="/spending", tags=["spending"])
 
@@ -84,6 +85,7 @@ class SpendingSummaryOut(BaseModel):
 
 
 @router.get("/summary", dependencies=[disclose(Emits(payee=True))])
+@live(LEDGER, SCHEDULES, BUDGETS)
 def spending_summary(
     token: ReadToken,
     session: DbSession,

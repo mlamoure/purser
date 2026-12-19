@@ -13,6 +13,7 @@ from sqlalchemy import Engine, text
 
 from purser import crypto
 from purser.core import forecasting as core_forecasting
+from tests import bank_text
 from tests.conftest import today
 from tests.revision_rows import exact_revision
 
@@ -560,7 +561,8 @@ class TestSchedulesApi:
             ("-1500.00", mortgage_day, "expenses.housing", "Mortgage"),
             ("2000.00", payday, "income.salary", "Paycheck"),
         ]:
-            client.post(
+            bank_text.post(
+                client,
                 "/transactions",
                 json={
                     "account": "assets.checking",
@@ -1287,7 +1289,7 @@ class TestTransferInstanceOverride:
 
         # A label on an existing posted transfer leaves both sides intact.
         before = _legs(client, manual_posted)
-        label = client.patch(f"/transactions/{manual_posted}", json={"description": "Card"})
+        label = client.patch(f"/transactions/{manual_posted}", json={"payee": "Card"})
         assert label.status_code == 200, label.text
         manual_posted = label.json()["id"]
         assert _legs(client, manual_posted) == before
@@ -1482,7 +1484,8 @@ class TestInstanceLabels:
         sid = _bill(client)["id"]
         first, second = list(_live(client, sid))
         client.patch(f"/transactions/{first}", json={"amount": "-99.00"})  # an override: pins
-        labelled = client.patch(f"/transactions/{second}", json={"description": "My gym"})
+        # A person's own note on an occurrence is its memo (decision 413): no pin.
+        labelled = client.patch(f"/transactions/{second}", json={"memo": "My gym"})
         assert labelled.status_code == 200, labelled.text
         live = _live(client, sid)
         assert (live[first]["pinned"], live[second]["pinned"]) == (True, False)
@@ -1490,8 +1493,9 @@ class TestInstanceLabels:
         client.patch(f"/schedules/{sid}", json={"payee": "Fitness club"})
         pinned, custom = _tx(client, first), _tx(client, second)
         assert (pinned["description"], pinned["payee"]) == ("Fitness club", "Fitness club")
-        assert (custom["description"], custom["payee"]) == ("My gym", "Fitness club")
-        # The pinned amount stays; the label-edited row still follows the rule.
+        assert (custom["description"], custom["payee"]) == ("Fitness club", "Fitness club")
+        assert custom["memo"] == "My gym"
+        # The pinned amount stays; the memo'd row still follows the rule.
         client.patch(f"/schedules/{sid}", json={"amount": "-65.00"})
         live = _live(client, sid)
         assert (live[first]["amount"], live[first]["pinned"]) == ("-99.0000", True)
@@ -1546,7 +1550,6 @@ class TestResetInstance:
             json={
                 "amount": "-99.00",
                 "date": (date.fromisoformat(slot) - timedelta(days=2)).isoformat(),
-                "description": "Gym (annual fee)",
                 "payee": "Someone Else",
                 "category": "expenses.fitness",
             },
@@ -1743,14 +1746,14 @@ class TestLabelPinStateMachine:
             @rule(index=st.integers(0, 3), text_=_LABEL_TEXT, payee=st.booleans())
             def label(self, index: int, text_: str, payee: bool) -> None:
                 tid = self._target(index)
-                body = {"payee": text_} if payee and not self.transfer else {"description": text_}
+                # A person's own text on an occurrence is its memo (decision
+                # 413): no pin, and the rule's label stays its description.
+                body = {"payee": text_} if payee and not self.transfer else {"memo": text_}
                 resp = client.patch(f"/transactions/{tid}", json=body)
                 assert resp.status_code == 200, resp.text
                 if "payee" in body:
                     # The payee row is shared by normalized name.
                     self.payee[tid] = text_
-                else:
-                    self.description[tid] = text_
 
             @rule(index=st.integers(0, 3), cents=st.integers(1, 99999), shift=st.booleans())
             def override(self, index: int, cents: int, shift: bool) -> None:

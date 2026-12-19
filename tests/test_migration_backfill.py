@@ -556,8 +556,9 @@ def test_rotation_rewraps_position_event_notes(scratch_db: tuple[Config, sa.Engi
     with engine.begin() as conn:
         account = conn.execute(
             sa.text(
-                "INSERT INTO accounts (name, type, path, holdings_source)"
-                " VALUES ('Plan', 'brokerage', 'assets.plan', 'manual') RETURNING id"
+                "INSERT INTO accounts (name, type, path, holdings_source, investment_kind,"
+                " investment_group, tax_treatment) VALUES ('Plan', 'brokerage', 'assets.plan',"
+                " 'manual', 'brokerage', 'brokerage', 'taxable') RETURNING id"
             )
         ).scalar_one()
         position = conn.execute(

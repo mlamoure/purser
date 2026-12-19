@@ -82,7 +82,9 @@ def latest_holdings(
     transit is kept: it is worth that cash (decision 104). A feed row is
     returned as the bank sent it, zero shares included, valued on read when
     the feed values it at 0 (decision 92)."""
-    return overlay.as_held(
+    from purser.holdings import lots
+
+    held_rows = overlay.as_held(
         session,
         [
             h
@@ -90,38 +92,48 @@ def latest_holdings(
             if not (h.source == "manual" and h.quantity == 0 and not h.in_transit)
         ],
     )
+    # A feed line's cost from its lots when they hold every share (decision
+    # 365), and where every line's cost comes from: read here, never stored.
+    return lots.with_line_costs(session, account_id, held_rows, as_of or clock.ledger_today())
+
+
+def _row_market_value(h: Any) -> Any:
+    """The market value of one snapshot row (``h`` must be the
+    ``HoldingsSnapshot`` alias named ``h``, which ``overlay.FEED_VALUE_SQL``
+    refers to): its stored value, or for a feed row with none what a stored
+    close makes it (decision 92; evaluated only for those rows; NULL without
+    a close). A manual row with no value (no close, out of range) is worth
+    its cash in transit alone, NULL without any: the shares add nothing, the
+    cash still counts (decision 104, #1389). The allocation history sums it
+    by class (#1345)."""
+    return case(
+        (
+            and_(
+                h.source == "feed",
+                h.quantity > 0,
+                or_(h.market_value.is_(None), h.market_value == 0),
+            ),
+            literal_column(overlay.FEED_VALUE_SQL),
+        ),
+        else_=func.coalesce(h.market_value, h.in_transit),
+    )
 
 
 def _set_market_value(h: Any) -> Any:
     """The market value of one snapshot set, as an aggregate over its rows
-    (``h`` must be the ``HoldingsSnapshot`` alias named ``h``, which
-    ``overlay.FEED_VALUE_SQL`` refers to). A feed row with no stored value
-    adds what a stored close makes it (decision 92), folded into the one
-    aggregate (evaluated only for those rows), so a set costs no extra round
-    trip. Shared by :func:`holdings_addends` and :func:`net_worth_on`, so
-    the account surfaces and net worth value a set one way."""
-    return func.coalesce(
-        func.sum(
-            case(
-                (
-                    and_(
-                        h.source == "feed",
-                        h.quantity > 0,
-                        or_(h.market_value.is_(None), h.market_value == 0),
-                    ),
-                    literal_column(overlay.FEED_VALUE_SQL),
-                ),
-                else_=h.market_value,
-            )
-        ),
-        0,
-    )
+    valued by :func:`_row_market_value`, folded into the one aggregate, so a
+    set costs no extra round trip. Shared by :func:`holdings_addends` and
+    :func:`net_worth_on`, so the account surfaces and net worth value a set
+    one way."""
+    return func.coalesce(func.sum(_row_market_value(h)), 0)
 
 
 def holdings_addends(
     session: Session,
     account_ids: list[uuid.UUID] | None = None,
     as_of: date_type | None = None,
+    *,
+    live: bool = False,
 ) -> dict[uuid.UUID, tuple[Decimal, date_type]]:
     """Presentation overlay for account surfaces (DESIGN §8, decision 50):
     the market value of the latest holdings snapshot at or before ``as_of``
@@ -133,6 +145,11 @@ def holdings_addends(
     (``ledger.account_balances()`` for the listing surfaces,
     ``balances.balance_asof(as_of)`` for the point-in-time ones). Returning a
     total instead would force one basis on all of them.
+
+    With ``live`` the addend is for the LIVE postings basis, which holds
+    every posting whatever its date, so a trade's cash still in transit is
+    already in it: the set's ``in_transit`` is left out of the addend and
+    the cash counts once (decision 104, #1385).
 
     Accounts at/past their close date are omitted so a stale snapshot never resurrects
     a closed account. Zero-valued snapshots are omitted too — an account with
@@ -151,10 +168,13 @@ def holdings_addends(
         latest = latest.where(HoldingsSnapshot.account_id.in_(account_ids))
     latest_cte = latest.cte("latest_holdings")
     h = aliased(HoldingsSnapshot, name="h")
+    value = _set_market_value(h)
+    if live:
+        value = value - func.coalesce(func.sum(h.in_transit), 0)
     stmt = (
         select(
             h.account_id,
-            _set_market_value(h),
+            value,
             latest_cte.c.as_of,
             Account.closed_at,
         )
@@ -215,10 +235,12 @@ def reported_balances(
 
     Contrast :func:`account_balance_at`, whose basis is the STORED running
     balance at a date. The two bases differ deliberately (DESIGN §3.5): this
-    one includes future-dated rows, that one stops at ``as_of``.
+    one includes future-dated rows, that one stops at ``as_of``. Including
+    them, it holds a trade's cash in transit, so the overlay leaves that
+    cash out (``holdings_addends``' ``live``, #1385).
     """
     postings = ledger_service.account_balances(session, account_ids)
-    markets = holdings_addends(session, account_ids, as_of=as_of)
+    markets = holdings_addends(session, account_ids, as_of=as_of, live=True)
     # Union, not just the postings keys: a holdings-only brokerage has no
     # postings row at all and must still report its overlay.
     ids = account_ids if account_ids is not None else list({*postings, *markets})
@@ -253,13 +275,15 @@ def account_balance_at(
 # Same LATERAL last-row-<=-d shape as balances._SERIES, for the holdings
 # overlay. One indexed seek per requested date instead of a query per date.
 # GROUP BY as_of then LIMIT 1 = the total of the newest snapshot SET at or
-# before d (a snapshot is many symbol rows sharing one as_of).
+# before d (a snapshot is many symbol rows sharing one as_of). A row with no
+# value counts its cash in transit, as ``_row_market_value`` values it.
 _HOLDINGS_SERIES = text(
     """
 SELECT d::date AS as_of, h.market, h.snapshot_as_of
 FROM unnest(CAST(:dates AS date[])) AS d
 LEFT JOIN LATERAL (
-    SELECT COALESCE(SUM(market_value), 0) AS market, as_of AS snapshot_as_of
+    SELECT COALESCE(SUM(COALESCE(market_value, in_transit)), 0) AS market,
+           as_of AS snapshot_as_of
     FROM holdings_snapshots
     WHERE account_id = CAST(:a AS UUID) AND as_of <= d
     GROUP BY as_of
@@ -423,7 +447,11 @@ def _in_net_worth() -> Any:
 
 
 def _postings_by_day(
-    session: Session, first: date_type, last: date_type
+    session: Session,
+    first: date_type,
+    last: date_type,
+    *,
+    account_ids: Sequence[uuid.UUID] | None = None,
 ) -> dict[uuid.UUID, list[tuple[date_type, Decimal]]]:
     """Every real account's pending/posted posting sums by date through
     ``last``, oldest first, with everything dated before ``first`` folded
@@ -431,11 +459,12 @@ def _postings_by_day(
     account's sum over all its rows dated on or before that day. Every row,
     not chain heads: net worth is a sum over all rows (decision 37's
     registered divergence from the running-balance store). One statement for
-    every account and every day."""
+    every account and every day (or the accounts named: the investment
+    series reads the same sums, #1344)."""
     # Grouped by the output column, not a second copy of the expression: each
     # copy would carry its own bind parameter, and Postgres groups by text.
     bucket: Any = literal_column("bucket")
-    rows = session.execute(
+    stmt = (
         select(
             Posting.account_id,
             func.greatest(Transaction.date, first).label("bucket"),
@@ -451,6 +480,9 @@ def _postings_by_day(
         .group_by(Posting.account_id, bucket)
         .order_by(Posting.account_id, bucket)
     )
+    if account_ids is not None:
+        stmt = stmt.where(Posting.account_id.in_(list(account_ids)))
+    rows = session.execute(stmt)
     out: dict[uuid.UUID, list[tuple[date_type, Decimal]]] = {}
     for account_id, day, total in rows:
         out.setdefault(account_id, []).append((day, Decimal(total)))
@@ -710,6 +742,60 @@ def account_balance_history(
     )
 
 
+@dataclass(frozen=True)
+class AccountChartHistory:
+    """An account's history for a chart, as ``/balance/history`` and the
+    balance chart read (#1333) both answer it: the window answered (a named
+    window the history does not cover answers as ``all``), the windows it
+    covers, the sampled history, and the earlier low a coarse sampling would
+    hide when the window's low is its last day."""
+
+    label: str | None
+    ranges: list[str]
+    history: BalanceHistory
+    low_before_end: tuple[date_type, Decimal] | None
+
+
+def account_chart_history(
+    session: Session,
+    account: Account,
+    *,
+    range_: str,
+    start: date_type | None = None,
+    end: date_type | None = None,
+    max_points: int = CHART_MAX_POINTS,
+) -> AccountChartHistory:
+    """The one calculation behind an account's history chart. ``start``
+    overrides ``range_``; ``end`` defaults to the ledger day. Raises
+    :class:`LedgerError` when ``end`` is before ``start``."""
+    window_end = end or clock.ledger_today()
+    first = account_first_activity(session, account)
+    ranges = offered_ranges(first, window_end)
+    label: str | None = None
+    if start is not None:
+        window_start = start
+    else:
+        # A window the history does not cover draws the same as all, and
+        # answers as all (#1208).
+        label = range_ if range_ in ranges else "all"
+        window_start = chart_window_start(label, window_end, first)
+    if window_end < window_start:
+        raise LedgerError("end must be >= start")
+    history = account_balance_history(
+        session, account, start=window_start, end=window_end, max_points=max_points
+    )
+    # A forecast replaces today's sampled value. If it was the minimum,
+    # a coarser sampling interval could otherwise hide the earlier low.
+    low_before_end = None
+    if history.interval_days > 1 and history.low is not None and history.low[0] == history.end:
+        low_before_end, _ = account_window_extremes(
+            session, account, start=history.start, end=history.end - timedelta(days=1)
+        )
+    return AccountChartHistory(
+        label=label, ranges=ranges, history=history, low_before_end=low_before_end
+    )
+
+
 # The named windows a chart offers (#1208), each ending on the ledger day; the
 # fixed ones by length in days, `ytd` from January 1, `all` from the first
 # day of history.
@@ -801,6 +887,39 @@ def net_worth_history(
         current=current,
         change=change,
         change_pct=change_pct,
+    )
+
+
+@dataclass(frozen=True)
+class NetWorthChartHistory:
+    """Net worth history for a chart, as ``/networth/history`` and the net
+    worth chart read (#1333) answer it: the window answered, the windows the
+    ledger's history covers, its first day and the sampled history."""
+
+    label: str
+    ranges: list[str]
+    first: date_type | None
+    history: NetWorthHistory
+
+
+def net_worth_chart_history(
+    session: Session, *, range_: str | None, today: date_type
+) -> NetWorthChartHistory:
+    """The one calculation behind the net worth chart (#1208): without
+    ``range_`` it opens at ``1y`` when the history covers a year, else
+    ``all``; a window the history does not cover answers as ``all``."""
+    first = history_start(session)
+    ranges = offered_ranges(first, today)
+    if range_ is None:
+        label = "1y" if "1y" in ranges else "all"
+    else:
+        label = range_ if range_ in ranges else "all"
+    start = chart_window_start(label, today, first)
+    return NetWorthChartHistory(
+        label=label,
+        ranges=ranges,
+        first=first,
+        history=net_worth_history(session, start=start, end=today),
     )
 
 

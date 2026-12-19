@@ -8,6 +8,7 @@ import { ATTENTION_PAGE, useAttentionFollowsMutations } from "./lib/attention";
 import SourceFooter from "./components/SourceFooter";
 import { AppShell } from "./components/Sidebar";
 import Login from "./pages/Login";
+import Authorize from "./pages/Authorize";
 import ResetPassword from "./pages/ResetPassword";
 import Wizard from "./pages/Wizard";
 import Dashboard from "./pages/Dashboard";
@@ -29,16 +30,16 @@ import SettingsOverview from "./pages/settings/Overview";
 import General from "./pages/settings/General";
 import Connections from "./pages/settings/Connections";
 import Categories from "./pages/settings/Categories";
-import Rules from "./pages/settings/Rules";
+import Rules, { RulesTabs } from "./pages/settings/Rules";
 import AiCategorization from "./pages/settings/AiCategorization";
 import MarketData from "./pages/settings/MarketData";
-import Holdings from "./pages/Holdings";
+import Investments from "./pages/Investments";
 import Holding from "./pages/Holding";
 import AgentsApi from "./pages/settings/AgentsApi";
 import AgentUiIntegration from "./pages/settings/AgentUiIntegration";
 import AskBefore from "./pages/settings/AskBefore";
 import Events from "./pages/settings/Events";
-import Tokens from "./pages/settings/Tokens";
+import SignedInDevices from "./pages/settings/SignedInDevices";
 import Security from "./pages/settings/Security";
 import Users from "./pages/settings/Users";
 import AuditLog from "./pages/settings/AuditLog";
@@ -50,11 +51,12 @@ const PAGE_TITLES: [string, string][] = [
   [ATTENTION_PAGE, "Needs attention"],
   ["/transactions", "Transactions"],
   ["/spending", "Spending"],
-  ["/holdings", "Investments"],
+  ["/investments", "Investments"],
   ["/schedules", "Bills & income"],
   ["/budgets", "Budgets"],
   ["/import", "Import"],
   ["/selection", "Selected transactions"],
+  ["/authorize", "Sign in an app"],
 ];
 
 export function pageTitle(pathname: string): string | null {
@@ -93,12 +95,16 @@ const MOVED_ROUTES: [string, string][] = [
   ["/settings/advanced", "/settings/general"],
   ["/connections", "/settings/connections"],
   ["/tokens", "/settings/agents"],
+  // Sign-ins became Signed-in devices (#1330).
+  ["/settings/agents/sign-ins", "/settings/agents/devices"],
   ["/users", "/settings/users"],
   ["/audit", "/settings/audit"],
   // The review queue dissolved into the registers (issue #112).
   ["/review", "/"],
   // Search across every account became Transactions (#818).
   ["/search", "/transactions"],
+  // Holdings became the Investments page, with tabs (#1343).
+  ["/holdings", "/investments"],
 ];
 
 function Moved({ to }: { to: string }) {
@@ -161,6 +167,12 @@ export default function App() {
     );
   }
 
+  // A native client's sign-in (#1330): its consent line stands alone, outside
+  // the app's shell, once the person is signed in.
+  if (location.pathname === "/authorize") {
+    return <Authorize onSignOut={() => me.refetch()} />;
+  }
+
   return (
     <AppShell>
       {me.data.inert === true && (
@@ -176,7 +188,7 @@ export default function App() {
         <Route path="/accounts" element={<Accounts />} />
         <Route path="/accounts/:accountId" element={<AccountRegister />} />
         <Route path="/accounts/:accountId/holdings/:symbol" element={<Holding />} />
-        <Route path="/holdings" element={<Holdings />} />
+        <Route path="/investments" element={<Investments />} />
         <Route path="/transactions" element={<Transactions />} />
         <Route path="/spending" element={<Spending />} />
         <Route path="/schedules" element={<Schedules />} />
@@ -191,11 +203,15 @@ export default function App() {
             <Route index element={<Categories />} />
             <Route path="ai" element={<AiCategorization />} />
           </Route>
-          <Route path="rules" element={<Rules />} />
+          <Route path="rules" element={<RulesTabs />}>
+            <Route index element={<Rules kind="categorize" />} />
+            <Route path="rename" element={<Rules kind="rename" />} />
+            <Route path="transfers" element={<Rules kind="transfer_link" />} />
+          </Route>
           <Route path="market-data" element={<MarketData />} />
           <Route path="agents" element={<SettingsTabs />}>
             <Route index element={<AgentsApi />} />
-            <Route path="sign-ins" element={<Tokens part="sessions" />} />
+            <Route path="devices" element={<SignedInDevices />} />
             <Route path="events" element={<Events />} />
             <Route path="ask-before" element={<AskBefore />} />
             <Route path="ui-integration" element={<AgentUiIntegration />} />

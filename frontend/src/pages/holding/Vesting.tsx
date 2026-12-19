@@ -12,6 +12,9 @@ import { formatDate } from "../../lib/dates";
 import { compareMoney, formatMoney, moneySign, sumMoney } from "../../lib/money";
 import { cn } from "../../lib/utils";
 import { fmtQuantity } from "../Positions";
+import { NamedBy, Rename } from "./Name";
+import { Pickable } from "../../agent-ui/Pickable";
+import { lotAnchor } from "../../agent-ui/holdingAnchors";
 
 type Award = components["schemas"]["AwardOut"];
 type Vest = components["schemas"]["VestOut"];
@@ -78,7 +81,8 @@ export function Vesting({ accountId, symbol, currency, openLot }: {
                 )} />
             </div>
             {[...data.awards].sort((a, b) => Number(isFullyVested(a)) - Number(isFullyVested(b))).map((award) => (
-              <AwardSchedule key={award.id} award={award} today={today} currency={currency} openLot={openLot} />
+              <AwardSchedule key={award.id} award={award} today={today} currency={currency} openLot={openLot}
+                accountId={accountId} symbol={symbol} />
             ))}
           </Card>
         );
@@ -91,8 +95,10 @@ function isFullyVested(award: Award) {
   return compareMoney(award.vested_quantity, award.granted_quantity) === 0;
 }
 
-function AwardSchedule({ award, today, currency, openLot }: {
+function AwardSchedule({ award, today, currency, openLot, accountId, symbol }: {
   award: Award;
+  accountId: string;
+  symbol: string;
   today: string | null;
   currency: string;
   openLot: OpenLot;
@@ -113,7 +119,14 @@ function AwardSchedule({ award, today, currency, openLot }: {
     <section className="space-y-3 rounded-lg border border-border p-3">
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="text-sm font-semibold">{award.plan ?? "Equity award"}</h3>
+          <div className="flex flex-wrap items-center gap-x-2">
+            <h3 className="text-sm font-semibold">{award.plan ?? "Equity award"}</h3>
+            <NamedBy source={award.plan_source} on={award.created_at} />
+            <Rename name={award.plan} what="award" save={async (plan) => {
+              const { error } = await api.PATCH("/awards/{award_id}", { params: { path: { award_id: award.id } }, body: { plan } });
+              if (error) throw new Error(errorDetail(error));
+            }} />
+          </div>
           <p className={muted}>
             {granted}
             {fullyVested ? ` · fully vested${end && rows.every((row) => row.status === "vested") ? ` ${formatDate(end)}` : ""}`
@@ -147,7 +160,11 @@ function AwardSchedule({ award, today, currency, openLot }: {
             </thead>
             <tbody>
               {rows.map((row) => (
-                <tr key={row.id}>
+                // A vested row's lot is a lot to ask about (#1341 2c); an
+                // award is neither a lot nor a holding.
+                <Pickable key={row.id} anchor={row.lot_id ? lotAnchor(accountId, symbol, row.lot_id) : undefined}
+                  label={`Lot · ${symbol} · vested ${formatDate(row.vest_date)}`}>
+                <tr>
                   <Th scope="row" className="text-foreground">{formatDate(row.vest_date)}</Th>
                   <Td className={numeric}>{fmtQuantity(vestUnits(row))}</Td>
                   <Td><VestStatus vest={row} next={award.next_vest_date} today={today} /></Td>
@@ -159,6 +176,7 @@ function AwardSchedule({ award, today, currency, openLot }: {
                       onClick={(event) => openLot(row.lot_id!, event.currentTarget)}>{formatDate(row.vest_date)}</button>
                   ) : "—"}</Td>
                 </tr>
+                </Pickable>
               ))}
             </tbody>
             <tfoot className="font-semibold">

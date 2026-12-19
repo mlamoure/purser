@@ -10,7 +10,8 @@
  * Checking, money out → category Fitness" — with paths turned into names. A
  * clause this parser does not recognize is shown as the server wrote it, so
  * a new clause shape degrades to the raw text, never to nothing. The raw
- * form stays on the page for whoever needs it. */
+ * form stays on the page for whoever needs it. A clause on the description
+ * reads "bank text" (#1488): the words the bank sent. */
 
 import { formatDate } from "../../lib/dates";
 import { formatMoney } from "../../lib/money";
@@ -19,8 +20,8 @@ import type { PathName } from "../../lib/names";
 
 const FIELD: Record<string, string> = {
   payee: "payee",
-  description: "description",
-  payee_or_description: "payee or description",
+  description: "bank text",
+  payee_or_description: "payee or bank text",
 };
 const MODE: Record<string, string> = {
   equals: "is",

@@ -167,8 +167,8 @@ describe("attention widget", () => {
   it("a click issues exactly the item's action and leaves the card decided", async () => {
     const { host, act } = fakeHost();
     render(DEMO, host);
-    fireEvent.click(getByRole(item(2), "button", { name: "Confirm" }));
-    await waitFor(() => expect(getByText(item(2), "✓ Confirm")).toBeTruthy());
+    fireEvent.click(getByRole(item(2), "button", { name: "Confirm match" }));
+    await waitFor(() => expect(getByText(item(2), "✓ Confirm match")).toBeTruthy());
     expect(act).toHaveBeenCalledTimes(1);
     expect(act).toHaveBeenCalledWith("decide_suggestion", { suggestion_id: ID(2), decision: "accept" });
     // Decided: no decisions left on the card, no Undo (no MCP tool undoes it), still linkable.
@@ -243,9 +243,9 @@ describe("attention widget", () => {
     const { host, act } = fakeHost();
     act.mockResolvedValueOnce({ ok: false, data: null, error: "proposal already decided" });
     render(DEMO, host);
-    fireEvent.click(getByRole(item(2), "button", { name: "Confirm" }));
+    fireEvent.click(getByRole(item(2), "button", { name: "Confirm match" }));
     await waitFor(() => expect(getByRole(item(2), "alert").textContent).toBe("proposal already decided"));
-    expect(getByRole(item(2), "button", { name: "Confirm" })).toBeTruthy();
+    expect(getByRole(item(2), "button", { name: "Confirm match" })).toBeTruthy();
     expect(host.tellModel).not.toHaveBeenCalled();
   });
 

@@ -3,17 +3,21 @@ import { useQuery } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { components } from "../../api/schema";
-import { GainText } from "../../components/HoldingsCard";
-import { holdingLinkStyle } from "../../components/HoldingLinks";
+import { GainText, holdingLinkStyle } from "../../components/HoldingLinks";
 import { QueryState } from "../../components/QueryState";
 import { StatTile } from "../../components/StatTile";
-import { Badge, Button } from "../../components/ui";
+import { Badge, Button, ErrorText } from "../../components/ui";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
 import { formatMoney } from "../../lib/money";
 import { fmtQuantity } from "../Positions";
+import { NamedBy, Rename } from "./Name";
+import { useAgentUi } from "../../agent-ui/AgentProvider";
+import type { LotAnchor } from "../../agent-ui/holdingAnchors";
+import { VOID_CLOSED_CONFIRM, useVoidClosedLot } from "./closedLots";
 
 type Lot = components["schemas"]["LotDetailOut"];
+type Disposition = components["schemas"]["DispositionOut"];
 
 const ACQUISITION: Record<string, string> = {
   buy: "Buy",
@@ -46,18 +50,23 @@ export function LotTerm({ term, longOn }: { term: "short" | "long"; longOn?: str
   );
 }
 
-export function LotDrawer({ selection, accountId, accountName, symbol, currency, onClose }: {
+export function LotDrawer({ selection, accountId, accountName, symbol, currency, onClose, ask, readOnly = false }: {
   selection: { id: string; trigger: HTMLButtonElement };
+  /** The lot to ask the agent about (#1341 2c). */
+  ask?: LotAnchor;
   accountId: string;
   accountName: string;
   symbol: string;
   currency: string;
   onClose: () => void;
+  /** A closed account: nothing to void. */
+  readOnly?: boolean;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const heading = useId();
   const { id, trigger } = selection;
+  const agent = useAgentUi();
   const lot = useQuery({
     queryKey: ["lot", id],
     queryFn: async () => {
@@ -91,20 +100,50 @@ export function LotDrawer({ selection, accountId, accountName, symbol, currency,
               {lot.data ? `Lot acquired ${formatDate(lot.data.acquired_on)}` : "Lot details"}
             </h2>
             {lot.data && (
-              <div className="flex flex-wrap items-start gap-2 text-sm text-muted-foreground">
-                <span>{lotSource(lot.data.acquisition)}{lot.data.plan && ` · ${lot.data.plan}`}</span>
-                <span>·</span>
-                <div><LotTerm term={lot.data.term} longOn={lot.data.long_on} /></div>
-              </div>
+              <>
+                <div className="flex flex-wrap items-start gap-2 text-sm text-muted-foreground">
+                  {(lot.data.acquisition !== "unknown" || lot.data.plan) && (
+                    <>
+                      <span>{[lot.data.acquisition !== "unknown" && lotSource(lot.data.acquisition), lot.data.plan]
+                        .filter(Boolean).join(" · ")}</span>
+                      <span>·</span>
+                    </>
+                  )}
+                  <div><LotTerm term={lot.data.term} longOn={lot.data.long_on} /></div>
+                </div>
+                {lot.data.status !== "voided" && (
+                  <div className="flex flex-wrap items-center gap-x-2">
+                    <NamedBy source={lot.data.plan_source} on={lot.data.plan_named_on} />
+                    <Rename name={lot.data.plan} what="lot" save={async (plan) => {
+                      const { error } = await api.PATCH("/lots/{lot_id}", { params: { path: { lot_id: id } }, body: { plan } });
+                      if (error) throw new Error(errorDetail(error));
+                    }} />
+                  </div>
+                )}
+              </>
             )}
           </div>
-          <Button ref={closeButton} type="button" variant="ghost" className="min-h-11 shrink-0 px-2"
-            onClick={onClose}>
-            <X aria-hidden="true" className="size-4" /> Close
-          </Button>
+          <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
+            {ask && agent?.canAsk && agent.summary && (
+              // The drawer is modal: asking closes it and opens the request
+              // at the lot's row.
+              <Button type="button" variant="outline" size="sm" className="border-agent-border text-agent"
+                onClick={() => {
+                  const label = `Lot · ${symbol} · ${lot.data ? formatDate(lot.data.acquired_on) : "lot"}`;
+                  onClose();
+                  agent.openPopover([{ anchor: ask, label, element: trigger }], "question", undefined, trigger);
+                }}>
+                Ask {agent.summary.agent.name}
+              </Button>
+            )}
+            <Button ref={closeButton} type="button" variant="ghost" className="min-h-11 shrink-0 px-2"
+              onClick={onClose}>
+              <X aria-hidden="true" className="size-4" /> Close
+            </Button>
+          </div>
         </header>
         <QueryState query={lot} what="lot">
-          {(data) => <DrawerContent lot={data} accountId={accountId} currency={currency} />}
+          {(data) => <DrawerContent lot={data} accountId={accountId} currency={currency} readOnly={readOnly} />}
         </QueryState>
       </div>
     </dialog>
@@ -122,7 +161,12 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
 const tile = "rounded-lg bg-muted/50 px-3 py-2";
 const small = "text-xs text-muted-foreground";
 
-function DrawerContent({ lot, accountId, currency }: { lot: Lot; accountId: string; currency: string }) {
+function DrawerContent({ lot, accountId, currency, readOnly }: {
+  lot: Lot;
+  accountId: string;
+  currency: string;
+  readOnly: boolean;
+}) {
   const money = (value: string | null | undefined) => formatMoney(value, { currency });
   const { opening, vest } = lot;
   const openedOn = opening?.occurred_on ?? vest?.date ?? lot.acquired_on;
@@ -175,7 +219,9 @@ function DrawerContent({ lot, accountId, currency }: { lot: Lot; accountId: stri
               <div className={small}>+{fmtQuantity(lot.opened_quantity)} shares{price != null && ` at ${money(price)}`} · basis {money(lot.cost_basis)}</div>
             )}
           </li>
-          {lot.disposition_rows.filter((row) => row.live).map((row) => (
+          {lot.disposition_rows.filter((row) => row.live).map((row) => row.origin === "capture" ? (
+            <ClosedLotItem key={row.id} row={row} accountId={accountId} currency={currency} readOnly={readOnly} />
+          ) : (
             <li key={row.id}>
               <div className="text-sm font-medium">{formatDate(row.disposed_on)} · {row.event_kind === "sell"
                 ? "Sold" : "Transferred out"} {fmtQuantity(row.quantity)} shares</div>
@@ -198,5 +244,49 @@ function DrawerContent({ lot, accountId, currency }: { lot: Lot; accountId: stri
         Lots come from your broker&apos;s lot list and from the buys, vests and sales recorded for this account.
       </p>
     </>
+  );
+}
+
+/** A closed lot a capture drew from this lot (decision 366): the broker's
+ * figures, the capture it came with, and Void. It moved no shares and no
+ * cash, so it has no register row. */
+function ClosedLotItem({ row, accountId, currency, readOnly }: {
+  row: Disposition;
+  accountId: string;
+  currency: string;
+  readOnly: boolean;
+}) {
+  const money = (value: string | null | undefined) => formatMoney(value, { currency });
+  const voidRow = useVoidClosedLot();
+  const captures = useQuery({
+    queryKey: ["captures", accountId, "lots"],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/accounts/{account_id}/captures", {
+        params: { path: { account_id: accountId }, query: { kind: "lots", limit: 200 } },
+      });
+      if (!data || error) throw new Error(errorDetail(error));
+      return data;
+    },
+  });
+  const asOf = captures.data?.find((capture) => capture.id === row.capture_id)?.as_of;
+  return (
+    <li>
+      <div className="text-sm font-medium">{formatDate(row.disposed_on)} · {row.proceeds == null
+        ? "Transferred out" : "Sold"} {fmtQuantity(row.quantity)} shares</div>
+      <div className={small}>{asOf ? `Closed lot from the capture of ${formatDate(asOf)}` : "Closed lot from a capture"}</div>
+      <div className={small}>
+        {row.proceeds == null ? "No sale" : `Proceeds ${money(row.proceeds)}`} · basis {money(row.cost_basis)} · gain{" "}
+        <GainText amount={row.realized_gain} pct={null} currency={currency} />
+        {row.term && `, ${row.term === "long" ? "long-term" : "short-term"}`}
+        {row.wash_sale_adjustment != null && ` · wash sale ${money(row.wash_sale_adjustment)}`}
+      </div>
+      {!readOnly && (
+        <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={voidRow.isPending}
+          onClick={() => { if (window.confirm(VOID_CLOSED_CONFIRM)) voidRow.mutate(row.id); }}>
+          Void
+        </Button>
+      )}
+      {voidRow.error && <ErrorText>{voidRow.error.message}</ErrorText>}
+    </li>
   );
 }

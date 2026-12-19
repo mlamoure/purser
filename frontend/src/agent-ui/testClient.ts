@@ -55,6 +55,13 @@ export function createMockAgentUi({
       requests.clear();
       queued = 0;
     },
+    async getQuestions() {
+      return {
+        figure: { question: ["How is this figure worked out?", "Which holdings helped most and which hurt?"], change: [] },
+        lot: { question: ["When does this lot turn long-term?"], change: ["Correct this lot's cost basis."] },
+        many: { question: ["Compare these.", "Which did better over the period, and why?"], change: [] },
+      };
+    },
     async save(changes) {
       if (changes.icon && !["smart_toy", "terminal", "memory", "psychology", "rocket_launch"].includes(changes.icon)) {
         throw new Error(`No Material icon is named '${changes.icon}'`);

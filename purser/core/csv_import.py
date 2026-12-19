@@ -193,8 +193,8 @@ def _parse_date(raw: str, date_format: str) -> date_type:
 
 def _parse_amount(raw: str) -> Decimal:
     """Decimal only. Strips ``$``, thousands commas, and whitespace; reads
-    ``(1,234.56)`` accountant negatives. Anything else is a clear error — never
-    a float."""
+    ``(1,234.56)`` accountant negatives. Anything else, an infinity or a NaN
+    included, is a clear error — never a float."""
     text = raw.strip()
     if not text:
         raise CsvParseError("empty amount cell")
@@ -207,6 +207,8 @@ def _parse_amount(raw: str) -> Decimal:
         value = Decimal(text)
     except InvalidOperation as exc:
         raise CsvParseError(f"invalid amount: {raw!r}") from exc
+    if not value.is_finite():
+        raise CsvParseError(f"invalid amount: {raw!r}")
     return -value if negative else value
 
 
@@ -282,7 +284,10 @@ def parse_csv(
         except CsvParseError as exc:
             # Name the row (#1013): its line in the file.
             raise CsvParseError(f"CSV line {line_number}: {exc}") from None
-        amount = _parse_amount(_cell(row, indices, "amount"))
+        try:
+            amount = _parse_amount(_cell(row, indices, "amount"))
+        except CsvParseError as exc:
+            raise CsvParseError(f"CSV line {line_number}: {exc}") from None
         payee = _cell(row, indices, "payee").strip() or None
         memo = _cell(row, indices, "memo").strip() or None
         category, transfer = core_qif.parse_category_label(_cell(row, indices, "category"))

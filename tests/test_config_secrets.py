@@ -493,7 +493,8 @@ class TestNoSecretInOutput:
             raise AssertionError("ran past the settings check")
 
         monkeypatch.setattr(cli, "_run_migrations_checked", touched)
-        monkeypatch.setattr("uvicorn.run", touched)
+        monkeypatch.setattr("purser.servers.run", touched)
+        monkeypatch.setattr("purser.tls.prepare", touched)
         monkeypatch.setattr("purser.admin.rotate_key.run_rotate", touched)
         monkeypatch.setattr("purser.seed.seed_demo_command", touched)
         cases = _failures(tmp_path, all_secrets, monkeypatch)

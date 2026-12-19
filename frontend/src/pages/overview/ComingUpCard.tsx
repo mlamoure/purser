@@ -8,9 +8,9 @@ import { Link } from "react-router-dom";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
-import { forecastQuery } from "../../lib/accountChart";
+import { balanceChartQuery, type BalanceChartOut } from "../../lib/accountChart";
 import { addDays, formatDate } from "../../lib/dates";
-import { compareMoney, formatEstimate, formatMoney, moneySign } from "../../lib/money";
+import { formatEstimate, formatMoney, moneySign } from "../../lib/money";
 import { accountNamesQuery, useAccountNames } from "../../lib/names";
 import { expectedRowView } from "../../lib/registerViews";
 import { acrossAccountsRow } from "../../lib/transfers";
@@ -22,7 +22,6 @@ import { shortDay } from "./format";
 import { useSettledToday } from "../../lib/clock";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
-type ForecastOut = components["schemas"]["ForecastOut"];
 type AccountOut = components["schemas"]["AccountOut"];
 
 /** Days ahead the card looks. */
@@ -51,19 +50,11 @@ async function soonestExpected(start: string, end: string): Promise<TransactionO
   return [...rows].reverse();
 }
 
-/** The lowest projected balance in a forecast (today's balance included)
- * and its day. */
-export function forecastLow(forecast: ForecastOut): { balance: string; date: string | null } {
-  let low: { balance: string; date: string | null } = { balance: forecast.start_balance, date: null };
-  for (const day of forecast.days) {
-    if (compareMoney(day.balance, low.balance) < 0) low = { balance: day.balance, date: day.date };
-  }
-  return low;
-}
-
 /** The "Coming up" card (#826): the next 30 days of expected transactions,
  * soonest first, each linking to its account, and how low each checking
- * account gets in that time. */
+ * account gets in that time: the account's balance chart read with the
+ * forecast alone (#1333), so its lowest point and the day it first goes
+ * under zero or the minimum are the Balance card's figures. */
 async function scheduleOccurrence(scheduleId: string, transactionId: string): Promise<Anchor> {
   // An overridden due date can move an occurrence away from its rule's slot.
   const { data, error } = await api.GET("/schedules/{schedule_id}", {
@@ -116,7 +107,7 @@ export function ComingUpCard() {
   const accounts = useAccounts();
   const checking = (accounts.data ?? []).filter((a) => a.type === "checking").slice(0, CHECKING_SHOWN);
   const forecasts = useQueries({
-    queries: checking.map((a) => forecastQuery(a.id, COMING_UP_DAYS)),
+    queries: checking.map((a) => balanceChartQuery(a.id, "off", COMING_UP_DAYS)),
   });
 
   return (
@@ -172,20 +163,20 @@ export function ComingUpCard() {
                     : transactionLabel(text, amount, t.date),
                 }}
                 fields={fields}
-                className="flex items-center gap-3 border-t border-border py-2 text-sm"
+                className="flex items-start gap-3 border-t border-border py-2 text-sm"
               >
               {(tag, previous) => <>
                 <span className="w-12 shrink-0 text-muted-foreground">
                   {fields.date}
                   <PreviousValue previous={previous?.("date")} current={fields.date} />
                 </span>
-                <span className="min-w-0 flex-1 truncate">
+                <span className="min-w-0 flex-1 break-words">
                   {accountId ? (
                     <Link
                       // A hand entry dated today waits for the bank (Unmatched);
                       // every other expected row is a plan (Upcoming, #1186).
                       to={`/accounts/${accountId}?status=${expectedRowView(t, today ?? t.date)}&transaction=${t.id}`}
-                      className="hover:underline"
+                      className="font-medium hover:underline"
                     >
                       {text}
                     </Link>
@@ -193,14 +184,14 @@ export function ComingUpCard() {
                     text
                   )}
                   {t.account_path && (
-                    <span className="ml-2 text-xs text-muted-foreground">{fields.account}</span>
+                    <span className="block text-xs text-muted-foreground">{fields.account}</span>
                   )}
                   <PreviousValue previous={previous?.("text")} current={fields.text} />
                   <PreviousValue previous={previous?.("account")} current={fields.account} />
                 </span>
                 <span
                   className={cn(
-                    "whitespace-nowrap font-semibold",
+                    "whitespace-nowrap font-semibold tabular-nums",
                     isEstimate ? "text-muted-foreground" : moneySign(amount) > 0 && "text-success",
                   )}
                 >
@@ -251,26 +242,38 @@ function ForecastLine({
   query,
 }: {
   account: AccountOut;
-  query: { data?: ForecastOut; error: Error | null; isLoading: boolean };
+  query: { data?: BalanceChartOut; error: Error | null; isLoading: boolean };
 }) {
   if (query.error)
     return <ErrorText>{`Could not load the ${account.name} forecast: ${query.error.message}`}</ErrorText>;
-  if (!query.data) return null;
+  const low = query.data?.tiles.lowest;
+  if (!query.data || !low) return null;
   const currency = account.currency;
-  const low = forecastLow(query.data);
-  const floor = query.data.min_balance;
-  const belowZero = moneySign(low.balance) < 0;
-  const belowFloor = floor != null && compareMoney(low.balance, floor) < 0;
-  const when = low.date ? ` on ${formatDate(low.date)}` : "";
+  // Each line the forecast crosses, with its first day, in the order the
+  // days come: "below its minimum balance of $250.00 on Nov 22, 2026 and
+  // below zero on Nov 25, 2026".
+  const crossings = query.data.alerts
+    .filter((a) => a.kind === "below_minimum" || a.kind === "below_zero")
+    .sort((a, b) => a.date.localeCompare(b.date) || (a.kind === "below_minimum" ? -1 : 1));
+  const line = (a: (typeof crossings)[number]) =>
+    `below ${a.kind === "below_zero" ? "zero" : `its minimum balance of ${formatMoney(a.threshold, { currency })}`}`;
+  // What the opening balance already is ("is below zero now"), then the
+  // lines the forecast crosses ("falls below zero on Nov 25, 2026").
+  const now = crossings.filter((a) => a.opening).map(line);
+  const ahead = crossings.filter((a) => !a.opening).map((a) => `${line(a)} on ${formatDate(a.date)}`);
+  const words = [
+    ...(now.length ? [`is ${now.join(" and ")} now`] : []),
+    ...(ahead.length ? [`falls ${ahead.join(" and ")}`] : []),
+  ];
   // The line opens the account's forecast (#1144), whatever its type's default.
   const forecastLink = `/accounts/${account.id}?forecast=${COMING_UP_DAYS}`;
-  if (belowZero || belowFloor) {
+  if (words.length > 0) {
     return (
-      <p className="font-medium text-warning">
+      <p className="font-medium text-warning" data-testid="coming-up-alert">
         <Link to={forecastLink} className="hover:underline">
-          {account.name} falls to {formatMoney(low.balance, { currency })}
-          {when},{" "}
-          {belowZero ? "below zero" : `below its minimum balance of ${formatMoney(floor, { currency })}`}.
+          <span className="font-semibold">{account.name}</span> {words.join(" and ")}, lowest{" "}
+          <span className="whitespace-nowrap font-semibold tabular-nums">{formatMoney(low.value, { currency })}</span> on{" "}
+          {formatDate(low.date)}.
         </Link>
       </p>
     );
@@ -278,7 +281,9 @@ function ForecastLine({
   return (
     <p className="text-muted-foreground">
       <Link to={forecastLink} className="hover:underline">
-        {account.name} stays above {formatMoney(low.balance, { currency })} for the next {COMING_UP_DAYS} days.
+        <span className="font-semibold text-foreground">{account.name}</span> stays above{" "}
+        <span className="whitespace-nowrap font-semibold tabular-nums">{formatMoney(low.value, { currency })}</span>{" "}
+        for the next {COMING_UP_DAYS} days.
       </Link>
     </p>
   );

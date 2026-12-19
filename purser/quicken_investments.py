@@ -468,6 +468,10 @@ class _AccountPlan:
     # A count Purser holds for a later day than the file's last, that differs
     # from it (#898).
     later_counts: list[dict[str, Any]] = field(default_factory=list)
+    # Where the cutoff joins the file's counts to Purser's (#1219): a
+    # position the file still holds that Purser has no count of from the
+    # cutoff, and a count that differs across the join.
+    cutoff_notes: list[dict[str, Any]] = field(default_factory=list)
     # The first row Purser holds on the account from any source (#896).
     first_held_row: date_type | None = None
     cutoff_check: dict[str, Any] | None = None
@@ -507,9 +511,17 @@ def _steps(
     under it: the sum of what they held at the end of every day any of them
     changed, a count below zero read as zero. Returns the steps, the days the
     file shows a count below zero, the splits folded into a share count and
-    the days after today left out."""
+    the days after today left out.
+
+    A step carries the day's shares added or removed with no cash (#1344),
+    a removal at most what the day began with, so the count never goes below
+    zero on its way to the day's."""
     series = [p.holdings() for p in positions]
-    days = sorted({point.on for one in series for point in one})
+    in_kind: dict[date_type, Decimal] = {}
+    for position in positions:
+        for day, units in position.in_kind().items():
+            in_kind[day] = in_kind.get(day, ZERO) + units
+    days = sorted({point.on for one in series for point in one} | set(in_kind))
     negative = sum(1 for one in series for point in one if point.quantity < 0)
     steps: list[history.Step] = []
     folded = future = 0
@@ -533,11 +545,14 @@ def _steps(
             if whole is None:
                 folded += 1
             split = whole
-        if quantity == previous and split is None:
+        moved = max(in_kind.get(day, ZERO), -previous)
+        if quantity == previous and split is None and not moved:
             continue
-        if not steps and quantity == 0 and split is None:
+        if not steps and quantity == 0 and split is None and not moved:
             continue  # a history never starts by holding nothing
-        steps.append(history.Step(day, quantity.quantize(core.QUANTITY_QUANT), split))
+        steps.append(
+            history.Step(day, quantity.quantize(core.QUANTITY_QUANT), split, in_kind=moved)
+        )
         previous = quantity
     return steps, negative, folded, future
 
@@ -617,6 +632,11 @@ def _plan_account(
                 plan.needs_symbol.append(position.security)
                 continue
             by_symbol.setdefault(symbol, []).append(position)
+    feed = (
+        _feed_holdings(session, account.id, first_feed, claimed=set(by_symbol))
+        if account is not None and source_kind == "feed" and first_feed is not None
+        else None
+    )
     for symbol in sorted(by_symbol):
         positions = by_symbol[symbol]
         steps, negative, folded, future = _steps(positions, cutoff=mapped.cutoff, today=today)
@@ -637,9 +657,24 @@ def _plan_account(
             plan.conflicts.append(
                 {"security": item.name, "reason": "position", "detail": planned.conflict}
             )
-        elif planned.position is not None and steps and source_kind == "manual":
-            later = _later_count(session, planned.position, steps[-1])
-            if later is not None:
+        else:
+            note = None
+            if steps and mapped.cutoff is not None and account is not None:
+                note = _cutoff_note(session, plan, item, planned.position, feed)
+                if note is not None:
+                    plan.cutoff_notes.append(note)
+            later = (
+                _later_count(session, planned.position, steps[-1])
+                if planned.position is not None and steps and source_kind == "manual"
+                else None
+            )
+            # The join at the cutoff is the cutoff note's to report (or, for a
+            # 0 on the cutoff day, to leave unsaid): never twice.
+            joined = later is not None and (
+                (note is not None and note["purser_on"] == later[0])
+                or later == (mapped.cutoff, ZERO)
+            )
+            if later is not None and not joined:
                 plan.later_counts.append(
                     {
                         "security": item.name,
@@ -654,23 +689,183 @@ def _plan_account(
     return plan
 
 
+@dataclass
+class _FeedHoldings:
+    """The feed's first holdings on an account (#1219): per identifier, read
+    as the import reads a symbol (``core.normalize_symbol``; an identifier
+    that is no ticker, a fund's description say, is kept as sent), its share
+    count, None when a row of it has none. ``unclaimed_tickers`` and
+    ``unclaimed_names`` are the identifiers no symbol of the file takes that
+    a hint may offer: neither a line with no share count (cash, or a value
+    alone) nor the feed's ``UNKNOWN`` fallback for a holding it could not
+    name."""
+
+    day: date_type
+    counts: dict[str, Decimal | None]
+    unclaimed_tickers: list[str]
+    unclaimed_names: list[str]
+
+
+def _feed_holdings(
+    session: Session, account_id: uuid.UUID, day: date_type, *, claimed: Collection[str]
+) -> _FeedHoldings:
+    counts: dict[str, Decimal | None] = {}
+    names: set[str] = set()
+    for raw, quantity, missing in session.execute(
+        select(
+            HoldingsSnapshot.symbol,
+            func.sum(HoldingsSnapshot.quantity),
+            func.count() - func.count(HoldingsSnapshot.quantity),
+        )
+        .where(
+            HoldingsSnapshot.account_id == account_id,
+            HoldingsSnapshot.as_of == day,
+            HoldingsSnapshot.source == "feed",
+        )
+        .group_by(HoldingsSnapshot.symbol)
+    ):
+        try:
+            key = core.normalize_symbol(raw)
+        except ValueError:
+            key = raw.strip()
+            names.add(key)
+        count = Decimal(quantity) if quantity is not None and not missing else None
+        if key in counts:
+            before = counts[key]
+            count = None if before is None or count is None else before + count
+        counts[key] = count
+    from purser.feed.providers.plaid import UNKNOWN_SYMBOL
+
+    unclaimed = sorted(
+        key
+        for key in set(counts) - set(claimed)
+        if counts[key] is not None
+        and key != UNKNOWN_SYMBOL
+        and not key.startswith(f"{UNKNOWN_SYMBOL} ")
+    )
+    return _FeedHoldings(
+        day=day,
+        counts=counts,
+        unclaimed_tickers=[k for k in unclaimed if k not in names],
+        unclaimed_names=[k for k in unclaimed if k in names],
+    )
+
+
+def _cutoff_note(
+    session: Session,
+    plan: _AccountPlan,
+    item: _SymbolHistory,
+    position: Any,
+    feed: _FeedHoldings | None,
+) -> dict[str, Any] | None:
+    """What the join at the account's cutoff says of one symbol (#1219):
+    the file's count on the day before the cutoff beside Purser's first
+    count from the cutoff on: the feed's first holdings on a feed account,
+    else the position's first event on or after the cutoff when it is a
+    ``set_quantity`` (a buy, sell or split first continues from the file's
+    count: no note). ``no_later_count`` when the file still holds shares
+    there and Purser has nothing of the symbol from the cutoff (on an
+    account with holdings entered in Purser, no event at all);
+    ``count_differs`` when the two counts are not equal. None when they
+    agree, when neither holds any, when the feed holds the symbol with no
+    share count, and when Purser's first count is a 0 on the cutoff day:
+    the person ended the position there, as ``no_later_count`` says to."""
+    cutoff = plan.mapped.cutoff
+    assert cutoff is not None
+    held = item.steps[-1].quantity
+    later: tuple[date_type, Decimal] | None = None
+    if feed is not None:
+        if item.symbol in feed.counts:
+            count = feed.counts[item.symbol]
+            if count is None:
+                return None  # held, with no count to compare
+            later = feed.day, count
+    elif position is not None:
+        rows = projection.position_events(session, [position.id]).get(position.id, [])
+        events = [
+            event
+            for event in core.effective_events([projection.event_fact(r) for r in rows])
+            if event.occurred_on >= cutoff
+        ]
+        if events:
+            if events[0].kind != core.SET_QUANTITY:
+                return None  # Purser carries on from the file's count
+            later = events[0].occurred_on, events[0].quantity
+    day_before = cutoff - timedelta(days=1)
+    note = {
+        "security": item.name,
+        "symbol": item.symbol,
+        "file_on": day_before,
+        "file_quantity": plain(held),
+        "purser_on": None,
+        "purser_quantity": None,
+    }
+    if later is None:
+        if held == 0:
+            return None
+        if feed is not None:
+            where = f"the feed's first holdings ({feed.day.isoformat()}) do not hold it"
+            if feed.unclaimed_tickers:
+                what = (
+                    f"if it is one of {', '.join(feed.unclaimed_tickers)} there, map it to "
+                    "that symbol in investments.security_map"
+                )
+            else:
+                what = "the feed's holdings replace it from that day"
+                if feed.unclaimed_names:
+                    what += (
+                        f" (the feed names {', '.join(feed.unclaimed_names)} by description, "
+                        "not by a ticker investments.security_map can take)"
+                    )
+        else:
+            where = (
+                f"Purser has no count of it from {cutoff.isoformat()}, so this count carries "
+                "into every later day"
+            )
+            what = (
+                "if Purser holds it under another symbol, map it to that symbol in "
+                "investments.security_map; if you no longer hold it, end it with a count of 0 "
+                f"on the cutoff day ({cutoff.isoformat()})"
+            )
+        return {
+            **note,
+            "note": "no_later_count",
+            "detail": f"{item.symbol} holds {_shares(held)} shares on {day_before.isoformat()} "
+            f"and {where}: {what}",
+        }
+    if later[1] == held or later == (cutoff, ZERO):
+        return None  # the counts agree, or the person ended it on the cutoff
+    return {
+        **note,
+        "note": "count_differs",
+        "purser_on": later[0],
+        "purser_quantity": plain(later[1]),
+        "detail": f"{item.symbol}: the file counts {_shares(held)} shares on "
+        f"{day_before.isoformat()} and Purser {_shares(later[1])} from "
+        f"{later[0].isoformat()}, so its value steps by the difference there",
+    }
+
+
+def _shares(quantity: Decimal) -> str:
+    """A share count as a sentence says it: no trailing zeros."""
+    return plain(quantity.normalize())
+
+
 def _later_count(
     session: Session, position: Any, last: history.Step
 ) -> tuple[date_type, Decimal] | None:
     """The first share count Purser holds for the position on a day after the
     file's last step, when it differs from the file's last count (#898): the
     series steps from one to the other on that day. None when there is no
-    later count or it agrees."""
+    later count, it agrees, or a buy, sell or split comes first (Purser
+    carries on from the file's count, #1219)."""
     rows = projection.position_events(session, [position.id]).get(position.id, [])
-    later = sorted(
-        (
-            event
-            for event in core.effective_events([projection.event_fact(r) for r in rows])
-            if event.kind == core.SET_QUANTITY and event.occurred_on > last.on
-        ),
-        key=lambda event: (event.occurred_on, event.created_at),
-    )
-    if not later or later[0].quantity == last.quantity:
+    later = [
+        event
+        for event in core.effective_events([projection.event_fact(r) for r in rows])
+        if event.occurred_on > last.on
+    ]
+    if not later or later[0].kind != core.SET_QUANTITY or later[0].quantity == last.quantity:
         return None
     return later[0].occurred_on, later[0].quantity
 
@@ -1538,6 +1733,7 @@ def _reconciliation(
                 "account": account.path if account is not None else None,
                 "balances": rows,
                 "cash_reproduced": cash_reproduced,
+                "cutoff_notes": plan.cutoff_notes,
             }
         )
     left = sorted({name for name in left_out if name in source.cash or source.account(name)})
@@ -1751,7 +1947,9 @@ def _account_view(plan: _AccountPlan) -> dict[str, Any]:
         "positions": len(plan.histories),
         "first_day": min(days) if days else None,
         "last_day": max(days) if days else None,
-        "quantities_to_record": sum(1 for w in writes if w.kind == core.SET_QUANTITY),
+        "quantities_to_record": sum(
+            1 for w in writes if w.kind == core.SET_QUANTITY and w.reverses is None
+        ),
         "splits_to_record": sum(1 for w in writes if w.kind == core.SPLIT),
         "already_recorded": sum(p.already for p in plan.plans if p.conflict is None),
         "splits_folded": sum(i.folded_splits for i in plan.histories)
@@ -1761,6 +1959,7 @@ def _account_view(plan: _AccountPlan) -> dict[str, Any]:
         "needs_symbol": sorted(plan.needs_symbol),
         "conflicts": plan.conflicts,
         "later_counts": plan.later_counts,
+        "cutoff_notes": plan.cutoff_notes,
         "cash": _cash_view(plan),
         "closing": plan.closing,
     }
@@ -2446,6 +2645,14 @@ def commit(
     # before anything is written. The same file again archives nothing.
     archived = qif_import._archive_upload(session, quicken.dump(source), source=ARCHIVE_SOURCE)
 
+    # The symbols this writes, held from here to the commit BEFORE any
+    # account (#415, decision 340): a close takes its symbol and then every
+    # account holding it, a feed account too, so an import that took an
+    # account first and a symbol after could deadlock with it. The closes
+    # and the new positions below take them again, which never waits.
+    for symbol in sorted({p.symbol for plan in first for p in plan.plans}):
+        projection.lock_symbol(session, symbol)
+
     # Accounts: create the new ones hand-tracked, switch the never-fed ones.
     created: list[str] = []
     switched: list[str] = []
@@ -2458,10 +2665,8 @@ def commit(
                 type_="brokerage",
                 path=mapped.create.path,
                 currency=mapped.currency,
+                holdings_source="manual",
                 actor_token_id=actor,
-            )
-            ledger_service.update_account(
-                session, account_id=made.id, holdings_source="manual", actor_token_id=actor
             )
             mapped.account = made
             created.append(made.path)
@@ -2495,7 +2700,7 @@ def commit(
         live = [p for p in plan.plans if p.conflict is None and p.writes]
         recorded["positions_created"] += sum(1 for p in live if p.position is None)
         recorded["quantities"] += sum(
-            1 for p in live for w in p.writes if w.kind == core.SET_QUANTITY
+            1 for p in live for w in p.writes if w.kind == core.SET_QUANTITY and w.reverses is None
         )
         recorded["splits"] += sum(p.splits for p in live)
         start = history.apply(
@@ -2540,7 +2745,7 @@ def commit(
     }
     holders: set[uuid.UUID] = set(starts)
     for symbol in stored.earliest:
-        holders.update(projection.manual_accounts_holding(session, symbol))
+        holders.update(projection.accounts_holding(session, symbol))
     by_symbol_accounts: dict[uuid.UUID, date_type] = dict(starts)
     for plan in plans:
         account = plan.mapped.account

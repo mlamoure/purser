@@ -5,15 +5,16 @@ from collections.abc import Collection
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from purser import hand_entries
 from purser.ledger.accounts import closed_account_path
 from purser.ledger.errors import LedgerError
-from purser.models import Account, ApiToken, Merge, Payee, Transaction
+from purser.models import Account, ApiToken, AuditLog, Merge, Payee, Posting, Transaction
 
 if TYPE_CHECKING:
+    from purser.matching import LiveMatch
     from purser.models import Match
 
 
@@ -64,6 +65,343 @@ def release_source_merges(session: Session, source: Transaction) -> None:
         merges._unmerge_broken(session, record)
 
 
+def _settling_row(session: Session, bank_row: Transaction) -> Transaction | None:
+    """The live row that carries ``bank_row``'s bank line: the row itself,
+    or for a corrected original (a proposal decided after the categorize
+    pass corrected its row, #824 round 3) the chain's current row, which
+    takes the category while the match stays on the original. None when the
+    line has no live row."""
+    if bank_row.status == "posted" and session.scalar(
+        select(Transaction.id).where(Transaction.reverses_id == bank_row.id).limit(1)
+    ):
+        from purser import lineage
+
+        head = session.get(Transaction, lineage.current_rows(session, [bank_row.id])[bank_row.id])
+        if head is None or head.id == bank_row.id:
+            return None
+        bank_row = head
+    if bank_row.status not in ("pending", "posted") or bank_row.superseded_by is not None:
+        return None
+    return bank_row
+
+
+def unfed_side(entry: Transaction) -> Posting | None:
+    """The leg of a plain two-account ``entry`` (a transfer, no category leg,
+    not a split) on an account with no bank feed, when exactly one leg is
+    (``hand_entries.feed_on_one_side``, the "would lose a side" test of
+    decisions 177 and 223): that account never sends a bank row of its own,
+    so the other account's one-sided bank row is the transfer's only receipt
+    (#1299). With a feed on both accounts the matched row waits for its
+    counterpart instead (decision 65); with none, nothing settles it from a
+    feed."""
+    legs = [p for p in entry.postings if not p.account.is_virtual]
+    if entry.split_account_id is not None or len(entry.postings) != 2 or len(legs) != 2:
+        return None
+    if legs[0].amount != -legs[1].amount:
+        return None
+    if not hand_entries.feed_on_one_side(legs[0].account, legs[1].account):
+        return None
+    return legs[1] if hand_entries.sends_own_rows(legs[0].account) else legs[0]
+
+
+def receipt_target(entry: Transaction, bank_row: Transaction) -> Account | None:
+    """The account a one-sided ``bank_row`` becomes a transfer to when it
+    settles ``entry`` (#1299): the entry's account with no feed, when the
+    row is flat, on the entry's fed account in the same direction and
+    currency, and the unfed account is open. None for every other pair."""
+    unfed = unfed_side(entry)
+    legs = hand_entries.flat_category(bank_row)
+    if unfed is None or legs is None:
+        return None
+    real = legs[0]
+    fed = next(p for p in entry.postings if p is not unfed)
+    if (
+        real.account_id != fed.account_id
+        or (real.amount > 0) != (fed.amount > 0)
+        or real.currency.strip() != unfed.currency.strip()
+        or unfed.account.closed_at is not None
+    ):
+        return None
+    return unfed.account
+
+
+def _take_transfer(
+    session: Session,
+    *,
+    entry: Transaction,
+    bank_row: Transaction,
+    match: "Match",
+    previous_receipt: Transaction | None = None,
+) -> Transaction | None:
+    """Settle a transfer to an account with no feed by its fed account's
+    one-sided bank row (#1299, decisions 250 and 303): the bank row becomes
+    the transfer, its category leg moved to the unfed account, so both
+    accounts keep their side at the bank's amount. A pending row in place, a
+    posted one by reversal and a transfer-shaped replacement (as the
+    ``[account]`` sugar converts one), audited ``transaction.categorize``
+    with the category it carried before, so undoing the match gives it back
+    (``undo``). Applied whoever chose the row's category: confirming the
+    match says this row is that transfer (the matcher does not settle such a
+    row on its own, ``matching._awaits_scheduled_bank_pair``).
+
+    ``previous_receipt`` is the pending this posted row carries the match on
+    from (``matching._carry_to_successor``): the category the pending had
+    before the match converted it is the one Undo gives back, and a payee a
+    person chose on it carries onto this row, as on the flat path."""
+    from purser import audit, balances, transfers
+    from purser import ledger as ledger_service
+    from purser.core import ledger as core
+    from purser.ledger.tx_create import _actor_origin
+
+    row = _settling_row(session, bank_row)
+    target = receipt_target(entry, row) if row is not None else None
+    if row is None or target is None:
+        return None
+    legs = hand_entries.flat_category(row)
+    assert legs is not None  # receipt_target read a flat row
+    real, category_leg = legs
+    given = hand_entries._entry_provenance(session, entry, match)
+    if given is None:
+        token = session.get(ApiToken, match.decided_by) if match.decided_by else None
+        given = ({"match_id": str(match.id)}, token, _actor_origin(token))
+    provenance, token, origin = given
+    kind, decided = hand_entries._category_choice(session, row)
+    previous_source = hand_entries.SOURCE_PERSON if kind == "kept" else kind
+    if decided is not None and decided.action == "transaction.categorize":
+        previous_source = ((decided.before_after or {}).get("after") or {}).get("source")
+    earlier: dict[str, Any] = {
+        "previous_category_id": str(category_leg.account_id),
+        "previous_category": str(category_leg.account.path),
+        "previous_source": previous_source,
+    }
+    payee = None
+    if previous_receipt is not None:
+        pending_conversion = match_conversion(session, previous_receipt, match.id)
+        if pending_conversion is not None:
+            given_before = (pending_conversion.before_after or {}).get("after") or {}
+            earlier = {key: given_before.get(key) for key in earlier}
+        if (
+            hand_entries.payee_chosen_by_person(session, previous_receipt)
+            and previous_receipt.payee is not None
+            and previous_receipt.payee_id != row.payee_id
+        ):
+            payee = previous_receipt.payee.name
+    provenance = {**provenance, **earlier, "transfer_account_id": str(target.id)}
+    amount = Decimal(real.amount)
+    if row.status == "posted":
+        specs = core.expand_transfer(
+            from_account_id=real.account_id if amount < 0 else target.id,
+            to_account_id=target.id if amount < 0 else real.account_id,
+            amount=abs(amount),
+            currency=real.currency.strip(),
+        )
+        converted = ledger_service.reverse_and_replace_with_specs(
+            session,
+            tx=row,
+            token=token,
+            replacement_specs=specs,
+            payee_name=payee,
+            origin=origin,
+            action="transaction.categorize",
+            audit_extra={
+                **provenance,
+                "category": f"[{target.path}]",
+                **({"payee": payee} if payee is not None else {}),
+            },
+        )
+    else:
+        ledger_service.lock_rows(session, [row])
+        before = {"category": str(category_leg.account.path)}
+        category_leg.account = target  # relationship, not FK (expire_on_commit=False)
+        if payee is not None:
+            row.payee = ledger_service.resolve_payee(session, payee)
+        session.flush()
+        balances.mark_dirty(session, row.date)  # the unfed account gains this row
+        audit.record(
+            session,
+            actor_token_id=token.id if token is not None else None,
+            action="transaction.categorize",
+            entity_type="transaction",
+            entity_id=row.id,
+            before=before,
+            after={"category": f"[{target.path}]", **provenance},
+        )
+        converted = row
+    # Which side is the bank's own (``transfers._converted_bank_lines``): the
+    # fed side is backed by this row, the unfed side waits for nothing.
+    transfers._emit_converted(
+        session, transfer=converted, own_account_id=real.account_id, target=target
+    )
+    return converted
+
+
+def match_conversion(session: Session, row: Transaction, match_id: uuid.UUID) -> AuditLog | None:
+    """The audit row of ``_take_transfer`` for ``match_id`` when it is still
+    the latest change to ``row``'s legs (a description edit does not count):
+    the record ``undo`` restores the earlier category from. None when the row
+    was never so converted, or someone changed it since."""
+    from purser import audit
+
+    entries = session.scalars(
+        select(AuditLog)
+        .where(
+            or_(
+                and_(
+                    AuditLog.entity_id == row.id,
+                    AuditLog.action.in_(
+                        ("transaction.categorize", "transaction.update", "transfer.convert")
+                    ),
+                ),
+                and_(
+                    AuditLog.replacement_id == row.id,
+                    AuditLog.action.in_(
+                        ("transaction.categorize", "transaction.correct", "transfer.convert")
+                    ),
+                ),
+            )
+        )
+        .order_by(*audit.latest_first())
+    )
+    for entry in entries:
+        change = entry.before_after or {}
+        after = change.get("after") or {}
+        if entry.action == "transaction.update" and hand_entries._posting_accounts(
+            change.get("before")
+        ) == hand_entries._posting_accounts(after):
+            continue
+        if (
+            entry.action == "transaction.categorize"
+            and after.get("match_id") == str(match_id)
+            and "transfer_account_id" in after
+        ):
+            return entry
+        return None
+    return None
+
+
+def carried_conversion(
+    session: Session, pending: Transaction, live: "LiveMatch | None"
+) -> dict[str, Any] | None:
+    """What a posted row converted from ``pending`` by the feed records when
+    ``live``'s match had converted the pending (#1299): that conversion's
+    provenance, so ``match_conversion`` finds this match's conversion on the
+    posted row and Undo gives back the category the pending had. None
+    otherwise."""
+    if live is None or live.match.state != "confirmed":
+        return None
+    converted = match_conversion(session, pending, live.match.id)
+    if converted is None:
+        return None
+    after = (converted.before_after or {}).get("after") or {}
+    return {key: value for key, value in after.items() if key not in ("category", "payee")}
+
+
+def match_converted(session: Session, match: "Match") -> bool:
+    """Whether ``_take_transfer`` converted a bank row for ``match``, on any
+    row of its bank line (the pending, or the posted row it carried to)."""
+    from purser import lineage
+
+    line = {
+        match.posted_id,
+        *lineage.ancestry(session, [match.posted_id])[match.posted_id],
+        lineage.current_rows(session, [match.posted_id])[match.posted_id],
+    }
+    for entry in session.scalars(
+        select(AuditLog).where(
+            AuditLog.action == "transaction.categorize",
+            or_(AuditLog.entity_id.in_(line), AuditLog.replacement_id.in_(line)),
+        )
+    ):
+        after = (entry.before_after or {}).get("after") or {}
+        if after.get("match_id") == str(match.id) and "transfer_account_id" in after:
+            return True
+    return False
+
+
+def refuse_linked_conversion(session: Session, match: "Match") -> None:
+    """Refuse to undo a match whose bank row became a transfer (#1299) while
+    the transfer carries a row a person or the auto-link pass joined to it
+    (a deposit on the account with no feed, decision 196): giving the row its
+    category back would leave that row voided into nothing. The person
+    unlinks it first, as for recategorizing any transfer with linked rows
+    (``transfers.convert_to_category``). The caller holds the bank line."""
+    from purser import lineage, transfers
+
+    head_id = lineage.current_rows(session, [match.posted_id])[match.posted_id]
+    if transfers.has_linked_originals(session, head_id) and match_converted(session, match):
+        raise LedgerError("unlink this transfer first — it carries linked bank rows")
+
+
+def _give_back_transfer(
+    session: Session, *, head: Transaction, match: "Match", actor_token_id: uuid.UUID | None
+) -> Transaction | None:
+    """``undo`` for a row ``_take_transfer`` made a transfer: its leg on the
+    unfed account goes back to the category it had before, pending in place,
+    posted by reversal and replacement of origin ``rule``, audited
+    ``transaction.categorize`` with ``restored: true``. None when it was not
+    so converted for this match, someone changed it since, or either account
+    has closed (closed accounts are read-only)."""
+    from purser import audit, balances, transfers
+    from purser import ledger as ledger_service
+    from purser.core import ledger as core
+
+    decided = match_conversion(session, head, match.id)
+    if decided is None or transfers.has_linked_originals(session, head.id):
+        # A transfer carrying a joined row stays one (``refuse_linked_conversion``).
+        return None
+    given = (decided.before_after or {}).get("after") or {}
+    target_id = uuid.UUID(given["transfer_account_id"])
+    unfed = next((p for p in head.postings if p.account_id == target_id), None)
+    real = next((p for p in head.postings if p.account_id != target_id), None)
+    previous = session.get(Account, uuid.UUID(given["previous_category_id"]))
+    if (
+        unfed is None
+        or real is None
+        or previous is None
+        or real.account.closed_at is not None
+        or unfed.account.closed_at is not None
+    ):
+        return None
+    token = session.get(ApiToken, actor_token_id) if actor_token_id is not None else None
+    provenance: dict[str, Any] = {
+        "source": given.get("previous_source") or hand_entries.SOURCE_MATCH_UNDONE,
+        "restored": True,
+        "match_id": str(match.id),
+        "reason": "the match that made this row a transfer was undone",
+    }
+    if head.status == "posted":
+        specs = core.expand_flat(
+            account_id=real.account_id,
+            category_id=previous.id,
+            amount=core.quantize(Decimal(real.amount)),
+            currency=real.currency.strip(),
+        )
+        return ledger_service.reverse_and_replace_with_specs(
+            session,
+            tx=head,
+            token=token,
+            replacement_specs=specs,
+            origin=core.Origin.RULE,
+            action="transaction.categorize",
+            audit_extra={**provenance, "category": str(previous.path)},
+        )
+    ledger_service.lock_rows(session, [head])
+    before = {"category": f"[{unfed.account.path}]"}
+    unfed.account = previous  # relationship, not FK (expire_on_commit=False)
+    session.flush()
+    balances.mark_dirty(session, head.date)  # the unfed account loses this row
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="transaction.categorize",
+        entity_type="transaction",
+        entity_id=head.id,
+        before=before,
+        after={"category": str(previous.path), **provenance},
+    )
+    return head
+
+
 def take(
     session: Session,
     *,
@@ -89,7 +427,23 @@ def take(
         or match.posted_id != bank_row.id
     ):
         raise splits.SplitError("a replacement applies only to the bank row its match settled")
+    if match is not None:
+        from purser import memos
 
+        # The bank row keeps its identity and takes the entry's memo (its own,
+        # else its schedule's) when it has none (decision 413); undo gives it back.
+        memos.carry(
+            session,
+            source=entry,
+            survivor=bank_row,
+            token_id=match.decided_by,
+            reason={"match_id": str(match.id)},
+        )
+
+    if match is not None and unfed_side(entry) is not None:
+        return _take_transfer(
+            session, entry=entry, bank_row=bank_row, match=match, previous_receipt=previous_receipt
+        )
     provenance: dict[str, Any]
     own_payee = hand_entries.payee_chosen_by_person(session, entry)
     if match is None:
@@ -146,20 +500,10 @@ def take(
             match is None and source not in (*hand_entries.PERSON_SOURCES, "ai")
         ):
             category = None
-    if bank_row.status == "posted" and session.scalar(
-        select(Transaction.id).where(Transaction.reverses_id == bank_row.id).limit(1)
-    ):
-        # A corrected original (a proposal decided after the categorize pass
-        # corrected its row, #824 round 3): the match stays on it, and the
-        # chain's current row carries the bank line and takes the category.
-        from purser import lineage
-
-        head = session.get(Transaction, lineage.current_rows(session, [bank_row.id])[bank_row.id])
-        if head is None or head.id == bank_row.id:
-            return None
-        bank_row = head
-    if bank_row.status not in ("pending", "posted") or bank_row.superseded_by is not None:
+    settling = _settling_row(session, bank_row)
+    if settling is None:
         return None
+    bank_row = settling
     bank_legs = hand_entries.flat_category(bank_row)
     if bank_legs is None:
         return None  # a transfer, a split, a trade's cash: not a category to move
@@ -367,6 +711,16 @@ def undo(
     if head.status not in ("pending", "posted") or head.superseded_by is not None:
         return None
     schedule_lines.withdraw_card(session, head=head, match=match, actor_token_id=actor_token_id)
+    # The split card confirming the match withdrew comes back (#1486).
+    from purser import splits
+
+    splits.reopen_after_unmatch(
+        session, head=head, match_id=match.id, actor_token_id=actor_token_id
+    )
+    if head.split_account_id is None and hand_entries.flat_category(head) is None:
+        # A transfer: only one this match made of the bank row has a
+        # category to give back (#1299).
+        return _give_back_transfer(session, head=head, match=match, actor_token_id=actor_token_id)
     if head.split_account_id is not None:
         # A schedule's split takes its own way back (decision 189).
         return schedule_lines.give_back(

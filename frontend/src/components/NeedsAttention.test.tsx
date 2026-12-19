@@ -10,7 +10,7 @@ import { apiMock, fail, mockApi, ok } from "../test/api";
 import {
   accountOut,
   attentionSummaryOut,
-  balanceHistoryOut,
+  balanceChartRoute,
   matchSuggestion,
   splitEntriesOut,
   combinationOut,
@@ -27,7 +27,6 @@ import {
   emptyReview,
 } from "../test/attention";
 import { ATTENTION_KEY } from "../lib/attention";
-import { forecastOut } from "../test/overview";
 import { renderWithProviders } from "../test/render";
 import { shownText, spokenText } from "../test/a11y";
 import AccountRegister from "../pages/AccountRegister";
@@ -113,15 +112,15 @@ describe("Needs attention card: header and tabs (#770)", () => {
     expect(tabNames()).toEqual([
       "Problems: Late bills 2",
       "Problems: Reconciliation adjustments 1",
-      "Payment variations 1",
+      "Confirm matches 1",
       "Uncategorized transactions 25",
       "Recommendations 3",
     ]);
     const first = tab(/Late bills/);
     expect(first).toHaveAttribute("aria-selected", "true");
     expect(first).toHaveAttribute("tabindex", "0");
-    expect(tab(/Payment variations/)).toHaveAttribute("aria-selected", "false");
-    expect(tab(/Payment variations/)).toHaveAttribute("tabindex", "-1");
+    expect(tab(/Confirm matches/)).toHaveAttribute("aria-selected", "false");
+    expect(tab(/Confirm matches/)).toHaveAttribute("tabindex", "-1");
     // The marker is words, not colour alone.
     expect(within(first).getByText("Problems:")).toHaveClass("sr-only");
     // The panel belongs to the selected tab and shows the type's help line.
@@ -142,9 +141,9 @@ describe("Needs attention card: header and tabs (#770)", () => {
     expect(tab(/Late bills/)).toHaveAttribute("aria-selected", "false");
     expect(panel()).toHaveTextContent("25 in the last 90 days · 371 in all");
     expect(within(panel()).queryByText("Example Bill 1")).not.toBeInTheDocument();
-    await user.click(tab(/Payment variations/));
-    expect(await within(panel()).findByText("Example Electric 1")).toBeInTheDocument();
-    expect(within(panel()).getByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    await user.click(tab(/Confirm matches/));
+    expect(await within(panel()).findByRole("heading", { name: "Example Electric 1" })).toBeInTheDocument();
+    expect(within(panel()).getByRole("button", { name: "Confirm match" })).toBeInTheDocument();
   });
 
   it("moves between tabs with the arrow keys, Home and End, selecting as it goes", async () => {
@@ -197,15 +196,15 @@ describe("Needs attention card: header and tabs (#770)", () => {
   it("pins the first tab when the counts arrive: a refresh that adds a more urgent type moves nothing", async () => {
     routeAttention({ open: [match(1), transferPairSuggestion()] });
     const { queryClient } = renderWithProviders(<NeedsAttention />);
-    expect(await within(card()).findByRole("tab", { name: /Payment variations/ })).toHaveAttribute("aria-selected", "true");
-    expect(await within(panel()).findByText("Example Electric 1")).toBeInTheDocument();
+    expect(await within(card()).findByRole("tab", { name: /Confirm matches/ })).toHaveAttribute("aria-selected", "true");
+    expect(await within(panel()).findByRole("heading", { name: "Example Electric 1" })).toBeInTheDocument();
     // Untouched, a refresh brings a late bill: its tab comes first, but the
     // shown tab stays.
     routeAttention({ bills: [lateBill(1)], open: [match(1), transferPairSuggestion()] });
     await queryClient.invalidateQueries({ queryKey: ATTENTION_KEY });
     await waitFor(() => expect(tabNames()[0]).toBe("Problems: Late bills 1"));
-    expect(tab(/Payment variations/)).toHaveAttribute("aria-selected", "true");
-    expect(within(panel()).getByText("Example Electric 1")).toBeInTheDocument();
+    expect(tab(/Confirm matches/)).toHaveAttribute("aria-selected", "true");
+    expect(within(panel()).getByRole("heading", { name: "Example Electric 1" })).toBeInTheDocument();
   });
 
   it("keeps the picked tab when the counts refresh", async () => {
@@ -235,14 +234,14 @@ describe("Needs attention card: header and tabs (#770)", () => {
     expect(tab(/Uncategorized transactions/)).toHaveAttribute("aria-selected", "true");
     expect(tabNames()).toEqual([
       "Problems: Late bills 1",
-      "Payment variations 1",
+      "Confirm matches 1",
       "Uncategorized transactions",
       "Recommendations 1",
     ]);
     // Leaving it: it goes.
     await user.click(tab(/Late bills/));
     expect(within(card()).queryByRole("tab", { name: /Uncategorized/ })).not.toBeInTheDocument();
-    expect(tabNames()).toEqual(["Problems: Late bills 1", "Payment variations 1", "Recommendations 1"]);
+    expect(tabNames()).toEqual(["Problems: Late bills 1", "Confirm matches 1", "Recommendations 1"]);
   });
 
   it("keeps a decided card's Undo across a round trip to another tab", async () => {
@@ -258,20 +257,20 @@ describe("Needs attention card: header and tabs (#770)", () => {
       },
     });
     const { user, queryClient } = renderWithProviders(<NeedsAttention />);
-    await user.click(await within(card()).findByRole("button", { name: "Confirm" }));
+    await user.click(await within(card()).findByRole("button", { name: "Confirm match" }));
     expect(await within(panel()).findByText("Confirmed.")).toBeInTheDocument();
     await user.click(tab(/Possible transfers/));
     expect(await within(panel()).findByRole("button", { name: "Link as transfer…" })).toBeInTheDocument();
     // The visited panel is hidden, out of the accessibility tree.
     expect(within(card()).queryByText("Confirmed.")).not.toBeVisible();
     expect(within(card()).getAllByRole("tabpanel")).toHaveLength(1);
-    await user.click(tab(/Payment variations/));
+    await user.click(tab(/Confirm matches/));
     expect(within(panel()).getByText("Confirmed.")).toBeInTheDocument();
     expect(within(panel()).getByRole("button", { name: "Undo" })).toBeInTheDocument();
     // A refresh with the type now empty keeps the tab and the Undo (the
     // person is on it).
     await queryClient.invalidateQueries({ queryKey: ATTENTION_KEY });
-    await waitFor(() => expect(tab(/Payment variations/)).toHaveAccessibleName("Payment variations"));
+    await waitFor(() => expect(tab(/Confirm matches/)).toHaveAccessibleName("Confirm matches"));
     expect(within(panel()).getByRole("button", { name: "Undo" })).toBeInTheDocument();
   });
 
@@ -280,7 +279,7 @@ describe("Needs attention card: header and tabs (#770)", () => {
     renderWithProviders(<NeedsAttention />);
     await within(card()).findByRole("tablist");
     expect(suggestionCalls(apiMock.GET)).toEqual([]);
-    expect(tab(/Payment variations/)).not.toHaveAttribute("aria-controls");
+    expect(tab(/Confirm matches/)).not.toHaveAttribute("aria-controls");
   });
 
   it("keeps a single type and its Undo when its last card is decided, all clear only on the next visit", async () => {
@@ -295,12 +294,12 @@ describe("Needs attention card: header and tabs (#770)", () => {
       },
     });
     const view = renderWithProviders(<NeedsAttention />);
-    await view.user.click(await within(card()).findByRole("button", { name: "Confirm" }));
+    await view.user.click(await within(card()).findByRole("button", { name: "Confirm match" }));
     expect(await within(card()).findByText("Confirmed.")).toBeInTheDocument();
     await view.queryClient.invalidateQueries({ queryKey: ATTENTION_KEY });
     await waitFor(() => expect(within(card()).queryByText("1 to decide")).not.toBeInTheDocument());
     // Still the single-type layout, under the person's Undo; no all-clear yet.
-    expect(spokenText(within(card()).getByRole("heading", { level: 3 }))).toBe("Payment variations");
+    expect(spokenText(within(card()).getByRole("heading", { level: 3 }))).toBe("Confirm matches");
     expect(within(card()).getByRole("button", { name: "Undo" })).toBeInTheDocument();
     expect(within(card()).queryByText("All clear.")).not.toBeInTheDocument();
     // The next visit is all clear.
@@ -447,7 +446,7 @@ describe("Needs attention card: panels (#770)", () => {
   it("shows a type's first three suggestion cards across its kinds, then See all", async () => {
     routeAttention({ open: [pair(1), pair(2), backing(1), backing(2)] });
     renderWithProviders(<NeedsAttention />);
-    expect(await screen.findByText("Link Example Pair 1 as one transfer")).toBeInTheDocument();
+    expect(await screen.findAllByRole("heading", { name: "Possible transfer" })).toHaveLength(2);
     expect(await screen.findByText(/Attach Example Backing 1/)).toBeInTheDocument();
     expect(screen.queryByText(/Attach Example Backing 2/)).not.toBeInTheDocument();
     // Kinds in the summary's order; each asked only for what the preview shows.
@@ -718,6 +717,8 @@ describe("Dashboard links issued before #750", () => {
     expect(at("attention=match&card=m-1")).toBe("/needs-attention?type=match&card=m-1");
     expect(at("attention=review")).toBe("/needs-attention?type=review");
     expect(at("attention=feed&account=a1")).toBe("/accounts/a1?feed_settings=1");
+    // A stale prices item's link (#1457): the account's Holdings tab.
+    expect(at("attention=holdings&account=a1")).toBe("/accounts/a1?tab=holdings");
     // Other uncategorized transactions' link (#796): the Transactions page,
     // searched, on the account when it names one.
     expect(at("attention=transactions&q=category%3Auncategorized+-is%3Aneeds-review")).toBe(
@@ -744,7 +745,8 @@ describe("Dashboard links issued before #750", () => {
       id: "tx-9",
       date: "2026-11-05",
       payee: "Example Payee",
-      description: "EXAMPLE ROW",
+      description: "EXAMPLE BANK TEXT",
+      memo: "EXAMPLE ROW",
       status: "posted",
       origin: "import",
       amount: "-12.0000",
@@ -767,14 +769,14 @@ describe("Dashboard links issued before #750", () => {
       starting_balance: false,
       opening_balance: false,
       split_unbacked: false,
+      clearing_marked: false,
       created_at: "2026-11-05T12:00:00Z",
     };
     mockApi({
       "GET /categories": ok([]),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut({ id: "a1" })),
-      "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
-      "GET /forecast": ok(forecastOut("a1", "200.0000", [["2026-11-03", "200.0000"]])),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /transactions": ok({ items: [row], total: 1, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),

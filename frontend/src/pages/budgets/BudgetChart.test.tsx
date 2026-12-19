@@ -1,6 +1,7 @@
 import type { ReactElement } from "react";
 import { render as rtlRender, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
+import type { components } from "../../api/schema";
 import { pickedItem } from "../../agent-ui/Pickable";
 import { TooltipProvider } from "../../components/Tooltip";
 import { statusLine } from "../../test/fixtures";
@@ -16,7 +17,43 @@ const NAMES: Record<string, string> = {
   "income.salary": "Salary",
   "expenses.travel": "Travel",
 };
-const name = (p: string | null | undefined) => (p ? (NAMES[p] ?? p) : "—");
+type StatusLine = ReturnType<typeof statusLine>;
+type Chart = components["schemas"]["BudgetChartOut"];
+
+/** The budget chart read (#1333) for these lines, with the counts and
+ * legend facts the server states. */
+function chartOf(
+  groups: { label: string; lines: StatusLine[] }[],
+  { over = 0, projected = 0, scheduled = false, paced = true }: { over?: number; projected?: number; scheduled?: boolean; paced?: boolean } = {},
+): Chart {
+  const shown = groups.filter((g) => g.lines.length > 0);
+  return {
+    budget_id: "budget-1",
+    view: "month",
+    period: "2026-11",
+    start: "2026-11-01",
+    end: "2026-11-30",
+    paced,
+    groups: shown.map((g) => ({
+      kind: g.label === "Income" ? "income" : "expense",
+      label: g.label,
+      bars: g.lines.map((l) => ({
+        category: l.category,
+        name: NAMES[l.category] ?? l.category,
+        kind: l.kind,
+        period: l.period,
+        budget: l.budget,
+        actual: l.actual,
+        variance: l.variance,
+        scheduled_remaining: l.scheduled_remaining ?? null,
+        expected_to_date: l.expected_to_date ?? null,
+        state: l.state,
+      })),
+    })),
+    counts: { bars: shown.reduce((n, g) => n + g.lines.length, 0), over, projected_over: projected },
+    legend: { scheduled, paced },
+  };
+}
 
 const groceries = statusLine();
 const dining = statusLine({
@@ -49,12 +86,14 @@ describe("BudgetChart", () => {
   it("draws one bar per line with a summary for screen readers", () => {
     render(
       <BudgetChart
-        name={name}
         period="November 2026"
-        groups={[
-          { label: "Spending", lines: [groceries, dining, utilities] },
-          { label: "Income", lines: [salary] },
-        ]}
+        chart={chartOf(
+          [
+            { label: "Spending", lines: [groceries, dining, utilities] },
+            { label: "Income", lines: [salary] },
+          ],
+          { over: 1, projected: 1 },
+        )}
       />,
     );
     expect(document.querySelectorAll('[data-testid="budget-bar"]')).toHaveLength(4);
@@ -69,7 +108,7 @@ describe("BudgetChart", () => {
   });
 
   it("paints an over line in the destructive token and marks where the budget ends", async () => {
-    render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [groceries, dining] }]} />);
+    render(<BudgetChart period="November 2026" chart={chartOf([{ label: "Spending", lines: [groceries, dining] }], { over: 1 })} />);
     expect(part("expenses.food.dining", "actual")).toHaveAttribute("fill", "var(--color-destructive)");
     expect(part("expenses.food.groceries", "actual")).toHaveAttribute("fill", "var(--color-primary)");
     expect(bar("expenses.food.dining")).toHaveAttribute("data-state", "over");
@@ -84,7 +123,12 @@ describe("BudgetChart", () => {
   });
 
   it("shows bills still to come as a lighter segment, amber when they would take the line over", async () => {
-    render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [groceries, utilities] }]} />);
+    render(
+      <BudgetChart
+        period="November 2026"
+        chart={chartOf([{ label: "Spending", lines: [groceries, utilities] }], { projected: 1, scheduled: true })}
+      />,
+    );
     const scheduled = part("expenses.utilities", "scheduled")!;
     expect(scheduled).toHaveAttribute("fill", "var(--color-warning)");
     expect(Number(scheduled.getAttribute("x"))).toBeCloseTo(Number(part("expenses.utilities", "actual")!.getAttribute("width")));
@@ -95,32 +139,39 @@ describe("BudgetChart", () => {
 
   it("puts the pace tick at the period's elapsed share, and none when not paced", () => {
     const past = statusLine({ category: "expenses.travel", expected_to_date: null, scheduled_remaining: null });
-    render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [groceries, past] }]} />);
+    render(<BudgetChart period="November 2026" chart={chartOf([{ label: "Spending", lines: [groceries, past] }])} />);
     // 320 of 600 expected, on a 720px chart whose scale is the budget (nothing over).
     expect(Number(part("expenses.food.groceries", "pace")!.getAttribute("x1"))).toBeCloseTo((320 / 600) * 720);
     expect(part("expenses.travel", "pace")).toBeNull();
   });
 
   it("never paints income received above plan as over budget", async () => {
-    render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Income", lines: [salary] }]} />);
+    render(<BudgetChart period="November 2026" chart={chartOf([{ label: "Income", lines: [salary] }])} />);
     expect(part("income.salary", "actual")).toHaveAttribute("fill", "var(--color-primary)");
     expect(await hoverTip(bar("income.salary"))).toHaveTextContent("Salary: $5,200.00 received of $5,000.00");
     expect(screen.queryByText("Income")).not.toBeInTheDocument();
   });
 
   it("draws nothing without lines", () => {
-    const { container } = render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [] }]} />);
+    const { container } = render(<BudgetChart period="November 2026" chart={chartOf([{ label: "Spending", lines: [] }])} />);
     expect(container).toBeEmptyDOMElement();
   });
 
   it("explains projected over and the budget's end in the legend", () => {
-    render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Spending", lines: [dining, utilities] }]} />);
+    render(
+      <BudgetChart period="November 2026" chart={chartOf([{ label: "Spending", lines: [dining, utilities] }], { over: 1, projected: 1 })} />,
+    );
     expect(screen.getByText(/Projected over: scheduled bills would take it past the budget/)).toBeInTheDocument();
     expect(screen.getByText("Where the budget ends, on a bar that runs past it")).toBeInTheDocument();
   });
 
   it("leaves the extra legend out when no bar needs it, and income above plan is never red", () => {
-    render(<BudgetChart name={name} period="November 2026" groups={[{ label: "Income", lines: [salary] }, { label: "Spending", lines: [groceries] }]} />);
+    render(
+      <BudgetChart
+        period="November 2026"
+        chart={chartOf([{ label: "Income", lines: [salary] }, { label: "Spending", lines: [groceries] }])}
+      />,
+    );
     expect(screen.queryByText(/Projected over:/)).not.toBeInTheDocument();
     expect(part("income.salary", "actual")).toHaveAttribute("fill", "var(--color-primary)");
   });
@@ -129,9 +180,8 @@ describe("BudgetChart", () => {
 it.each(["2026-11", "2026"])("anchors a bar to the displayed period %s", (period) => {
   render(
     <BudgetChart
-      name={name}
       period={period}
-      groups={[{ label: "Spending", lines: [groceries] }]}
+      chart={chartOf([{ label: "Spending", lines: [groceries] }])}
       anchorContext={{ budgetId: "budget-1", period }}
     />,
   );

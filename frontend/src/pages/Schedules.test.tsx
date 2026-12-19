@@ -1,10 +1,11 @@
-import { screen, within } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { overrideBody } from "../lib/utils";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { shownText, spokenText } from "../test/a11y";
 import { renderWithProviders } from "../test/render";
+import { rowAction, rowMenuButton, rowMenuItems } from "../test/rowMenu";
 import { closeTip, focusTip, hoverTip } from "../test/tooltip";
 import Schedules, { cadenceLabel, InstancesPanel, negateAmount } from "./Schedules";
 
@@ -55,7 +56,7 @@ const schedule = (instances: InstanceOut[]): ScheduleDetail => ({
 async function openOverride() {
   const view = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
   const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
-  await view.user.click(within(row).getByRole("button", { name: "Override" }));
+  await rowAction(view.user, row, "Override…");
   return { ...view, row };
 }
 
@@ -69,7 +70,7 @@ it("shows the proposed-match notice on the occurrence that stays planned after E
   });
   const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
   const occurrence = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
-  await user.click(within(occurrence).getByRole("button", { name: "Enter" }));
+  await rowAction(user, occurrence, "Enter");
 
   expect(await within(occurrence).findByRole("status")).toHaveTextContent("Waiting for review of the proposed match.");
   const other = screen.getAllByText("Dec 5, 2026")[0].closest("tr")!;
@@ -117,7 +118,8 @@ describe("InstancesPanel override (#350)", () => {
     await user.click(within(row).getByRole("button", { name: "Save" }));
 
     expect(apiMock.PATCH).not.toHaveBeenCalled();
-    expect(await screen.findByRole("button", { name: "Override" })).toBeInTheDocument();
+    // The form closes and the ⋯ button takes focus back (#1498).
+    await waitFor(() => expect(rowMenuButton(row)).toHaveFocus());
   });
 });
 
@@ -148,9 +150,9 @@ describe("InstancesPanel reset (#353)", () => {
     const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
     const pinnedRow = (await screen.findByText("Nov 3, 2026")).closest("tr")!;
     const freeRow = screen.getAllByText("Dec 5, 2026")[0].closest("tr")!;
-    expect(within(freeRow).queryByRole("button", { name: "Reset" })).not.toBeInTheDocument();
+    expect(await rowMenuItems(user, freeRow)).toEqual(["Enter", "Override…", "Update evidence…", "Skip"]);
 
-    await user.click(within(pinnedRow).getByRole("button", { name: "Reset" }));
+    await rowAction(user, pinnedRow, "Reset");
     expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/reset-instance", {
       params: { path: { tx_id: "tx-pinned" } },
     });
@@ -185,7 +187,9 @@ describe("InstancesPanel card statement (#351)", () => {
     expect(within(stated).getByText("statement · closed Nov 22, 2026")).toBeInTheDocument();
     expect(within(stated).queryByText("pinned")).not.toBeInTheDocument();
 
-    await user.click(within(row).getByRole("button", { name: "Statement" }));
+    await rowAction(user, row, "Statement…");
+    // The form takes focus (#1498).
+    expect(within(row).getByLabelText("Statement balance (as printed)")).toHaveFocus();
     await user.type(within(row).getByLabelText("Statement balance (as printed)"), "8347.00");
     await user.type(within(row).getByLabelText("Statement closing date"), "2026-10-22");
     await user.click(within(row).getByRole("button", { name: "Save" }));
@@ -197,10 +201,43 @@ describe("InstancesPanel card statement (#351)", () => {
 
   it("offers Statement only on a card payment", async () => {
     mockApi({ "GET /schedules/{schedule_id}": ok(schedule([instance()])) });
-    renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
     const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
-    expect(within(row).getByRole("button", { name: "Override" })).toBeInTheDocument();
-    expect(within(row).queryByRole("button", { name: "Statement" })).not.toBeInTheDocument();
+    expect(await rowMenuItems(user, row)).toEqual(["Enter", "Override…", "Update evidence…", "Skip"]);
+  });
+});
+
+describe("InstancesPanel ⋯ menu (#1498)", () => {
+  it("opens Update evidence under the row with focus in it, the certainty staying on the row", async () => {
+    mockApi({
+      "GET /schedules/{schedule_id}": ok(schedule([instance()])),
+      "PATCH /schedules/instances/{transaction_id}/certainty": ok({}),
+    });
+    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+    const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
+    // No disclosure in the row: the action is the menu's.
+    expect(within(row).queryByText("Update evidence")).toBeNull();
+    await rowAction(user, row, "Update evidence…");
+    const dimension = await screen.findByLabelText("Evidence dimension");
+    // Under the row, not in it.
+    expect(row).not.toContainElement(dimension);
+    expect(row.nextElementSibling).toContainElement(dimension);
+    await waitFor(() => expect(dimension).toHaveFocus());
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByLabelText("Evidence dimension")).toBeNull();
+    await waitFor(() => expect(rowMenuButton(row)).toHaveFocus());
+
+    await rowAction(user, row, "Update evidence…");
+    await user.type(screen.getByLabelText("Evidence as of"), "2026-11-01");
+    await user.type(screen.getByLabelText("Evidence note"), "Invoice received");
+    await user.click(screen.getByRole("button", { name: "Save evidence" }));
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/schedules/instances/{transaction_id}/certainty", {
+        params: { path: { transaction_id: "tx-1" } },
+        body: { amount: { state: "estimated", source: "user", as_of: "2026-11-01", note: "Invoice received" } },
+      }),
+    );
+    await waitFor(() => expect(screen.queryByLabelText("Evidence dimension")).toBeNull());
   });
 });
 
@@ -363,15 +400,26 @@ describe("Scheduled transactions page (#535)", () => {
     const region = await screen.findByRole("region", { name: "Checking" });
 
     for (const scope of [within(region).getByRole("table"), within(region).getByRole("listitem")]) {
-      // The occurrences: closed until asked for, behind a button Tab reaches.
-      const toggle = within(scope).getByRole("button", { name: "Occurrences" });
-      expect(toggle).toHaveAttribute("aria-expanded", "false");
-      toggle.focus();
+      // The occurrences: closed until asked for, the first item of the
+      // row's ⋯ menu, which the keyboard opens (#1498).
+      const more = within(scope).getByRole("button", { name: "More actions for Acme Gym" });
+      more.focus();
       await user.keyboard("{Enter}");
-      expect(toggle).toHaveAttribute("aria-expanded", "true");
-      expect(await within(scope).findByRole("button", { name: "Override" })).toBeInTheDocument();
-      await user.click(toggle);
-      expect(within(scope).queryByRole("button", { name: "Override" })).not.toBeInTheDocument();
+      expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+        "Show occurrences",
+        "Edit…",
+        "Pause",
+        "End…",
+      ]);
+      await user.keyboard("{Enter}");
+      expect(
+        await within(scope).findByRole("button", { name: /^More actions for .*, Nov 5, 2026$/ }),
+      ).toBeInTheDocument();
+      await user.click(more);
+      await user.click(await screen.findByRole("menuitem", { name: "Hide occurrences" }));
+      expect(
+        within(scope).queryByRole("button", { name: /^More actions for .*, Nov 5, 2026$/ }),
+      ).not.toBeInTheDocument();
 
       // The name opens the form, where the memo is still edited.
       const name = within(scope).getByRole("button", { name: "Acme Gym" });
@@ -408,6 +456,16 @@ describe("Scheduled transactions page (#535)", () => {
     expect(screen.queryByLabelText("Payee")).not.toBeInTheDocument();
   });
 
+  it("opens the form at the bank text a payee card remembers (&payee_text=, decision 397)", async () => {
+    mockApi({
+      ...pageRoutes([listed({ id: "s-9", name: "Acme Gym", payee: "Acme Gym", memo: null })]),
+      "GET /schedules/payee-match-preview": ok({ rows: [], scanned: 0, matched: 0 }),
+    });
+    renderWithProviders(<Schedules />, { route: "/schedules?edit=s-9&payee_text=ACME%20GYM%20DUES" });
+    expect(await screen.findByLabelText("Match the bank's payee")).toHaveValue("contains");
+    expect(screen.getByLabelText("Bank payee text (required)")).toHaveValue("ACME GYM DUES");
+  });
+
   it("opens no form for an ended schedule or one that is not listed (?edit=)", async () => {
     mockApi(pageRoutes([listed({ id: "s-8", status: "ended", ended_at: "2026-11-01T00:00:00Z" })]));
     const first = renderWithProviders(<Schedules />, { route: "/schedules?edit=s-8" });
@@ -434,11 +492,11 @@ describe("Scheduled transactions page (#535)", () => {
         }),
       ]),
     );
-    renderWithProviders(<Schedules />);
+    const { user } = renderWithProviders(<Schedules />);
     const table = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
     expect(within(table).getByText("Acme Gym")).toBeInTheDocument();
-    expect(within(table).queryByRole("button", { name: /Acme Gym|Edit/ })).not.toBeInTheDocument();
-    expect(within(table).getByRole("button", { name: "Occurrences" })).toBeInTheDocument();
+    expect(within(table).queryByRole("button", { name: "Acme Gym" })).not.toBeInTheDocument();
+    expect(await rowMenuItems(user, table)).toEqual(["Show occurrences"]);
   });
 
   it("renders a stacked list for phones beside the table", async () => {
@@ -513,7 +571,7 @@ describe("Scheduled transactions page (#535)", () => {
     const { user } = renderWithProviders(<Schedules />);
 
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    await rowAction(user, checking, "Edit…");
     expect(screen.getByLabelText("Payee")).toHaveValue("Acme Gym");
     await user.clear(screen.getByLabelText("Memo"));
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -535,7 +593,7 @@ describe("Amount may differ (#705, #1047)", () => {
     const { user } = renderWithProviders(<Schedules />);
 
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    await rowAction(user, checking, "Edit…");
     const when = screen.getByLabelText("Amount may differ");
     expect(when).toHaveValue("exact");
     expect(screen.getByLabelText("Dates within (days)")).toHaveValue(3);
@@ -562,7 +620,7 @@ describe("Amount may differ (#705, #1047)", () => {
     mockApi(pageRoutes([listed({ amount_type: "estimated", amount: null, amount_match: "any", match_days: 2 })]));
     const { user } = renderWithProviders(<Schedules />);
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    await rowAction(user, checking, "Edit…");
     expect(screen.getByLabelText("Amount may differ")).toHaveValue("any");
     expect(screen.getByLabelText("Dates within (days)")).toHaveValue(2);
     expect(screen.getByText(/Whether a certain match is confirmed on its own/)).toBeInTheDocument();
@@ -572,7 +630,7 @@ describe("Amount may differ (#705, #1047)", () => {
     mockApi(pageRoutes([listed({ amount_type: "fixed", amount: "-250.0000", estimate_basis: null })]));
     const { user } = renderWithProviders(<Schedules />);
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    await rowAction(user, checking, "Edit…");
     expect(screen.getByLabelText("Amount may differ")).toHaveValue("exact");
     expect(screen.getByLabelText("Dates within (days)")).toBeInTheDocument();
     expect(screen.queryByLabelText("If the amount changes")).not.toBeInTheDocument();
@@ -598,7 +656,7 @@ describe("Card payments sized from the statement cycle (#674)", () => {
     const { user } = renderWithProviders(<Schedules />);
 
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await user.click(within(checking).getByRole("button", { name: "Edit" }));
+    await rowAction(user, checking, "Edit…");
     await user.selectOptions(screen.getByLabelText("Card payment"), "statement_balance");
     expect(screen.getByLabelText("Later payments")).toHaveValue("statement_average");
     expect(

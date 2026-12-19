@@ -64,6 +64,13 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     description: "What Purser does on its own: link transfers, file and rename transactions.",
     group: "finances",
     adminOnly: false,
+    // A tab per kind of rule, like Categories' (#1488, D6), opening on
+    // Categorize; each label carries the kind's live rules.
+    tabs: [
+      { path: "", label: "Categorize", adminOnly: false },
+      { path: "rename", label: "Rename", adminOnly: false },
+      { path: "transfers", label: "Transfers", adminOnly: false },
+    ],
   },
   {
     path: "market-data",
@@ -75,14 +82,15 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
   {
     path: "agents",
     label: "Agents & API",
-    description: "Agent tools, API tokens, browser sign-ins and events.",
+    description: "Agent tools, API tokens, signed-in devices and events.",
     group: "agents",
     adminOnly: false,
     // One page had grown to six cards (#771): the tokens agents connect
-    // with, the browser sign-ins, and the agents' event subscriptions.
+    // with, the signed-in browsers and apps (#1330), and the agents' event
+    // subscriptions.
     tabs: [
       { path: "", label: "Tokens", adminOnly: false },
-      { path: "sign-ins", label: "Sign-ins", adminOnly: false },
+      { path: "devices", label: "Signed-in devices", adminOnly: false },
       { path: "events", label: "Events", adminOnly: true },
       { path: "ask-before", label: "Ask me before", adminOnly: true },
       { path: "ui-integration", label: "Agent Purser UI integration", adminOnly: false },
@@ -148,8 +156,9 @@ function AdminOnly({ label }: { label: string }) {
 /** A section's tabs (#694), each its own URL, so a tab can be linked to and
  * a bookmark opens it. They are links, not an in-page tab widget: the
  * current one is marked aria-current="page", like the section list. A
- * member sees no admin-only tab and, sent to one, the admin-only notice. */
-export function SettingsTabs() {
+ * member sees no admin-only tab and, sent to one, the admin-only notice.
+ * `counts`, by tab path, follow a tab's label (Rules' live rules, #1488). */
+export function SettingsTabs({ counts }: { counts?: Record<string, number> } = {}) {
   const isAdmin = useIsAdmin();
   const { pathname } = useLocation();
   const section = settingsSection(pathname);
@@ -177,6 +186,12 @@ export function SettingsTabs() {
                 }
               >
                 {t.label}
+                {counts?.[t.path] != null && (
+                  <>
+                    {" "}
+                    <span className="ml-0.5 font-normal text-muted-foreground">{counts[t.path]}</span>
+                  </>
+                )}
               </NavLink>
             </li>
           ))}

@@ -36,6 +36,7 @@ from sqlalchemy.orm import Session
 
 from purser import appsettings, audit, balances, clock, events, inert, scheduler
 from purser.core import holdings as core
+from purser.core import performance as perf
 from purser.decimals import plain
 from purser.holdings import overlay, projection
 from purser.holdings.providers import (
@@ -47,11 +48,13 @@ from purser.holdings.providers import (
     PROVIDERS,
     SECURITY,
     TIINGO,
+    Closes,
     CoinbaseProvider,
     EodhdProvider,
     PriceFetchError,
     PriceProvider,
     TiingoProvider,
+    chain_factors,
     coinbase_pair,
 )
 from purser.holdings.service import checked, symbol_of
@@ -65,6 +68,7 @@ from purser.models import (
     Position,
     SecurityPrice,
     SecuritySetting,
+    TargetMix,
 )
 
 log = get_logger(__name__)
@@ -86,7 +90,7 @@ class PriceRecorded:
     price_date: date
     close: Decimal
     previous: Decimal | None  # the manual close it replaced, if any
-    accounts: int  # manual accounts re-projected
+    accounts: int  # accounts with positions re-projected (decision 340)
     # Accounts holding the symbol in a feed row the feed values at 0, whose
     # net worth from price_date re-materializes (decision 92).
     feed_accounts: int = 0
@@ -102,8 +106,9 @@ def record_price(
     today: date | None = None,
 ) -> PriceRecorded:
     """Record (or replace) the manual close of ``symbol`` on ``price_date``,
-    then re-project every manual account holding it from that date. An
-    account holding the symbol in a feed row the feed values at 0, dated
+    then re-project every account holding it from that date (a manual
+    account's rows, a feed account's manual periods behind it: decision
+    340). An account holding the symbol in a feed row the feed values at 0, dated
     ``price_date`` or later, is valued from the close on read (decision 92):
     nothing of it is written, and net worth is marked dirty from
     ``price_date`` so its stored days heal through the watermark."""
@@ -117,9 +122,7 @@ def record_price(
     # so the account set read next is complete.
     projection.lock_symbol(session, normalized)
     # Lock every account the price moves BEFORE writing (projection.lock_accounts).
-    accounts = projection.lock_accounts(
-        session, projection.manual_accounts_holding(session, normalized)
-    )
+    accounts = projection.lock_accounts(session, projection.accounts_holding(session, normalized))
     previous = session.execute(
         select(SecurityPrice.close).where(
             SecurityPrice.symbol == normalized,
@@ -194,7 +197,7 @@ class ClosesRecorded:
     changed: int
     unchanged: int
     earliest: dict[str, date]
-    accounts: int  # manual accounts re-projected
+    accounts: int  # accounts with positions re-projected (decision 340)
 
 
 def manual_closes(session: Session, symbols: Iterable[str]) -> dict[str, dict[date, Decimal]]:
@@ -229,7 +232,7 @@ def record_closes(
     dates, and ``source_note`` where they came from; the closes themselves
     are in ``security_prices``.
 
-    Every manual account holding one of the symbols is re-projected once,
+    Every account holding one of the symbols is re-projected once,
     from the earliest date written, and net worth is marked dirty once
     (``project=False`` leaves both to a caller that projects anyway and
     reads ``earliest``). The caller holds the lock of every account it wrote
@@ -298,7 +301,7 @@ def record_closes(
         start = min(earliest.values())
         holders: set[uuid.UUID] = set()
         for symbol in sorted(earliest):
-            holders.update(projection.manual_accounts_holding(session, symbol))
+            holders.update(projection.accounts_holding(session, symbol))
         accounts = projection.lock_accounts(session, holders)
         books = projection.price_books(
             session,
@@ -442,21 +445,164 @@ def feed_needs(session: Session, *, today: date) -> dict[str, list[core.Range]]:
     }
 
 
-def all_needs(
-    session: Session, *, today: date
-) -> tuple[dict[str, list[core.Range]], frozenset[str]]:
+def feed_held_needs(session: Session, *, today: date) -> dict[str, list[core.Range]]:
+    """Per ticker, the dates every feed snapshot holding it needs a close for
+    (#1344, decision 345): from its first feed row a week before, to today
+    while an open account's newest feed set still holds it, else its last
+    row. Performance values a holding's own total return from these. A
+    symbol that can never be a ticker is never asked (``normalized``)."""
+    rows = session.execute(
+        text(
+            """
+WITH newest AS (
+    SELECT account_id, max(as_of) AS as_of FROM holdings_snapshots
+    WHERE source = 'feed' AND as_of <= :today GROUP BY account_id
+)
+SELECT h.symbol, min(h.as_of), max(h.as_of),
+       bool_or(h.as_of = n.as_of AND a.closed_at IS NULL)
+FROM holdings_snapshots h
+JOIN newest n ON n.account_id = h.account_id
+JOIN accounts a ON a.id = h.account_id
+WHERE h.source = 'feed' AND h.quantity > 0 AND h.as_of <= :today
+GROUP BY h.symbol
+"""
+        ),
+        {"today": today},
+    ).all()
+    spans: dict[str, list[core.Range]] = {}
+    for symbol, first, last, held_now in rows:
+        ticker = overlay.normalized(symbol)
+        if ticker is not None:
+            spans.setdefault(ticker, []).append((first, today if held_now else last))
+    return {ticker: core.needed_ranges(found) for ticker, found in spans.items()}
+
+
+def benchmark_needs(session: Session, *, today: date) -> dict[str, list[core.Range]]:
+    """Per configured benchmark (``price_benchmarks``, #1344, decision 345),
+    the dates a comparison can reach: from the earliest day an investment
+    account has a value or a live lot was acquired, a week before, to today.
+    None while no investment account has anything to compare, and with no
+    securities provider: a benchmark nobody can fetch is not a missed
+    price (its comparison answers ``no_provider``)."""
+    settings = appsettings.effective()
+    if settings.price_provider == "none" or not settings.price_benchmarks:
+        return {}
+    ranges = _comparison_ranges(session, today)
+    return {symbol: list(ranges) for symbol in settings.price_benchmarks} if ranges else {}
+
+
+def class_benchmark_needs(session: Session, *, today: date) -> dict[str, list[core.Range]]:
+    """The class ETFs (``price_class_benchmarks``, #1347, decision 374) of
+    every class a stored target weights, over the dates a comparison can
+    reach (``benchmark_needs``' window). Whatever ``price_benchmarks`` holds:
+    the blend needs its legs, not the benchmark list. None with no
+    securities provider."""
+    from purser.investments.allocation import CLASSES
+
+    settings = appsettings.effective()
+    etfs = settings.price_class_benchmarks
+    if settings.price_provider == "none" or not etfs:
+        return {}
+    symbols = {etfs[cls] for cls in weighted_classes(session) if cls in etfs}
+    if not symbols:
+        return {}
+    ranges = _comparison_ranges(session, today)
+    ordered = [etfs[c] for c in CLASSES if c in etfs and etfs[c] in symbols]
+    return {symbol: list(ranges) for symbol in dict.fromkeys(ordered)} if ranges else {}
+
+
+def weighted_classes(session: Session) -> set[str]:
+    """The classes any stored target gives a weight (decision 373)."""
+    from purser.investments.allocation import CLASSES
+
+    row = session.execute(
+        select(*(func.bool_or(getattr(TargetMix, cls) > 0) for cls in CLASSES))
+    ).one()
+    return {cls for cls, weighted in zip(CLASSES, row, strict=True) if weighted}
+
+
+def _comparison_ranges(session: Session, today: date) -> list[core.Range]:
+    """The dates a comparison can reach: from a week before the earliest
+    day an investment account has a value or a live lot was acquired, to
+    today; none while nothing is there to compare."""
+    first = session.execute(
+        text(
+            """
+SELECT LEAST(
+    (SELECT min(h.as_of) FROM holdings_snapshots h
+       JOIN accounts a ON a.id = h.account_id WHERE a.type = 'brokerage'),
+    (SELECT min(r.date) FROM account_running_balances r
+       JOIN accounts a ON a.id = r.account_id WHERE a.type = 'brokerage'),
+    (SELECT min(l.acquired_on) FROM lots l WHERE l.voided_at IS NULL))
+"""
+        )
+    ).scalar_one_or_none()
+    if first is None or first > today:
+        return []
+    return list(core.needed_ranges([(first, today)]))
+
+
+@dataclass(frozen=True)
+class Needs:
+    """What the price job asks for. ``now``: the symbols current valuations
+    need (manual positions, zero-valued feed rows), asked first; ``later``:
+    the symbols only performance needs (feed-held tickers, benchmarks),
+    asked after them, so a provider's limit cuts off those, never a current
+    position's close (#1344). ``quiet``: the symbols only feed rows need,
+    whose not-found is no failure (decision 137)."""
+
+    ranges: dict[str, list[core.Range]]
+    quiet: frozenset[str]
+    later: frozenset[str]
+    # The symbols a current valuation needs today: held now by a manual
+    # position, or by a zero-valued feed row of today's set. Asked first,
+    # before symbols whose windows are history only (#1344).
+    current: frozenset[str] = frozenset()
+
+    def order(self, symbol: str) -> tuple[int, str]:
+        """Current closes first, then history, then performance's."""
+        if symbol in self.current:
+            return (0, symbol)
+        return (2 if symbol in self.later else 1, symbol)
+
+
+def all_needs(session: Session, *, today: date) -> Needs:
     """What the price job asks a provider for: the manual positions' needs
-    (``fetch_needs``) and the zero-valued feed rows' (``feed_needs``),
-    merged per symbol; and the symbols only feed rows need, whose
-    not-found is quiet (``_store_symbol``). A symbol set to skip the
+    (``fetch_needs``), the zero-valued feed rows' (``feed_needs``), every
+    feed-held ticker's (``feed_held_needs``), the benchmarks'
+    (``benchmark_needs``) and the class ETFs' (``class_benchmark_needs``),
+    merged per symbol. A symbol set to skip the
     providers (``security_settings.price_by_hand``, #686) is never asked."""
     by_hand = {s for s, setting in symbol_settings(session).items() if setting.price_by_hand}
-    manual = {s: r for s, r in fetch_needs(session, today=today).items() if s not in by_hand}
-    feed = {s: r for s, r in feed_needs(session, today=today).items() if s not in by_hand}
-    needs = {symbol: list(ranges) for symbol, ranges in manual.items()}
-    for symbol, ranges in feed.items():
-        needs[symbol] = _merge(needs.get(symbol, []), ranges)
-    return needs, frozenset(set(feed) - set(manual))
+
+    def kept(found: dict[str, list[core.Range]]) -> dict[str, list[core.Range]]:
+        return {s: r for s, r in found.items() if s not in by_hand}
+
+    manual = kept(fetch_needs(session, today=today))
+    feed = kept(feed_needs(session, today=today))
+    held = kept(feed_held_needs(session, today=today))
+    benchmarks = kept(benchmark_needs(session, today=today))
+    benchmarks |= {
+        s: _merge(benchmarks.get(s, []), r)
+        for s, r in kept(class_benchmark_needs(session, today=today)).items()
+    }
+    needs: dict[str, list[core.Range]] = {}
+    for found in (manual, feed, held, benchmarks):
+        for symbol, ranges in found.items():
+            needs[symbol] = _merge(needs.get(symbol, []), ranges)
+    now = set(manual) | set(feed)
+    current = {
+        symbol
+        for found in (manual, feed)
+        for symbol, ranges in found.items()
+        if any(last >= today for _first, last in ranges)
+    }
+    return Needs(
+        ranges=needs,
+        quiet=frozenset((set(feed) | set(held)) - set(manual) - set(benchmarks)),
+        later=frozenset(set(needs) - now),
+        current=frozenset(current),
+    )
 
 
 def _merge(a: list[core.Range], b: list[core.Range]) -> list[core.Range]:
@@ -778,7 +924,7 @@ class ProviderClosesDropped:
     dropped: int
     first: date | None
     last: date | None
-    accounts: int  # manual accounts re-projected
+    accounts: int  # accounts with positions re-projected (decision 340)
     feed_accounts: int  # accounts whose zero-valued feed rows are valued anew
     skip_providers: bool
 
@@ -813,14 +959,12 @@ def _drop_closes(
     session: Session, symbol: str, sources: Iterable[str] | None, *, today: date
 ) -> _Dropped:
     """Delete ``symbol``'s stored closes from ``sources`` (None: every
-    provider; manual closes never), then re-project every manual account
-    holding it from the first deleted date and mark net worth dirty from
+    provider; manual closes never), then re-project every account holding
+    it from the first deleted date and mark net worth dirty from
     there, also where a feed row is valued from those closes. Takes the
     symbol's lock, then its holders', as ``record_price`` (#415)."""
     projection.lock_symbol(session, symbol)
-    accounts = projection.lock_accounts(
-        session, projection.manual_accounts_holding(session, symbol)
-    )
+    accounts = projection.lock_accounts(session, projection.accounts_holding(session, symbol))
     condition = (
         SecurityPrice.source != core.SOURCE_MANUAL
         if sources is None
@@ -870,8 +1014,8 @@ def drop_provider_closes(
     priced by hand. Manual closes stay. What the providers answered for the
     symbol is forgotten too (``price_answered``), so the next fetch asks
     again unless the symbol is priced by hand (``set_symbol_settings``):
-    nothing is lost that a fetch cannot bring back. Every manual account
-    holding it is re-projected from the first dropped date, and net worth
+    nothing is lost that a fetch cannot bring back. Every account holding
+    it is re-projected from the first dropped date, and net worth
     heals from there. Audited ``price.drop_provider_closes``."""
     today = today or clock.ledger_today()
     normalized = symbol_of(symbol)
@@ -905,12 +1049,20 @@ _INSERT_BATCH = 1000
 
 
 def _insert_closes(
-    session: Session, symbol: str, source: str, closes: list[tuple[date, Decimal]]
+    session: Session,
+    symbol: str,
+    source: str,
+    closes: list[tuple[date, Decimal]],
+    factors: Mapping[date, Decimal] | None = None,
 ) -> list[date]:
-    """Insert new closes, one multi-row INSERT per batch (an existing
-    (symbol, date, source) is kept: a close does not change once published).
-    Returns the dates actually inserted."""
+    """Insert new closes, one multi-row INSERT per batch. An existing
+    (symbol, date, source) keeps its close (a close does not change once
+    published) and takes the answer's total-return factor (#1344, decision
+    345) when the answer has one: ``COALESCE`` keeps a stored factor when
+    this answer has none (its first row), so a factor is filled, never
+    erased. Returns the dates actually inserted (not the ones updated)."""
     inserted: list[date] = []
+    factors = factors or {}
     # One row per date, the first close given for it, as one INSERT per close
     # kept it (a close does not change once published).
     first: dict[date, Decimal] = {}
@@ -919,20 +1071,52 @@ def _insert_closes(
     unique = sorted(first.items())
     for start in range(0, len(unique), _INSERT_BATCH):
         batch = unique[start : start + _INSERT_BATCH]
-        inserted.extend(
-            session.execute(
-                pg_insert(SecurityPrice)
-                .values(
-                    [
-                        {"symbol": symbol, "price_date": day, "source": source, "close": close}
-                        for day, close in batch
-                    ]
-                )
-                .on_conflict_do_nothing(index_elements=["symbol", "price_date", "source"])
-                .returning(SecurityPrice.price_date)
-            ).scalars()
+        stmt = pg_insert(SecurityPrice).values(
+            [
+                {
+                    "symbol": symbol,
+                    "price_date": day,
+                    "source": source,
+                    "close": close,
+                    "total_return_factor": factors.get(day),
+                }
+                for day, close in batch
+            ]
         )
+        factor_now = func.coalesce(
+            stmt.excluded.total_return_factor, SecurityPrice.total_return_factor
+        )
+        upsert = stmt.on_conflict_do_update(
+            index_elements=["symbol", "price_date", "source"],
+            set_={"total_return_factor": factor_now},
+            # Touch a stored row only when its factor changes.
+            where=SecurityPrice.total_return_factor.is_distinct_from(factor_now),
+        ).returning(SecurityPrice.price_date, text("xmax = 0"))
+        # ``xmax = 0`` is a row this statement inserted, not one it updated.
+        inserted.extend(day for day, fresh in session.execute(upsert) if fresh)
     return inserted
+
+
+def _update_factors(
+    session: Session, symbol: str, source: str, factors: Mapping[date, Decimal]
+) -> None:
+    """Set the factors an overlap gave on closes already stored (#1344): a
+    newer answer's factor wins (a dividend applied late is corrected), and a
+    day the overlap had none for keeps its own. No close is inserted."""
+    if not factors:
+        return
+    days = sorted(factors)
+    session.execute(
+        text(
+            """
+UPDATE security_prices p SET total_return_factor = v.factor
+FROM unnest(CAST(:days AS date[]), CAST(:factors AS numeric[])) AS v(day, factor)
+WHERE p.symbol = :symbol AND p.source = :source AND p.price_date = v.day
+  AND p.total_return_factor IS DISTINCT FROM v.factor
+"""
+        ),
+        {"symbol": symbol, "source": source, "days": days, "factors": [factors[d] for d in days]},
+    )
 
 
 def _failure(exc: PriceFetchError) -> dict[str, Any]:
@@ -1074,21 +1258,102 @@ class _Answer:
     failure: PriceFetchError | None
 
 
+# How far before a window its provider call starts (#1344): more than a long
+# weekend, so a window's first trading day has its predecessor in the answer.
+OVERLAP = timedelta(days=7)
+
+
+def _overlap(start: date) -> date:
+    try:
+        return start - OVERLAP
+    except OverflowError:
+        return date.min
+
+
+def _within(closes: list[tuple[date, Decimal]], start: date, end: date) -> Closes:
+    """The closes (and their factors) of the window ``[start, end]``; the
+    overlap rows' factors ride along in ``outside_factors``, to be set on
+    the closes already stored for those days (``_update_factors``)."""
+    kept = Closes([(day, close) for day, close in closes if start <= day <= end])
+    kept.dropped_days = [day for day in getattr(closes, "dropped_days", []) if start <= day <= end]
+    kept.dropped = len(kept.dropped_days)
+    factors: dict[date, Decimal] = getattr(closes, "factors", {})
+    kept.factors = {day: value for day, value in factors.items() if start <= day <= end}
+    kept.outside_factors = {day: value for day, value in factors.items() if not start <= day <= end}
+    return kept
+
+
+def precedes(window: core.Range, answered: Iterable[core.Range]) -> bool:
+    """Whether an answered range starts within ``OVERLAP`` after ``window``
+    (a symbol's history extended backwards, or two held spans close
+    together): the call then runs a week into it, so that range's first
+    stored close gets the factor it could not have (#1344)."""
+    end = window[1]
+    return any(end < first <= end + OVERLAP for first, _last in answered)
+
+
+def _split_for(provider: PriceProvider, windows: list[core.Range]) -> list[core.Range]:
+    """EODHD's free plan serves one year of history (#1344): a window
+    reaching further back is asked as its last year first, then the rest,
+    so a refusal of the older part never costs a held symbol its recent
+    closes. Newest first, as the windows are."""
+    if provider.name != EODHD:
+        return windows
+    out: list[core.Range] = []
+    for start, end in windows:
+        recent = end - timedelta(days=365)
+        if start < recent:
+            out.append((recent, end))
+            out.append((start, recent - timedelta(days=1)))
+        else:
+            out.append((start, end))
+    return out
+
+
+def continues(window: core.Range, answered: Iterable[core.Range]) -> bool:
+    """Whether ``window`` picks up where an answered range left off (within
+    ``OVERLAP``): its first close then follows a stored one, and the call
+    starts a week earlier so that close gets its factor (#1344). A window
+    that opens a symbol's history needs no earlier day."""
+    start = window[0]
+    return any(_overlap(start) <= last < start for _first, last in answered)
+
+
 def _ask(
     provider: PriceProvider,
     symbol: str,
     windows: list[core.Range],
     *,
     ticker: str | None = None,
+    answered: Iterable[core.Range] = (),
 ) -> list[_Answer]:
     """Ask ``provider`` for each of ``symbol``'s windows, newest first, with
     no database transaction open (#404). Whatever a call raises fails that
     window only (decision 89); only the exception's class is kept, since a
     message could carry request data."""
     answers: list[_Answer] = []
-    for start, end in windows:
+    answered = list(answered)
+    for start, end in _split_for(provider, windows):
         try:
-            closes = provider.closes(symbol, start, end, ticker=ticker)
+            # A securities provider's window next to stored history is asked
+            # a week into it (#1344, decision 345): one that continues it
+            # from a week earlier, so its first close has its previous trading
+            # day in the same answer; one that ends just before it, a week
+            # past its end, so that history's first close gets its factor.
+            # One call either way; the window's own closes are stored, and the
+            # overlap rows' factors are set on the closes already stored. A
+            # coin needs none: its close ratio is its total return.
+            ask_from, ask_to = start, end
+            if provider.name in PROVIDERS:
+                if continues((start, end), answered):
+                    ask_from = _overlap(start)
+                if precedes((start, end), answered):
+                    ask_to = end + OVERLAP
+            closes: list[tuple[date, Decimal]] = provider.closes(
+                symbol, ask_from, ask_to, ticker=ticker
+            )
+            if (ask_from, ask_to) != (start, end):
+                closes = _within(closes, start, end)
             answers.append(_Answer(start, end, closes, None))
         except inert.InertError:
             raise  # an inert copy's refusal is no failed window (decision 200)
@@ -1164,8 +1429,14 @@ def _store_symbol(
             continue
         if answer.failure is not None:
             report(answer.failure)
-            if answer.failure.status == 404 and core.settled(end, today):
-                # The ticker is unknown there, for good for these dates.
+            beyond_plan = (
+                provider == EODHD
+                and answer.failure.status == 403
+                and end < today - timedelta(days=365)
+            )
+            if beyond_plan or (answer.failure.status == 404 and core.settled(end, today)):
+                # Unknown there for good, or (EODHD refusing history older
+                # than its plan's year, #1344) not to be asked every day.
                 try:
                     with session.begin_nested():
                         _record_answered(session, symbol, provider, start, end)
@@ -1176,7 +1447,12 @@ def _store_symbol(
         closes = answer.closes or []
         try:
             with session.begin_nested():
-                inserted = _insert_closes(session, symbol, provider, closes)
+                inserted = _insert_closes(
+                    session, symbol, provider, closes, getattr(answer.closes, "factors", None)
+                )
+                _update_factors(
+                    session, symbol, provider, getattr(answer.closes, "outside_factors", {})
+                )
                 # A "nothing" is final only for dates old enough to be
                 # published; dates up to the newest close returned are final
                 # too (the provider has published past them).
@@ -1359,7 +1635,8 @@ def run_fetch(
        one. A failing ticker records ``price.fetch_failed`` and never blocks
        the others; a symbol whose store fails as a whole is rolled back and
        reported, and the run goes on.
-    2. Re-project every manual account, each in its own transaction. Only
+    2. Re-project every account with positions (a feed account's manual
+       periods behind it, decision 340), each in its own transaction. Only
        rows that differ are rewritten, so this also picks up feed-implied
        prices and heals any account a missed trigger left behind.
     3. Emit ``price.stale`` for each symbol that has turned stale.
@@ -1388,13 +1665,15 @@ def run_fetch(
     shared = client if client is not None else httpx.Client(timeout=TiingoProvider.TIMEOUT)
     try:
         with maker() as session:
-            needs, feed_only = all_needs(session, today=today)
+            wanted = all_needs(session, today=today)
+            needs, feed_only = wanted.ranges, wanted.quiet
             result.symbols = len(needs)
             # A symbol's type routes it (decision 239): a crypto symbol is
             # asked only of the crypto provider, a security never of it.
+            # Today's closes first, then history, then performance's (#1344).
             crypto = crypto_symbols(session)
-            securities = sorted(s for s in needs if s not in crypto)
-            coins = sorted(s for s in needs if s in crypto)
+            securities = sorted((s for s in needs if s not in crypto), key=wanted.order)
+            coins = sorted((s for s in needs if s in crypto), key=wanted.order)
             provider, reason = configured_provider(client=shared)
             # Said only when a stock or fund needs a price, as crypto_skipped
             # only when a coin does: an instance holding only coins misses
@@ -1408,9 +1687,18 @@ def run_fetch(
             result.crypto_skipped = crypto_reason if coins else None
             aliases = {s: dict(v.aliases or {}) for s, v in symbol_settings(session).items()}
             # Per symbol: its windows, the provider asked, the fallback asked
-            # for what it fails, and the ranges the fallback answered.
+            # for what it fails, the ranges the fallback answered, and the
+            # ranges the provider answered (a window continuing one is asked
+            # with a week's overlap, #1344).
             plans: list[
-                tuple[str, list[core.Range], PriceProvider, PriceProvider | None, list[core.Range]]
+                tuple[
+                    str,
+                    list[core.Range],
+                    PriceProvider,
+                    PriceProvider | None,
+                    list[core.Range],
+                    list[core.Range],
+                ]
             ] = []
             if provider is not None:
                 answered = _answered(session, provider.name, securities)
@@ -1427,18 +1715,23 @@ def run_fetch(
                             provider,
                             fallback,
                             done,
+                            answered.get(symbol, []),
                         )
                     )
             if crypto_provider is not None:
                 answered = _answered(session, crypto_provider.name, coins)
                 for symbol in coins:
                     windows = core.fetch_windows(needs[symbol], answered.get(symbol, []))
-                    plans.append((symbol, windows, crypto_provider, None, []))
+                    plans.append(
+                        (symbol, windows, crypto_provider, None, [], answered.get(symbol, []))
+                    )
             session.rollback()  # read only: end the transaction before any provider call
 
-        for symbol, symbol_windows, asked, fallback, answered_by_fallback in plans:
+        for symbol, symbol_windows, asked, fallback, answered_by_fallback, history in plans:
             names = aliases.get(symbol, {})
-            answers = _ask(asked, symbol, symbol_windows, ticker=names.get(asked.name))
+            answers = _ask(
+                asked, symbol, symbol_windows, ticker=names.get(asked.name), answered=history
+            )
             if not answers:
                 continue
             stores = [_Store(asked.name, answers, handed_off=fallback is not None)]
@@ -1449,7 +1742,13 @@ def run_fetch(
                     stores.append(
                         _Store(
                             fallback.name,
-                            _ask(fallback, symbol, retry, ticker=names.get(fallback.name)),
+                            _ask(
+                                fallback,
+                                symbol,
+                                retry,
+                                ticker=names.get(fallback.name),
+                                answered=answered_by_fallback,
+                            ),
                         )
                     )
             failed_before = len(result.failed)
@@ -1485,7 +1784,7 @@ def run_fetch(
             shared.close()
 
     with maker() as session:
-        account_ids = projection.manual_accounts_with_positions(session)
+        account_ids = projection.accounts_with_positions(session)
     for account_id in account_ids:
         try:
             with maker() as session:
@@ -1582,6 +1881,98 @@ def next_run_at(now: datetime) -> datetime:
     return run if run > now else run + timedelta(days=1)
 
 
+# A return index is read from a little before the period, so its first day
+# has a close in effect (a weekend or a holiday) to anchor on.
+INDEX_LOOKBACK = timedelta(days=10)
+
+
+def index_sources(symbol_kind: str) -> list[str]:
+    """The sources a total-return index chains, in order: the configured
+    provider, then the fallback (decision 139); for a coin, the crypto
+    provider. Manual closes carry no factor and are never chained."""
+    settings = appsettings.effective()
+    if symbol_kind == CRYPTO:
+        names = [settings.price_crypto_provider]
+    else:
+        names = [settings.price_provider, settings.price_fallback_provider]
+    return [name for name in names if name not in ("", "none")]
+
+
+def total_return_index(session: Session, symbol: str, start: date, end: date) -> perf.ReturnIndex:
+    """The symbol's total-return index over ``[start, end]`` (#1344, decision
+    345), chained from the stored factors of its provider sources, the source
+    chosen step by step (``core.performance.chain_index``). Days the
+    providers have not chained (no provider, no closes yet, a gap) read as
+    None: never a price-only stand-in."""
+    return total_return_indexes(session, [symbol], start, end)[symbol]
+
+
+def total_return_indexes(
+    session: Session, symbols: Iterable[str], start: date, end: date
+) -> dict[str, perf.ReturnIndex]:
+    """``total_return_index`` for several symbols in one statement (a
+    by-holding table reads every held security's)."""
+    wanted = sorted(set(symbols))
+    if not wanted:
+        return {}
+    crypto_set = crypto_symbols(session)
+    sources_of = {s: index_sources(CRYPTO if s in crypto_set else SECURITY) for s in wanted}
+    every_source = sorted({source for found in sources_of.values() for source in found})
+    rows: dict[str, dict[str, dict[date, Decimal | None]]] = {
+        s: {source: {} for source in sources_of[s]} for s in wanted
+    }
+    closes: dict[str, dict[str, dict[date, Decimal]]] = {s: {} for s in wanted}
+    if every_source:
+        try:
+            since = start - INDEX_LOOKBACK
+        except OverflowError:
+            since = date.min
+        for symbol, source, day, value, close in session.execute(
+            select(
+                SecurityPrice.symbol,
+                SecurityPrice.source,
+                SecurityPrice.price_date,
+                SecurityPrice.total_return_factor,
+                SecurityPrice.close,
+            )
+            .where(
+                SecurityPrice.symbol.in_(wanted),
+                SecurityPrice.source.in_(every_source),
+                SecurityPrice.price_date >= since,
+                SecurityPrice.price_date <= end,
+            )
+            .order_by(SecurityPrice.symbol, SecurityPrice.price_date)
+        ):
+            if source in rows[symbol]:
+                # A coin pays nothing: its close is its total-return level,
+                # so its step is the ratio of two stored closes.
+                rows[symbol][source][day] = Decimal(close) if symbol in crypto_set else value
+                closes[symbol].setdefault(source, {})[day] = Decimal(close)
+    out: dict[str, perf.ReturnIndex] = {}
+    for symbol in wanted:
+        by_source = rows[symbol]
+        if symbol in crypto_set:
+            for source, levels in by_source.items():
+                ratios = chain_factors(sorted((d, c) for d, c in levels.items() if c is not None))
+                by_source[source] = {d: ratios.get(d) for d in levels}
+        # The first stored date anchors the index; its own factor (a step
+        # from before the window) is not needed.
+        index = perf.chain_index(by_source, sources_of[symbol])
+        for source in reversed(sources_of[symbol]):  # the preferred source wins
+            index.closes.update(closes[symbol].get(source, {}))
+        out[symbol] = index
+    return out
+
+
+def price_only(symbol: str, aliases: Mapping[str, str] | None = None) -> bool:
+    """A benchmark symbol that is a market index, not a fund (#1344): its
+    adjusted close is its close, so its return leaves dividends out and is
+    labelled "price only". An index is a ticker on EODHD's ``INDX`` exchange
+    (``GSPC.INDX``), as the symbol or its EODHD alias; Tiingo serves none."""
+    names = [symbol, *(aliases or {}).values()]
+    return any(n.upper().endswith(".INDX") for n in names)
+
+
 def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
     """What Settings, Market data shows: the provider, the newest provider
     fetch, the last and next run of the daily job, each open symbol's close
@@ -1616,9 +2007,52 @@ def status(session: Session, *, today: date | None = None) -> dict[str, Any]:
     failure = session.execute(
         select(Event).where(Event.type == FETCH_FAILED_EVENT).order_by(Event.at.desc()).limit(1)
     ).scalar_one_or_none()
+    settings_by_symbol = symbol_settings(session)
+    class_etfs = settings.price_class_benchmarks
+    newest = dict(
+        session.execute(
+            select(SecurityPrice.symbol, func.max(SecurityPrice.price_date))
+            .where(
+                SecurityPrice.symbol.in_([*settings.price_benchmarks, *class_etfs.values()]),
+                SecurityPrice.source != core.SOURCE_MANUAL,
+            )
+            .group_by(SecurityPrice.symbol)
+        ).all()
+    )
+    benchmarks = [
+        {
+            "symbol": symbol,
+            "price_as_of": newest.get(symbol),
+            "price_only": price_only(
+                symbol,
+                settings_by_symbol[symbol].aliases if symbol in settings_by_symbol else None,
+            ),
+        }
+        for symbol in settings.price_benchmarks
+    ]
+    from purser.investments.allocation import CLASSES
+
+    # The blend's class ETFs (decision 374): whether each has closes, and
+    # whether a stored target weights its class (so the job fetches it).
+    weighted = weighted_classes(session) if class_etfs else set()
+    class_benchmarks = [
+        {
+            "asset_class": cls,
+            "symbol": symbol,
+            "price_as_of": newest.get(symbol),
+            "price_only": price_only(
+                symbol,
+                settings_by_symbol[symbol].aliases if symbol in settings_by_symbol else None,
+            ),
+            "in_use": cls in weighted,
+        }
+        for cls, symbol in ((c, class_etfs[c]) for c in CLASSES if c in class_etfs)
+    ]
     return {
         "provider": settings.price_provider,
         "fallback_provider": settings.price_fallback_provider,
+        "benchmarks": benchmarks,
+        "class_benchmarks": class_benchmarks,
         "crypto_provider": settings.price_crypto_provider,
         "stale_days": settings.price_stale_days,
         "last_fetched_at": last_fetched,

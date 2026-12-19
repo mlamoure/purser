@@ -91,9 +91,11 @@ Problems:
   the next day. A bill settled since you read the list is refused, saying
   what settled it: tell the user and read the list again.
 - **Unmatched entries** (`unmatched_entries`): a purchase the user recorded
-  after the fact that no bank row has matched, listed only 7 days past it
-  (the household's entry match window, 5 days unless changed, plus 2).
-  Nothing is owed. "Find transaction" works like "Find payment": a tip or a typo
+  after the fact, or a scheduled transaction entered on its due date, that
+  no bank row has matched, listed only 7 days past it (the household's
+  entry match window, 5 days unless changed, plus 2). For a purchase
+  nothing is owed; for a scheduled one, ask whether it was paid, paid from
+  another account or came in at another amount. "Find transaction" works like "Find payment": a tip or a typo
   usually explains why the amounts differ. To correct the entry itself,
   offer its `url`.
 - **Reconciliation adjustments** (`reconciliation_adjustments`): the
@@ -126,18 +128,20 @@ Problems:
 
 To decide:
 
-- **Payment variations** (`payment_variations`) holds two kinds of card, in
-  this order (each item names its `kind`; `kinds` counts them):
-  - `match`: the bank posted a row Purser thinks is a scheduled one, but it
-    differs from the plan. Confirming accepts the bank's amount; rejecting
-    means the matcher never pairs those two rows again. When the same bill
-    keeps varying a little and the user says "always accept it", that is the
-    schedule's amount tolerance (the bills-and-card-statements skill), set
-    only when they ask.
-    A `match` with `draft.reason` = `price_changed` is a fixed bill (a
-    subscription, say) charged at a new amount: after confirming it,
-    `update_schedule(schedule_id, amount=...)` sets the new price when the
-    user says it changed.
+- **Confirm matches** (`payment_variations`) lists `match` cards.
+  Compare the scheduled payment with the bank row. Say which details differ.
+  When two schedules could fit the same bank rows, show both assignments
+  together and ask which deposit or charge goes with each schedule. The user
+  can compare and confirm the pair in Needs attention. Confirming accepts the
+  bank amount. Rejecting keeps those two rows from being paired again.
+  When the same bill
+  keeps varying a little and the user says "always accept it", that is the
+  schedule's amount tolerance (the bills-and-card-statements skill), set
+  only when they ask.
+  A `match` with `draft.reason` = `price_changed` is a fixed bill (a
+  subscription, say) charged at a new amount: after confirming it,
+  `update_schedule(schedule_id, amount=...)` sets the new price when the
+  user says it changed.
 - **Possible transfers** (`possible_transfers`): two rows (bank rows, or one
   the user entered by hand) that may be one movement between the user's
   accounts. Accepting confirms them as one
@@ -215,6 +219,11 @@ Recommendations (optional; offer, never press):
   (`update_transaction`, or a rule for a payee). If they would rather not
   be reminded, its actions snooze it for 30 days or hide it for good
   (`dismiss_recommendation`); the count stays in `describe`.
+- **Stale prices** (`stale_prices`): per brokerage account, holdings still
+  valued at an old price (`holdings`: `symbol`, `price_as_of`, `value`), so
+  the account's value and net worth may be off. Mention it; if the user
+  knows the current price (from the plan's site, a statement), "Record
+  price" is `record_price(symbol, date, close)`. Never guess a price.
 
 Done for you:
 

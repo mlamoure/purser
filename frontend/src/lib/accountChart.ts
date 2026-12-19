@@ -1,19 +1,15 @@
-/* The account page's Balance card (#1144): the balance history and the
- * forecast in one series, the two ranges and their per-type defaults, and the
- * wording of the summary tiles.
- *
- * Money stays decimal strings: extremes are compared as decimal strings and
- * a liability's values are negated as strings. */
+/* The account page's Balance card (#1144): the two ranges and their per-type
+ * defaults, the wording of the summary tiles, and the chart read (#1333)
+ * that sends every figure the card shows, already computed. */
 
 import { queryOptions } from "@tanstack/react-query";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "./api";
-import { compareMoney, negateMoney } from "./money";
-import { shownValue, type ChartPoint } from "./balanceChart";
+import type { ChartPoint } from "./balanceChart";
 
-type BalanceHistoryOut = components["schemas"]["BalanceHistoryOut"];
-type ForecastOut = components["schemas"]["ForecastOut"];
-type ForecastDayOut = ForecastOut["days"][number];
+export type BalanceChartOut = components["schemas"]["BalanceChartOut"];
+type BalanceChartPointOut = components["schemas"]["BalanceChartPointOut"];
+type BalanceChartMarkerOut = components["schemas"]["BalanceChartMarkerOut"];
 
 /** The account types a floor applies to (mirrors the server's FLOOR_TYPES,
  * #466, #1260). */
@@ -115,109 +111,55 @@ export function writeRanges(
   return next;
 }
 
-/** One point of the joined series: a day of history, or a day of the forecast
- * (with its events and its estimate range, already in the plotted sign). */
+/** One point of the balance chart read (#1333): a day of history, Today, or
+ * a forecast day with its estimate band, scheduled count and events, every
+ * value already as the chart plots it (what is owed on a card or loan). */
 export type BalancePoint = ChartPoint & {
   ahead: boolean;
-  day?: ForecastDayOut;
+  scheduled: number;
+  events: BalanceChartPointOut["events"];
   band?: { low: string; high: string };
 };
 
-export type JoinedSeries = {
-  points: BalancePoint[];
-  /** The index of today's point the history ends on; the forecast, when
-   * on, continues from it (-1 without a forecast). */
-  joinIndex: number;
-};
-
-/** History up to today, then the forecast's days (#1144). x is by calendar
- * date, so sampled history and daily forecast mix on one axis.
- *
- * The forecast starts from `start_balance`, the live balance the account
- * header shows, so with the forecast on today's history point IS
- * `start_balance` (the history's own as-of-today figure differs only when a
- * future-dated pending row exists). The forecast's day 0 is today too: it
- * carries the events due today or overdue, so a step at Today shows them.
- * A liability (`owed`) charts what is owed: every balance negated and each
- * band's low and high swapped. */
-export function joinSeries(
-  history: BalanceHistoryOut | null | undefined,
-  forecast: ForecastOut | null | undefined,
-  owed: boolean,
-): JoinedSeries {
-  const past: BalancePoint[] = (history?.points ?? []).map((p) => ({
+/** The read's points in the shape the drawing takes. No figure is worked
+ * out here: the server sends every value, extreme and marker. */
+export function chartPoints(chart: BalanceChartOut): BalancePoint[] {
+  return chart.points.map((p) => ({
     date: p.date,
-    balance: shownValue(p.balance, owed),
-    ahead: false,
+    balance: p.value,
+    ahead: p.forecast,
+    scheduled: p.scheduled ?? 0,
+    events: p.events,
+    band: p.low != null && p.high != null ? { low: p.low, high: p.high } : undefined,
   }));
-  if (!forecast || forecast.days.length === 0) return { points: past, joinIndex: -1 };
-  const today = forecast.days[0].date;
-  const points = past.filter((p) => p.date < today);
-  points.push({ date: today, balance: shownValue(forecast.start_balance, owed), ahead: false });
-  const joinIndex = points.length - 1;
-  for (const day of forecast.days) {
-    const band =
-      day.low != null && day.high != null
-        ? owed
-          ? { low: negateMoney(day.high), high: negateMoney(day.low) }
-          : { low: day.low, high: day.high }
-        : undefined;
-    points.push({ date: day.date, balance: shownValue(day.balance, owed), ahead: true, day, band });
-  }
-  return { points, joinIndex };
 }
 
-/** The full history's low may fall between samples. Include it in the draw
- * so the marker and tile use the same real point. A joined forecast supplies
- * its own point at Today and only the earlier history belongs here. */
-export function includeHistoryLow(
-  points: BalancePoint[],
-  history: BalanceHistoryOut,
-  joinIndex: number,
-  owed: boolean,
-): number {
-  const joined = joinIndex >= 0;
-  const joinDate = joined ? points[joinIndex].date : null;
-  const low = joinDate != null && history.low && history.low.date >= joinDate
-    ? history.low_before_end
-    : history.low;
-  if (!low || (joinDate != null && low.date >= joinDate)) return joinIndex;
-  const index = points.findIndex((point) => point.date >= low.date);
-  if (index < 0 || points[index].date === low.date) return joinIndex;
-  points.splice(index, 0, { date: low.date, balance: shownValue(low.balance, owed), ahead: false });
-  return joined ? joinIndex + 1 : joinIndex;
+/** A marker of the read by kind (the first one; `scheduled` has many). */
+export function marker(chart: BalanceChartOut | null | undefined, kind: BalanceChartMarkerOut["kind"]) {
+  return chart?.markers.find((m) => m.kind === kind);
 }
-
-/** The lowest balance on the drawn line, or the most owed on a liability. */
-export function lowIndex(points: BalancePoint[], owed: boolean): number {
-  return points.reduce((best, point, index) => {
-    const order = compareMoney(point.balance, points[best].balance);
-    return (owed ? order > 0 : order < 0) ? index : best;
-  }, 0);
-}
-
-/** How many scheduled transactions land on a forecast day. */
-export const eventCount = (day: ForecastDayOut | undefined) => day?.events.length ?? 0;
 
 /** The Balance card's queries: what changes a register's rows (add, edit,
  * mark paid, skip, void, merge) or an account's floor invalidates them too,
  * so the chart never shows yesterday's line beside a changed register. */
 export function invalidateBalanceChart(qc: { invalidateQueries: (filters: { queryKey: string[] }) => unknown }) {
-  for (const key of ["balance-history", "forecast"]) void qc.invalidateQueries({ queryKey: [key] });
+  // "forecast" also keys the loan payoff read (lib/loanQueries.ts).
+  for (const key of ["balance-chart", "forecast"]) void qc.invalidateQueries({ queryKey: [key] });
 }
 
 
 class ForecastUpdating extends Error {}
 
-/** Retry only while the server is settling bank activity. React Query keeps
- * the last successful projection visible while the background read retries. */
-export function forecastQuery(account: string, days: number | null) {
+/** The account's balance chart read (#1333): `history` a window or "off"
+ * (the forecast alone, as Coming up reads it), `days` ahead or null. Retry
+ * only while the server is settling bank activity; React Query keeps the
+ * last successful answer visible while the background read retries. */
+export function balanceChartQuery(account: string, history: HistoryRange | "off", days: number | null) {
   return queryOptions({
-    queryKey: ["forecast", account, days],
-    enabled: days != null,
+    queryKey: ["balance-chart", account, history, days],
     queryFn: async () => {
-      const { data, error, response } = await api.GET("/forecast", {
-        params: { query: { account, days: days! } },
+      const { data, error, response } = await api.GET("/accounts/{account_id}/charts/balance", {
+        params: { path: { account_id: account }, query: { history, ...(days != null ? { forecast: days } : {}) } },
       });
       if (
         response.status === 503 &&
@@ -226,7 +168,7 @@ export function forecastQuery(account: string, days: number | null) {
         throw new ForecastUpdating(errorDetail(error));
       }
       if (error) throw new Error(errorDetail(error));
-      return data as ForecastOut;
+      return data as BalanceChartOut;
     },
     retry: (_failures, error) => error instanceof ForecastUpdating,
     retryDelay: 2_000,

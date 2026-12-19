@@ -28,6 +28,7 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   schedule_pinned: false,
   split_lines: 0,
   split_unbacked: false,
+  clearing_marked: false,
   securities_trade: false,
   securities_trade_locked: false,
   balance_adjustment: false,
@@ -101,7 +102,6 @@ describe("Transactions across every account (#825)", () => {
     ]);
     expect(listQueries()[0]).toEqual({
       status: ["pending", "posted", "unmatched"],
-      with_category_provenance: true,
       limit: 50,
       offset: 0,
     });
@@ -143,7 +143,6 @@ describe("Transactions across every account (#825)", () => {
         start: "2026-11-01",
         end: "2026-11-30",
         needs_review: true,
-        with_category_provenance: true,
         limit: 50,
         offset: 0,
       }),
@@ -230,7 +229,7 @@ describe("Transactions across every account (#825)", () => {
         row({
           id: "tx-t",
           payee: null,
-          description: "Monthly saving",
+          memo: "Monthly saving",
           amount: "200.0000",
           category_path: null,
           is_transfer: true,
@@ -253,7 +252,7 @@ describe("Transactions across every account (#825)", () => {
         row({
           id: "tx-t",
           payee: null,
-          description: "Monthly saving",
+          memo: "Monthly saving",
           amount: "200.0000",
           account_path: "assets.savings",
           category_path: null,
@@ -322,7 +321,7 @@ describe("Transactions across every account (#825)", () => {
     lists((init) =>
       init.params?.query?.q === "starbuks"
         ? page([], { did_you_mean: "starbucks" })
-        : page([row({ id: "tx-2", description: "STARBUCKS #12" })]),
+        : page([row({ id: "tx-2", memo: "STARBUCKS #12" })]),
     );
     const { user } = render("/transactions?q=starbuks");
     expect(await screen.findByText(/No transactions match/)).toBeInTheDocument();
@@ -341,7 +340,7 @@ describe("Transactions across every account (#825)", () => {
 
   it("takes a query the address brings while the page is open (the sidebar's search, #818)", async () => {
     lists((init) =>
-      page([row({ id: `tx-${String(init.params?.query?.q)}`, description: `ROW FOR ${String(init.params?.query?.q).toUpperCase()}` })]),
+      page([row({ id: `tx-${String(init.params?.query?.q)}`, memo: `ROW FOR ${String(init.params?.query?.q).toUpperCase()}` })]),
     );
     function SidebarSearch() {
       const navigate = useNavigate();

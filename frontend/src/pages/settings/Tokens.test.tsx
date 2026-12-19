@@ -1,4 +1,4 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { meQuery } from "../../lib/me";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
@@ -39,10 +39,10 @@ const currentSession = token({
 
 /** Render the page for an admin (or member) session: the create form is
  * admin-only, read from the "me" query App loads first. */
-function renderTokens(admin = true, part: "api" | "sessions" = "api") {
+function renderTokens(admin = true) {
   // An admin's API tab names the address agents connect to (#874).
-  if (admin && part === "api") mockApi({ "GET /config/network": ok(networkOut()) });
-  const view = renderWithProviders(<Tokens part={part} />);
+  if (admin) mockApi({ "GET /config/network": ok(networkOut()) });
+  const view = renderWithProviders(<Tokens />);
   const session: Record<string, unknown> = {
     scopes: admin ? ["read", "write", "admin"] : ["read", "write"],
   };
@@ -123,19 +123,13 @@ describe("Tokens: create", () => {
 
     expect(await screen.findByText(/Only an admin can create API tokens/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Create token" })).not.toBeInTheDocument();
-    // A member still manages their own sessions, on the Sign-ins tab (#771).
-    expect(screen.getByRole("link", { name: "Sign-ins" })).toHaveAttribute("href", "/settings/agents/sign-ins");
-    expect(screen.queryByRole("heading", { name: "Login sessions" })).not.toBeInTheDocument();
-  });
-
-  it("shows the sign-ins on their own tab, to a member too (#771)", async () => {
-    mockApi({ "GET /tokens": ok([currentSession, token()]) });
-    renderTokens(false, "sessions");
-
-    expect(await screen.findByRole("button", { name: "Sign out" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Login sessions" })).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "API tokens" })).not.toBeInTheDocument();
-    expect(screen.queryByText("ci-agent")).not.toBeInTheDocument();
+    // A member still signs out their own browsers and apps (#771, #1330).
+    expect(screen.getByRole("link", { name: "Signed-in devices" })).toHaveAttribute(
+      "href",
+      "/settings/agents/devices",
+    );
+    // A session is a device, never an API token row.
+    expect(screen.queryByText("session:password:admin@example.test")).not.toBeInTheDocument();
   });
 });
 
@@ -182,28 +176,18 @@ describe("Tokens: revoke", () => {
     expect(screen.getByText("ci-agent")).toBeInTheDocument();
   });
 
-  it("warns that revoking the current session signs you out", async () => {
-    mockApi({ "GET /tokens": ok([currentSession]) });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    const { user } = renderTokens(true, "sessions");
-
-    await user.click(await screen.findByRole("button", { name: "Sign out" }));
-    expect(confirm).toHaveBeenCalledWith(expect.stringContaining("signs this browser out"));
-    await waitFor(() => expect(apiMock.POST).not.toHaveBeenCalled());
-  });
 });
 
 describe("Tokens: load state and times (#540)", () => {
-  it.each([
-    ["api", "Could not load API tokens: database unavailable", "No API tokens yet."],
-    ["sessions", "Could not load login sessions: database unavailable", "No active sessions."],
-  ] as const)("shows a failed list load as an error on the %s tab, not as none", async (part, message, none) => {
+  it("shows a failed list load as an error, not as none", async () => {
     mockApi({ "GET /tokens": fail(500, "database unavailable") });
-    renderTokens(true, part);
+    renderTokens(true);
 
     const alerts = await screen.findAllByRole("alert");
-    expect(alerts.map((a) => a.textContent)).toEqual([message]);
-    expect(screen.queryByText(none)).not.toBeInTheDocument();
+    expect(alerts.map((a) => a.textContent)).toEqual([
+      "Could not load API tokens: database unavailable",
+    ]);
+    expect(screen.queryByText("No API tokens yet.")).not.toBeInTheDocument();
   });
 
   it("shows created and last-used times in the household time zone", async () => {

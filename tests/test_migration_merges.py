@@ -49,6 +49,11 @@ NEWER_COLUMNS = (
     ("postings", "takes_difference", "BOOLEAN NOT NULL DEFAULT false"),
     ("events", "transaction_refs", "JSONB"),
     ("accounts", "credit_limit", "NUMERIC(20, 4)"),
+    ("accounts", "feed_cost_basis", "TEXT NOT NULL DEFAULT 'total'"),  # migration 0125
+    ("accounts", "investment_kind", "TEXT"),  # migration 0126
+    ("accounts", "investment_group", "TEXT"),
+    ("accounts", "tax_treatment", "TEXT"),
+    ("accounts", "lot_method", "TEXT NOT NULL DEFAULT 'fifo'"),  # migration 0131
 )
 
 

@@ -832,3 +832,165 @@ class TestLiveAttention:
             ]
             == 0
         )
+
+
+def test_a_previously_confirmed_descriptor_keeps_a_price_change_in_review(
+    seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+) -> None:
+    schedule = client.post(
+        "/schedules",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.utilities",
+            "rrule": "FREQ=WEEKLY",
+            "dtstart": today().isoformat(),
+            "amount_type": "fixed",
+            "amount": "-100.00",
+            "payee": "Camberly",
+        },
+    ).json()
+    first, second = client.get(f"/schedules/{schedule['id']}").json()["instances"][:2]
+    prior = _imported(
+        client,
+        migrated_engine,
+        "assets.checking",
+        "-100.00",
+        date.fromisoformat(first["date"]),
+        payee="Old Camber Cafe",
+    )
+    paid = client.post(
+        "/matching/match", json={"expected_id": first["transaction_id"], "posted_id": prior}
+    )
+    assert paid.status_code == 200, paid.text
+    current = _imported(
+        client,
+        migrated_engine,
+        "assets.checking",
+        "-120.00",
+        date.fromisoformat(second["date"]),
+        payee="OLD CAMBER CAFE",
+    )
+    assert client.post("/matching/run").json()["proposed"] == 1
+    card = _only_card(client)
+    assert card["status"] == "open"
+    assert card["draft"]["posted_id"] == current
+
+
+def test_weak_fixed_bill_pair_is_withdrawn_and_manual_match_still_works(
+    seeded: dict[str, str], client: TestClient, migrated_engine: Engine
+) -> None:
+    expected = _bill(client, "-100.00", today(), payee="Camberly")
+    posted = _imported(
+        client,
+        migrated_engine,
+        "assets.checking",
+        "-120.00",
+        today() - timedelta(days=3),
+        payee="Old Camber Cafe",
+    )
+    assert client.post("/matching/run").json()["proposed"] == 0
+    assert _cards(client) == []
+
+    # Simulate a proposal persisted under the previous scoring policy.
+    from purser import matching
+
+    with purser.db.get_sessionmaker()() as session, session.begin():
+        matching.propose_pair(
+            session,
+            expected=matching._load_tx(session, uuid.UUID(expected)),
+            posted=matching._load_tx(session, uuid.UUID(posted)),
+            reason="payee",
+            actor_token_id=None,
+            via="legacy",
+        )
+    assert _only_card(client)["status"] == "open"
+    assert client.post("/matching/run").json()["proposed"] == 0
+    assert _only_card(client)["status"] == "withdrawn"
+    assert client.get("/matching/proposed").json() == []
+    response = client.post("/matching/match", json={"expected_id": expected, "posted_id": posted})
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("swapped", [False, True])
+def test_confirm_and_undo_competing_proposals(
+    seeded: dict[str, str],
+    client: TestClient,
+    migrated_engine: Engine,
+    swapped: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_ids = [
+        _bill(client, "-100.00", today(), payee="North Utility"),
+        _bill(client, "-100.00", today(), payee="North Electric"),
+    ]
+    posted_ids = [
+        _imported(
+            client,
+            migrated_engine,
+            "assets.checking",
+            "-100.00",
+            today(),
+            payee="North Utility Bank",
+        ),
+        _imported(
+            client,
+            migrated_engine,
+            "assets.checking",
+            "-100.00",
+            today(),
+            payee="North Electric Online",
+        ),
+    ]
+    from purser import matching
+
+    with purser.db.get_sessionmaker()() as session, session.begin():
+        for expected, posted in zip(expected_ids, posted_ids, strict=True):
+            matching.propose_pair(
+                session,
+                expected=matching._load_tx(session, uuid.UUID(expected)),
+                posted=matching._load_tx(session, uuid.UUID(posted)),
+                reason="ambiguous",
+                actor_token_id=None,
+                via="test",
+            )
+    by_expected = {row["draft"]["expected_id"]: row for row in _cards(client)}
+    first, second = (by_expected[row_id] for row_id in expected_ids)
+    response = client.get(f"/matching/competing-proposal/{first['id']}")
+    assert response.status_code == 200, response.text
+    other = response.json()
+    assert other["suggestion_id"] == second["id"]
+    assert other["draft"]["account_name"] == "Checking"
+    request = {
+        "suggestion_ids": [first["id"], second["id"]],
+        "match_ids": [other["source_match_id"], other["match_id"]],
+        "swapped": swapped,
+    }
+    if swapped:
+        confirm = matching.confirm_match
+
+        def fail_second(session: Any, *, match_id: uuid.UUID, token: Any) -> Any:
+            row = matching.get_match(session, match_id)
+            if str(row.expected_id) == expected_ids[1]:
+                raise matching.LedgerError("second settlement failed")
+            return confirm(session, match_id=match_id, token=token)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(matching, "confirm_match", fail_second)
+            failed = client.post("/matching/confirm-proposals", json=request)
+        assert failed.status_code == 422, failed.text
+        assert {c["id"] for c in _cards(client, "open")} == {first["id"], second["id"]}
+        assert [_match(migrated_engine, row_id).state for row_id in expected_ids] == [
+            "proposed",
+            "proposed",
+        ]
+
+    response = client.post("/matching/confirm-proposals", json=request)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert [row["posted_id"] for row in result] == (posted_ids[::-1] if swapped else posted_ids)
+    assert client.post("/matching/confirm-proposals", json=request).status_code == 422
+    undo = client.post(
+        "/matching/undo-proposals", json={"match_ids": [row["id"] for row in result]}
+    )
+    assert undo.status_code == 204, undo.text
+    assert len(_cards(client, "open")) == 2

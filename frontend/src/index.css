@@ -42,6 +42,11 @@
   --color-agent-glow: oklch(0.91 0.055 285);
   --color-agent-tile: oklch(0.24 0.03 285);
   --color-agent-glyph: oklch(0.86 0.16 150);
+  /* The Connect a device QR code (#1332): dark modules on a light square in
+   * both schemes, the way phone cameras read it, so the dark blocks below
+   * leave these alone. */
+  --color-qr-module: oklch(0 0 0);
+  --color-qr-paper: oklch(1 0 0);
   --radius: 0.5rem;
   /* Inter, bundled with the app (main.tsx imports @fontsource-variable/inter);
    * the system stack is the fallback while it loads. */
@@ -54,6 +59,20 @@
   color-scheme: light dark;
   /* The forecast's estimate range band (#247), read by the chart's SVG. */
   --chart-band: oklch(0.6 0.13 250 / 0.16);
+  /* The Investments charts' benchmark lines (#1344): blue, then orange. */
+  --chart-benchmark-1: oklch(0.5 0.13 255);
+  --chart-benchmark-2: oklch(0.62 0.15 55);
+  /* The asset classes (#1345): the mix bar, the class swatches and the mix
+   * chart. Unclassified is a neutral grey. */
+  --asset-us-stocks: oklch(0.45 0.15 165);
+  --asset-international-stocks: oklch(0.6 0.12 250);
+  --asset-bonds: oklch(0.76 0.13 75);
+  --asset-cash: oklch(0.72 0.015 250);
+  --asset-real-estate: oklch(0.6 0.14 35);
+  --asset-commodities: oklch(0.68 0.12 120);
+  --asset-crypto: oklch(0.58 0.16 330);
+  --asset-other: oklch(0.5 0.06 210);
+  --asset-unclassified: oklch(0.9 0.008 250);
   /* Payoff shades retain each measure's theme hue. Recorded is the darkest. */
   --payoff-history-lightness: 0.40;
   --payoff-scheduled-lightness: 0.46;
@@ -93,7 +112,20 @@
   --color-agent-glow: oklch(0.36 0.095 285);
   --color-agent-tile: oklch(0.24 0.03 285);
   --color-agent-glyph: oklch(0.86 0.16 150);
+  --color-qr-module: oklch(0 0 0); /* unchanged: a QR code stays dark on light */
+  --color-qr-paper: oklch(1 0 0);
   --chart-band: oklch(0.7 0.12 250 / 0.3);
+  --chart-benchmark-1: oklch(0.74 0.12 250);
+  --chart-benchmark-2: oklch(0.8 0.13 65);
+  --asset-us-stocks: oklch(0.7 0.14 165);
+  --asset-international-stocks: oklch(0.7 0.12 250);
+  --asset-bonds: oklch(0.8 0.13 75);
+  --asset-cash: oklch(0.6 0.015 250);
+  --asset-real-estate: oklch(0.7 0.13 35);
+  --asset-commodities: oklch(0.76 0.12 120);
+  --asset-crypto: oklch(0.7 0.15 330);
+  --asset-other: oklch(0.62 0.06 210);
+  --asset-unclassified: oklch(0.42 0.008 250);
   --payoff-history-lightness: 0.60;
   --payoff-scheduled-lightness: 0.68;
   --payoff-required-lightness: 0.75;
@@ -127,7 +159,20 @@
     --color-agent-glow: oklch(0.36 0.095 285);
     --color-agent-tile: oklch(0.24 0.03 285);
     --color-agent-glyph: oklch(0.86 0.16 150);
+    --color-qr-module: oklch(0 0 0); /* unchanged: a QR code stays dark on light */
+    --color-qr-paper: oklch(1 0 0);
     --chart-band: oklch(0.7 0.12 250 / 0.3);
+    --chart-benchmark-1: oklch(0.74 0.12 250);
+    --chart-benchmark-2: oklch(0.8 0.13 65);
+    --asset-us-stocks: oklch(0.7 0.14 165);
+    --asset-international-stocks: oklch(0.7 0.12 250);
+    --asset-bonds: oklch(0.8 0.13 75);
+    --asset-cash: oklch(0.6 0.015 250);
+    --asset-real-estate: oklch(0.7 0.13 35);
+    --asset-commodities: oklch(0.76 0.12 120);
+    --asset-crypto: oklch(0.7 0.15 330);
+    --asset-other: oklch(0.62 0.06 210);
+    --asset-unclassified: oklch(0.42 0.008 250);
     --payoff-history-lightness: 0.60;
     --payoff-scheduled-lightness: 0.68;
     --payoff-required-lightness: 0.75;

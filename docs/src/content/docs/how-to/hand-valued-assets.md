@@ -224,10 +224,9 @@ balance-drift check.
 A loan is a ledger too: record a change in its balance or reconcile it to the
 lender's figure. Purser updates a mapped loan to the lender's reported
 balance, with a row labelled **Balance the lender reported** for the
-adjustment. Split lines waiting for the loan's bank rows continue to count.
-This includes splits you make by editing a file-imported transaction. Use
-[Keep](../split-transactions/#settle-an-account-line) when the row will
-never come, so the next sync can adjust the balance.
+adjustment: an entry you make is kept, and the next sync on or after its
+date brings the balance back to the lender's figure, including a split's
+loan line or a transfer entered on the paying account.
 Closing a loan
 posts what is left the same way, and money put in (`kind: "capital"`) is for
 assets only. See [Loans](../../explanation/balances/#loans). To track rate

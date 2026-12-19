@@ -2548,6 +2548,27 @@ def _categorize_pass() -> dict[str, int]:
     return stats
 
 
+def _file_by_payee_memory(tx_id: str, category: str = "expenses.utilities") -> None:
+    """Correct the posted row ``tx_id`` into ``category`` as the categorize
+    pass books a payee-memory answer (source ``deterministic``)."""
+    from purser import categorize
+    from purser.models import Account, Transaction
+
+    with purser.db.get_sessionmaker()() as session:
+        tx = session.get(Transaction, uuid.UUID(tx_id))
+        target = session.query(Account).filter(Account.path == category).one()
+        assert tx is not None
+        categorize._apply_category(
+            session,
+            tx,
+            target.id,
+            provenance={"source": "deterministic"},
+            actor_token_id=None,
+            token=None,
+        )
+        session.commit()
+
+
 def _head(tx_id: str) -> str:
     """The row a bank line lives on now (``lineage.current_rows``: through
     corrections and later sightings, never into a merge)."""
@@ -2599,9 +2620,11 @@ class TestCorrectedBankLines:
     ) -> None:
         out_id, in_id = _pair(client, migrated_engine, "250.00", 3, 2)
         _pass()
+        # A rule files one row and payee memory the other: a pair both of
+        # whose rows rules filed gets no card (decision 401).
         _categorize_rule(client, "web debit")
-        _categorize_rule(client, "remittance")
-        assert _categorize_pass()["rule"] == 2
+        assert _categorize_pass()["rule"] == 1
+        _file_by_payee_memory(in_id)
 
         _pass()
 
@@ -2756,7 +2779,7 @@ class TestThePersonsCategory:
             _ago(3),
             payee="ONLINE TRANSFER TO RESERVE",
         )
-        edited = client.patch(f"/transactions/{out_id}", json={"description": "rent share"})
+        edited = client.patch(f"/transactions/{out_id}", json={"payee": "rent share"})
         assert edited.status_code == 200, edited.text
         persons = edited.json()["id"]
         assert _tx(client, persons)["origin"] == "human"

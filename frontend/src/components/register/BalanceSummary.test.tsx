@@ -150,6 +150,23 @@ describe("account balance summary", () => {
     },
   );
 
+  it("shows an investment account's cash and its holdings at the bank's values", async () => {
+    show(snapshot({
+      balance: "1500.00",
+      comparison: comparison({
+        purser_balance: "1500.00", cleared_balance: "1500.00", difference: "0",
+        unexplained_difference: "0", not_cleared_count: 0, not_cleared_total: "0",
+        uncleared_count: 0, uncleared_total: "0", cash_balance: "500.00", holdings_value: "1000.00",
+      }),
+    }));
+    expect(screen.getByText("Same")).toBeInTheDocument();
+    expect(screen.getByText("Purser balance at the bank's values")).toBeVisible();
+    expect(screen.getByText("cash $500.00 + holdings $1,000.00")).toBeVisible();
+    const tip = await focusTip(screen.getByText("Purser balance at the bank's values").parentElement!);
+    expect(tip).toHaveTextContent("Cash$500.00");
+    expect(tip).toHaveTextContent("Holdings at the bank's values$1,000.00");
+  });
+
   it("keeps the Online balance date and tooltip figures without repeating sync information", async () => {
     show(snapshot({ fetched_at: "2026-12-11T12:02:00Z" }));
     const trigger = screen.getByText("Online balance").parentElement!;

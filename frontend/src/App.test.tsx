@@ -7,8 +7,10 @@ import {
   accountOut,
   attentionSummaryOut,
   configOut,
-  balanceHistoryOut,
+  connectLinkOut,
+  balanceChartRoute,
   holdingsSummaryOut,
+  portfolioOut,
   networkOut,
   plaidStatusOut,
 } from "./test/fixtures";
@@ -106,12 +108,15 @@ describe("App shell", () => {
       "GET /auth/me": ok(session(["read", "write", "admin"])),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": ok(balanceHistoryOut()),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
       "GET /accounts/{account_id}/positions": ok([]),
+      // The holdings rows read their agent pins (#1341 2c).
+      "GET /agent-requests": ok([]),
     });
     const view = renderWithProviders(<App />, { route: "/accounts/acct-b" });
     // The holdings source sits behind the register's Account options (#824).
@@ -299,12 +304,19 @@ describe("Primary navigation (#542, #818)", () => {
     await waitFor(() => expect(document.title).toBe("Spending · Purser"));
   });
 
+  it("moves an old Holdings link to Investments (#1343)", async () => {
+    signedIn(MEMBER, { "GET /holdings/portfolio": ok(portfolioOut()) });
+    renderWithProviders(<App />, { route: "/holdings" });
+    expect(await screen.findByRole("heading", { name: "Investments", level: 1 })).toBeInTheDocument();
+    expect(within(mainNav()).getByRole("link", { name: "Investments" })).toHaveAttribute("aria-current", "page");
+  });
+
   it.each([
     ["/", "Overview"],
     ["/transactions", "Transactions"],
     ["/spending", "Spending"],
     ["/schedules", "Bills & income"],
-    ["/holdings", "Investments"],
+    ["/investments", "Investments"],
     ["/needs-attention", "Needs attention"],
     ["/accounts", "Accounts"],
     ["/accounts/a-1", null],
@@ -523,7 +535,7 @@ describe("Settings, Categories tabs (#694)", () => {
     await waitFor(() => expect(document.title).toBe("AI categorization · Categories · Settings · Purser"));
   });
 
-  it("gives rules a section of their own, grouped, and sends the old tab there (decision 241)", async () => {
+  it("gives rules a section of their own, a tab per kind, and sends the old tab there (decision 241, #1488)", async () => {
     signedIn(MEMBER, { "GET /categories": ok([]), "GET /rules": ok([]) });
     renderWithProviders(
       <>
@@ -533,10 +545,18 @@ describe("Settings, Categories tabs (#694)", () => {
       { route: "/settings/categories/rules" },
     );
 
-    expect(await screen.findByRole("heading", { name: "Transfers" })).toBeInTheDocument();
+    // It opens on Categorize; Rename and Transfers are tabs (#1488, D6).
+    expect(await screen.findByRole("heading", { name: "Categorize" })).toBeInTheDocument();
     expect(screen.getByTestId("where")).toHaveTextContent("/settings/rules");
-    expect(screen.getByRole("heading", { name: "Categorize" })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: "Rename" })).toBeInTheDocument();
+    const tabs = screen.getByRole("navigation", { name: "Rules" });
+    await waitFor(() =>
+      expect(within(tabs).getAllByRole("link").map((l) => l.textContent)).toEqual([
+        "Categorize 0",
+        "Rename 0",
+        "Transfers 0",
+      ]),
+    );
+    expect(screen.queryByRole("heading", { name: "Transfers" })).not.toBeInTheDocument();
     expect(within(settingsNav()).getByRole("link", { name: "Rules" })).toHaveAttribute("aria-current", "page");
     expect(apiMock.GET).not.toHaveBeenCalledWith("/config");
   });
@@ -561,36 +581,49 @@ describe("Settings, Agents & API tabs (#771)", () => {
     renderWithProviders(<App />, { route: "/settings/agents" });
 
     expect(await screen.findByRole("heading", { name: "API tokens" })).toBeInTheDocument();
-    expect(tabNames()).toEqual(["Tokens", "Sign-ins", "Events", "Ask me before", "Agent Purser UI integration"]);
+    expect(tabNames()).toEqual([
+      "Tokens",
+      "Signed-in devices",
+      "Events",
+      "Ask me before",
+      "Agent Purser UI integration",
+    ]);
     expect(within(tabsNav()).getByRole("link", { name: "Ask me before" })).toHaveAttribute(
       "href",
       "/settings/agents/ask-before",
     );
     expect(within(tabsNav()).getByRole("link", { name: "Tokens" })).toHaveAttribute("aria-current", "page");
-    expect(within(tabsNav()).getByRole("link", { name: "Sign-ins" })).toHaveAttribute("href", "/settings/agents/sign-ins");
+    expect(within(tabsNav()).getByRole("link", { name: "Signed-in devices" })).toHaveAttribute(
+      "href",
+      "/settings/agents/devices",
+    );
     expect(within(tabsNav()).getByRole("link", { name: "Events" })).toHaveAttribute("href", "/settings/agents/events");
     await waitFor(() => expect(document.title).toBe("Agents & API · Settings · Purser"));
   });
 
-  it("opens the sign-ins and the events on their own tabs", async () => {
+  it("opens the signed-in devices and the events on their own tabs", async () => {
     signedIn(ADMIN, {
       "GET /tokens": ok([]),
+      "GET /oauth/grants": ok([]),
       "GET /config": ok(configOut()),
       "GET /config/network": ok(networkOut()),
       "GET /events/subscriptions": ok([]),
     "GET /events/callback-requests": ok([]),
       "GET /webhooks": ok([]),
       "GET /webhooks/event-types": ok([]),
+      "GET /connect": ok(connectLinkOut()),
     });
     const { user } = renderWithProviders(<App />, { route: "/settings/agents" });
 
     await screen.findByRole("heading", { name: "API tokens" });
-    await user.click(within(tabsNav()).getByRole("link", { name: "Sign-ins" }));
-    expect(await screen.findByRole("heading", { name: "Login sessions" })).toBeInTheDocument();
+    await user.click(within(tabsNav()).getByRole("link", { name: "Signed-in devices" }));
+    expect(await screen.findByRole("heading", { name: "Signed-in devices" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "API tokens" })).not.toBeInTheDocument();
     // The section stays marked in the settings list while a tab is open.
     expect(within(settingsNav()).getByRole("link", { name: "Agents & API" })).toHaveAttribute("aria-current", "page");
-    await waitFor(() => expect(document.title).toBe("Sign-ins · Agents & API · Settings · Purser"));
+    await waitFor(() =>
+      expect(document.title).toBe("Signed-in devices · Agents & API · Settings · Purser"),
+    );
 
     await user.click(within(tabsNav()).getByRole("link", { name: "Events" }));
     expect(await screen.findByRole("heading", { name: "Event subscriptions" })).toBeInTheDocument();
@@ -626,7 +659,7 @@ describe("Settings, Agents & API tabs (#771)", () => {
     expect(
       await screen.findByText(new RegExp(`${label} is managed by an administrator`)),
     ).toBeInTheDocument();
-    expect(tabNames()).toEqual(["Tokens", "Sign-ins", "Agent Purser UI integration"]);
+    expect(tabNames()).toEqual(["Tokens", "Signed-in devices", "Agent Purser UI integration"]);
     // GET /events/subscriptions and GET /config are unrouted: a call would fail this test.
     expect(apiMock.GET).not.toHaveBeenCalledWith("/events/subscriptions");
     expect(apiMock.GET).not.toHaveBeenCalledWith("/config");

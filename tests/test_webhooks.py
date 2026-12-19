@@ -426,7 +426,7 @@ class TestAuditCompleteness:
         """Drive one mutation of each kind; every one must land in audit_log
         with actor, action, entity, and before/after."""
         tx_id = _spend(client)
-        client.patch(f"/transactions/{tx_id}", json={"description": "edited"})
+        client.patch(f"/transactions/{tx_id}", json={"payee": "Edited"})
         client.post("/tokens", json={"name": "agent", "scopes": ["read", "write"]})
         client.post(
             "/schedules",

@@ -913,7 +913,7 @@ def run(
                         session,
                         tx,
                         remembered,
-                        provenance={"source": "deterministic"},
+                        provenance={"source": "deterministic", "basis": "payee_history"},
                         actor_token_id=actor_token_id,
                         token=token,
                         pairs=pairs,

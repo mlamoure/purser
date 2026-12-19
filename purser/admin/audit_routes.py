@@ -17,6 +17,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from purser import appsettings, audit, sharing
 from purser.admin.auth import AdminToken
 from purser.db import DbSession, get_sessionmaker
+from purser.live.topics import WRITES, live, not_live
 from purser.models import Account, ApiToken, AuditLog, AuditReceipt
 
 router = APIRouter(prefix="/audit", tags=["audit"])
@@ -247,6 +248,7 @@ def _page(
 
 
 @router.get("/activity")
+@live(*WRITES)
 def activity(
     _: AdminToken,
     session: DbSession,
@@ -273,6 +275,7 @@ class AuditOptions(BaseModel):
 
 
 @router.get("/options")
+@live(*WRITES)
 def options(_: AdminToken, session: DbSession) -> AuditOptions:
     integrations: dict[str, str] = {}
     for token in session.scalars(
@@ -295,6 +298,7 @@ def options(_: AdminToken, session: DbSession) -> AuditOptions:
 
 
 @router.get("/export")
+@not_live("file download")
 def export_activity(
     _: AdminToken,
     filters: Annotated[ActivityFilter, Query()],

@@ -5,6 +5,7 @@ import { api, errorDetail } from "../../lib/api";
 import { useFormatTimestamp } from "../../lib/clock";
 import { QueryState } from "../../components/QueryState";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
+import { RowMenu } from "../../components/RowMenu";
 import { selectClass } from "./saveConfig";
 
 type Webhook = components["schemas"]["SubscriptionOut"];
@@ -683,37 +684,16 @@ function WebhookRow({
             </div>
           )}
         </div>
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" onClick={onEdit} aria-label={`Edit ${webhook.url}`}>
-            Edit
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={busy}
-            onClick={() => void test()}
-            aria-label={`Send a test to ${webhook.url}`}
-          >
-            Send test
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => setShowLog(!showLog)}
-            aria-expanded={showLog}
-            aria-label={`Deliveries to ${webhook.url}`}
-          >
-            Deliveries
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => void toggle()}
-            aria-label={`${webhook.active ? "Turn off" : "Turn on"} ${webhook.url}`}
-          >
-            {webhook.active ? "Turn off" : "Turn on"}
-          </Button>
-        </div>
+        {/* The webhook's own actions in one ⋯ menu (#1498, decision 418). */}
+        <RowMenu
+          name={webhook.url}
+          actions={[
+            { key: "edit", label: "Edit…", onSelect: onEdit },
+            { key: "test", label: "Send test", disabled: busy, onSelect: () => void test() },
+            { key: "deliveries", label: showLog ? "Hide deliveries" : "Show deliveries", onSelect: () => setShowLog(!showLog) },
+            { key: "toggle", label: webhook.active ? "Turn off" : "Turn on", onSelect: () => void toggle() },
+          ]}
+        />
       </div>
       {note && (
         <p role="status" className="text-sm">

@@ -28,6 +28,7 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   schedule_pinned: false,
   split_lines: 0,
   split_unbacked: false,
+  clearing_marked: false,
   securities_trade: false,
   securities_trade_locked: false,
   balance_adjustment: false,
@@ -61,7 +62,7 @@ describe("RegisterTable (#824)", () => {
     const { user } = renderWithProviders(<RegisterTable accountPath="assets.checking" items={[row()]} />);
     await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
     await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
-    await user.type(screen.getByLabelText("Description"), "Weekly groceries");
+    await user.type(screen.getByLabelText("Payee"), " weekly");
     await user.click(screen.getByRole("button", { name: "Review edit" }));
     await user.click(await screen.findByRole("button", { name: "Save edit" }));
     await user.click(await screen.findByRole("button", { name: "Undo edit" }));
@@ -139,5 +140,14 @@ describe("RegisterTable (#824)", () => {
     await waitFor(() =>
       expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/post", { params: { path: { tx_id: "tx-cash" } } }),
     );
+  });
+});
+
+describe("RegisterTable transfer recommendations (#1491)", () => {
+  it("reads no candidate list: each row carries its own card", async () => {
+    routes();
+    renderWithProviders(<RegisterTable accountPath="assets.checking" items={[row()]} />);
+    await screen.findByText("Corner Grocer");
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/matching/transfer-candidates", expect.anything());
   });
 });

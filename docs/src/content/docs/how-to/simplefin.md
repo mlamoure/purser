@@ -55,7 +55,8 @@ unmapped — reopen and remap to resume.
 
 SimpleFIN states an account's name, its bank, its currency, its balances and
 (for investment accounts) its holdings. It does not state what kind of account
-it is, and **the account type cannot be changed after mapping**. Purser
+it is, and **after mapping the type can change only among checking, savings
+and cash**. Purser
 therefore proposes one and says what the proposal rests on:
 
 | The feed shows | Proposed type |
@@ -66,6 +67,20 @@ therefore proposes one and says what the proposal rests on:
 | No such word, and a debt with credit left | Credit card |
 | No such word, and a debt with no transactions | Loan (marked unsure) |
 | Nothing that says | Checking (marked unsure) |
+
+Checking, savings and cash accounts work the same way in Purser, so a type
+among those three can be corrected later: **Account options -> Account
+type…** on the account's page, `PATCH /accounts/{id}` with `type`, or the
+agent tool `update_account`. Only the account's icon changes; nothing in its
+register does. A credit card, loan, property or brokerage account keeps the
+type it was mapped with.
+
+For a brokerage account it also proposes the investment kind, from the same
+words of the name: "Roth" with "401k" or "403b" is `roth_401k`, "Roth" alone
+`roth_ira`, "IRA" `traditional_ira`, "401k", "401(k)" or "403b" `401k`, and any
+other brokerage account `brokerage`. The kind fills the account's group and
+tax type, and it can be changed at any time (see
+[investment account kind](../../explanation/balances/#investment-account-kind-group-and-tax-type)).
 
 It also proposes a name (the bank's, without the masked account digits) and a
 ledger path, both kept clear of accounts you already have, and it points out
@@ -81,7 +96,8 @@ changes nothing. The agent shows you that plan, and after your answer applies
 the lines you agreed to with your corrections, in one batch that lands whole
 or not at all. It names each account by an opaque reference: the bank's
 account ids, the masked digits and the balances are never shown to it. Over
-REST the same call is `POST /connections/map-accounts`.
+REST the same call is `POST /connections/map-accounts`. A brokerage line also
+carries `investment_kind`; send another on the line to change it.
 
 ```json
 {
@@ -167,8 +183,8 @@ Normal read auditing still applies.
   external identifiers, credential URLs or other accounts in the payload.
 - `balance_at` preserves a real source instant (epochs rendered in UTC; an ISO
   timestamp retains its offset). This does not identify the bank's local time
-  zone. `balance_date` is the UTC date of an instant, or the original date-only
-  value. `time_precision` is `timestamp`, `date` or `unknown`; date-only values
+  zone. `balance_date` is the day of an instant in your household's time zone
+  (the `timezone` setting), or the original date-only value. `time_precision` is `timestamp`, `date` or `unknown`; date-only values
   never acquire a midnight timestamp. `fetched_at` is the separate ingestion
   timestamp, not the time the bank measured its balance.
 - `freshness` is `fresh`, `stale`, `future` or `unknown`. `age_days` compares
@@ -177,14 +193,31 @@ Normal read auditing still applies.
   an account missing from the payload, ambiguous provider IDs and missing or
   invalid bank balances. Unknown values and comparisons stay null.
 
-For eligible cash and card accounts, including brokerage accounts set up to
-compare cash, `comparison` gives the Purser balance and online balance
-difference for today. `ledger_cutoff: today` uses the household ledger day.
+For cash, card and loan accounts, and brokerage accounts set up to compare
+cash, `comparison` gives the Purser balance and online balance difference for
+today. A loan is compared with the balance the lender reported, as a checking
+account is with its bank's. Each sync moves a loan's register to the lender's
+figure, so after a sync the difference is what you entered since; a loan has
+no clearing marks. A feed that sends no currency is taken to be in
+the account's currency; `currency` stays null. `ledger_cutoff: today` uses the household ledger day.
 The response gives both ledger totals and the effective, learned and pinned
 basis. `ledger_balance` follows that basis. `difference` is the Purser balance
 minus the online balance, with pending activity included in the Purser balance.
 `not_cleared_total` includes bank-pending rows when the bank uses the posted-only
 basis. `unexplained_difference` is the difference less that total.
+
+For any other brokerage account the broker's balance is the account's whole
+value, so Purser values the account's holdings at the market values the same
+fetch reported (`holdings_value`) and adds the register's cash
+(`cash_balance`); that sum is the Purser balance it compares, shown as the
+Purser balance at the bank's values. It can differ from the account's balance
+elsewhere, which values the holdings at Purser's own prices. A price that
+moved since the fetch makes no difference, so a difference means the cash or
+the positions are wrong. Purser's own share counts are the ones valued, at
+the fetch's price per share; a holding the fetch does not price (one it does
+not list, or lists with no value or a value of zero) keeps Purser's own value. When the fetch lists no priced holdings while the account holds
+some, `comparison_unavailable` is `no_holdings`; a holding with no value at
+all gives `unpriced_holdings`.
 
 Posted file-import history contributes to the Purser balance and has no
 clearing mark or entry in **Not cleared**. If the online sync later supplies
@@ -518,7 +551,7 @@ the boundary, the feed owns everything on or after it. It is import-time only:
 setting it never deletes rows already in the ledger, and skips are counted as
 `skipped_before_feed_start`. Set it via `PATCH /accounts/{id}` (an explicit null
 clears it), or with the mapping (`feed_start` on `POST /connections/{id}/map`
-and on a `map_accounts` line, which a write token may send; a line onto an
+and on a `map_feed_accounts` line, which a write token may send; a line onto an
 existing account that already has rows takes the later of its own
 `feed_start` and the day after its last posted row unless it gives a date).
 A pending dated before an account's `feed_start` is never voided as vanished
@@ -607,12 +640,18 @@ still posts, and its `account.balance_adjusted` event names those rows in
 
 A loan or mortgage feed often reports a balance but few or no transactions.
 A `loan` account is a ledger like any other: its balance is its register.
-When the lender's balance differs from the register on the sync's day,
-Purser updates the lender's portion of the balance with one row labelled
-**Balance the lender reported**. Rows the feed delivers import as usual.
-A split line continues to count in the register while it waits for the
-loan's own bank row. This includes splits you make by editing a
-file-imported transaction. **Keep** ends the wait when no row is coming.
+The loan follows its lender: an entry you make is kept, and the next sync
+on or after its date brings the balance back to the lender's figure. When
+the lender's balance differs from the register on the sync's day, Purser
+posts one row labelled **Balance the lender reported** for the difference.
+Rows the feed delivers import as usual. A payment entered on the paying
+account (a split's loan line or a transfer) is part of the register like
+any entry, so the balance lands on the lender's figure whatever rows the
+lender uses for it, including none. A lender row that pays the loan down is
+filed in
+[Balance adjustments](../../explanation/categories/#balance-adjustments),
+so it is never counted as income; a fee or interest charge still asks for
+a category.
 A loan is never part of the balance-drift check.
 See [Loans](../../explanation/balances/#loans).
 
@@ -640,6 +679,35 @@ account keeps its postings answer so a stale snapshot cannot resurrect it.
 Net worth uses the same rule, so the account page and `net_worth` agree here
 too. See [Balances](../../explanation/balances/) for both methods and the two
 bases they are applied to.
+
+### Cost basis from the feed
+
+A feed holding can carry a cost basis, and Purser stores it as the holding's
+**total** basis, which the holdings table and `list_holdings` use for gains:
+
+1. With no `cost_basis`, the basis is the shares times the purchase price per
+   share (`purchase_price`) when the feed sends both, else unknown. Under
+   **not to be used** (below) it is unknown too.
+2. A `cost_basis` that matches the shares times the purchase price, allowing
+   for the price and the total each being rounded to the cent, is the total
+   and is kept as sent.
+3. Otherwise, a `cost_basis` equal to the purchase price is read as per share
+   and multiplied by the shares.
+4. Otherwise the account's **Cost basis from the feed is** setting says what
+   `cost_basis` is: **the holding's total** (the default, SimpleFIN's
+   convention), **per share** (multiplied by the shares) or **not to be used**
+   (the basis is unknown, so the line shows no gain and the totals leave it
+   out; a purchase price sent without a cost basis is not used either). A purchase price that is not the average cost (the price of the last
+   buy, say) therefore never replaces the total the feed sent.
+
+Institutions differ: some send the cost per share where SimpleFIN expects the
+total, which shows as a basis far below the value and a gain near 100% on
+every line. Change the setting under **Account options -> Bank feed
+settings…** on the account's page (admin; or `feed_cost_basis` with
+`PATCH /accounts/{id}`, or `update_account` with an admin token). It applies
+from the next sync; to re-read the holdings already synced, run
+[`purser admin rederive-feed-basis`](../../reference/cli/#purser-admin-rederive-feed-basis)
+on the host.
 
 ### When the feed sends no holdings
 

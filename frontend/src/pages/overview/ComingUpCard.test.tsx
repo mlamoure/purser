@@ -4,11 +4,13 @@ import type { components } from "../../api/schema";
 import { AgentProvider } from "../../agent-ui/AgentProvider";
 import { createMockAgentUi } from "../../agent-ui/testClient";
 import { apiMock, fail, ok } from "../../test/api";
-import { accountOut } from "../../test/fixtures";
+import { accountOut, balanceChartOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { shownText, spokenText } from "../../test/a11y";
-import { forecastOut, routeOverview, txRow } from "../../test/overview";
+import { routeOverview, txRow } from "../../test/overview";
+import { BalanceCard } from "../../components/BalanceCard";
 import { ComingUpCard } from "./ComingUpCard";
+import { FakeLive } from "../../test/live";
 
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 
@@ -20,6 +22,19 @@ const expected = (n: number, date: string, over = {}) =>
 
 const schedule = (over: Partial<ScheduleOut>): ScheduleOut =>
   ({ id: "s-1", amount_type: "fixed", ...over }) as ScheduleOut;
+
+type Alert = components["schemas"]["BalanceChartAlertOut"];
+
+/** The forecast-alone chart read Coming up asks for (history=off): today
+ * at `start`, then `days`; `lowest` the marked point, and its alerts. */
+function forecastChart(start: string, days: [string, string][], lowest: number, alerts: Alert[] = []) {
+  return balanceChartOut({
+    history: [["2026-11-17", start]],
+    forecast: days.map(([date, value]) => ({ date, value })),
+    lowest,
+    over: { history: null, alerts },
+  });
+}
 
 function transactionCalls() {
   return apiMock.GET.mock.calls
@@ -39,7 +54,7 @@ describe("ComingUpCard", () => {
         expected(1, "2026-11-18", { payee: "Northwind Payroll", amount: "2400.0000" }),
       ],
       schedules: [schedule({ id: "s-est", amount_type: "estimated" })],
-      forecasts: { "a-chk": forecastOut("a-chk", "1000.00", [["2026-11-20", "800.00"], ["2026-12-01", "3200.00"]]) },
+      charts: { "a-chk": forecastChart("1000.00", [["2026-11-20", "800.00"], ["2026-12-01", "3200.00"]], 1) },
     });
     renderWithProviders(<ComingUpCard />);
 
@@ -50,7 +65,7 @@ describe("ComingUpCard", () => {
     const pay = within(rows[0]).getByRole("link", { name: "Northwind Payroll" });
     // A plan opens in its register's Upcoming view (#1186).
     expect(pay).toHaveAttribute("href", "/accounts/a-chk?status=upcoming&transaction=e1");
-    expect(within(rows[0]).getByText("+$2,400.00")).toHaveClass("text-success");
+    expect(within(rows[0]).getByText("+$2,400.00")).toHaveClass("text-success", "tabular-nums");
     expect(within(rows[1]).getByRole("link", { name: "Transfer to Savings" })).toBeInTheDocument();
     expect(within(rows[1]).getByText("Checking")).toBeInTheDocument();
     expect(within(rows[1]).getByText("-$200.00")).not.toHaveClass("text-success");
@@ -59,15 +74,17 @@ describe("ComingUpCard", () => {
     expect(shownText(rows[2])).toContain("≈ −$95.00");
 
     expect(transactionCalls()[0]).toEqual({ status: ["expected"], start: "2026-11-17", end: "2026-12-17", limit: 8 });
-    expect(await within(card).findByText("Checking stays above $800.00 for the next 30 days.")).toBeInTheDocument();
     // The forecast line opens the account's forecast (#1144).
-    expect(within(card).getByRole("link", { name: "Checking stays above $800.00 for the next 30 days." })).toHaveAttribute(
+    expect(await within(card).findByRole("link", { name: "Checking stays above $800.00 for the next 30 days." })).toHaveAttribute(
       "href",
       "/accounts/a-chk?forecast=30",
     );
     expect(within(card).getByRole("link", { name: "Bills & income" })).toHaveAttribute("href", "/schedules");
     // Savings is not a checking account: no forecast read for it.
-    expect(apiMock.GET).not.toHaveBeenCalledWith("/forecast", { params: { query: { account: "a-sav", days: 30 } } });
+    const chartReads = apiMock.GET.mock.calls.filter(([path]) => path === "/accounts/{account_id}/charts/balance");
+    expect(chartReads.map(([, init]) => init)).toEqual([
+      { params: { path: { account_id: "a-chk" }, query: { history: "off", forecast: 30 } } },
+    ]);
   });
 
   it("links an entry made by hand and dated today to Unmatched, where it waits for the bank (#1186)", async () => {
@@ -146,13 +163,17 @@ describe("ComingUpCard", () => {
   it("warns when checking falls below its minimum balance", async () => {
     routeOverview({
       accounts: [checking],
-      forecasts: {
-        "a-chk": forecastOut("a-chk", "1000.00", [["2026-11-25", "150.00"]], { min_balance: "250.00" }),
+      charts: {
+        "a-chk": forecastChart("1000.00", [["2026-11-25", "150.00"]], 1, [
+          { kind: "below_minimum", date: "2026-11-25", value: "150.00", threshold: "250.00", opening: false },
+        ]),
       },
     });
     renderWithProviders(<ComingUpCard />);
-    const line = await screen.findByText(/falls to/);
-    expect(line).toHaveTextContent("Checking falls to $150.00 on Nov 25, 2026, below its minimum balance of $250.00.");
+    const line = await screen.findByText(/falls below/);
+    expect(line).toHaveTextContent(
+      "Checking falls below its minimum balance of $250.00 on Nov 25, 2026, lowest $150.00 on Nov 25, 2026.",
+    );
     expect(line.closest("p")).toHaveClass("text-warning");
     expect(line.closest("a")).toHaveAttribute("href", "/accounts/a-chk?forecast=30");
   });
@@ -160,10 +181,49 @@ describe("ComingUpCard", () => {
   it("warns when checking falls below zero", async () => {
     routeOverview({
       accounts: [checking],
-      forecasts: { "a-chk": forecastOut("a-chk", "100.00", [["2026-11-25", "-40.00"], ["2026-11-30", "900.00"]]) },
+      charts: {
+        "a-chk": forecastChart("100.00", [["2026-11-25", "-40.00"], ["2026-11-30", "900.00"]], 1, [
+          { kind: "below_zero", date: "2026-11-25", value: "-40.00", threshold: "0", opening: false },
+        ]),
+      },
     });
     renderWithProviders(<ComingUpCard />);
-    expect(await screen.findByText(/falls to/)).toHaveTextContent("Checking falls to -$40.00 on Nov 25, 2026, below zero.");
+    expect(await screen.findByText(/falls below/)).toHaveTextContent(
+      "Checking falls below zero on Nov 25, 2026, lowest -$40.00 on Nov 25, 2026.",
+    );
+  });
+
+  it("names both days when checking falls below its minimum and then below zero", async () => {
+    routeOverview({
+      accounts: [checking],
+      charts: {
+        "a-chk": forecastChart("1000.00", [["2026-11-22", "180.00"], ["2026-11-25", "-40.00"]], 2, [
+          { kind: "below_zero", date: "2026-11-25", value: "-40.00", threshold: "0", opening: false },
+          { kind: "below_minimum", date: "2026-11-22", value: "180.00", threshold: "250.00", opening: false },
+        ]),
+      },
+    });
+    renderWithProviders(<ComingUpCard />);
+    expect(await screen.findByTestId("coming-up-alert")).toHaveTextContent(
+      "Checking falls below its minimum balance of $250.00 on Nov 22, 2026 and below zero on Nov 25, 2026, " +
+        "lowest -$40.00 on Nov 25, 2026.",
+    );
+  });
+
+  it("says an account already below a line is below it now (#1333)", async () => {
+    routeOverview({
+      accounts: [checking],
+      charts: {
+        "a-chk": forecastChart("-50.00", [["2026-11-17", "450.00"], ["2026-11-25", "100.00"]], 0, [
+          { kind: "below_zero", date: "2026-11-17", value: "-50.00", threshold: "0", opening: true },
+          { kind: "below_minimum", date: "2026-11-17", value: "-50.00", threshold: "250.00", opening: true },
+        ]),
+      },
+    });
+    renderWithProviders(<ComingUpCard />);
+    expect(await screen.findByTestId("coming-up-alert")).toHaveTextContent(
+      "Checking is below its minimum balance of $250.00 and below zero now, lowest -$50.00 on Nov 17, 2026.",
+    );
   });
 
   it("names two checking accounts at most", async () => {
@@ -172,11 +232,11 @@ describe("ComingUpCard", () => {
     );
     routeOverview({
       accounts: three,
-      forecasts: Object.fromEntries(three.map((a) => [a.id, forecastOut(a.id, "10.00", [])])),
+      charts: Object.fromEntries(three.map((a) => [a.id, forecastChart("10.00", [["2026-11-17", "10.00"]], 0)])),
     });
     renderWithProviders(<ComingUpCard />);
-    expect(await screen.findByText(/Checking 2 stays above/)).toBeInTheDocument();
-    expect(screen.getByText(/Checking 1 stays above/)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Checking 2 stays above/ })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Checking 1 stays above/ })).toBeInTheDocument();
     expect(screen.queryByText(/Checking 3/)).not.toBeInTheDocument();
   });
 
@@ -188,6 +248,32 @@ describe("ComingUpCard", () => {
     // No schedule rows: GET /schedules is not read (an unrouted read would
     // fail, but routeOverview routes it, so check the calls).
     expect(apiMock.GET).not.toHaveBeenCalledWith("/schedules", expect.anything());
+  });
+
+  it("shows the Balance card's lowest point and below-minimum day from the same read (#1333)", async () => {
+    // One answer for both: the read the server sends Coming up and the
+    // Balance card for the same ranges.
+    const read = forecastChart("1000.00", [["2026-11-17", "1000.00"], ["2026-11-22", "180.00"], ["2026-11-25", "150.00"], ["2026-11-30", "900.00"]], 3, [
+      { kind: "below_minimum", date: "2026-11-22", value: "180.00", threshold: "250.00", opening: false },
+    ]);
+    read.markers.push({ kind: "minimum_balance", value: "250.00" });
+    read.tiles = { ...read.tiles, lowest: { ...read.tiles.lowest!, below_minimum: "100.00" } };
+    routeOverview({ accounts: [checking], charts: { "a-chk": read } });
+    renderWithProviders(
+      <>
+        <ComingUpCard />
+        <BalanceCard account={checking} ranges={{ history: "3m", forecast: "30" }} onRangesChange={() => {}} />
+      </>,
+    );
+    const line = await screen.findByTestId("coming-up-alert");
+    const tiles = await screen.findByTestId("balance-summary-tiles");
+    const alerts = screen.getByTestId("balance-alerts");
+    // The lowest point: $150.00 on Nov 25 in both.
+    expect(line).toHaveTextContent("lowest $150.00 on Nov 25, 2026");
+    expect(tiles.children[1]).toHaveTextContent("Lowest$150.00Nov 25, 2026 · $100.00 below your $250 minimum");
+    // The day it first goes below the minimum: Nov 22 in both.
+    expect(line).toHaveTextContent("below its minimum balance of $250.00 on Nov 22, 2026");
+    expect(alerts).toHaveTextContent("Falls below your $250 minimum on Nov 22, 2026.");
   });
 
   it("shows a failed read as an error", async () => {
@@ -236,23 +322,20 @@ it("sends the original slot when a picked schedule occurrence was moved", async 
 
 it("glows for an occurrence moved by an agent and for a changed figure from its parent schedule", async () => {
   let due = "2026-12-10";
+  // The card's read of /transactions subscribes on /live (#1331).
+  const live = new FakeLive();
+  live.bodies.set("/transactions", { due });
   routeOverview({
     accounts: [checking],
     schedules: [schedule({ id: "s-1" })],
     over: {
-      "GET /transactions": () => ok({
-        total: 1, items: [expected(1, due, { payee: "City Power", schedule_id: "s-1" })],
-      }),
+      "GET /transactions": async () => {
+        await live.liveGet("/transactions");
+        return ok({ total: 1, items: [expected(1, due, { payee: "City Power", schedule_id: "s-1" })] });
+      },
     },
   });
-  const sockets: Socket[] = [];
-  class Socket {
-    onmessage?: (message: { data: string }) => void;
-    close() {}
-    constructor() { sockets.push(this); }
-    send(message: object) { this.onmessage?.({ data: JSON.stringify(message) }); }
-  }
-  vi.stubGlobal("WebSocket", Socket);
+  live.install();
   const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect")
     .mockReturnValue(new DOMRect(16, 16, 200, 24));
   const view = renderWithProviders(
@@ -263,20 +346,26 @@ it("glows for an occurrence moved by an agent and for a changed figure from its 
     const row = within(list).getByRole("listitem");
     expect(row).toHaveTextContent("Dec 10");
     expect(row).not.toHaveAttribute("data-agent-live");
+    await act(async () => live.open());
+    await waitFor(() => expect(live.socket.sent).toHaveLength(1));
 
     due = "2026-12-11";
-    await act(async () => sockets[0].send({
-      type: "changed", entities: [{ type: "transaction", id: "e1" }], request_ids: ["request"],
-    }));
+    live.bodies.set("/transactions", { due });
+    await act(async () => {
+      live.changed({ entities: [{ type: "transaction", id: "e1" }], request_ids: ["request"] });
+      live.push("/transactions");
+    });
     await waitFor(() => expect(row).toHaveTextContent("Dec 11"));
     await waitFor(() => expect(row).toHaveAttribute("data-agent-live", "fade"));
     expect(within(row).getByText("Agent")).toBeInTheDocument();
     expect(row.querySelector("del")).toHaveTextContent("Dec 10");
 
     due = "2026-12-12";
-    await act(async () => sockets[0].send({
-      type: "changed", entities: [{ type: "schedule", id: "s-1" }], request_ids: ["request"],
-    }));
+    live.bodies.set("/transactions", { due });
+    await act(async () => {
+      live.changed({ entities: [{ type: "schedule", id: "s-1" }], request_ids: ["request"] });
+      live.push("/transactions");
+    });
     await waitFor(() => expect(row).toHaveTextContent("Dec 12"));
     await waitFor(() => expect(row).toHaveAttribute("data-agent-live", "fade-again"));
     expect(within(row).queryByText("Agent")).not.toBeInTheDocument();

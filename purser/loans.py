@@ -627,13 +627,13 @@ def payment_projections(
     return inputs.both() if inputs is not None else None
 
 
-def _curve(projection: core.Projection, *, paid: Decimal | None = None) -> Curve:
+def _curve(projection: core.Projection, *, paid: Decimal) -> Curve:
     return Curve(
         points=[
             Point(
                 date=p.date,
                 balance_owed=p.balance_owed,
-                cumulative_interest=paid + p.cumulative_interest if paid is not None else None,
+                cumulative_interest=paid + p.cumulative_interest,
             )
             for p in core.monthly_points(projection)
         ],
@@ -840,7 +840,8 @@ def payoff(
         curves=Curves(
             required=_curve(required, paid=paid),
             scheduled=_curve(scheduled, paid=paid),
-            original=_curve(original),
+            # It runs from the loan's start, so nothing was paid before it.
+            original=_curve(original, paid=core.ZERO),
             what_if=_curve(scenario, paid=paid) if scenario else None,
         ),
         comparison=comparison,

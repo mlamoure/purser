@@ -1336,7 +1336,9 @@ def line_states(session: Session, head: Transaction) -> dict[tuple[str, Decimal]
     return states
 
 
-def unbacked_waiting(session: Session, txs: list[Transaction]) -> set[uuid.UUID]:
+def unbacked_waiting(
+    session: Session, txs: list[Transaction], page: "merges.PageReads | None" = None
+) -> set[uuid.UUID]:
     """The splits among ``txs`` (a register page) with a waiting entry dated
     more than ``ROW_WINDOW_BEFORE_DAYS`` ago: the register's "no matching
     row yet" badge. An entry on an account with no feed is never badged."""
@@ -1356,10 +1358,11 @@ def unbacked_waiting(session: Session, txs: list[Transaction]) -> set[uuid.UUID]
         )
     ]
     out: set[uuid.UUID] = set()
-    covers: dict[uuid.UUID, merges.Coverage] = {}
+    page = page if page is not None else merges.PageReads(session)
+    page.prefetch(candidates)
     for t in candidates:
-        for entry in merges.split_entries(session, t):
-            cover = covers.setdefault(entry.account.id, merges.coverage(session, entry.account))
+        for entry in page.entries(t):
+            cover = page.coverage(entry.account)
             if merges.is_waiting(entry, cover):
                 out.add(t.id)
                 break

@@ -22,6 +22,7 @@ import { useClock, useFormatTimestamp } from "../../lib/clock";
 import { formatDate, formatTimestampDay } from "../../lib/dates";
 import {
   changeBy,
+  createdText,
   createdWords,
   fetchHistoryPage,
   type CreatedWords,
@@ -304,6 +305,7 @@ function HistoryLoaded({
   const formatTimestamp = useFormatTimestamp();
   const timeZone = useClock().data?.timezone;
   const created = createdWords(first.created, (iso) => formatTimestampDay(iso, timeZone));
+  const text = createdText(first.created);
   const when = created.at ? formatTimestamp(created.at) : null;
 
   return (
@@ -320,6 +322,12 @@ function HistoryLoaded({
             {when && (
               <span className="text-[13px] text-muted-foreground">
                 {created.whenPrefix ? `${created.whenPrefix} ${when}` : when}
+              </span>
+            )}
+            {text && (
+              <span className="break-words text-[13px]">
+                <span className="text-muted-foreground">{text.label}: </span>
+                {text.text}
               </span>
             )}
           </div>

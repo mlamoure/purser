@@ -33,6 +33,13 @@ worker`` process writes are seen too):
   is frozen for good.
 - **Payees** are only ever inserted, never renamed or deleted; new ones are
   picked up by id when the table's (count, newest ``xmin``) moves.
+- **Row memos** (``transaction_memos``, decision 413) change on posted rows
+  too, so they are held apart from the rows: a folded memo per public
+  identity (``stable_id``), with the slots of the rows that carry it. The
+  whole table is read again when its count or the sum of a hash of each
+  row's (``xmin``, ``ctid``) moves, which every insert, update and delete
+  does whatever order transactions commit in; memos are a person's notes,
+  few beside the rows. Reconcile compares their count too.
 - **Reconcile** (a background thread every ten minutes) compares the count
   and an id checksum of the rows before the watermark with the cache, and
   rebuilds it on a mismatch: that catches deletes and anything written
@@ -209,7 +216,7 @@ class _Tracked:
 # its postings is updated, inserted or deleted (ctid moves on every update,
 # even twice in one transaction).
 _ROW_SELECT = """
-SELECT t.id, t.description_enc, t.payee_id, t.status, t.created_at,
+SELECT t.id, t.stable_id, t.description_enc, t.payee_id, t.status, t.created_at,
        CASE WHEN {watch} THEN
          t.xmin::text || ':' || t.ctid::text || '|' || COALESCE((
            SELECT string_agg(p.xmin::text || ':' || p.ctid::text, ',' ORDER BY p.ctid)
@@ -231,7 +238,10 @@ SELECT statement_timestamp() AS now,
          WHERE datname = current_database() AND backend_type = 'client backend'
            AND state IS NULL) AS hidden,
        (SELECT count(*) FROM payees) AS payee_count,
-       (SELECT max(xmin::text::bigint) FROM payees) AS payee_xmin
+       (SELECT max(xmin::text::bigint) FROM payees) AS payee_xmin,
+       (SELECT count(*) FROM transaction_memos) AS note_count,
+       (SELECT sum(hashtextextended(xmin::text || ':' || ctid::text, 0))
+          FROM transaction_memos) AS note_sum
 """
 )
 
@@ -252,6 +262,11 @@ class SearchText:
         self.database = database
         self._lock = threading.RLock()
         self._ids = bytearray()  # 16 bytes per slot
+        self._stable = bytearray()  # the row's stable_id, 16 bytes per slot
+        # Row memos by stable_id bytes (folded), and the slots carrying each.
+        self._notes: dict[bytes, str] = {}
+        self._note_slots: dict[bytes, list[int]] = {}
+        self._notes_state: tuple[int, Any] = (0, None)
         self._dead: set[int] = set()
         self._description = _Field()
         self._memo = _Field()
@@ -317,12 +332,46 @@ class SearchText:
             out.setdefault(tx_id, []).append(form(crypto.decrypt(memo_enc)))
         return out
 
+    def _load_notes(self, db: Session | Connection) -> None:
+        """Read every row memo again; index the slots of identities new to it."""
+        notes = {
+            stable_id.bytes: form(crypto.decrypt(memo_enc))
+            for stable_id, memo_enc in db.execute(
+                text("SELECT stable_id, memo_enc FROM transaction_memos")
+            )
+        }
+        for key in self._note_slots.keys() - notes.keys():
+            del self._note_slots[key]
+        for key, note in notes.items():
+            self._learn(note)
+            if key not in self._note_slots:
+                self._note_slots[key] = self._slots_of(key)
+        self._notes = notes
+
+    def _slots_of(self, key: bytes) -> list[int]:
+        slots = []
+        at = self._stable.find(key)
+        while at != -1:
+            if at % 16 == 0:
+                slots.append(at // 16)
+            at = self._stable.find(key, at + 1)
+        return slots
+
+    def _note_hits(self, hits: set[int], matches: Any) -> None:
+        for key, note in self._notes.items():
+            if matches(note):
+                hits.update(self._note_slots.get(key, ()))
+
     # -- writing the cache ---------------------------------------------------
 
     def _append(self, row: Any, memos: list[str] | None) -> int:
         slot = len(self._ids) // 16
         key = row.id.bytes
         self._ids += key
+        stable = row.stable_id.bytes
+        self._stable += stable
+        if stable in self._note_slots:
+            self._note_slots[stable].append(slot)
         description = form(crypto.decrypt(row.description_enc) if row.description_enc else None)
         self._description.add(slot, description)
         self._learn(description)
@@ -369,6 +418,7 @@ class SearchText:
             self._description.find_word(word, hits)
         if where in ("any", "memo"):
             self._memo.find_word(word, hits)
+            self._note_hits(hits, lambda note: word in note.split())
         if where in ("any", "payee"):
             for index, name in enumerate(self._payee_names):
                 if word in name.split():
@@ -395,6 +445,8 @@ class SearchText:
         watermark, guard = self._guard(conn)
         self._load_payees(conn, None)
         self._payee_state = (guard.payee_count, guard.payee_xmin)
+        self._load_notes(conn)
+        self._notes_state = (guard.note_count, guard.note_sum)
         memos = self._memos(conn, None)
         watch = "t.status IN ('pending', 'expected') OR t.created_at >= :w"
         result = conn.execution_options(yield_per=5000).execute(
@@ -424,6 +476,9 @@ class SearchText:
             # the new ones are the ids not known yet.
             self._load_payees(session, session.execute(text("SELECT id FROM payees")).scalars())
             self._payee_state = (guard.payee_count, guard.payee_xmin)
+        if (guard.note_count, guard.note_sum) != self._notes_state:
+            self._load_notes(session)
+            self._notes_state = (guard.note_count, guard.note_sum)
         watched = [k for k, t in self._tracked.items() if t.mutable and t.created_at < old]
         rows = session.execute(
             text(
@@ -474,6 +529,7 @@ class SearchText:
             self._description.find(clause.text, hits)
         if clause.field in ("any", "memo"):
             self._memo.find(clause.text, hits)
+            self._note_hits(hits, lambda note: clause.text in note)
         if clause.field in ("any", "payee"):
             for index, name in enumerate(self._payee_names):
                 if clause.text in name:
@@ -574,6 +630,9 @@ class SearchText:
                 ),
                 {"w": watermark},
             ).one()
+            notes = session.execute(text("SELECT count(*) FROM transaction_memos")).scalar_one()
+            if notes != len(self._notes):
+                return False
             live, total = self._live, self._id_sum
             for key, tracked in self._tracked.items():
                 if tracked.created_at >= watermark and tracked.slot not in self._dead:
@@ -598,6 +657,9 @@ class SearchText:
             if at % 16 == 0 and slot not in self._dead:
                 description = next((v for v, s in self._description.rows() if s == slot), "")
                 memo = next((v for v, s in self._memo.rows() if s == slot), "")
+                note = self._notes.get(bytes(self._stable[at : at + 16]))
+                if note:
+                    memo = SEP.join(filter(None, (memo, note)))
                 payee = self._slot_payee[slot]
                 out.append((description, memo, self._payee_names[payee] if payee >= 0 else ""))
             at = self._ids.find(key, at + 1)
@@ -607,6 +669,7 @@ class SearchText:
         slots = len(self._ids) // 16
         approx = (
             len(self._ids)
+            + len(self._stable)
             + self._description.nbytes()
             + self._memo.nbytes()
             + 4 * slots * 2  # slot payee + payee slot lists

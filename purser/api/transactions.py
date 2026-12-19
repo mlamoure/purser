@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, clock, ledger, splits, transaction_identity
+from purser import audit, balances, clock, ledger, memos, splits, transaction_identity
 from purser import history as history_service
 from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
@@ -21,6 +21,7 @@ from purser.clearing import ClearingMark, ClearingStatus
 from purser.core import ledger as core
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
+from purser.live.topics import LEDGER, SCHEDULES, live
 from purser.logging import get_logger
 from purser.models import Posting, Transaction
 
@@ -112,6 +113,38 @@ class MergeRecordOut(BaseModel):
     covers: list[MergeCoverOut]
 
 
+class ScheduleBrief(BaseModel):
+    """The schedule a register row belongs to (#1485): the occurrence's own
+    schedule, or the one whose occurrence the bank row settled."""
+
+    id: uuid.UUID
+    name: str
+    cadence: str = Field(description="how often it repeats, in words: 'monthly', 'every 2 weeks'")
+
+
+class SplitCardLineOut(BaseModel):
+    target: str = Field(description="category path, or [account path] for an account line")
+    amount: PlainDecimal = Field(description="the line's share of the row's amount, in its sign")
+
+
+class SplitCardOut(BaseModel):
+    """What an open split card for the row would do (#1486): its lines,
+    which add up to the row's amount, and where they were copied from."""
+
+    id: uuid.UUID = Field(description="the card (GET /suggestions/{id}, POST .../decide)")
+    lines: list[SplitCardLineOut]
+    copied_from_date: date_type | None = Field(
+        description="the date of the split the lines were copied from; null for a schedule's card"
+    )
+    copied_from_amount: PlainDecimal | None = Field(
+        description="that split's amount on this account; null for a schedule's card"
+    )
+    payee: str | None = Field(description="the payee whose split was copied")
+    schedule: str | None = Field(
+        description="the schedule whose lines the card applies (decision 189); null otherwise"
+    )
+
+
 class SplitBriefLine(BaseModel):
     """One line of a split as a list row carries it (#1080): enough to name
     the row by its main line and list the others on hover."""
@@ -126,6 +159,31 @@ class SplitBriefLine(BaseModel):
         description="an account line no bank row settles yet: a split entry, counted on its "
         "account until that account's own row settles it (#1042), as the detail's split "
         "line says (#1114); false on a category line",
+    )
+
+
+class RowTransferCard(BaseModel):
+    """A row's open transfer_pair card (#1491, decision 417), in the shape
+    GET /matching/transfer-candidates gives its pair: the row is one side,
+    the other side is the row its bank line is on now."""
+
+    outgoing_id: uuid.UUID = Field(description="the row the money left")
+    incoming_id: uuid.UUID = Field(description="the row the money arrived on")
+    amount: PlainDecimal = Field(description="the amount moved (positive)")
+    date_gap_days: int
+    outgoing_description: str | None = Field(description="the outgoing row's bank text")
+    incoming_description: str | None = Field(description="the incoming row's bank text")
+    outgoing_account_name: str | None = Field(
+        default=None,
+        description="the account the outgoing side stands for (a transfer waiting for a row: "
+        "its account other than the row's)",
+    )
+    incoming_account_name: str | None = None
+    outgoing_date: date_type
+    incoming_date: date_type
+    suggestion_id: uuid.UUID = Field(
+        description="the card: POST /suggestions/{suggestion_id}/decide accepts (links the "
+        "pair) or rejects it ('not a transfer')"
     )
 
 
@@ -153,7 +211,15 @@ class TransactionOut(BaseModel):
     id: uuid.UUID
     date: date_type
     payee: str | None
-    description: str | None
+    description: str | None = Field(
+        description="Bank text: the text the bank or the import gave the row (decision 413); "
+        "the register shows it in the row's History, not on the row."
+    )
+    memo: str | None = Field(
+        default=None,
+        description="The person's or the agent's own note on the row (decision 413): the "
+        "register's second line. `PUT /transactions/{id}/memo` sets it.",
+    )
     status: str
     origin: str
     amount: PlainDecimal | None = Field(
@@ -198,9 +264,25 @@ class TransactionOut(BaseModel):
     )
     split_card_id: uuid.UUID | None = Field(
         default=None,
-        description="An open 'split like last time?' card for this bank row (a split "
-        "suggestion, not snoozed; #1080): GET /suggestions/{id} reads it and "
-        "POST /suggestions/{id}/decide decides it. Filled by the list; null elsewhere.",
+        description="An open split card for this bank row (a split suggestion, not snoozed, "
+        "the register's Recommended split; #1080): GET /suggestions/{id} reads it and "
+        "POST /suggestions/{id}/decide decides it. Not offered while a match is proposed for "
+        "the row (#1486). Filled by the list; null elsewhere.",
+    )
+    split_card: SplitCardOut | None = Field(
+        default=None,
+        description="That card's lines and where they were copied from (#1486), for the "
+        "register's preview. Filled by the list; null elsewhere.",
+    )
+    transfer_card: RowTransferCard | None = Field(
+        default=None,
+        description="The row's transfer recommendation (decision 417): its open, unsnoozed "
+        "kind=transfer_pair card, the pair it names (this row and the other side's row now), "
+        "in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide "
+        "decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are "
+        "read: pairs whose newer row is within the card window (60 days, decision 102) that a "
+        "matching pass has seen; GET /matching/transfer-candidates still lists every pair. "
+        "Filled by the list (GET /transactions); null elsewhere.",
     )
     merge: MergeRecordOut | None = Field(
         default=None,
@@ -212,7 +294,8 @@ class TransactionOut(BaseModel):
         description="Seen from an account a split's [Account] line books to (#1042): waiting "
         "(for that account's own bank row), kept (the feed will not send it), "
         "covered_by_starting_balance (dated before the account's starting balance, which "
-        "counts it), before_feed, no_feed or imported. Filled by the "
+        "counts it), before_feed, no_feed, follows_balance (a loan or property whose feed "
+        "reports its balance: nothing there waits for a bank row) or imported. Filled by the "
         "register list; null elsewhere.",
     )
     waiting_for_bank: bool | None = Field(
@@ -225,6 +308,11 @@ class TransactionOut(BaseModel):
     )
     clearing_date: date_type | None = Field(
         default=None, description="The date explained by the clearing mark."
+    )
+    clearing_marked: bool = Field(
+        default=False,
+        description="The cleared mark is a person's, an agent's or a reconcile's, not the "
+        "bank's: PUT /transactions/{tx_id}/cleared with cleared=false takes it away.",
     )
     unmatched: Literal["hand_entry", "transfer_side", "split_entry"] | None = Field(
         default=None,
@@ -252,7 +340,8 @@ class TransactionOut(BaseModel):
     # decision 177) | 'person' (a person's choice on the pending row it posted
     # from, #824 round 3) | 'schedule' (a settled schedule occurrence gave it,
     # decision 189) | 'match_undone' (an undone match gave back a category no
-    # writer recorded a source for) — filled only with ?with_category_provenance=true
+    # writer recorded a source for) — filled on a pending bank row, and on
+    # every row with ?with_category_provenance=true (#1484)
     category_source: str | None = None
     # Computed by review.py's one predicate (#248, decision 141): clients
     # render these, never re-derive them from origin or category.
@@ -277,6 +366,13 @@ class TransactionOut(BaseModel):
     # whether a human/agent edit pinned it (exempt from rule refresh).
     schedule_id: uuid.UUID | None = None
     schedule_pinned: bool = False
+    schedule: ScheduleBrief | None = Field(
+        default=None,
+        description="The schedule this row belongs to (#1485): an occurrence's own "
+        "(schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match "
+        "of the row settled. Filled by the list (GET /transactions); null elsewhere and on "
+        "every other row.",
+    )
     # Booked as a securities trade (#390, decision 103; #591, decision 119):
     # its category leg is the system account equity.securities.
     securities_trade: bool = Field(
@@ -335,13 +431,16 @@ class TransactionOut(BaseModel):
         void: Any = None,
         split_unbacked: bool = False,
         split_brief: list[dict[str, Any]] | None = None,
-        split_card_id: uuid.UUID | None = None,
+        split_card: dict[str, Any] | None = None,
+        transfer_card: dict[str, Any] | None = None,
         merge: dict[str, Any] | None = None,
         split_entry: str | None = None,
         unmatched: str | None = None,
         transfer_editable: bool = False,
         clearing_mark: ClearingMark | None = None,
         waiting_for_bank: bool = False,
+        memo: str | None = None,
+        schedule: dict[str, Any] | None = None,
     ) -> "TransactionOut":
         """``securities_trade_locked`` None (a caller that did not look):
         a securities trade reads as locked, the safe answer."""
@@ -386,6 +485,7 @@ class TransactionOut(BaseModel):
             date=t.date,
             payee=t.payee.name if t.payee else None,
             description=t.description,
+            memo=memo,
             status=t.status,
             origin=t.origin,
             amount=amount,
@@ -399,13 +499,16 @@ class TransactionOut(BaseModel):
             split_account_path=own.account.path if own is not None else None,
             split_unbacked=split_unbacked,
             split_brief=[SplitBriefLine(**line) for line in split_brief or []],
-            split_card_id=split_card_id,
+            split_card_id=split_card["id"] if split_card is not None else None,
+            split_card=SplitCardOut(**split_card) if split_card is not None else None,
+            transfer_card=RowTransferCard(**transfer_card) if transfer_card is not None else None,
             merge=MergeRecordOut(**merge) if merge is not None else None,
             split_entry=split_entry,
             unmatched=unmatched,
             waiting_for_bank=waiting_for_bank,
             clearing_status=clearing_mark.status if clearing_mark is not None else None,
             clearing_date=clearing_mark.date if clearing_mark is not None else None,
+            clearing_marked=clearing_mark is not None and clearing_mark.marked,
             # Unlink undoes a transfer; a split's backing rows come back
             # through removing the split.
             has_linked_originals=has_linked_originals and is_transfer,
@@ -415,6 +518,7 @@ class TransactionOut(BaseModel):
             review_reason=review_reason,
             schedule_id=t.schedule_id,
             schedule_pinned=t.schedule_pinned_at is not None,
+            schedule=ScheduleBrief(**schedule) if schedule is not None else None,
             securities_trade=(trade := ledger.is_securities_trade(t.postings)),
             securities_trade_locked=trade
             and (securities_trade_locked if securities_trade_locked is not None else True),
@@ -513,9 +617,11 @@ class TransactionDetail(TransactionOut):
         transfer_editable: bool = False,
         clearing_mark: ClearingMark | None = None,
         waiting_for_bank: bool = False,
+        memo: str | None = None,
     ) -> "TransactionDetail":
         base = TransactionOut.from_model(
             t,
+            memo=memo,
             perspective_account_id=perspective_account_id,
             balance=balance,
             has_linked_originals=has_linked_originals,
@@ -604,12 +710,22 @@ def _saved(session: Session, tx_id: uuid.UUID) -> SavedTransactionDetail:
 class TransactionCreate(BaseModel):
     """The flat form agents and humans submit (DESIGN §3.3)."""
 
+    # Unknown fields are refused: `description` (bank text) is the bank's, no
+    # longer written by hand (decision 413), and a client sending it learns so.
+    model_config = ConfigDict(extra="forbid")
+
     account: str = Field(description="account id or ltree path")
     category: str = Field(description="category id or ltree path, e.g. expenses.dining")
     amount: PlainDecimal = Field(decimal_places=4, max_digits=20)
     date: date_type
     payee: str | None = None
-    description: str | None = None
+    memo: str | None = Field(
+        default=None,
+        max_length=500,
+        description="The person's own note on the row (Memo, decision 413): at most 500 "
+        "characters; empty clears it. An annotation: setting it on a posted row writes no "
+        "correction.",
+    )
     status: Literal["expected", "pending", "posted"] = Field(
         default="pending",
         description="A manual transaction is pending through today and expected if dated ahead.",
@@ -617,12 +733,22 @@ class TransactionCreate(BaseModel):
 
 
 class TransferCreate(BaseModel):
+    # Unknown fields are refused: `description` (bank text) is the bank's, no
+    # longer written by hand (decision 413), and a client sending it learns so.
+    model_config = ConfigDict(extra="forbid")
+
     from_account: str
     to_account: str
     amount: PlainDecimal = Field(gt=0, decimal_places=4, max_digits=20)
     date: date_type
     payee: str | None = None
-    description: str | None = None
+    memo: str | None = Field(
+        default=None,
+        max_length=500,
+        description="The person's own note on the row (Memo, decision 413): at most 500 "
+        "characters; empty clears it. An annotation: setting it on a posted row writes no "
+        "correction.",
+    )
     status: Literal["expected", "pending", "posted"] = Field(
         default="pending",
         description=(
@@ -633,6 +759,10 @@ class TransferCreate(BaseModel):
 
 
 class TransactionUpdate(BaseModel):
+    # Unknown fields are refused: `description` (bank text) is the bank's, no
+    # longer written by hand (decision 413), and a client sending it learns so.
+    model_config = ConfigDict(extra="forbid")
+
     date: date_type | None = None
     amount: PlainDecimal | None = Field(default=None, decimal_places=4, max_digits=20)
     category: str | None = Field(
@@ -643,7 +773,13 @@ class TransactionUpdate(BaseModel):
         ),
     )
     payee: str | None = None
-    description: str | None = None
+    memo: str | None = Field(
+        default=None,
+        max_length=500,
+        description="The person's own note on the row (decision 413); null or empty clears it, "
+        "absent leaves it. A memo alone is an annotation: it writes no correction on a posted "
+        "row, whatever the row's status.",
+    )
     account: str | None = Field(
         default=None,
         description=(
@@ -668,7 +804,10 @@ class TransactionUpdate(BaseModel):
 
 class SearchPage(BaseModel):
     items: list[TransactionOut]
-    total: int
+    total: int | None = Field(
+        description="every row the filters select; null with include_total=false"
+    )
+    has_more: bool = Field(description="rows follow this page (offset + limit)")
     limit: int
     offset: int
     did_you_mean: str | None = Field(
@@ -715,6 +854,7 @@ def _detail(
         transfer_editable=tx.id in transfers.hand_made_unbacked(session, [tx]),
         clearing_mark=clearing.from_perspective(tx, perspective, marks),
         waiting_for_bank=tx.id in due_entries.waiting_for_bank(session, [tx]),
+        memo=memos.effective(session, tx),
     )
 
 
@@ -722,6 +862,7 @@ def _merge_fields(
     session: Session,
     rows: list[Transaction],
     perspective_account_id: uuid.UUID | None,
+    page: Any = None,
 ) -> tuple[dict[uuid.UUID, dict[str, Any]], dict[uuid.UUID, str]]:
     """A page's merge records (row id -> what it covers) and, seen from
     ``perspective_account_id``, the state of each split entry still on it
@@ -740,16 +881,21 @@ def _merge_fields(
         }
     states: dict[uuid.UUID, str] = {}
     if perspective_account_id is not None:
-        cover = None
+        page = page if page is not None else merges.PageReads(session)
+        page.prefetch(
+            [
+                t
+                for t in rows
+                if t.split_account_id is not None and t.split_account_id != perspective_account_id
+            ]
+        )
         for t in rows:
             if t.split_account_id is None or t.split_account_id == perspective_account_id:
                 continue
-            for entry in merges.split_entries(session, t):
+            for entry in page.entries(t):
                 if entry.account.id != perspective_account_id or entry.settled:
                     continue
-                if cover is None:
-                    cover = merges.coverage(session, entry.account)
-                state = merges.entry_state(entry, cover)
+                state = merges.entry_state(entry, page.coverage(entry.account))
                 if state == "waiting":
                     states[t.id] = state
                     break
@@ -846,38 +992,125 @@ def _split_briefs(
     return out
 
 
-def _open_split_cards(session: Session, rows: list[Transaction]) -> dict[uuid.UUID, uuid.UUID]:
-    """A page's bank rows -> the open, unsnoozed "split like last time?"
-    card for each (#1080): one query for the page. A card names its row by
-    the first row of the row's correction chain (its fingerprint)."""
+def _schedule_briefs(session: Session, rows: list[Transaction]) -> dict[uuid.UUID, dict[str, Any]]:
+    """A page's rows -> the schedule each belongs to (#1485): an occurrence
+    names its own; a bank row the schedule of the occurrence a confirmed
+    match of its bank line settled (a correction leaves the match on the
+    row it was decided on, so the whole correction chain is read). A fixed
+    number of queries per page."""
+    from purser import matching
+    from purser.core import forecasting
+    from purser.models import Schedule
+
+    owner: dict[uuid.UUID, uuid.UUID] = {
+        t.id: t.schedule_id for t in rows if t.schedule_id is not None
+    }
+    bank = [t for t in rows if t.schedule_id is None and t.status == core.Status.POSTED.value]
+    settled_by = {
+        row_id: next((m.expected_id for m in matches if m.state == "confirmed"), None)
+        for row_id, matches in matching._live_matches_on_lineage(session, bank).items()
+    }
+    expected_ids = {e for e in settled_by.values() if e is not None}
+    if expected_ids:
+        schedule_of = {
+            expected_id: schedule_id
+            for expected_id, schedule_id in session.execute(
+                select(Transaction.id, Transaction.schedule_id).where(
+                    Transaction.id.in_(expected_ids), Transaction.schedule_id.is_not(None)
+                )
+            ).tuples()
+            if schedule_id is not None
+        }
+        for row_id, expected_id in settled_by.items():
+            if expected_id is not None and expected_id in schedule_of:
+                owner[row_id] = schedule_of[expected_id]
+    if not owner:
+        return {}
+    schedules = {
+        s.id: s
+        for s in session.scalars(select(Schedule).where(Schedule.id.in_(set(owner.values()))))
+    }
+    return {
+        row_id: {
+            "id": schedule.id,
+            "name": schedule.name,
+            "cadence": forecasting.cadence_label(schedule.rrule),
+        }
+        for row_id, schedule_id in owner.items()
+        if (schedule := schedules.get(schedule_id)) is not None
+    }
+
+
+def _open_split_cards(
+    session: Session, rows: list[Transaction], roots: dict[uuid.UUID, uuid.UUID]
+) -> dict[uuid.UUID, dict[str, Any]]:
+    """A page's bank rows -> the open, unsnoozed split card for each
+    (#1080) and what its preview needs (#1486): a fixed number of queries for
+    the page. A card names its row by the first row of the row's correction
+    chain (its fingerprint, ``roots``). A row a proposed match waits on has none
+    (decision 412): the match decides what it becomes."""
     from sqlalchemy import or_
 
-    from purser import clock
-    from purser import lineage as bank_lineage
+    from purser import clock, matching
     from purser import suggestions as suggestions_service
     from purser.models import Suggestion
 
-    flat = [
-        t.id for t in rows if t.split_account_id is None and t.status == core.Status.POSTED.value
-    ]
+    flat = [t for t in rows if t.split_account_id is None and t.status == core.Status.POSTED.value]
     if not flat:
         return {}
-    roots = bank_lineage.correction_roots(session, flat)
     by_fingerprint = {
-        suggestions_service.split_fingerprint(root): row_id for row_id, root in roots.items()
+        suggestions_service.split_fingerprint(roots.get(t.id, t.id)): t.id for t in flat
     }
-    found = session.execute(
-        select(Suggestion.fingerprint, Suggestion.id).where(
-            Suggestion.kind == suggestions_service.KIND_SPLIT,
-            Suggestion.status == suggestions_service.STATUS_OPEN,
-            Suggestion.fingerprint.in_(by_fingerprint),
-            or_(
-                Suggestion.snooze_until.is_(None),
-                Suggestion.snooze_until <= clock.ledger_today(),
-            ),
-        )
-    ).all()
-    return {by_fingerprint[fingerprint]: card_id for fingerprint, card_id in found}
+    cards = list(
+        session.execute(
+            select(Suggestion).where(
+                Suggestion.kind == suggestions_service.KIND_SPLIT,
+                Suggestion.status == suggestions_service.STATUS_OPEN,
+                Suggestion.fingerprint.in_(by_fingerprint),
+                or_(
+                    Suggestion.snooze_until.is_(None),
+                    Suggestion.snooze_until <= clock.ledger_today(),
+                ),
+            )
+        ).scalars()
+    )
+    if not cards:
+        return {}
+    carded = {by_fingerprint[card.fingerprint] for card in cards}
+    held = {
+        row_id
+        for row_id, matches in matching._live_matches_on_lineage(
+            session, [t for t in flat if t.id in carded]
+        ).items()
+        if any(m.state == "proposed" for m in matches)
+    }
+    drafts = {card.id: suggestions_service.SplitDraft.model_validate(card.draft) for card in cards}
+    templates = {d.template_id for d in drafts.values() if d.template_id is not None}
+    dates = (
+        {
+            tx_id: on
+            for tx_id, on in session.execute(
+                select(Transaction.id, Transaction.date).where(Transaction.id.in_(templates))
+            )
+        }
+        if templates
+        else {}
+    )
+    out: dict[uuid.UUID, dict[str, Any]] = {}
+    for card in cards:
+        row_id = by_fingerprint[card.fingerprint]
+        if row_id in held:
+            continue
+        draft = drafts[card.id]
+        out[row_id] = {
+            "id": card.id,
+            "lines": [{"target": line.target, "amount": line.amount} for line in draft.lines],
+            "copied_from_date": dates.get(draft.template_id) if draft.template_id else None,
+            "copied_from_amount": draft.template_amount,
+            "payee": draft.payee,
+            "schedule": draft.schedule,
+        }
+    return out
 
 
 def _split_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
@@ -935,10 +1168,10 @@ def create_transaction(
             amount=body.amount,
             date=body.date,
             payee_name=body.payee,
-            description=body.description,
             requested_status=core.Status(body.status),
             token=token,
         )
+        memos.set_memo(session, tx=tx, memo=body.memo, token_id=token.id)
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
@@ -958,10 +1191,10 @@ def create_transfer(
             amount=body.amount,
             date=body.date,
             payee_name=body.payee,
-            description=body.description,
             requested_status=core.Status(body.status),
             token=token,
         )
+        memos.set_memo(session, tx=tx, memo=body.memo, token_id=token.id)
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
@@ -976,8 +1209,11 @@ def create_transfer(
                 payee=True,
                 description=(
                     "items[].description",
+                    "items[].memo",
                     "items[].void.note",
                     "items[].merge.covers[].memo",
+                    "items[].transfer_card.outgoing_description",
+                    "items[].transfer_card.incoming_description",
                     "did_you_mean",
                 ),
                 amount=(
@@ -988,12 +1224,16 @@ def create_transfer(
                     "items[].void.amount",
                     "items[].merge.covers[].amount",
                     "items[].split_brief[].amount",
+                    "items[].split_card.lines[].amount",
+                    "items[].split_card.copied_from_amount",
+                    "items[].transfer_card.amount",
                 ),
                 balance=("items[].balance",),
             )
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def search_transactions(
     request: Request,
     token: ReadToken,
@@ -1048,7 +1288,11 @@ def search_transactions(
         ),
     ] = False,
     with_category_provenance: Annotated[
-        bool, Query(description="fill category_source from the audit trail (register badges)")
+        bool,
+        Query(
+            description="fill category_source from the audit trail on every row; without it "
+            "only a pending bank row's is filled"
+        ),
     ] = False,
     needs_review: Annotated[
         bool | None,
@@ -1061,6 +1305,14 @@ def search_transactions(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     # SQL OFFSET is a bigint: a larger value is a 422, not a 500 (#940).
     offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
+    include_total: Annotated[
+        bool,
+        Query(
+            description="false skips counting every row the filters select (total is null; "
+            "has_more still says whether rows follow): a register page that does not show "
+            "the count reads much faster on a long history"
+        ),
+    ] = True,
 ) -> SearchPage:
     from purser import clearing
     from purser.search.textcache import consistent_search
@@ -1094,14 +1346,20 @@ def search_transactions(
                 needs_review=needs_review,
                 include_voided=include_voided,
                 posting_accounts=posting_accounts,
-                limit=limit,
+                # Without the count, one row more says whether rows follow.
+                limit=limit if include_total else limit + 1,
                 offset=offset,
                 today=today,
                 snapshot_read=True,
                 text_store=text_store,
+                with_total=include_total,
             )
         except ledger.LedgerError as exc:
             raise _handle(exc) from exc
+        has_more = len(rows) > limit
+        rows = rows[:limit]
+        if total is not None:
+            has_more = offset + len(rows) < total
         if q and total == 0 and not withheld & {"payee", "description"}:
             suggestion = ledger.did_you_mean(session, q, snapshot_read=True, text_store=text_store)
     balances_map: dict[uuid.UUID, PlainDecimal] = {}
@@ -1135,7 +1393,14 @@ def search_transactions(
 
     reasons = review_service.review_reasons(session, [t.id for t in rows])
     provenance: dict[str, str] = {}
-    if with_category_provenance and rows:
+    # Without the flag only a pending bank row's source is read (#1484): the
+    # register's "Confirm category" asks it, and pending rows are few.
+    provenance_rows = (
+        rows
+        if with_category_provenance
+        else [t for t in rows if t.status == "pending" and t.origin == "import"]
+    )
+    if provenance_rows:
         # One grouped audit read. Pending in-place categorizations audit the
         # row itself; posted corrections audit the ORIGINAL and name the
         # replacement — the register shows chain heads, so match both.
@@ -1143,7 +1408,7 @@ def search_transactions(
 
         from purser.models import AuditLog
 
-        ids = [t.id for t in rows]
+        ids = [t.id for t in provenance_rows]
         id_strs = [str(i) for i in ids]
         entries = session.execute(
             select(AuditLog)
@@ -1173,16 +1438,29 @@ def search_transactions(
     from purser import voids
 
     void_info = voids.describe(session, [t.id for t in rows])
-    from purser import due_entries, split_backing
+    # Split entries and coverages, read once for everything below (#1434).
+    from purser import due_entries, merges, split_backing
 
-    waiting = split_backing.unbacked_waiting(session, rows)
-    records, entry_states = _merge_fields(session, rows, perspective_account_id)
+    page = merges.PageReads(session)
+    waiting = split_backing.unbacked_waiting(session, rows, page)
+    records, entry_states = _merge_fields(session, rows, perspective_account_id, page)
     briefs = _split_briefs(session, rows)
-    split_cards = _open_split_cards(session, rows)
+    # The page's correction roots: the identity both card kinds name a row by.
+    from purser import lineage as bank_lineage
+
+    roots = bank_lineage.correction_roots(session, [t.id for t in rows]) if rows else {}
+    split_cards = _open_split_cards(session, rows, roots)
+    schedule_briefs = _schedule_briefs(session, rows)
+    from purser import matching
+
+    transfer_cards = matching.row_transfer_cards(session, rows, roots)
     # Why each of the page's rows is unmatched, by the filter's own tests.
-    unmatched = ledger.unmatched_kinds(session, rows, perspective_account_id, today=today)
+    unmatched = ledger.unmatched_kinds(
+        session, rows, perspective_account_id, today=today, page=page
+    )
     waiting_for_bank = due_entries.waiting_for_bank(session, rows)
     marks = clearing.classify(session, rows, today)
+    notes = memos.memos_for(session, rows)
     return SearchPage(
         items=[
             TransactionOut.from_model(
@@ -1197,17 +1475,21 @@ def search_transactions(
                 void=void_info.get(t.id),
                 split_unbacked=t.id in waiting,
                 split_brief=briefs.get(t.id),
-                split_card_id=split_cards.get(t.id),
+                split_card=split_cards.get(t.id),
+                transfer_card=transfer_cards.get(t.id),
                 merge=records.get(t.id),
                 split_entry=entry_states.get(t.id),
                 unmatched=unmatched.get(t.id),
                 waiting_for_bank=t.id in waiting_for_bank,
                 clearing_mark=clearing.from_perspective(t, perspective_account_id, marks),
                 transfer_editable=t.id in editable,
+                memo=notes.get(t.stable_id),
+                schedule=schedule_briefs.get(t.id),
             )
             for t in rows
         ],
         total=total,
+        has_more=has_more,
         limit=limit,
         offset=offset,
         did_you_mean=suggestion,
@@ -1269,6 +1551,7 @@ class ReviewSummary(BaseModel):
 
 
 @router.get("/review-summary", dependencies=[disclose(NOTHING)])
+@live(LEDGER, SCHEDULES)
 def review_summary(token: ReadToken, session: DbSession) -> ReviewSummary:
     """How many transactions need review, by reason (decision 141: a
     bank-sync row with no category, a reconciliation adjustment nobody has
@@ -1313,6 +1596,7 @@ class ReviewBatch(BaseModel):
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def review_batch(
     token: ReadToken,
     session: DbSession,
@@ -1455,6 +1739,7 @@ def present(body: PresentIn, token: ReadToken, session: DbSession) -> PresentOut
 
 
 @router.get("/selection", dependencies=[disclose(NOTHING)])
+@live(LEDGER, SCHEDULES)
 def selection(
     token: ReadToken,
     session: DbSession,
@@ -1489,6 +1774,7 @@ def selection(
                 payee=True,
                 description=(
                     "description",
+                    "memo",
                     "postings[].memo",
                     "split.lines[].memo",
                     "void.note",
@@ -1509,6 +1795,7 @@ def selection(
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def get_transaction(
     tx_id: uuid.UUID,
     token: ReadToken,
@@ -1533,6 +1820,7 @@ def get_transaction(
     # what it left out; payee names and narrative are scrubbed by value too.
     dependencies=[disclose(history_service.HISTORY_EMITS)],
 )
+@live(LEDGER, SCHEDULES)
 def transaction_history(
     transaction_id: uuid.UUID,
     request: Request,
@@ -1600,14 +1888,19 @@ def update_transaction(
             amount=body.amount,
             category_ref=body.category,
             payee_name=body.payee,
-            description=body.description,
             account_ref=body.account,
             securities_trade=body.securities_trade,
             addressed_as=tx_id,
         )
 
     try:
-        tx = transaction_identity.write(session, tx_id, edit)
+        ledger_edit = any(value is not None for name, value in body if name != "memo")
+        if ledger_edit or "memo" not in body.model_fields_set:
+            tx = transaction_identity.write(session, tx_id, edit)
+        else:
+            tx = ledger.get_transaction(session, transaction_identity.resolve(session, tx_id))
+        if "memo" in body.model_fields_set:
+            memos.set_memo(session, tx=tx, memo=body.memo, token_id=token.id)
         proposed = (
             suggestions.propose_trade_rule(session, tx=tx, token=token)
             if body.securities_trade
@@ -1846,6 +2139,7 @@ def unsplit_transaction(
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def split_backing_candidates(
     tx_id: uuid.UUID,
     token: ReadToken,
@@ -1911,6 +2205,7 @@ _VOID_EMITS = Emits(
     payee=True,
     description=(
         "description",
+        "memo",
         "postings[].memo",
         "split.lines[].memo",
         "void.note",
@@ -2082,6 +2377,81 @@ def accept_adjustment(
         accepted_by=accepted.accepted_by,
         created=accepted.created,
     )
+
+
+class ClearedIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    cleared: bool = Field(description="true marks the side cleared; false takes the mark away")
+    account: str | None = Field(
+        default=None,
+        description="The side (account id or path). Omitted: the side the register row shows "
+        "across accounts (the row's account, a split's own account, a transfer's outflow).",
+    )
+
+
+@router.put("/{tx_id}/cleared")
+def set_cleared(
+    tx_id: uuid.UUID, body: ClearedIn, token: WriteToken, session: DbSession
+) -> TransactionDetail:
+    """Mark a posted row's side cleared, or take the mark away (decision 392),
+    for a row the bank will never send: a check, like the bank's, dated the
+    day it was marked. The bank's own row still wins when it arrives. Only a
+    posted row whose side shows a clearing mark can be marked (422 otherwise:
+    a pending or manual transaction clears when its bank row matches it, or
+    is voided); unmarking is always allowed. Idempotent; audited
+    `transaction.mark_cleared` / `transaction.unmark_cleared`. A reconcile
+    marks the rows its statement covered (decision 393)."""
+    from purser import clearing
+
+    try:
+        exact = transaction_identity.resolve(session, tx_id)
+        account_id = clearing.set_mark(
+            session,
+            tx_id=exact,
+            account_id=ledger.resolve_account(session, body.account).id if body.account else None,
+            cleared=body.cleared,
+            token_id=token.id,
+            today=clock.ledger_today(),
+        )
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    session.commit()
+    return _detail(session, exact, account_id)
+
+
+class MemoIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    memo: str | None = Field(
+        max_length=500,
+        description="The person's own note on the row (Memo, decision 413), at most 500 "
+        "characters; null or empty removes it.",
+    )
+
+
+@router.put("/{tx_id}/memo")
+def set_memo(
+    tx_id: uuid.UUID, body: MemoIn, token: WriteToken, session: DbSession
+) -> TransactionDetail:
+    """Set, change or remove the memo of a live row (decision 413): the
+    person's own note, the register's second line. Any status, either side
+    of a transfer, a split. An annotation: on a posted row it writes no
+    correction, and it stays with the row through corrections and the bank's
+    posted copy of a pending row. A call that changes nothing writes nothing;
+    a change is audited `transaction.memo`."""
+    try:
+        exact = transaction_identity.resolve(session, tx_id)
+        memos.set_memo(
+            session,
+            tx=ledger.get_transaction(session, exact),
+            memo=body.memo,
+            token_id=token.id,
+        )
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    session.commit()
+    return _detail(session, exact)
 
 
 @router.post("/{tx_id}/reset-instance")

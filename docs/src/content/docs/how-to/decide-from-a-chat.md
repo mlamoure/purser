@@ -16,7 +16,7 @@ person is in
 
 - a one-sentence headline of counts, what counts first ("7 items need
   attention (3 problems, 4 to decide): Late bills 2; Reconciliation
-  adjustments 1; Payment variations 2; Possible transfers 1; Uncategorized
+  adjustments 1; Confirm matches 2; Possible transfers 1; Uncategorized
   transactions 1. Recommendations: Recommended scheduled transactions 1;
   Category rules 3."),
 - `structuredContent` with the levels, the types and their items,
@@ -41,18 +41,19 @@ only when they hold something (`groups` in the answer):
 | `key` | Title | Level | What is in it |
 | --- | --- | --- | --- |
 | `late_bills` | Late bills | `problem` | planned payments, deposits and transfers past their date with nothing recorded for them yet (and no bank transaction proposed for them) |
-| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact that no bank transaction has matched, past their wait (7 days by default) |
+| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact, and scheduled transactions entered on their due date on an account a bank feeds, that no bank transaction has matched, past their wait (7 days by default) |
 | `reconciliation_adjustments` | Reconciliation adjustments | `problem` | differences a reconcile posted that nobody has explained or accepted |
 | `sign_changes` | Bank sign changes | `problem` | suggestion kind `sign_change`: a bank re-sent transactions Purser already had with the opposite sign, so new ones on that account may be landing backwards. One action, **Acknowledge**; the item carries `pairs` (each date with the sign before and now), `rows`, `skipped`, `advice` and `settings_url` |
 | `bank_connections` | Bank connections | `problem` | a bank login that needs the person: for SimpleFIN, they sign in again at SimpleFIN Bridge; code `con.access` (with `institution` null) means the Bridge refused Purser's own access, which they renew there. Each item carries `institution`, `provider`, the issue's `code` and a `url` to the Needs attention page; no tool signs in for them |
 | `rules_to_closed_accounts` | Rules to closed accounts | `problem` | an active rule whose target account is closed, so it files nothing. Each item carries the rule's condition (`rule`), the `account` and a `message` to show; no actions: the person reopens the account or changes the rule |
-| `payment_variations` | Payment variations | `decide` | suggestion kind `match` (a bank transaction the matcher thinks paid a scheduled one; `draft.reason` `price_changed` when only its amount differs) |
+| `payment_variations` | Confirm matches | `decide` | suggestion kind `match` (a bank transaction the matcher thinks paid a scheduled one; `draft.reason` `price_changed` when only its amount differs) |
 | `possible_transfers` | Possible transfers | `decide` | suggestion kinds `transfer_pair` (two bank transactions that may be one transfer) and `split_backing` (a bank transaction, or one day's rows from one sync, that may settle a split entry: an account line of a split still waiting for that account's bank row; accepting merges them) |
 | `split_entries` | Split entries to merge | `decide` | one item per account whose bank rows support a merge of several split entries. Its `combinations` (the first three; `combination_count` when there are more) each hold the evidence for one merge: the unconfirmed bank `row`, the two or more waiting `entries` dated so the row is inside their window (each with `days_from_row`) that sum exactly to it, their `total`, the `difference` (0) and `same_payee`. One action, **Merge** (`merge_split_entries`), which needs the `entries` and the row's id of the combination the person chooses. Purser never merges one by itself |
 | `uncategorized` | Uncategorized transactions | `decide` | bank transactions with no category |
 | `recommended_schedules` | Recommended scheduled transactions | `recommended` | suggestion kind `schedule`: a recurring pattern Purser found, or a schedule an agent proposed |
 | `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
 | `uncategorized_other` | Other uncategorized transactions | `recommended` | transactions with no category that need no review, such as imported history: `count` 1, and one item with `rows`, `oldest_date`, `newest_date` and `q` (the `search_transactions` query that lists them); actions **Snooze 30d** and **Don't show this again** (`dismiss_recommendation`) |
+| `stale_prices` | Stale prices | `recommended` | one item per brokerage account with holdings valued at a price older than `price_stale_days` (7 days by default): `account`, and `holdings` (the first five, each `symbol`, `price_as_of` and `value` at that price; `holding_count` when there are more); `url` opens the account's holdings. One action, **Record price** (`record_price`), which needs the `date` and `close` (and the `symbol` when the item names several): ask the person for the price |
 | `confirmed_automatically` | Confirmed automatically | `done` | what schedules' rules confirmed on their own, and the bank rows merged on their own with the split entry they settle (`kind` `split_backing`), in the last 7 days |
 
 A suggestion kind newer than this table is a type of its own: its `key` is
@@ -111,7 +112,7 @@ one, Confirmed automatically, may list nothing.
 When a group has more than it lists, `more` is the existing call that lists
 the rest, `{tool, arguments}`:
 
-- **A type of several suggestion kinds** (Payment variations, Category rules)
+- **A type of several suggestion kinds** (Possible transfers, Category rules)
   lists its kinds in order, each oldest first, and every item names its
   `kind`. `kinds` gives each kind's count in that order. `more` is
   `list_suggestions` for the first kind with items left, with `sort:
@@ -122,10 +123,10 @@ the rest, `{tool, arguments}`:
 - **Late bills** and **Unmatched entries**: `more` is `list_unmatched` with
   `direction: "expected"`; keep the rows whose `attention` is `late_bill` or
   `unmatched_entry`. A row past its date is not always listed: a purchase
-  entered by hand after the fact waits for its bank row first (7 days by
-  default), a row the matcher proposed a bank transaction for is a Payment
-  variations card, and one the person asked to be reminded of tomorrow
-  carries `remind_on` instead.
+  entered by hand after the fact, or a scheduled transaction entered on its
+  due date, waits for its bank row first (7 days by default). A proposed
+  bank match appears under **Confirm matches**. A row the person asked
+  to see again tomorrow carries `remind_on` instead.
 - **Uncategorized transactions** and **Reconciliation adjustments**: `more`
   is `review_batch` with the type's `reason` (`uncategorized` or
   `reconciliation_adjustment`) and `offset` set past the rows already listed,
@@ -154,8 +155,8 @@ An abridged answer with `limit: 1` (two of its eight types shown):
   "groups": [
     {
       "key": "payment_variations",
-      "title": "Payment variations",
-      "help": "A scheduled payment came in different from the plan.",
+      "title": "Confirm matches",
+      "help": "Compare bank transactions with their planned payments before confirming.",
       "level": "decide",
       "count": 2,
       "counted": 2,
@@ -167,7 +168,7 @@ An abridged answer with `limit: 1` (two of its eight types shown):
           "headline": "City Utilities: -95.00 on 2026-11-26 against -180.00 scheduled 2026-11-23 on Checking — 85.00 less than scheduled",
           "url": "https://purser.example.com/needs-attention?type=payment_variations&card=56fc1712-7717-4a65-89c4-9d8606c189ff",
           "actions": [
-            {"label": "Confirm", "tool": "decide_suggestion", "arguments": {"suggestion_id": "56fc1712-7717-4a65-89c4-9d8606c189ff", "decision": "accept"}},
+            {"label": "Confirm match", "tool": "decide_suggestion", "arguments": {"suggestion_id": "56fc1712-7717-4a65-89c4-9d8606c189ff", "decision": "accept"}},
             {"label": "Not this one", "tool": "decide_suggestion", "arguments": {"suggestion_id": "56fc1712-7717-4a65-89c4-9d8606c189ff", "decision": "reject"}}
           ]
         }

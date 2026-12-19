@@ -40,7 +40,7 @@ export default function Wizard() {
     <div className="mx-auto max-w-2xl p-10">
       <h1 className="mb-2 text-2xl font-semibold tracking-tight">Welcome to Purser</h1>
       <p className="mb-6 text-sm text-muted-foreground">
-        The finance backend for your personal agent stack. Six quick steps.
+        Set up your server in six steps. You can connect your bank and AI agent now or later.
       </p>
       <div className="mb-6 flex flex-wrap gap-2">
         {STEPS.map((s, i) => (
@@ -91,7 +91,27 @@ export default function Wizard() {
 
       {step === 4 && <ImportHistoryStep onDone={() => setStep(5)} />}
 
-      {step === 5 && <ConnectAgentStep onExit={leaveWizard} />}
+      {step === 5 && (
+        <>
+          <aside aria-labelledby="desktop-app" className="mb-4 rounded-lg border bg-muted/50 p-4 text-sm">
+            <h2 id="desktop-app" className="font-semibold">Using Linux?</h2>
+            <p className="mt-1">
+              We recommend trying the{" "}
+              <a
+                href="https://mlamoure.github.io/purser/how-to/clients/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium underline underline-offset-4"
+              >
+                Purser for Linux early preview
+              </a>{" "}
+              for quick access from your desktop. After setup, open Settings → Agents &amp; API
+              → Signed-in devices → Connect a device. You can also keep using Purser in this browser.
+            </p>
+          </aside>
+          <ConnectAgentStep onExit={leaveWizard} />
+        </>
+      )}
     </div>
   );
 }

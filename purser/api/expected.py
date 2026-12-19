@@ -16,6 +16,7 @@ from purser.api.disclosure import Emits, disclose
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
+from purser.live.topics import LEDGER, SCHEDULES, live
 
 router = APIRouter(prefix="/expected", tags=["expected"])
 
@@ -210,6 +211,7 @@ _ROW_EMITS = Emits(
 
 
 @router.get("/{transaction_id}", dependencies=[disclose(_ROW_EMITS)])
+@live(LEDGER, SCHEDULES)
 def get_expected(transaction_id: uuid.UUID, token: ReadToken, session: DbSession) -> ExpectedOut:
     """One expected row as its actions need it: what it is, which actions
     fit (`connected`, `one_time`, `recurring`), the series' `next_date`, the
@@ -239,6 +241,7 @@ def get_expected(transaction_id: uuid.UUID, token: ReadToken, session: DbSession
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def list_candidates(
     transaction_id: uuid.UUID,
     token: ReadToken,

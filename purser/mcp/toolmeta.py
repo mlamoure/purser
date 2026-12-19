@@ -124,6 +124,8 @@ TOOLS: dict[str, ToolMeta] = {
     "net_worth": read("Net worth", open_world=False),
     "forecast_balance": read("Forecast a balance", open_world=False),
     "list_recurring": read("Recurring bills and subscriptions", open_world=False),
+    "tax_summary": read("Tax summary", open_world=False),
+    "sell_estimate": read("Sell estimate", open_world=False),
     "whats_new": read("What's new", open_world=False),
     "balance_history": read("Balance history", open_world=False),
     # tools_budgets.py
@@ -147,6 +149,8 @@ TOOLS: dict[str, ToolMeta] = {
     ),
     # tools_holdings.py
     "list_holdings": read("List holdings", open_world=False),
+    "investment_performance": read("Investment performance", open_world=False),
+    "asset_mix": read("Asset mix", open_world=False),
     # destructive: a set_quantity event replaces the count held from as_of and can
     # make the basis unknown.
     "record_position": write(
@@ -163,6 +167,16 @@ TOOLS: dict[str, ToolMeta] = {
     "record_split": write(
         "Record a stock split", destructive=True, idempotent=True, open_world=False
     ),
+    # destructive: its trades link the broker's cash rows as record_sale and
+    # record_buy do. idempotent: the exact request again answers the first commit.
+    "record_position_events": write(
+        "Record position events", destructive=True, idempotent=True, open_world=False
+    ),
+    # destructive: the closed lot counts no more. idempotent: a repeat is refused
+    # (already voided).
+    "void_closed_lot": write(
+        "Void a closed lot", destructive=True, idempotent=True, open_world=False
+    ),
     # destructive: a reversal makes the event count no more and corrects its cash.
     # idempotent: a repeat is refused (already reversed).
     "reverse_position_event": write(
@@ -175,10 +189,19 @@ TOOLS: dict[str, ToolMeta] = {
     ),
     # destructive: replaces an earlier manual close of that date.
     "record_price": write("Record a price", destructive=True, idempotent=False, open_world=False),
-    # destructive: a changed type or pair forgets what the providers answered.
-    # idempotent: the same settings again change nothing.
+    # destructive: a changed type or pair forgets what the providers answered;
+    # a mix replaces the stored one. idempotent: the same settings again
+    # change nothing.
     "set_symbol_settings": write(
-        "Set how a symbol is priced", destructive=True, idempotent=True, open_world=False
+        "Set a symbol's pricing and asset mix",
+        destructive=True,
+        idempotent=True,
+        open_world=False,
+    ),
+    # destructive: replaces or clears the scope's target. idempotent: the
+    # same target again changes nothing.
+    "set_target_mix": write(
+        "Set a target asset mix", destructive=True, idempotent=True, open_world=False
     ),
     # tools_lots.py
     "list_lots": read("List tax lots", open_world=False),
@@ -201,8 +224,10 @@ TOOLS: dict[str, ToolMeta] = {
     "void_lot": write("Void a lot", destructive=True, idempotent=True, open_world=False),
     # destructive: overwrites the lot's basis.
     "correct_lot_basis": write(
-        "Correct a lot's basis", destructive=True, idempotent=False, open_world=False
+        "Correct a lot's basis or name", destructive=True, idempotent=False, open_world=False
     ),
+    # destructive: replaces the award's name or note.
+    "update_award": write("Rename an award", destructive=True, idempotent=False, open_world=False),
     # destructive: forfeits a vest or unlinks it from its lot. idempotent: setting the
     # status it already has changes nothing.
     "update_award_vest": write(
@@ -256,6 +281,15 @@ TOOLS: dict[str, ToolMeta] = {
     # destructive: a posted row becomes a reversal and a replacement.
     "update_transaction": write(
         "Update a transaction", destructive=True, idempotent=False, open_world=False
+    ),
+    # destructive: it overwrites or removes the memo already there. idempotent:
+    # storage-based; a repeat changes nothing and writes no audit row.
+    "set_memo": write(
+        "Set a transaction's memo", destructive=True, idempotent=True, open_world=False
+    ),
+    # idempotent: storage-based; a repeat changes nothing and writes no audit row.
+    "mark_cleared": write(
+        "Mark a transaction cleared", destructive=False, idempotent=True, open_world=False
     ),
     # destructive: a void takes a row out of the books (a posted one by a correction to
     # zero); a restore corrects the zero row back. idempotent: a repeat is refused

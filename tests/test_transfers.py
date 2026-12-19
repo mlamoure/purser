@@ -410,10 +410,10 @@ class TestAbsorb:
             return exact
 
         monkeypatch.setattr(transaction_identity, "resolve", pause)
-        description = "Example receipt note"
+        payee = "Example Receipt Payee"
         path = f"/transactions/{receipt}"
         requests = {
-            "edit": ("PATCH", path, {"description": description}),
+            "edit": ("PATCH", path, {"payee": payee}),
             "void": ("POST", f"{path}/void", {"reason": "information_only"}),
             "post": ("POST", f"{path}/post", None),
         }
@@ -436,8 +436,8 @@ class TestAbsorb:
         assert survivor["status"] == ("posted" if operation == "edit" else "pending")
         assert survivor["is_transfer"]
         if operation == "edit":
-            assert restored["description"] == description
-            assert survivor["description"] != description
+            assert restored["payee"] == payee
+            assert survivor["payee"] != payee
         if operation == "void":
             assert restored["void"]["reason"] == "information_only"
             assert survivor["void"] is None

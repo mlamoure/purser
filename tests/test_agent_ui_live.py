@@ -1,4 +1,5 @@
-"""WebSocket transport and committed PostgreSQL fan-out for #1271."""
+"""WebSocket transport and committed PostgreSQL fan-out for #1271 (and the
+row notices ``/live`` carries since #1331)."""
 
 import asyncio
 import io
@@ -32,6 +33,8 @@ from purser.agent_ui.live_listener import Listener
 from purser.api.app import create_app
 from purser.feed import service
 from purser.holdings import prices, projection
+from purser.live import hub as live_hub
+from purser.live import routes as client_live_routes
 from purser.models import AgentRequest, ApiToken, AppSetting, AuditLog, SecurityPrice
 from tests import test_lots_api, test_mcp_feed, test_prices
 from tests.conftest import now, today
@@ -60,13 +63,38 @@ def _browser(client: TestClient, origin: str = "http://testserver") -> dict[str,
 def agent_timers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(live_routes, "_PING_SECONDS", 0.15)
     monkeypatch.setattr(live_routes, "_PONG_SECONDS", 1.4)
+    monkeypatch.setattr(live_hub, "CLOCK_SECONDS", 0.15)
+
+
+# /live frames that are not row notices.
+_SUBSCRIPTION_FRAMES = ("ready", "snapshot", "update", "unchanged")
 
 
 def _await_close(socket: Any, code: int) -> None:
     with pytest.raises(WebSocketDisconnect) as closed:
         while True:
-            assert socket.receive_json()["type"] in ("ping", "summary", "hello")
+            assert socket.receive_json()["type"] in ("ping", "hello", *_SUBSCRIPTION_FRAMES)
     assert closed.value.code == code
+
+
+def _subscribe(socket: Any, sub_id: str, path: str) -> dict[str, Any]:
+    """Subscribe on /live and return the snapshot body."""
+    socket.send_json({"type": "subscribe", "id": sub_id, "path": path})
+    for _ in range(40):
+        frame = socket.receive_json()
+        # The first answer is a snapshot, or a burst's update from a later run.
+        if frame.get("id") == sub_id and frame["type"] in ("snapshot", "update"):
+            break
+    assert frame["id"] == sub_id and frame["status"] == 200, frame
+    return dict(frame["body"])
+
+
+def _next_update(socket: Any, sub_id: str) -> dict[str, Any]:
+    for _ in range(40):
+        frame = socket.receive_json()
+        if frame["type"] == "update" and frame["id"] == sub_id:
+            return dict(frame["body"])
+    pytest.fail(f"No update for {sub_id} in the next 40 messages")
 
 
 def _next_ping(receive: Callable[[], dict[str, Any]]) -> None:
@@ -78,7 +106,7 @@ def _next_ping(receive: Callable[[], dict[str, Any]]) -> None:
 
 def _next_changed(socket: Any) -> dict[str, Any]:
     frame = socket.receive_json()
-    while frame["type"] == "summary":
+    while frame["type"] in _SUBSCRIPTION_FRAMES:
         frame = socket.receive_json()
     assert frame["type"] == "changed"
     return frame
@@ -166,26 +194,25 @@ def test_agent_rejects_url_cookie_scope_and_disallowed_frames(
 
 
 def test_browser_origin_and_sign_out(admin_client: TestClient) -> None:
-    agent = _token(admin_client, "Example Agent")
     with TestClient(create_app()) as client:
         missing_origin = {"Cookie": _browser(admin_client)["Cookie"]}
         invalid = [
             (missing_origin, 4403),
             (_browser(admin_client, "http://foreign.example"), 4403),
             (_browser(admin_client, "http://testserver/path"), 4403),
-            ({"Origin": "http://testserver", **_bearer(agent)}, 4401),
         ]
         for headers, code in invalid:
             with (
                 pytest.raises(WebSocketDisconnect) as closed,
                 client.websocket_connect(
-                    "/ui/live",
+                    "/live",
                     headers=headers,
                 ),
             ):
                 pytest.fail("invalid browser authentication admitted")
             assert closed.value.code == code
-        with client.websocket_connect("/ui/live", headers=_browser(admin_client)) as session:
+        with client.websocket_connect("/live", headers=_browser(admin_client)) as session:
+            assert session.receive_json()["type"] == "ready"
             assert admin_client.post("/auth/logout").is_success
             _await_close(session, 4401)
 
@@ -201,7 +228,7 @@ def test_browser_uses_public_origin_and_enforces_expiry(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client, "https://purser.example:443"),
         ) as socket,
     ):
@@ -241,8 +268,8 @@ def test_two_listeners_receive_one_committed_change_and_bulk(
     with (
         TestClient(create_app()) as app_a,
         TestClient(create_app()) as app_b,
-        app_a.websocket_connect("/ui/live", headers=_browser(admin_client)) as first,
-        app_b.websocket_connect("/ui/live", headers=_browser(admin_client)) as second,
+        app_a.websocket_connect("/live", headers=_browser(admin_client)) as first,
+        app_b.websocket_connect("/live", headers=_browser(admin_client)) as second,
     ):
         _change(db_session, "account", discarded)
         db_session.rollback()
@@ -285,7 +312,7 @@ def test_entity_projection_preserves_audit_actor_and_withholds_identity_changes(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as socket,
     ):
@@ -338,7 +365,7 @@ def test_ledger_correction_uses_public_transaction_identity(admin_client: TestCl
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as socket,
     ):
@@ -358,7 +385,7 @@ def test_ledger_correction_uses_public_transaction_identity(admin_client: TestCl
             assert Decimal(groceries["actual"]) == -Decimal(amount)
 
 
-def test_listener_loss_closes_stream_and_reconnects(
+def test_listener_loss_keeps_the_socket_and_resumes(
     admin_client: TestClient,
     db_session: Session,
 ) -> None:
@@ -372,16 +399,22 @@ def test_listener_loss_closes_stream_and_reconnects(
         return pids
 
     previous = listener_pids()
-    with TestClient(create_app()) as client:
-        with client.websocket_connect("/ui/live", headers=_browser(admin_client)) as socket:
-            (pid,) = listener_pids() - previous
-            assert db_session.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
-            _await_close(socket, 1012)
-        with client.websocket_connect("/ui/live", headers=_browser(admin_client)) as socket:
-            changed = uuid4()
-            _change(db_session, "transaction", changed)
-            db_session.commit()
-            assert _next_changed(socket) == _changed("transaction", changed)
+    with (
+        TestClient(create_app()) as client,
+        client.websocket_connect("/live", headers=_browser(admin_client)) as socket,
+    ):
+        (pid,) = listener_pids() - previous
+        assert db_session.scalar(text("SELECT pg_terminate_backend(:pid)"), {"pid": pid})
+        deadline = time.monotonic() + 10
+        while not (listener_pids() - previous - {pid}) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # The hub resubscribes and refreshes every subscription; the socket
+        # stays open and later notices arrive on it.
+        time.sleep(0.3)
+        changed = uuid4()
+        _change(db_session, "transaction", changed)
+        db_session.commit()
+        assert _next_changed(socket) == _changed("transaction", changed)
 
 
 def test_slow_subscriber_does_not_hold_up_listener(migrated_engine: Engine) -> None:
@@ -413,7 +446,7 @@ def test_member_does_not_receive_other_actors_or_password_reset_details(
     actor_id = UUID(actor["id"])
     with TestClient(create_app()) as member:
         assert member.post("/auth/login", json=credentials).is_success
-        with member.websocket_connect("/ui/live", headers=_browser(member)) as browser:
+        with member.websocket_connect("/live", headers=_browser(member)) as browser:
             assert admin_client.delete(reset_path).is_success
             assert _next_changed(browser) == {"type": "changed", "bulk": True}
             entity_id = uuid4()
@@ -433,7 +466,7 @@ def test_scheduled_sync_sends_system_change(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -469,7 +502,7 @@ def test_skipped_socket_cleanup_does_not_hold_the_slot(
     monkeypatch.setattr(live_presence, "release", lambda _: None)
     with (
         TestClient(create_app()) as client,
-        client.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        client.websocket_connect("/live", headers=_browser(admin_client)) as browser,
     ):
         with client.websocket_connect("/agent-ui/socket", headers=_bearer(agent)) as older:
             _next_ping(older.receive_json)
@@ -515,7 +548,7 @@ def test_real_upgrade_does_not_log_credentials_and_caps_utf8_frames(
                     log_config=None,
                     log_level="debug",
                     root_path=root_path,
-                    ws_max_size=live_routes.MAX_MESSAGE_BYTES,
+                    ws_max_size=client_live_routes.MAX_SOCKET_FRAME_BYTES,
                 )
             )
             thread = threading.Thread(target=server.run, kwargs={"sockets": [bound]}, daemon=True)
@@ -526,7 +559,7 @@ def test_real_upgrade_does_not_log_credentials_and_caps_utf8_frames(
                     time.sleep(0.01)
                 assert server.started
 
-                for socket_url in (url, url.replace("/agent-ui/socket", "/ui/live")):
+                for socket_url in (url, url.replace("/agent-ui/socket", "/live")):
                     with (
                         pytest.raises(InvalidStatus) as rejected,
                         connect(f"{socket_url}?token={query_marker}", open_timeout=3),
@@ -549,6 +582,30 @@ def test_real_upgrade_does_not_log_credentials_and_caps_utf8_frames(
                     with pytest.raises(ConnectionClosed) as oversized:
                         while True:
                             agent.recv(timeout=3)
+                    assert oversized.value.rcvd is not None and oversized.value.rcvd.code == 1009
+                # /live under the server's real frame limit: a long query fits,
+                # its own 16 KiB limit closes with 1009.
+                live_url = url.replace("/agent-ui/socket", "/live")
+                with connect(live_url, additional_headers=_bearer(other), open_timeout=3) as live:
+                    assert json.loads(live.recv(timeout=3))["type"] == "ready"
+                    long_query = {"q": "x" * 8000}
+                    live.send(
+                        json.dumps(
+                            {
+                                "type": "subscribe",
+                                "id": "s",
+                                "path": "/accounts",
+                                "query": long_query,
+                            }
+                        )
+                    )
+                    frame = json.loads(live.recv(timeout=10))
+                    while frame.get("id") != "s":
+                        frame = json.loads(live.recv(timeout=10))
+                    live.send("x" * (client_live_routes.MAX_MESSAGE_BYTES + 1))
+                    with pytest.raises(ConnectionClosed) as oversized:
+                        while True:
+                            live.recv(timeout=3)
                     assert oversized.value.rcvd is not None and oversized.value.rcvd.code == 1009
                 with connect(url, additional_headers=_bearer(token), open_timeout=3) as agent:
                     _next_ping(lambda: json.loads(agent.recv(timeout=3)))
@@ -592,7 +649,7 @@ def test_notification_byte_limit_falls_back_to_bulk(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -614,7 +671,7 @@ def test_reporting_role_cannot_read_change_attribution(
     with (
         psycopg.connect(*args, **kwargs, autocommit=True) as reporting,
         TestClient(create_app()) as client,
-        client.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        client.websocket_connect("/live", headers=_browser(admin_client)) as browser,
     ):
         reporting.execute("SET ROLE purser_read")
         reporting.execute("LISTEN purser_agent_ui")
@@ -627,7 +684,7 @@ def test_reporting_role_cannot_read_change_attribution(
         assert _next_changed(browser) == _changed("transaction", entity, token_id=token_id)
 
 
-def test_vesting_changes_refresh_without_holding_ids(
+def test_holding_and_lot_writes_name_their_rows(
     admin_client: TestClient,
     broker: str,
 ) -> None:
@@ -667,7 +724,7 @@ def test_vesting_changes_refresh_without_holding_ids(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -683,7 +740,17 @@ def test_vesting_changes_refresh_without_holding_ids(
         assert vest.is_success, vest.text
         vested, upcoming = admin_client.get(path).json()["vests"]
         assert vested["status"] == "vested"
-        assert _next_changed(browser) == {"type": "changed", "bulk": True}
+        # Holding rows are highlight targets (#1341 2c): the vest names its
+        # position (the lot it opens is a new row, audited with the event).
+        positions = admin_client.get(f"/accounts/{broker}/positions").json()
+        position = next(row for row in positions if row["symbol"] == "EXMP")
+        frame = _next_changed(browser)
+        assert frame["entities"] == [{"type": "position", "id": position["id"]}]
+
+        renamed = admin_client.patch(f"/lots/{vested['lot_id']}", json={"plan": "Example"})
+        assert renamed.is_success, renamed.text
+        frame = _next_changed(browser)
+        assert {"type": "lot", "id": vested["lot_id"]} in frame["entities"]
 
         updated = admin_client.patch(
             f"/award-vests/{upcoming['id']}",
@@ -711,7 +778,7 @@ def test_manual_close_correction_refreshes_without_holding_ids(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -733,10 +800,9 @@ def test_agent_queue_and_browser_updates_cross_processes(admin_client: TestClien
     queued = create_request(admin_client, text="Explain this example")
     with (
         TestClient(create_app()) as receiver,
-        receiver.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        receiver.websocket_connect("/live", headers=_browser(admin_client)) as browser,
     ):
-        initial = browser.receive_json()
-        assert initial["type"] == "summary" and initial["queued"] == 1
+        assert _subscribe(browser, "summary", "/agent-requests/summary")["queued"] == 1
         with receiver.websocket_connect("/agent-ui/socket", headers=_bearer(reader)) as agent:
             assert agent.receive_json() == {
                 "type": "hello",
@@ -751,11 +817,8 @@ def test_agent_queue_and_browser_updates_cross_processes(admin_client: TestClien
             queued_notice = _next_type(agent, "request.queued")
             assert queued_notice["request"]["id"] == new["id"]
             assert queued_notice["request"]["text_preview"] == "Check another example"
-            assert _next_type(browser, "request") == {
-                "type": "request",
-                "id": new["id"],
-                "status": "queued",
-            }
+            assert _next_update(browser, "summary")["queued"] == 2
+            assert _subscribe(browser, "new", f"/agent-requests/{new['id']}")["status"] == "queued"
             taken = claim(admin_client, new["id"], _bearer(reader))
             assert _next_type(agent, "request.updated") == {
                 "type": "request.updated",
@@ -763,7 +826,7 @@ def test_agent_queue_and_browser_updates_cross_processes(admin_client: TestClien
                 "status": "claimed",
                 "reason": "claimed",
             }
-            assert _next_type(browser, "request")["status"] == "claimed"
+            assert _next_update(browser, "new")["status"] == "claimed"
             assert admin_client.post(
                 f"/agent-requests/{new['id']}/reply",
                 json={"text": "Please check tomorrow too"},
@@ -789,18 +852,15 @@ def test_socket_presence_agrees_with_rest_and_pong_refreshes_contact(
     token = _token(admin_client, "Example Agent")
     with (
         TestClient(create_app()) as receiver,
-        receiver.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        receiver.websocket_connect("/live", headers=_browser(admin_client)) as browser,
     ):
-        assert browser.receive_json()["agent"]["state"] == "never"
+        assert _subscribe(browser, "s", "/agent-requests/summary")["agent"]["state"] == "never"
         with receiver.websocket_connect("/agent-ui/socket", headers=_bearer(token)) as agent:
             assert agent.receive_json()["type"] == "hello"
-            connected = _next_type(browser, "summary")
+            connected = _next_update(browser, "s")
             assert connected["agent"]["state"] == "connected"
             assert connected["agent"]["token_name"] == "Example Agent"
-            assert connected == {
-                "type": "summary",
-                **admin_client.get("/agent-requests/summary").json(),
-            }
+            assert connected == admin_client.get("/agent-requests/summary").json()
             checkpoint = db_session.get(AppSetting, "agent_ui_last_heard")
             assert checkpoint is not None
             checkpoint.value = {
@@ -810,28 +870,27 @@ def test_socket_presence_agrees_with_rest_and_pong_refreshes_contact(
             db_session.commit()
             _next_ping(agent.receive_json)
             agent.send_json({"type": "pong"})
-            refreshed = _next_type(browser, "summary")
+            refreshed = _next_update(browser, "s")
             if refreshed["agent"]["last_heard_at"] < connected["agent"]["last_heard_at"]:
                 # A periodic check can see the aged checkpoint before pong reaches the server.
-                refreshed = _next_type(browser, "summary")
+                refreshed = _next_update(browser, "s")
             assert refreshed["agent"]["last_heard_at"] > connected["agent"]["last_heard_at"]
-        assert _next_type(browser, "summary")["agent"]["state"] == "disconnected"
+        assert _next_update(browser, "s")["agent"]["state"] == "disconnected"
         assert admin_client.get("/agent-requests", headers=_bearer(token)).is_success
         assert admin_client.get("/agent-requests/summary").json()["agent"]["state"] == "connected"
 
 
-def test_presentation_change_refreshes_unchanged_summary(admin_client: TestClient) -> None:
+def test_presentation_change_updates_the_settings_subscription(admin_client: TestClient) -> None:
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
-        previous = browser.receive_json()
-        assert previous["type"] == "summary"
+        assert _subscribe(browser, "ui", "/config/agent-ui")["agent_ui_enabled"] is True
         assert admin_client.put("/config", json={"agent_ui_enabled": False}).is_success
-        assert _next_type(browser, "summary") == previous
+        assert _next_update(browser, "ui") == admin_client.get("/config/agent-ui").json()
 
 
 def test_live_change_uses_open_unexpired_claims_only(
@@ -851,7 +910,7 @@ def test_live_change_uses_open_unexpired_claims_only(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -873,10 +932,10 @@ def test_idle_browser_and_expired_agent_close_without_a_notice(
     token = _token(admin_client, "Example Agent")
     with (
         TestClient(create_app()) as client,
-        client.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        client.websocket_connect("/live", headers=_browser(admin_client)) as browser,
         client.websocket_connect("/agent-ui/socket", headers=_bearer(token)) as agent,
     ):
-        assert browser.receive_json()["type"] == "summary"
+        assert browser.receive_json()["type"] == "ready"
         assert agent.receive_json()["type"] == "hello"
         session = db_session.scalar(select(ApiToken).where(ApiToken.kind == "session"))
         api = db_session.get(ApiToken, UUID(token["id"]))
@@ -899,7 +958,7 @@ def test_change_keeps_the_claim_window_at_the_audited_write(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -959,15 +1018,15 @@ def test_last_heard_uses_new_socket_token_inside_checkpoint_window(
     second = _token(admin_client, "Example Agent B")
     with (
         TestClient(create_app()) as client,
-        client.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        client.websocket_connect("/live", headers=_browser(admin_client)) as browser,
     ):
-        assert browser.receive_json()["agent"]["state"] == "never"
+        assert _subscribe(browser, "s", "/agent-requests/summary")["agent"]["state"] == "never"
         for token, name in ((first, "Example Agent A"), (second, "Example Agent B")):
             with client.websocket_connect("/agent-ui/socket", headers=_bearer(token)) as agent:
                 assert agent.receive_json()["type"] == "hello"
-                present = _next_type(browser, "summary")["agent"]
+                present = _next_update(browser, "s")["agent"]
                 assert (present["state"], present["token_name"]) == ("connected", name)
-            absent = _next_type(browser, "summary")["agent"]
+            absent = _next_update(browser, "s")["agent"]
             assert (absent["state"], absent["token_name"]) == ("disconnected", name)
     assert admin_client.get("/agent-requests/summary").json()["agent"]["token_name"] == (
         "Example Agent B"
@@ -984,15 +1043,15 @@ def test_ledger_notices_do_not_postpone_the_presence_timer(
     assert token is not None
     settings.hear(db_session, token)
     db_session.commit()
-    monkeypatch.setattr(live_routes, "_PING_SECONDS", 0.25)
+    monkeypatch.setattr(live_hub, "CLOCK_SECONDS", 0.25)
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
-        assert browser.receive_json()["agent"]["state"] == "connected"
+        assert _subscribe(browser, "s", "/agent-requests/summary")["agent"]["state"] == "connected"
         checkpoint = db_session.get(AppSetting, settings.LAST_HEARD)
         assert checkpoint is not None
         checkpoint.value = {**checkpoint.value, "at": (now() - timedelta(minutes=6)).isoformat()}
@@ -1003,8 +1062,8 @@ def test_ledger_notices_do_not_postpone_the_presence_timer(
             _change(db_session, "transaction", entity)
             db_session.commit()
             frame = browser.receive_json()
-            if frame["type"] == "summary":
-                disconnected = frame["agent"]["state"] == "disconnected"
+            while frame["type"] == "update":
+                disconnected = disconnected or frame["body"]["agent"]["state"] == "disconnected"
                 frame = browser.receive_json()
             assert frame == _changed("transaction", entity)
             time.sleep(0.05)
@@ -1038,7 +1097,7 @@ def test_provider_close_removal_refreshes_without_holding_ids(
     with (
         TestClient(create_app()) as client,
         client.websocket_connect(
-            "/ui/live",
+            "/live",
             headers=_browser(admin_client),
         ) as browser,
     ):
@@ -1048,6 +1107,7 @@ def test_provider_close_removal_refreshes_without_holding_ids(
         assert Decimal(repriced["market_value"]) == Decimal("20")
 
 
+@pytest.mark.usefixtures("no_benchmarks")  # one symbol fetched, as counted below
 def test_provider_repricing_sends_one_refresh_without_holding_ids(
     admin_client: TestClient,
     broker: str,
@@ -1067,9 +1127,9 @@ def test_provider_repricing_sends_one_refresh_without_holding_ids(
             lambda _: httpx.Response(200, text=test_prices._closes((today(), "15")))
         ) as provider,
         TestClient(create_app()) as client,
-        client.websocket_connect("/ui/live", headers=_browser(admin_client)) as browser,
+        client.websocket_connect("/live", headers=_browser(admin_client)) as browser,
     ):
-        assert browser.receive_json()["type"] == "summary"
+        assert browser.receive_json()["type"] == "ready"
         assert prices.run_fetch(today=today(), client=provider).fetched == 1
         (repriced,) = admin_client.get(path).json()
         assert Decimal(repriced["market_value"]) == Decimal("30")

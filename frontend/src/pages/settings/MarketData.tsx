@@ -7,6 +7,7 @@ import { useIsAdmin } from "../../lib/useIsAdmin";
 import { useFormatTimestamp } from "../../lib/clock";
 import { QueryState } from "../../components/QueryState";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
+import { RowMenu } from "../../components/RowMenu";
 import type { components } from "../../api/schema";
 import {
   KINDS,
@@ -16,6 +17,10 @@ import {
   type Kind,
   type SymbolSetting,
 } from "../../lib/symbols";
+import { BENCHMARK_PRESETS, benchmarkLabel } from "../../lib/performance";
+import { priceStatusQuery } from "../../lib/prices";
+import { MIX_CLASSES, assetClassLabel, type AssetClass } from "../../lib/labels";
+import { formatDate } from "../../lib/dates";
 
 type ConfigOut = components["schemas"]["ConfigOut"];
 type ConfigUpdate = components["schemas"]["ConfigUpdate"];
@@ -394,15 +399,186 @@ function CryptoCard({ initial }: { initial: ConfigOut }) {
   );
 }
 
-/** GET /prices/status (read scope), shared by the summary and the status card. */
-export const priceStatusQuery = {
-  queryKey: ["price-status"],
-  queryFn: async () => {
-    const { data, error: err } = await api.GET("/prices/status");
-    if (err) throw new Error(errorDetail(err));
-    return data;
-  },
-};
+/** At most this many benchmarks (the server's limit, PUT /config). */
+const MAX_BENCHMARKS = 5;
+
+/** Benchmarks (#1344, decision 345): the symbols investment performance is
+ * compared with, the first the default line. Saved through PUT /config
+ * `price_benchmarks`; the daily price job fetches them. A preset is added
+ * with one click, any other symbol by typing it. */
+function BenchmarksCard({ initial }: { initial: ConfigOut }) {
+  const qc = useQueryClient();
+  const saved = initial.values.price_benchmarks ?? [];
+  const [list, setList] = useState<string[]>(saved);
+  const [typed, setTyped] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const save = useMutation({
+    mutationFn: async (price_benchmarks: string[]) => {
+      const { error: err } = await api.PUT("/config", { body: { price_benchmarks } });
+      if (err) throw new Error(errorDetail(err));
+    },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["config"] });
+      qc.invalidateQueries({ queryKey: ["price-status"] });
+      qc.invalidateQueries({ queryKey: ["investment-performance"] });
+    },
+    onError: (e) => setError(e.message),
+  });
+  const add = (symbol: string) => {
+    const s = symbol.trim().toUpperCase();
+    if (!s || list.includes(s) || list.length >= MAX_BENCHMARKS) return;
+    setList([...list, s]);
+    setTyped("");
+  };
+  const changed = list.join(",") !== saved.join(",");
+  const presets = BENCHMARK_PRESETS.filter((p) => !list.includes(p.symbol));
+  return (
+    <SectionCard heading="Benchmarks">
+      <p className="mb-4 text-sm text-muted-foreground">
+        Investment performance is compared with these, given the same deposits. The first is the default.
+      </p>
+      {list.length === 0 ? (
+        <p className="mb-3 text-sm text-muted-foreground">No benchmark: performance is compared with nothing.</p>
+      ) : (
+        <ol aria-label="Benchmarks" className="mb-3 flex flex-wrap gap-2">
+          {list.map((symbol, i) => (
+            <li key={symbol} className="inline-flex items-center gap-1.5 rounded-md border border-border py-1 pl-2.5 pr-1 text-sm">
+              {benchmarkLabel(symbol)}
+              {i === 0 ? <Badge>default</Badge> : (
+                <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" aria-label={`Make ${symbol} the default`}
+                  onClick={() => setList([symbol, ...list.filter((s) => s !== symbol)])}>
+                  Make default
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" className="h-6 px-1.5 text-xs" aria-label={`Remove ${symbol}`}
+                onClick={() => setList(list.filter((s) => s !== symbol))}>
+                Remove
+              </Button>
+            </li>
+          ))}
+        </ol>
+      )}
+      {list.length < MAX_BENCHMARKS && (
+        <div className="flex flex-wrap items-end gap-2">
+          {presets.map((p) => (
+            <Button key={p.symbol} size="sm" variant="outline" onClick={() => add(p.symbol)}>
+              + {p.name} ({p.symbol})
+            </Button>
+          ))}
+          <form className="flex items-end gap-2" onSubmit={(e) => { e.preventDefault(); add(typed); }}>
+            <div className="space-y-1">
+              <Label htmlFor="benchmark-symbol">Another symbol</Label>
+              <Input id="benchmark-symbol" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="GSPC.INDX" className="w-36" />
+            </div>
+            <Button type="submit" size="sm" variant="outline" disabled={!typed.trim()}>Add</Button>
+          </form>
+        </div>
+      )}
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button disabled={save.isPending || !changed} onClick={() => { setError(null); save.mutate(list); }}>
+          {save.isPending ? "Saving…" : "Save"}
+        </Button>
+      </div>
+      {save.isSuccess && !changed && <p className="mt-2 text-sm text-success">Saved.</p>}
+      <ErrorText>{error}</ErrorText>
+    </SectionCard>
+  );
+}
+
+/** The class ETFs of "Your target mix" (#1347, decision 374): the fund each
+ * asset class is measured by when a scope is compared with its target mix.
+ * Saved whole through PUT /config `price_class_benchmarks`, an empty field
+ * leaving its class without one; Restore defaults is DELETE
+ * /config/price_class_benchmarks. The daily price job fetches the ETFs of the
+ * classes a target weights. */
+function ClassBenchmarksCard({ initial }: { initial: ConfigOut }) {
+  const qc = useQueryClient();
+  const fields = (map: Record<string, string> | undefined) =>
+    Object.fromEntries(MIX_CLASSES.map((cls) => [cls, map?.[cls] ?? ""])) as Record<AssetClass, string>;
+  const saved = fields(initial.values.price_class_benchmarks);
+  const [etfs, setEtfs] = useState(saved);
+  const [error, setError] = useState<string | null>(null);
+  const done = (data: ConfigOut | undefined) => {
+    setError(null);
+    if (data) {
+      qc.setQueryData(configQuery.queryKey, data);
+      setEtfs(fields(data.values.price_class_benchmarks));
+    }
+    qc.invalidateQueries({ queryKey: ["config"] });
+    qc.invalidateQueries({ queryKey: ["price-status"] });
+    qc.invalidateQueries({ queryKey: ["investment-performance"] });
+  };
+  const save = useMutation({
+    mutationFn: async (price_class_benchmarks: Record<string, string>) => {
+      const { data, error: err } = await api.PUT("/config", { body: { price_class_benchmarks } });
+      if (err) throw new Error(errorDetail(err));
+      return data;
+    },
+    onSuccess: done,
+    onError: (e) => setError(e.message),
+  });
+  const restore = useMutation({
+    mutationFn: async () => {
+      const { data, error: err } = await api.DELETE("/config/{key}", { params: { path: { key: "price_class_benchmarks" } } });
+      if (err) throw new Error(errorDetail(err));
+      return data;
+    },
+    onSuccess: done,
+    onError: (e) => setError(e.message),
+  });
+  const changed = MIX_CLASSES.some((cls) => etfs[cls].trim().toUpperCase() !== saved[cls]);
+  return (
+    <SectionCard heading="Class ETFs">
+      <p className="mb-4 text-sm text-muted-foreground">
+        Your target mix compares a scope with one fund per asset class, weighted by the scope&apos;s target. A class
+        left empty has no fund, so a target that gives it a share cannot be compared.
+      </p>
+      <div className="grid gap-x-4 gap-y-2 sm:grid-cols-2">
+        {MIX_CLASSES.map((cls) => (
+          <div key={cls} className="flex items-center justify-between gap-3">
+            <Label htmlFor={`class-etf-${cls}`}>{assetClassLabel(cls)}</Label>
+            <Input id={`class-etf-${cls}`} value={etfs[cls]} className="w-32 font-mono"
+              onChange={(e) => setEtfs({ ...etfs, [cls]: e.target.value })} />
+          </div>
+        ))}
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <Button disabled={save.isPending || !changed}
+          onClick={() => save.mutate(Object.fromEntries(MIX_CLASSES.map((cls) => [cls, etfs[cls].trim().toUpperCase()])))}>
+          {save.isPending ? "Saving…" : "Save"}
+        </Button>
+        <Button variant="outline" disabled={restore.isPending} onClick={() => restore.mutate()}>
+          Restore defaults
+        </Button>
+      </div>
+      {save.isSuccess && !changed && <p className="mt-2 text-sm text-success">Saved.</p>}
+      <ErrorText>{error}</ErrorText>
+    </SectionCard>
+  );
+}
+
+type ClassBenchmark = components["schemas"]["ClassBenchmarkPriceOut"];
+
+/** Each class ETF with its newest close, and whether a target weights its
+ * class (the price job fetches it then): GET /prices/status, every session. */
+function ClassBenchmarkList({ rows }: { rows: ClassBenchmark[] }) {
+  if (rows.length === 0) return null;
+  return (
+    <div className="mt-3 text-sm text-muted-foreground">
+      <p>Class ETFs of Your target mix:</p>
+      <ul aria-label="Class ETFs" className="mt-1 space-y-0.5">
+        {rows.map((r) => (
+          <li key={r.class}>
+            {assetClassLabel(r.class)}: <span className="font-mono">{r.symbol}</span>,{" "}
+            {r.price_as_of ? `latest close ${formatDate(r.price_as_of)}` : "no close yet"}
+            {r.price_only && " (price only)"}
+            {r.in_use && " · in a target"}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
 
 function StatusCard({ canFetch }: { canFetch: boolean }) {
   const qc = useQueryClient();
@@ -466,6 +642,7 @@ function StatusCard({ canFetch }: { canFetch: boolean }) {
         </p>
       )}
       {s && <SymbolSummary symbols={s.symbols} />}
+      {s && <ClassBenchmarkList rows={s.class_benchmarks ?? []} />}
       {s && <CryptoOff cryptoProvider={s.crypto_provider} symbols={s.symbols} />}
       <QueryState query={status} what="the price status" />
       <ErrorText>{error}</ErrorText>
@@ -492,7 +669,7 @@ function SymbolSummary({ symbols }: { symbols: SymbolPrice[] }) {
       {stale.length > 0 && <> Stale: <span className="font-mono">{stale.join(", ")}</span>.</>}
       {noPrice.length > 0 && <> No price: <span className="font-mono">{noPrice.join(", ")}</span>.</>}{" "}
       Each holding and where its price comes from is on the{" "}
-      <Link to="/holdings" className="underline">
+      <Link to="/investments" className="underline">
         Investments
       </Link>{" "}
       page.
@@ -664,18 +841,20 @@ function SymbolSettingsCard() {
                 </Td>
                 <Td>{row.skip_providers ? "no" : "yes"}</Td>
                 <Td className="text-right">
-                  <Button size="sm" variant="outline" onClick={() => edit(row)}>
-                    Edit
-                  </Button>{" "}
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={remove.isPending}
-                    onClick={() => remove.mutate(row.symbol)}
-                    aria-label={`Remove ${row.symbol}`}
-                  >
-                    Remove
-                  </Button>
+                  {/* The row's own actions in one ⋯ menu (#1498, decision 418). */}
+                  <RowMenu
+                    name={row.symbol}
+                    actions={[
+                      { key: "edit", label: "Edit", onSelect: () => edit(row) },
+                      {
+                        key: "remove",
+                        label: "Remove",
+                        destructive: true,
+                        disabled: remove.isPending,
+                        onSelect: () => remove.mutate(row.symbol),
+                      },
+                    ]}
+                  />
                 </Td>
               </tr>
             ))}
@@ -776,6 +955,8 @@ function Provider() {
     <>
       <StocksCard initial={config.data} />
       <CryptoCard initial={config.data} />
+      <BenchmarksCard initial={config.data} />
+      <ClassBenchmarksCard initial={config.data} />
     </>
   );
 }

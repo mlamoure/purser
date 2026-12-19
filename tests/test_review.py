@@ -370,7 +370,7 @@ class TestUncategorized:
         still that bank line, and still has no category."""
         original = _feed_row(db_session)
         db_session.commit()
-        resp = client.patch(f"/transactions/{original}", json={"description": "Synthetic note"})
+        resp = client.patch(f"/transactions/{original}", json={"payee": "Synthetic note"})
         assert resp.status_code == 200, resp.text
         head = resp.json()
         assert head["id"] == str(original)
@@ -394,7 +394,7 @@ class TestUncategorized:
         row's correction) reaches the feed row."""
         original = _feed_row(db_session, amount="-30.00")
         db_session.commit()
-        head = client.patch(f"/transactions/{original}", json={"description": "Synthetic"}).json()
+        head = client.patch(f"/transactions/{original}", json={"payee": "Synthetic"}).json()
         incoming = client.post(
             "/transactions",
             json={
@@ -514,7 +514,7 @@ class TestReconciliationAdjustment:
         self, seeded: dict[str, str], client: TestClient, db_session: Session
     ) -> None:
         adjustment = _adjustment(client, seeded)
-        head = client.patch(f"/transactions/{adjustment}", json={"description": "Synthetic"})
+        head = client.patch(f"/transactions/{adjustment}", json={"payee": "Synthetic"})
         assert head.status_code == 200, head.text
         assert head.json()["review_reason"] == ADJUSTMENT
         assert _assert_one_predicate(client, db_session) == {head.json()["id"]: ADJUSTMENT}
@@ -593,9 +593,7 @@ class TestReconciliationAdjustment:
         self, seeded: dict[str, str], client: TestClient, db_session: Session
     ) -> None:
         adjustment = _adjustment(client, seeded)
-        head = client.patch(
-            f"/transactions/{adjustment}", json={"description": "Synthetic"}
-        ).json()["id"]
+        head = client.patch(f"/transactions/{adjustment}", json={"payee": "Synthetic"}).json()["id"]
         resp = client.post(f"/transactions/{head}/accept-adjustment")
         assert resp.status_code == 200, resp.text
         assert resp.json()["adjustment_tx_id"] == adjustment

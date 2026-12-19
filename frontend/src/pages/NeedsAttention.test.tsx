@@ -18,6 +18,8 @@ import {
   splitBackingSuggestion,
   transferPairSuggestion,
   ruleOut,
+  portfolioAccountOut,
+  portfolioOut,
 } from "../test/fixtures";
 import {
   bankLoginsInventory,
@@ -100,7 +102,7 @@ describe("Needs attention page — chips", () => {
       "All 30",
       "Problems: Late bills 2",
       "Problems: Reconciliation adjustments 1",
-      "Payment variations 1",
+      "Confirm matches 1",
       "Possible transfers 1",
       // What it adds to the counted total, as the Dashboard's tab shows.
       "Uncategorized transactions 25",
@@ -127,7 +129,7 @@ describe("Needs attention page — chips", () => {
       expect(sections()).toEqual([
         "Late bills",
         "Reconciliation adjustments",
-        "Payment variations",
+        "Confirm matches",
         "Possible transfers",
         "Uncategorized transactions",
         "Recommended scheduled transactions",
@@ -379,7 +381,7 @@ describe("Needs attention page — types", () => {
     const { user } = page("/needs-attention?type=confirmed_automatically");
     const section = await screen.findByRole("region", { name: "Confirmed automatically" });
     expect(await within(section).findByText("Example Power")).toBeInTheDocument();
-    expect(within(section).getByText(/Checking · -\$131\.40 on Nov 11, 2026 · \$11\.40 more \(10%\) · 1 day late/)).toBeInTheDocument();
+    expect(within(section).getByRole("listitem")).toHaveTextContent("Checking · -$131.40 on Nov 11, 2026 · $11.40 more (10%) · 1 day late");
     await user.click(within(section).getByRole("button", { name: "Send to review" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/review", { params: { path: { match_id: "mt-1" } } });
   });
@@ -416,6 +418,75 @@ describe("Needs attention page — types", () => {
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/undo", {
       params: { path: { suggestion_id: "s-auto" } },
     });
+  });
+
+  it("compares competing bank transactions and confirms and undoes a swapped pairing together", async () => {
+    const draft = { ...matchSuggestion().draft, reason: "ambiguous" };
+    const expense = matchSuggestion({
+      id: "m-expense",
+      draft: { ...draft, label: "Northwind", note: "Expenses", expected_id: "e-expense", expected_amount: "810.00",
+        posted_id: "b-payroll", posted_description: "PAYROLL", posted_amount: "2398.00" },
+    });
+    const pay = matchSuggestion({
+      id: "m-pay",
+      draft: { ...draft, label: "Northwind", note: "Paycheck", expected_id: "e-pay", expected_amount: "2400.00",
+        posted_id: "b-expense", posted_description: "PAYMENTS", posted_amount: "840.00" },
+    });
+    let confirmed = false;
+    let returned = false;
+    routeAttention({
+      open: [expense, pay],
+      over: {
+        "GET /attention/summary": () => ok(attentionSummaryOut({ kinds: { match: confirmed ? 0 : 2 } })),
+        "GET /suggestions": () => ok(confirmed ? [] : returned
+          ? [
+            { ...expense, id: "returned-expense", draft: { ...expense.draft, reason: "returned", posted_id: "b-expense" } },
+            { ...pay, id: "returned-pay", draft: { ...pay.draft, reason: "returned", posted_id: "b-payroll" } },
+          ]
+          : [expense, pay]),
+        "GET /matching/competing-proposal/{suggestion_id}": ({ params }) =>
+          params?.path?.suggestion_id === expense.id
+            ? ok({ suggestion_id: pay.id, match_id: "match-pay", source_match_id: "match-expense", draft: pay.draft })
+            : ok({ suggestion_id: expense.id, match_id: "match-expense", source_match_id: "match-pay", draft: expense.draft }),
+        "POST /matching/confirm-proposals": () => {
+          confirmed = true;
+          return ok([{ id: "confirmed-expense" }, { id: "confirmed-pay" }]);
+        },
+        "POST /matching/undo-proposals": () => {
+          confirmed = false;
+          returned = true;
+          return ok(undefined, 204);
+        },
+      },
+    });
+    const { user } = page("/needs-attention?type=payment_variations");
+    const heading = await screen.findByRole("heading", { name: "Northwind · Expenses & Paycheck" });
+    const card = within(heading.closest("article")!);
+    expect(screen.getAllByText("2 possible pairings")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Confirm match" })).not.toBeInTheDocument();
+    await user.click(card.getByText("Review matches individually"));
+    expect(await card.findAllByRole("button", { name: "Not this one" })).toHaveLength(2);
+    await user.click(card.getByText("Review matches individually"));
+    await user.click(card.getByText("Compare bank transactions"));
+    const confirm = card.getByRole("button", { name: "Confirm both" });
+    expect(confirm).toBeDisabled();
+    await user.selectOptions(card.getByLabelText("Bank transaction for Expenses"), "b-expense");
+    expect(within(card.getByLabelText("Bank transaction for Paycheck")).getByRole("option", { name: /PAYMENTS/ }))
+      .toBeDisabled();
+    await user.selectOptions(card.getByLabelText("Bank transaction for Paycheck"), "b-payroll");
+    expect(card.getByText(/Expenses · \$30.00 more/)).toBeInTheDocument();
+    expect(card.getByText(/Paycheck · \$2.00 less/)).toBeInTheDocument();
+    await user.click(confirm);
+    expect(await card.findByText("Both matches confirmed.")).toBeInTheDocument();
+    await waitFor(() => expect(apiMock.GET.mock.calls.filter(([path]) => path === "/suggestions").length).toBeGreaterThan(1));
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/confirm-proposals", {
+      body: { suggestion_ids: [expense.id, pay.id], match_ids: ["match-expense", "match-pay"], swapped: true },
+    });
+    await user.click(card.getByRole("button", { name: "Undo" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/undo-proposals", {
+      body: { match_ids: ["confirmed-expense", "confirmed-pay"] },
+    });
+    expect(await screen.findAllByRole("button", { name: "Confirm match" })).toHaveLength(2);
   });
 
   it("confirms the scheduled transactions with small differences in one go (#705)", async () => {
@@ -517,6 +588,48 @@ describe("Needs attention page — types", () => {
     expect(within(section).getByRole("link", { name: "Rules" })).toHaveAttribute("href", "/settings/rules");
   });
 
+  it("names each account's holdings on an old price, with Record price and Open holdings (#1457)", async () => {
+    const stale = portfolioAccountOut({
+      account_id: "acct-plan",
+      name: "Example Plan",
+      lines: [
+        { ...portfolioAccountOut().lines[0], symbol: "EXCIT", market_value: "120.0000", price_as_of: "2026-10-01", stale_price: true },
+        { ...portfolioAccountOut().lines[1], symbol: "EXFRESH", stale_price: false },
+      ],
+    });
+    const current = portfolioAccountOut({ account_id: "acct-fresh", name: "Example Brokerage" });
+    const posted: unknown[] = [];
+    routeAttention({
+      counts: { stale_prices: 1 },
+      over: {
+        "GET /holdings/portfolio": ok(portfolioOut([current, stale])),
+        "POST /prices": ({ body }) => {
+          posted.push(body);
+          return ok({ symbol: "EXCIT", date: "2026-11-17", close: "31.00", previous: null, accounts_reprojected: 1, feed_accounts_revalued: 0 });
+        },
+      },
+    });
+    const { user } = page("/needs-attention?type=stale_prices&card=acct-plan");
+    const section = await screen.findByRole("region", { name: "Stale prices" });
+    expect(await within(section).findByText("Example Plan")).toBeInTheDocument();
+    expect(within(section).queryByText("Example Brokerage")).not.toBeInTheDocument();
+    expect(within(section).queryByText("EXFRESH")).not.toBeInTheDocument();
+    expect(within(section).getByText(/\$120\.00 at the price of/)).toBeInTheDocument();
+    expect(within(section).getByRole("link", { name: "Open holdings: Example Plan" })).toHaveAttribute(
+      "href",
+      "/accounts/acct-plan?tab=holdings",
+    );
+    await user.click(within(section).getByRole("button", { name: "Record price: EXCIT" }));
+    const form = within(section).getByRole("form", { name: "Record price: EXCIT" });
+    await user.type(within(form).getByLabelText("Price per share"), "31.00");
+    const date = within(form).getByLabelText("Date");
+    await user.clear(date);
+    await user.type(date, "2026-11-17");
+    await user.click(within(form).getByRole("button", { name: "Save price" }));
+    await waitFor(() => expect(posted).toEqual([{ symbol: "EXCIT", date: "2026-11-17", close: "31.00" }]));
+    await waitFor(() => expect(within(section).queryByRole("form")).not.toBeInTheDocument());
+  });
+
   it("shows a type a newer server adds, counted, with its own words", async () => {
     routeAttention({
       extra: [
@@ -598,7 +711,7 @@ describe("Needs attention page — types", () => {
     // Only the two Recommendations types of cards offer it.
     const rules = screen.getByRole("region", { name: "Category rules" });
     expect(within(rules).getByRole("button", { name: "Dismiss all" })).toBeInTheDocument();
-    for (const name of ["Payment variations", "Other uncategorized transactions"])
+    for (const name of ["Confirm matches", "Other uncategorized transactions"])
       expect(within(screen.getByRole("region", { name })).queryByRole("button", { name: "Dismiss all" })).toBeNull();
 
     // One confirmation names the count and what it means; cancelling sends nothing.
@@ -693,12 +806,12 @@ describe("Needs attention page — types", () => {
       },
     });
     const { user, queryClient } = page();
-    await user.click(await screen.findByRole("button", { name: "Confirm" }));
+    await user.click(await screen.findByRole("button", { name: "Confirm match" }));
     expect(await screen.findByText("Confirmed.")).toBeInTheDocument();
     // The decision refreshes the summary (the app shell does it on every write).
     await queryClient.invalidateQueries({ queryKey: ["attention"] });
     await waitFor(() => expect(within(chips()).getByRole("button", { name: "All 0" })).toBeInTheDocument());
-    expect(screen.getByRole("region", { name: "Payment variations" })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Confirm matches" })).toBeInTheDocument();
     expect(screen.getByText("Confirmed.")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
   });

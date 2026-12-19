@@ -362,6 +362,142 @@ class TestListedWhere:
 
 
 # ---------------------------------------------------------------------------
+# An occurrence its schedule entered that no bank row confirms (#1453)
+# ---------------------------------------------------------------------------
+
+
+def _entered(
+    c: TestClient,
+    clock: PinnedClock,
+    *,
+    days_ago: int,
+    account: str = CHECKING,
+    amount: str = "-64.00",
+    payee: str = "Example Landscaping",
+) -> str:
+    """A monthly schedule with automatic entry (the default) made on the
+    day its first occurrence was due, ``days_ago``: the schedule entered
+    the occurrence that day (pending, waiting for its bank row)."""
+    real = _back(clock, days_ago)
+    schedule = _ok(
+        c.post(
+            "/schedules",
+            json={
+                "account": account,
+                "rrule": "FREQ=MONTHLY",
+                "dtstart": today().isoformat(),
+                "amount": amount,
+                "payee": payee,
+                "category": UTILITIES,
+            },
+        ),
+        201,
+    )
+    due = today().isoformat()
+    clock.set(real)
+    instances = _ok(c.get(f"/schedules/{schedule['id']}"))["instances"]
+    entered = next(i["transaction_id"] for i in instances if i["date"] == due)
+    row = _row(entered)
+    assert row.status == "pending" and row.entry_terms is not None
+    return str(entered)
+
+
+class TestEnteredOccurrences:
+    def test_one_no_bank_row_confirms_is_an_unmatched_entry_until_its_row_comes(
+        self, seeded: TestClient, pinned_clock: PinnedClock, migrated_engine: Engine
+    ) -> None:
+        """The issue's acceptance: entered on its date, no bank row, the
+        ledger day past the entry match window plus 2 days: one counted
+        problem; the bank row arriving removes it."""
+        c = seeded
+        entered = _entered(c, pinned_clock, days_ago=10)
+
+        row = _unmatched(c)[entered]
+        assert row["attention"] == "unmatched_entry"
+        counts = _counts(c)
+        assert (counts["late_bills"], counts["unmatched_entries"]) == (0, 1)
+        assert _ok(c.get("/attention/summary"))["counted"] == 1
+        assert _ok(c.get(f"/expected/{entered}"))["attention"] == "unmatched_entry"
+        with purser.db.get_sessionmaker()() as session:
+            picture = attention.picture(session)
+            (group,) = [g for g in picture["groups"] if g["key"] == "unmatched_entries"]
+            (item,) = group["items"]
+            assert (item["id"], item["payee"]) == (entered, "Example Landscaping")
+            assert Decimal(item["amount"]) == Decimal("-64.00")
+            assert [(a["label"], a["tool"], a.get("needs")) for a in item["actions"]] == [
+                ("Find transaction", "match", ["posted_id"])
+            ]
+            # The count agrees with the list, per account too.
+            checking, savings = (
+                session.execute(select(Account.id).where(Account.path == path)).scalar_one()
+                for path in (CHECKING, SAVINGS)
+            )
+            assert matching.late_expected_count(session, entries=True) == 1
+            assert matching.late_expected_count(session, account_id=checking, entries=True) == 1
+            assert matching.late_expected_count(session, account_id=savings, entries=True) == 0
+            assert matching.late_expected_count(session) == 0
+
+        # Its bank row comes, at another amount (the bill came in higher):
+        # found and linked from the item's action.
+        bank = _imported(
+            c,
+            migrated_engine,
+            CHECKING,
+            "-71.00",
+            today() - timedelta(days=9),
+            payee="EXAMPLE LANDSCAPING",
+        )
+        found = _ok(c.get(f"/expected/{entered}/candidates"))
+        assert bank in [r["transaction_id"] for r in found["rows"]]
+        _ok(c.post("/matching/match", json={"expected_id": entered, "posted_id": bank}))
+        assert entered not in _unmatched(c)
+        assert _counts(c)["unmatched_entries"] == 0
+
+    def test_a_bank_row_the_matcher_settles_removes_it(
+        self, seeded: TestClient, pinned_clock: PinnedClock, migrated_engine: Engine
+    ) -> None:
+        c = seeded
+        entered = _entered(c, pinned_clock, days_ago=10)
+        assert _counts(c)["unmatched_entries"] == 1
+        _imported(
+            c,
+            migrated_engine,
+            CHECKING,
+            "-64.00",
+            today() - timedelta(days=10),
+            payee="EXAMPLE LANDSCAPING",
+        )
+        _ok(c.post("/matching/run"))
+        assert _unmatched(c).get(entered, {}).get("attention") is None
+        assert _counts(c)["unmatched_entries"] == 0
+
+    def test_inside_the_window_it_is_listed_nowhere(
+        self, seeded: TestClient, pinned_clock: PinnedClock
+    ) -> None:
+        """Seven days by default (a 5-day entry match window plus 2): the
+        bank row may still come."""
+        c = seeded
+        inside = _entered(c, pinned_clock, days_ago=7)
+        assert _unmatched(c)[inside]["attention"] is None
+        counts = _counts(c)
+        assert (counts["late_bills"], counts["unmatched_entries"]) == (0, 0)
+        pinned_clock.advance(timedelta(days=1))
+        assert _unmatched(c)[inside]["attention"] == "unmatched_entry"
+        assert _counts(c)["unmatched_entries"] == 1
+
+    def test_one_no_bank_feeds_is_never_listed(
+        self, seeded: TestClient, pinned_clock: PinnedClock
+    ) -> None:
+        """On an account no bank feeds, no bank row will come: the entered
+        occurrence is simply recorded."""
+        c = seeded
+        cash = _entered(c, pinned_clock, days_ago=20, account=WALLET)
+        assert _unmatched(c)[cash]["attention"] is None
+        counts = _counts(c)
+        assert (counts["late_bills"], counts["unmatched_entries"]) == (0, 0)
+
+
+# ---------------------------------------------------------------------------
 # The detail read
 # ---------------------------------------------------------------------------
 

@@ -13,6 +13,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from purser.core import rules as core_rules
+from tests import bank_text
 from tests.conftest import today
 
 AMOUNTS = st.decimals(
@@ -586,7 +587,8 @@ class TestApplyHistory:
         assert resp.status_code == 200, resp.text
         transfers = []
         for status in ("pending", "posted"):
-            resp = client.post(
+            resp = bank_text.post(
+                client,
                 "/transactions/transfer",
                 json={
                     "from_account": "assets.checking",

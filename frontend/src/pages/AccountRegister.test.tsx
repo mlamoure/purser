@@ -1,21 +1,16 @@
-import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup as cleanupView, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Route, Routes, useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { meQuery } from "../lib/me";
-import { accountOut, linkPreview, transferCandidate, balanceHistoryOut, holdingsSummaryOut, mergeOut, splitEntriesOut } from "../test/fixtures";
+import { accountOut, allocationHistoryOut, allocationOut, taxSalesOut, taxSummaryOut, taxUnsoldOut, linkPreview, transferCandidate, balanceChartRoute, holdingsSummaryOut, mergeOut, performanceOut, portfolioOut, priceStatusOut, splitEntriesOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import AccountRegister, { RegisterRow } from "./AccountRegister";
 import { savedCandidates } from "../components/register/AddTransaction";
-import { connectionOut, forecastOut } from "../test/overview";
+import { connectionOut } from "../test/overview";
 
 /** A checking account's Balance card reads its forecast too (#1144): flat, nothing scheduled. */
-const flatForecast = forecastOut("a-1", "200.0000", [
-  ["2026-11-03", "200.0000"],
-  ["2026-11-04", "200.0000"],
-]);
-
 type TransactionOut = components["schemas"]["TransactionOut"];
 
 // A card-payment instance seen from the checking register: its amount is
@@ -46,6 +41,7 @@ const instanceRow = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   starting_balance: false,
   opening_balance: false,
   split_unbacked: false,
+  clearing_marked: false,
   created_at: "2026-10-05T12:00:00Z",
   ...over,
 });
@@ -79,7 +75,7 @@ async function openOverride() {
   const view = renderWithProviders(
     <table>
       <tbody>
-        <RegisterRow t={instanceRow()} accountPath="assets.checking" candidates={[]} proposed={[]} />
+        <RegisterRow t={instanceRow()} accountPath="assets.checking" proposed={[]} />
       </tbody>
     </table>,
   );
@@ -121,7 +117,7 @@ describe("RegisterRow accessible names (#538)", () => {
     renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={t} accountPath="assets.checking" candidates={[]} proposed={[]} />
+          <RegisterRow t={t} accountPath="assets.checking" proposed={[]} />
         </tbody>
       </table>,
     );
@@ -151,7 +147,7 @@ describe("RegisterRow split rows (#274, #590)", () => {
     renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={t} accountPath={accountPath} candidates={[]} proposed={[]} />
+          <RegisterRow t={t} accountPath={accountPath} proposed={[]} />
         </tbody>
       </table>,
     );
@@ -259,9 +255,9 @@ describe("AccountRegister search (#141)", () => {
   it("sends one search for a burst of keystrokes, after typing pauses", async () => {
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -275,7 +271,7 @@ describe("AccountRegister search (#141)", () => {
     await waitFor(() => expect(pageQueries()).toHaveLength(1)); // the initial load
     expect(pageQueries()[0]).not.toHaveProperty("q");
 
-    await user.type(screen.getByPlaceholderText("Search payee, description, memo…"), "starbucks");
+    await user.type(screen.getByPlaceholderText("Search payee, bank text, memo…"), "starbucks");
 
     await waitFor(() => expect(pageQueries()).toHaveLength(2));
     expect(pageQueries()[1]).toMatchObject({ account: "acct-1", q: "starbucks" });
@@ -288,9 +284,9 @@ describe("AccountRegister balance chart (#594)", () => {
   it("opens a day picked on the chart in the register", async () => {
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -347,9 +343,10 @@ describe("AccountRegister Balance card ranges in the address (#1144)", () => {
   const routes = (account = accountOut({ id: "acct-1" })) =>
     mockApi({
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
+      "GET /accounts/{account_id}/positions": ok([]),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -377,14 +374,13 @@ describe("AccountRegister Balance card ranges in the address (#1144)", () => {
     routes();
     const { user } = open("/accounts/acct-1?status=expected&history=6m&forecast=90");
     await screen.findByRole("img", { name: /^Balance past 6 months/ });
-    expect(lastQuery("/accounts/{account_id}/balance/history")).toEqual({ range: "6m" });
-    expect(lastQuery("/forecast")).toEqual({ account: "acct-1", days: 90 });
+    expect(lastQuery("/accounts/{account_id}/charts/balance")).toEqual({ history: "6m", forecast: 90 });
     // A link from before the views: `expected` opens Upcoming (#1186).
     expect(screen.getByRole("tab", { name: "Upcoming" })).toHaveAttribute("aria-selected", "true");
 
     await user.click(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "1Y" }));
     expect(screen.getByTestId("search")).toHaveTextContent("?status=expected&history=6m&forecast=365");
-    await waitFor(() => expect(lastQuery("/forecast")).toEqual({ account: "acct-1", days: 365 }));
+    await waitFor(() => expect(lastQuery("/accounts/{account_id}/charts/balance")).toEqual({ history: "6m", forecast: 365 }));
 
     // Back at the type's defaults, the parameters leave the address.
     await user.click(within(screen.getByRole("group", { name: "History" })).getByRole("button", { name: "3M" }));
@@ -396,7 +392,7 @@ describe("AccountRegister Balance card ranges in the address (#1144)", () => {
     routes(accountOut({ id: "acct-1", type: "brokerage" }));
     open("/accounts/acct-1?forecast=30");
     await screen.findByRole("img", { name: /^Balance past year/ });
-    expect(lastQuery("/forecast")).toEqual({ account: "acct-1", days: 30 });
+    expect(lastQuery("/accounts/{account_id}/charts/balance")).toEqual({ history: "1y", forecast: 30 });
     expect(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "30d" })).toHaveAttribute(
       "aria-pressed",
       "true",
@@ -408,9 +404,9 @@ describe("AccountRegister manual holdings (#390)", () => {
   const registerRoutes = (account: ReturnType<typeof accountOut>) =>
     mockApi({
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -430,15 +426,135 @@ describe("AccountRegister manual holdings (#390)", () => {
     return view;
   };
 
-  it("shows a Positions tab only for a brokerage account whose holdings are entered in Purser", async () => {
+  it("opens a brokerage account on Holdings, with Edit positions only when its holdings are entered in Purser", async () => {
     registerRoutes(
       accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker", holdings_source: "manual" }),
     );
     const { user } = render(false);
-    const tab = await screen.findByRole("tab", { name: "Positions" });
-    await user.click(tab);
+    expect(await screen.findByRole("tab", { name: "Holdings" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "Register" })).toHaveAttribute("aria-selected", "false");
+    await user.click(await screen.findByRole("button", { name: "Edit positions" }));
     expect(await screen.findByText(/No positions yet/)).toBeInTheDocument();
-    expect(screen.queryByPlaceholderText("Search payee, description, memo…")).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText("Search payee, bank text, memo…")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Back to holdings" }));
+    await user.click(screen.getByRole("tab", { name: "Register" }));
+    expect(await screen.findByPlaceholderText("Search payee, bank text, memo…")).toBeInTheDocument();
+  });
+
+  it("shows the account's Performance between Holdings and Register, broken down by holding (#1344)", async () => {
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
+    const scoped = performanceOut({ scope: { kind: "account", account_id: "acct-b", account_ids: ["acct-b"] } });
+    mockApi({
+      "GET /prices/status": ok(priceStatusOut()),
+      "GET /investments/performance": (init) => ok(init.params?.query?.breakdown === "holding"
+        ? {
+          ...scoped,
+          rows: [
+            { kind: "holding", key: "AAAA", name: "Example Fund", start_value: "9000.0000", money_added: "6000.0000",
+              gain: "1100.0000", end_value: "16100.0000", return: { value: "7.90", basis: "whole_period" },
+              vs_benchmark_points: "-1.50", account_id: "acct-b" },
+            { kind: "other", key: "other", name: "Cash and other", start_value: "1000.0000", money_added: "0.0000",
+              gain: "134.5600", end_value: "1134.5600" },
+          ],
+        }
+        : scoped),
+    });
+    const { user } = render(false);
+    const tablist = await screen.findByRole("tablist", { name: "Account" });
+    expect(within(tablist).getAllByRole("tab").map((t) => t.textContent)).toEqual(["Holdings", "Performance", "Allocation", "Register"]);
+    await user.click(screen.getByRole("tab", { name: "Performance" }));
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "account-performance-tab");
+    // The tab draws its own value chart: the Balance card steps aside.
+    expect(screen.queryByRole("region", { name: "Balance" })).not.toBeInTheDocument();
+    const summary = await screen.findByRole("region", { name: "Summary" });
+    expect(summary).toHaveTextContent("Your gain+$1,234.56after $6,000.00 you added");
+    const table = await screen.findByRole("table", { name: "Who did the work" });
+    expect(within(table).getByRole("link", { name: "AAAA" })).toHaveAttribute("href", "/accounts/acct-b/holdings/AAAA");
+    expect(table).toHaveTextContent("Cash and other");
+    // By holding or asset class: an account is one row by account or by tax type.
+    expect(within(screen.getByRole("group", { name: "Breakdown" })).getAllByRole("button").map((b) => b.textContent))
+      .toEqual(["By holding", "By asset class"]);
+    const asked = apiMock.GET.mock.calls.filter(([path]) => path === "/investments/performance")
+      .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
+    expect(asked).toContainEqual({ account: "acct-b", period: "1y", chart: true });
+    expect(asked).toContainEqual({ account: "acct-b", period: "1y", breakdown: "holding" });
+  });
+
+  it("shows the account's Allocation without the location grid, on the as-of day (#1345)", async () => {
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
+    mockApi({ "GET /investments/allocation": ok(allocationOut()), "GET /investments/allocation/history": ok(allocationHistoryOut()) });
+    const { user } = render(false);
+    fireEvent.change(await screen.findByLabelText("As of"), { target: { value: "2026-06-30" } });
+    await user.click(screen.getByRole("tab", { name: "Allocation" }));
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "account-allocation-tab");
+    expect(await screen.findByRole("region", { name: "Asset mix" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Where each class sits" })).not.toBeInTheDocument();
+    expect(apiMock.GET).toHaveBeenCalledWith("/investments/allocation", {
+      params: { query: { account: "acct-b", as_of: "2026-06-30" } },
+    });
+  });
+
+  it("shows a taxable account's Tax tab for that account and its year (#1346)", async () => {
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker", tax_treatment: "taxable" }));
+    mockApi({
+      "GET /investments/allocation": ok(allocationOut()),
+      "GET /investments/allocation/history": ok(allocationHistoryOut()),
+      "GET /investments/tax": ok(taxSummaryOut({ left_out: [] })),
+      "GET /investments/tax/sales": ok(taxSalesOut()),
+      "GET /investments/tax/unsold": ok(taxUnsoldOut()),
+    });
+    const { user } = render(false);
+    const tablist = await screen.findByRole("tablist", { name: "Account" });
+    expect(within(tablist).getAllByRole("tab").map((t) => t.textContent))
+      .toEqual(["Holdings", "Performance", "Allocation", "Tax", "Register"]);
+    await user.click(screen.getByRole("tab", { name: "Tax" }));
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "account-tax-tab");
+    expect(await screen.findByRole("region", { name: "Tax figures" })).toBeInTheDocument();
+    expect(apiMock.GET).toHaveBeenCalledWith("/investments/tax", { params: { query: { account: "acct-b" } } });
+    await user.click(screen.getByRole("button", { name: "2025" }));
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/investments/tax", {
+      params: { query: { account: "acct-b", year: 2025 } },
+    }));
+    // Leaving the tab drops the year: coming back reads this year.
+    await user.click(screen.getByRole("tab", { name: "Allocation" }));
+    await user.click(screen.getByRole("tab", { name: "Tax" }));
+    await screen.findByRole("region", { name: "Tax figures" });
+    const asked = apiMock.GET.mock.calls.filter(([path]) => path === "/investments/tax").map(([, init]) => init?.params?.query);
+    expect(asked.at(-1)).toEqual({ account: "acct-b" });
+  });
+
+  it("has no Tax tab on an account that is not taxable, even when asked (#1346)", async () => {
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker", tax_treatment: "tax_free" }));
+    const view = renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-b?tab=tax" },
+    );
+    view.queryClient.setQueryData(meQuery.queryKey, { scopes: ["read"] });
+    const tablist = await screen.findByRole("tablist", { name: "Account" });
+    expect(within(tablist).queryByRole("tab", { name: "Tax" })).not.toBeInTheDocument();
+    expect(screen.getByRole("tab", { name: "Holdings" })).toHaveAttribute("aria-selected", "true");
+    expect(apiMock.GET.mock.calls.some(([path]) => path === "/investments/tax")).toBe(false);
+  });
+
+  it("carries the Holdings tab's as-of day into the account's Performance tab (#1344)", async () => {
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
+    mockApi({
+      "GET /prices/status": ok(priceStatusOut()),
+      "GET /investments/performance": ok(performanceOut({ scope: { kind: "account", account_id: "acct-b", account_ids: ["acct-b"] } })),
+    });
+    const { user } = render(false);
+    fireEvent.change(await screen.findByLabelText("As of"), { target: { value: "2026-06-30" } });
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/holdings/portfolio", {
+      params: { query: { account: "acct-b", as_of: "2026-06-30" } },
+    }));
+    await user.click(screen.getByRole("tab", { name: "Performance" }));
+    // The Performance tab opens Custom with that day as its end.
+    expect(await screen.findByLabelText("To")).toHaveValue("2026-06-30");
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/investments/performance", {
+      params: { query: { account: "acct-b", period: "1y", end: "2026-06-30", chart: true } },
+    }));
   });
 
   it("offers Rename in the account options and names the browser tab after the account", async () => {
@@ -449,11 +565,32 @@ describe("AccountRegister manual holdings (#390)", () => {
     await waitFor(() => expect(document.title).toBe("Brokerage · Purser"));
   });
 
-  it("has no Positions tab on a feed-sourced account", async () => {
+  it("writes the chosen tab to the address, and a reload opens it", async () => {
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
+    const { user } = renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<><AccountRegister /><SearchProbe /></>} />
+      </Routes>,
+      { route: "/accounts/acct-b" },
+    );
+    await user.click(await screen.findByRole("tab", { name: "Register" }));
+    expect(screen.getByTestId("search")).toHaveTextContent("?tab=register");
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", "account-register-tab");
+    cleanupView();
+    registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
+    renderWithProviders(
+      <Routes><Route path="/accounts/:accountId" element={<AccountRegister />} /></Routes>,
+      { route: "/accounts/acct-b?tab=register" },
+    );
+    expect(await screen.findByRole("tab", { name: "Register" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("offers no Edit positions on a feed-sourced account", async () => {
     registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
     render(false);
-    expect(await screen.findByPlaceholderText("Search payee, description, memo…")).toBeInTheDocument();
-    expect(screen.queryByRole("tab", { name: "Positions" })).not.toBeInTheDocument();
+    expect(await screen.findByRole("tab", { name: "Holdings" })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByText("AAAA")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit positions" })).not.toBeInTheDocument();
   });
 
   it("offers the holdings-source switch to an admin only, behind a confirm", async () => {
@@ -475,7 +612,7 @@ describe("AccountRegister manual holdings (#390)", () => {
   it("hides the switch from a non-admin session", async () => {
     registerRoutes(accountOut({ id: "acct-b", type: "brokerage", path: "assets.broker" }));
     render(false);
-    expect(await screen.findByPlaceholderText("Search payee, description, memo…")).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText("Search payee, bank text, memo…")).toBeInTheDocument();
     expect(screen.queryByLabelText("Holdings source")).not.toBeInTheDocument();
   });
 });
@@ -485,9 +622,9 @@ describe("AccountRegister statement closing day (#674)", () => {
   const routes = () =>
     mockApi({
       "GET /accounts/{account_id}": ok(card),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /accounts/{account_id}/statement-cycle": ok({
         account: "liabilities.card",
         statement_close_day: null,
@@ -528,9 +665,9 @@ describe("AccountRegister minimum balance (#466)", () => {
   const registerRoutes = (account: ReturnType<typeof accountOut>, patch = ok(account)) =>
     mockApi({
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -548,7 +685,9 @@ describe("AccountRegister minimum balance (#466)", () => {
   it("sets a floor on an account without one, as a decimal string", async () => {
     registerRoutes(accountOut());
     const { user } = render();
-    expect(await screen.findByText(/no minimum balance set/)).toBeInTheDocument();
+    // Nothing says the floor is not set (#1489).
+    expect(await screen.findByRole("button", { name: "Account options" })).toBeInTheDocument();
+    expect(screen.queryByText(/minimum balance/i)).toBeNull();
     await chooseAccountOption(user, "Set minimum balance…");
     await user.type(screen.getByLabelText("Minimum balance"), "500.00");
     await user.click(screen.getByRole("button", { name: "Save" }));
@@ -563,7 +702,9 @@ describe("AccountRegister minimum balance (#466)", () => {
   it("prefills the stored floor and clears it with an explicit null", async () => {
     registerRoutes(accountOut({ min_balance: "500.0000" }));
     const { user } = render();
-    expect(await screen.findByText(/minimum balance \$500\.00/)).toBeInTheDocument();
+    expect((await screen.findByText("Minimum balance", { selector: "dt" })).nextElementSibling).toHaveTextContent(
+      "$500.00",
+    );
     await chooseAccountOption(user, "Change minimum balance…");
     expect(screen.getByLabelText("Minimum balance")).toHaveValue("500.00");
     await user.click(screen.getByRole("button", { name: "Clear" }));
@@ -593,7 +734,7 @@ describe("AccountRegister minimum balance (#466)", () => {
     registerRoutes(accountOut({ type: "loan", path: "liabilities.mortgage" }));
     mockApi({ "GET /accounts/{account_id}/loan-terms": ok(null) });
     const { user } = render();
-    expect(await screen.findByPlaceholderText("Search payee, description, memo…")).toBeInTheDocument();
+    expect(await screen.findByPlaceholderText("Search payee, bank text, memo…")).toBeInTheDocument();
     expect(screen.queryByText(/minimum balance/)).not.toBeInTheDocument();
     await user.click(await screen.findByRole("button", { name: "Account options" }));
     expect(await screen.findByRole("menuitem", { name: "Rename…" })).toBeInTheDocument();
@@ -624,11 +765,27 @@ describe("RegisterRow transfer candidates (#386)", () => {
       is_transfer: false,
     });
 
+  // A pair with an inbox card is the row's own `transfer_card` (decision
+  // 417); one without is a pair a save just answered (decision 242).
   function renderRow(candidate: ReturnType<typeof transferCandidate>) {
+    const t = bankRow();
+    if (candidate.suggestion_id) {
+      t.transfer_card = {
+        ...candidate,
+        suggestion_id: candidate.suggestion_id,
+        outgoing_date: candidate.outgoing_date ?? "2026-11-15",
+        incoming_date: candidate.incoming_date ?? "2026-11-16",
+      };
+    }
     return renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={bankRow()} accountPath="assets.checking" candidates={[candidate]} proposed={[]} />
+          <RegisterRow
+            t={t}
+            accountPath="assets.checking"
+            savedPairs={candidate.suggestion_id ? [] : [candidate]}
+            proposed={[]}
+          />
         </tbody>
       </table>,
     );
@@ -643,7 +800,7 @@ describe("RegisterRow transfer candidates (#386)", () => {
     const { user } = renderRow(transferCandidate({ suggestion_id: "s-4" }));
 
     expect(screen.getByRole("button", { name: "Link transfer…" })).toBeInTheDocument();
-    expect(screen.getByText("Looks like a transfer: THANK YOU FOR YOUR REMITTANCE")).toBeInTheDocument();
+    expect(screen.getByText("Recommended transfer")).toHaveTextContent(/bank text THANK YOU FOR YOUR REMITTANCE/);
     await user.click(screen.getByRole("button", { name: "Not a transfer" }));
 
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
@@ -692,7 +849,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={tradeRow} accountPath="assets.plan" candidates={[]} proposed={[]} />
+          <RegisterRow t={tradeRow} accountPath="assets.plan" proposed={[]} />
         </tbody>
       </table>,
     );
@@ -716,7 +873,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={change} accountPath="assets.house" candidates={[]} proposed={[]} />
+          <RegisterRow t={change} accountPath="assets.house" proposed={[]} />
         </tbody>
       </table>,
     );
@@ -746,7 +903,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     const { user } = renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={putIn} accountPath="assets.house" candidates={[]} proposed={[]} />
+          <RegisterRow t={putIn} accountPath="assets.house" proposed={[]} />
         </tbody>
       </table>,
     );
@@ -784,7 +941,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
           <RegisterRow
             t={instanceRow({ amount: "100.0000", transfer_account_path: null, is_transfer: false })}
             accountPath="assets.plan"
-            candidates={[]}
+           
             proposed={[]}
           />
         </tbody>
@@ -804,9 +961,10 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
+      "GET /accounts/{account_id}/positions": ok([]),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -841,8 +999,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /connections": ok([
         { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
       ]),
@@ -877,7 +1034,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
     // Focus moved into the panel.
     expect(toggle).toHaveFocus();
-    expect(screen.getByText(/Checking account · Transactions: SimpleFIN/)).toBeInTheDocument();
+    expect(screen.getByText("Synced through", { selector: "dt" }).nextElementSibling).toHaveTextContent("SimpleFIN");
     await view.user.click(toggle);
     expect(confirm).toHaveBeenCalled();
     await waitFor(() =>
@@ -889,12 +1046,80 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     confirm.mockRestore();
   });
 
+  it("lets an admin say how a brokerage feed sends its cost basis (#1325)", async () => {
+    const account = accountOut({
+      id: "acct-e",
+      name: "Brokerage",
+      type: "brokerage",
+      path: "assets.brokerage",
+      connection_id: "conn-1",
+      feed_provider: "simplefin",
+    });
+    mockApi({
+      "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
+      "GET /connections": ok([
+        { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
+      ]),
+      "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
+      "GET /matching/transfer-candidates": ok([]),
+      "GET /matching/proposed": ok([]),
+      "PATCH /accounts/{account_id}": ok({ ...account, feed_cost_basis: "per_share" }),
+      "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
+      "GET /accounts/{account_id}/positions": ok([]),
+      "GET /merges": ok([]),
+    });
+    const view = renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-e?feed_settings=1" },
+    );
+    const session: Record<string, unknown> = { scopes: ["admin"] };
+    view.queryClient.setQueryData(meQuery.queryKey, session);
+    const select = await screen.findByLabelText("Cost basis from the feed");
+    expect(select).toHaveValue("total");
+    expect(select).toHaveAccessibleDescription(/^A cost basis that matches shares times the purchase price is the holding's total/);
+    await view.user.selectOptions(select, "per_share");
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
+        params: { path: { account_id: "acct-e" } },
+        body: { feed_cost_basis: "per_share" },
+      }),
+    );
+  });
+
+  it("offers no cost basis setting on a bank account's feed", async () => {
+    const account = accountOut({ id: "acct-f", type: "checking", connection_id: "conn-1", feed_provider: "simplefin" });
+    mockApi({
+      "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
+      "GET /connections": ok([
+        { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
+      ]),
+      "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
+      "GET /matching/transfer-candidates": ok([]),
+      "GET /matching/proposed": ok([]),
+      "GET /merges": ok([]),
+    });
+    const view = renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-f?feed_settings=1" },
+    );
+    const session: Record<string, unknown> = { scopes: ["admin"] };
+    view.queryClient.setQueryData(meQuery.queryKey, session);
+    await screen.findByLabelText("The bank sends amounts with the opposite sign");
+    expect(screen.queryByLabelText("Cost basis from the feed")).not.toBeInTheDocument();
+  });
+
   it("shows no feed sign setting on an account with no feed", async () => {
     const account = accountOut({ id: "acct-d", type: "checking", connection_id: null });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -947,9 +1172,9 @@ describe("Account register: transactions that need review (#694)", () => {
       "GET /categories": ok([]),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": () => ok({ items: rows(), total: rows().length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1053,7 +1278,7 @@ describe("Account register: transactions that need review (#694)", () => {
     const { user } = renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={adjustment} accountPath="assets.checking" candidates={[]} proposed={[]} />
+          <RegisterRow t={adjustment} accountPath="assets.checking" proposed={[]} />
         </tbody>
       </table>,
     );
@@ -1099,9 +1324,9 @@ describe("Account register: correcting a posted row (#541)", () => {
       "GET /categories": ok(CATEGORIES),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1151,9 +1376,9 @@ describe("Account register: correcting a posted row (#541)", () => {
       "GET /categories": ok(CATEGORIES),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1181,9 +1406,9 @@ describe("Account register: correcting a posted row (#541)", () => {
       "GET /categories": ok(CATEGORIES),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1235,9 +1460,9 @@ describe("Account register: securities trades on a brokerage account (#591)", ()
       "GET /categories": ok(CATEGORIES),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": () => ok({ items: current, total: current.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1254,7 +1479,8 @@ describe("Account register: securities trades on a brokerage account (#591)", ()
       <Routes>
         <Route path="/accounts/:accountId" element={<AccountRegister />} />
       </Routes>,
-      { route: `/accounts/${account.id}` },
+      // A brokerage account opens on Holdings (#1343): these are about its register.
+      { route: `/accounts/${account.id}?tab=register` },
     );
   }
 
@@ -1380,7 +1606,7 @@ describe("Account register: sending a row to the AI (#776, #1046)", () => {
           <RegisterRow
             t={t}
             accountPath="assets.checking"
-            candidates={[]}
+           
             proposed={[]}
             aiConfigured={aiConfigured}
           />
@@ -1582,9 +1808,9 @@ describe("Account register: sending a row to the AI (#776, #1046)", () => {
       "GET /categories": ok(CATEGORIES),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": () => ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1641,9 +1867,9 @@ describe("Account register: sending a row to the AI (#776, #1046)", () => {
       "GET /categories": ok(CATEGORIES),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(accountOut()),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [bare(), flat({ id: "tx-filed", payee: "Example Cafe" })], total: 2, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -1667,6 +1893,7 @@ describe("Account register: adding a transaction by hand (#824)", () => {
   ];
   const SAVINGS_FED = accountOut({ id: "a-2", name: "Savings", path: "assets.savings", type: "savings", connection_id: "conn-1" });
   const CASH = accountOut({ id: "a-3", name: "Wallet", path: "assets.wallet", type: "cash" });
+  const LOAN_FED = accountOut({ id: "a-5", name: "Car Loan", path: "liabilities.car_loan", type: "loan", connection_id: "conn-1" });
   const handEntry = instanceRow({
     id: "tx-hand",
     payee: "Book Shop",
@@ -1689,10 +1916,9 @@ describe("Account register: adding a transaction by hand (#824)", () => {
   ) {
     mockApi({
       "GET /categories": ok(CATEGORIES),
-      "GET /accounts": ok([account, SAVINGS_FED, CASH]),
+      "GET /accounts": ok([account, SAVINGS_FED, CASH, LOAN_FED]),
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /connections": ok([]),
       "GET /transactions": ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -1820,7 +2046,9 @@ describe("Account register: adding a transaction by hand (#824)", () => {
     const form = await fill(user, { payee: "Cash", category: "Groceries", amount: "50.00", direction: "Money in" });
     await user.click(within(form).getByRole("button", { name: "Save" }));
 
-    expect(await screen.findByText("Looks like a transfer from Everyday on Nov 16, 2026")).toBeInTheDocument();
+    expect(await screen.findByText("Recommended transfer")).toHaveTextContent(
+      "Recommended transfer. A transfer from Everyday, its row Nov 16, 2026",
+    );
     // The link panel with its rule's options (#1228, decision 241).
     await user.click(screen.getByRole("button", { name: "Link transfer…" }));
     await screen.findByRole("checkbox", { name: /Link these automatically from now on/ });
@@ -1884,7 +2112,7 @@ describe("Account register: adding a transaction by hand (#824)", () => {
   it("posts a transfer between two accounts with no feed", async () => {
     const { user } = register(accountOut({ id: "a-4", name: "Cash box", path: "assets.cashbox", type: "cash" }));
     const form = await fill(user, { payee: "", category: "Transfer to Wallet", amount: "40.00" });
-    expect(form).toHaveTextContent(/Neither account has a bank feed/);
+    expect(form).toHaveTextContent(/Neither account's bank sends a row for this transfer/);
     await user.click(within(form).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.POST).toHaveBeenCalledWith("/transactions/transfer", {
@@ -1909,7 +2137,7 @@ describe("Account register: adding a transaction by hand (#824)", () => {
       direction: "Money in",
     });
     expect(form).toHaveTextContent(
-      "Only Savings has a bank feed, so the transfer counts on both accounts now; Savings's bank row joins it when it arrives.",
+      "Only Savings's bank sends a row for this transfer, so it counts on both accounts now; Savings's bank row joins it when it arrives.",
     );
     await user.click(within(form).getByRole("button", { name: "Save" }));
     await waitFor(() =>
@@ -1932,12 +2160,28 @@ describe("Account register: adding a transaction by hand (#824)", () => {
     const { user } = register(accountOut({ connection_id: "conn-9" }));
     const form = await fill(user, { payee: "ATM", category: "Transfer to Wallet", amount: "60.00" });
     expect(form).toHaveTextContent(
-      "Only Checking has a bank feed, so the transfer counts on both accounts now; Checking's bank row joins it when it arrives.",
+      "Only Checking's bank sends a row for this transfer, so it counts on both accounts now; Checking's bank row joins it when it arrives.",
     );
     await user.click(within(form).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.POST).toHaveBeenCalledWith("/transactions/transfer", {
         body: expect.objectContaining({ from_account: "assets.checking", to_account: "assets.wallet", status: "pending" }),
+      }),
+    );
+  });
+
+  it("saves a transfer from a fed account to a fed loan as pending: the loan's bank sends no row for it", async () => {
+    // A loan follows the balance its feed reports (decision 406), so only
+    // the paying account's bank row comes for the transfer.
+    const { user } = register(accountOut({ connection_id: "conn-9" }));
+    const form = await fill(user, { payee: "", category: "Transfer to Car Loan", amount: "482.04" });
+    expect(form).toHaveTextContent(
+      "Only Checking's bank sends a row for this transfer, so it counts on both accounts now; Checking's bank row joins it when it arrives.",
+    );
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/transactions/transfer", {
+        body: expect.objectContaining({ from_account: "assets.checking", to_account: "liabilities.car_loan", status: "pending" }),
       }),
     );
   });
@@ -2041,8 +2285,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
       "GET /categories": ok([]),
       "GET /accounts": ok([account]),
       "GET /accounts/{account_id}": ok(account),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /connections": ok([]),
       "GET /transactions": ok({ items: rows, total: rows.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
@@ -2141,15 +2384,17 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     const { user } = register(account, [row({ unmatched: "hand_entry" })], route, {
       "GET /connections": ok([connectionOut({ id: "conn-9", last_fetch_at: fetchedAt })]),
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /accounts/{account_id}/positions": ok([]),
     });
     const shortcut = await screen.findByRole("link", { name: "1 not cleared · -$55.00" });
     if (type === "brokerage") {
-      expect(screen.getByRole("tab", { name: "Positions" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("tab", { name: "Holdings" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByRole("button", { name: "Back to holdings" })).toBeVisible();
       expect(shortcut).not.toHaveAttribute("aria-current");
     }
     expect(shortcut).toHaveAttribute("href", "/accounts/a-1?status=unmatched");
-    expect(await screen.findByText(/Transactions: SimpleFIN, synced 2 hours ago/)).toBeVisible();
+    expect(await screen.findByText("· 2 hours ago", { exact: false })).toBeVisible();
     expect(screen.getAllByText(/SimpleFIN/)).toHaveLength(1);
     expect(screen.getAllByText(/2 hours ago/)).toHaveLength(1);
 
@@ -2420,7 +2665,7 @@ describe("Void and restore (#637, decision 174)", () => {
     renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={t} accountPath="assets.checking" candidates={[]} proposed={[]} />
+          <RegisterRow t={t} accountPath="assets.checking" proposed={[]} />
         </tbody>
       </table>,
     );
@@ -2485,7 +2730,7 @@ describe("Void and restore (#637, decision 174)", () => {
     const { user } = renderRow(bankRow());
     await user.click(screen.getByRole("button", { name: "More actions for Streamco" }));
     const items = await screen.findAllByRole("menuitem");
-    expect(items.map((i) => i.textContent)).toEqual(["Edit transaction…", "Split…", "Void…"]);
+    expect(items.map((i) => i.textContent)).toEqual(["Edit transaction…", "Find transfer…", "Split…", "Void…"]);
   });
 
   it("needs a note for another reason, and shows the server's refusal", async () => {
@@ -2593,9 +2838,9 @@ describe("Void and restore (#637, decision 174)", () => {
   it("lists voided rows only when Show voided is on", async () => {
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -2634,9 +2879,9 @@ describe("AccountRegister Merge… (#1042)", () => {
   const world = (items: TransactionOut[]) =>
     mockApi({
       "GET /accounts/{account_id}": ok(accountOut({ id: "acct-401k", path: "assets.retirement" })),
-      "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-      "GET /forecast": ok(flatForecast),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
       "GET /transactions": ok({ items, total: items.length, limit: 50, offset: 0 }),
       "GET /matching/transfer-candidates": ok([]),
       "GET /matching/proposed": ok([]),
@@ -2691,5 +2936,108 @@ describe("AccountRegister Merge… (#1042)", () => {
     render();
     await screen.findByText(/^Transfer to /, { selector: "td span" });
     expect(screen.queryByRole("button", { name: "Merge…" })).not.toBeInTheDocument();
+  });
+});
+
+describe("AccountRegister transfer recommendations (#1491)", () => {
+  const candidateCalls = () =>
+    apiMock.GET.mock.calls.filter(([path]) => path === "/matching/transfer-candidates").map(([, init]) => init);
+  const bank = instanceRow({
+    id: "t-old",
+    status: "posted",
+    origin: "import",
+    schedule_id: null,
+    is_transfer: false,
+    transfer_account_path: null,
+  });
+  const routes = () =>
+    mockApi({
+      "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
+      "GET /accounts": ok([accountOut({ id: "acct-1" })]),
+      "GET /categories": ok([]),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
+      "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
+      "GET /transactions": ok({ items: [bank], total: 1, has_more: false, limit: 50, offset: 0 }),
+      "GET /matching/transfer-candidates": ok([
+        transferCandidate({
+          outgoing_id: "t-old",
+          incoming_id: "t-far",
+          incoming_account_name: "Reserve",
+          incoming_date: "2025-03-02",
+        }),
+      ]),
+      "GET /matching/proposed": ok([]),
+      "POST /matching/link-preview": ok(linkPreview()),
+      "POST /matching/confirm-transfer": ok({ merged_transaction_id: "tx-merged" }),
+    });
+  const open = () =>
+    renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-1" },
+    );
+
+  it("draws its rows without reading the candidate list", async () => {
+    routes();
+    open();
+    await screen.findByText("Card payment");
+    expect(candidateCalls()).toEqual([]);
+    expect(screen.queryByText("Recommended transfer")).not.toBeInTheDocument();
+  });
+
+  it("finds an older row's pairs from its menu, for that row alone, and links one", async () => {
+    routes();
+    const { user } = open();
+    await screen.findByText("Card payment");
+    await chooseRowAction(user, "Card payment", "Find transfer…");
+    await waitFor(() => expect(candidateCalls()).toEqual([{ params: { query: { transaction: "t-old" } } }]));
+    const finder = await screen.findByRole("group", { name: "Find transfer" });
+    expect(finder).toHaveTextContent("A transfer to Reserve, its row Mar 2, 2025");
+    await user.click(within(finder).getByRole("button", { name: "Link transfer…" }));
+    await user.click(await screen.findByRole("button", { name: "Link transfer" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/matching/confirm-transfer", {
+        body: expect.objectContaining({ outgoing_id: "t-old", incoming_id: "t-far" }),
+      }),
+    );
+  });
+});
+
+describe("AccountRegister page count (#1434)", () => {
+  it("reads the rows without the count and the count beside them", async () => {
+    let releaseCount: () => void = () => {};
+    const countHeld = new Promise<void>((resolve) => { releaseCount = resolve; });
+    mockApi({
+      "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
+      "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
+      "GET /matching/transfer-candidates": ok([]),
+      "GET /matching/proposed": ok([]),
+      "GET /categories": ok([]),
+      "GET /accounts": ok([]),
+      "GET /transactions": async (init) => {
+        const query = (init.params as { query: Record<string, unknown> }).query;
+        if (query.include_total === false)
+          return ok({ items: [instanceRow()], total: null, has_more: true, limit: 50, offset: 0 });
+        if (query.needs_review) return ok({ items: [], total: 0, has_more: false, limit: 1, offset: 0 });
+        await countHeld;
+        return ok({ items: [instanceRow()], total: 120, has_more: true, limit: 1, offset: 0 });
+      },
+    });
+    renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-1" },
+    );
+    // The rows show while the count is still on its way.
+    expect(await screen.findByText("Showing 1 to 1")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next" })).toBeEnabled();
+    expect(pageQueries()[0]).toMatchObject({ include_total: false });
+    releaseCount();
+    expect(await screen.findByText("Showing 1 to 1 of 120 transactions")).toBeInTheDocument();
   });
 });

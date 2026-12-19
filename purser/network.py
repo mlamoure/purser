@@ -208,8 +208,9 @@ def port_reach(bind_address: str | None) -> PortReach:
 def reach_mode(public_url: str, bind_address: str | None) -> Reach:
     """How people and agents reach this Purser, from what the deployment says.
 
-    ``reverse_proxy``: PURSER_PUBLIC_URL is https. Purser serves plain HTTP
-    only, so something in front of it terminates TLS; who can reach that
+    ``reverse_proxy``: PURSER_PUBLIC_URL is https. Purser serves browsers and
+    agents plain HTTP only (its own HTTPS port is for native clients, #1332),
+    so something in front of it terminates TLS; who can reach that
     address is the proxy's business. Otherwise where the port is published
     (``port_reach``): ``this_machine``, ``home_network`` or ``unknown``."""
     if urlsplit(public_url).scheme.lower() == "https":

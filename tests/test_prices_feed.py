@@ -15,6 +15,7 @@ import uuid
 from datetime import date, timedelta
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -24,6 +25,8 @@ from purser.models import Event
 from tests.conftest import today
 from tests.test_feed_overlay import _feed_account, _row
 from tests.test_prices import _client, _closes, _hold, _stored, _tiingo, _windows, broker  # noqa: F401
+
+pytestmark = pytest.mark.usefixtures("no_benchmarks")
 
 
 def _symbol() -> str:
@@ -72,22 +75,30 @@ class TestFeedRowsAreFetched:
         asked: list[tuple[str, str]] = []
         result = prices.run_fetch(today=today(), client=_client(_windows(asked)))
 
-        assert sorted(asked) == [
-            (_ago(27).isoformat(), _ago(20).isoformat()),
-            (_ago(12).isoformat(), _ago(5).isoformat()),
-        ]
+        # Each zero row's date and the week before it, inside the span the
+        # feed has held the ticker, which performance asks for too (#1344):
+        # one window, from a week before its first row to today.
+        assert sorted(asked) == [(_ago(27).isoformat(), today().isoformat())]
         assert result.failed == [] and result.not_covered == []
         stored = {d for d, _c, source in _stored(symbol) if source == "tiingo"}
         assert _ago(5) in stored and _ago(20) in stored
         assert not _unpriced(symbol)  # the provider's close values the row
 
-    def test_a_row_the_feed_values_is_not_asked(self, admin_client: TestClient) -> None:
+    def test_a_row_the_feed_values_is_asked_for_performance_only(
+        self, admin_client: TestClient
+    ) -> None:
+        """A ticker the feed values is asked for its own closes (#1344: a
+        holding's total return), from a week before its first row to today
+        while the account's newest set holds it; the feed's own value stays
+        what the row is worth."""
         _tiingo(admin_client)
         symbol = _symbol()
         _feed(symbol, (3, "31.5"))
         asked: list[tuple[str, str]] = []
-        prices.run_fetch(today=today(), client=_client(_windows(asked)))
-        assert _stored(symbol) == []
+        result = prices.run_fetch(today=today(), client=_client(_windows(asked)))
+        assert asked == [(_ago(10).isoformat(), today().isoformat())]
+        assert result.failed == []
+        assert _stored(symbol) != []
 
     def test_a_symbol_that_is_no_ticker_is_never_sent(self, admin_client: TestClient) -> None:
         _tiingo(admin_client)

@@ -1,0 +1,236 @@
+import { QueryClient, QueryObserver } from "@tanstack/react-query";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { FakeLive } from "../test/live";
+import { liveBridge, livePersister } from "./live";
+
+let live: FakeLive;
+let client: QueryClient;
+const unsubscribers: (() => void)[] = [];
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  live = new FakeLive();
+  live.install();
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, persister: livePersister } } });
+});
+
+afterEach(() => {
+  unsubscribers.splice(0).forEach((stop) => stop());
+  client.clear();
+  vi.useRealTimers();
+});
+
+const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+/** An observed query reading `paths` the way a page's query does. */
+function observe(key: string, paths: string[], after?: () => Promise<unknown>) {
+  const run = vi.fn(async () => {
+    const first = await Promise.all(paths.map((path) => live.liveGet(path)));
+    return after ? [...first, await after()] : first;
+  });
+  const observer = new QueryObserver(client, { queryKey: [key], queryFn: run });
+  unsubscribers.push(observer.subscribe(() => {}));
+  return { run, observer };
+}
+
+async function connect() {
+  liveBridge.start(client, {});
+  await tick(1);
+  live.open();
+  await tick(1);
+}
+
+it("reads over HTTP until the socket is ready, then subscribes the query's GETs", async () => {
+  live.bodies.set("/accounts", [{ id: "a" }]);
+  liveBridge.start(client, {});
+  const { run, observer } = observe("accounts", ["/accounts"]);
+  await tick(1);
+  expect(live.httpReads).toEqual(["/accounts"]);
+  expect(live.socket.url.pathname).toBe("/live");
+  expect(live.socket.url.search).toBe("");
+
+  live.open();
+  await client.invalidateQueries();
+  await tick(1);
+  expect(live.httpReads).toEqual(["/accounts"]);
+  expect(live.socket.sent).toEqual([{ type: "subscribe", id: "q1", path: "/accounts", query: {} }]);
+  expect(run).toHaveBeenCalledTimes(2);
+
+  // An update re-runs the query from the pushed body: no request at all.
+  live.bodies.set("/accounts", [{ id: "a" }, { id: "b" }]);
+  live.push("/accounts");
+  await tick(50);
+  expect(run).toHaveBeenCalledTimes(3);
+  expect(observer.getCurrentResult().data).toEqual([[{ id: "a" }, { id: "b" }]]);
+  expect(live.socket.sent).toHaveLength(1);
+  expect(live.httpReads).toHaveLength(1);
+});
+
+it("asks again with the last ETag when a query is invalidated, and shares one subscription", async () => {
+  live.bodies.set("/budgets", []);
+  await connect();
+  const first = observe("first", ["/budgets"]);
+  await tick(1);
+  const second = observe("second", ["/budgets"]);
+  await tick(1);
+  // The second query reads the body the first one's subscription holds.
+  expect(live.socket.sent).toHaveLength(1);
+  expect(second.run).toHaveBeenCalledTimes(1);
+
+  await client.invalidateQueries({ queryKey: ["first"] });
+  await tick(1);
+  expect(live.socket.sent.at(-1)).toEqual({
+    type: "subscribe", id: "q1", path: "/budgets", query: {}, etag: live.etag("/budgets"),
+  });
+  expect(first.run).toHaveBeenCalledTimes(2);
+  expect(first.observer.getCurrentResult().data).toEqual([[]]);
+});
+
+it("attributes a GET made after an await to the query still fetching", async () => {
+  live.bodies.set("/accounts", [1]);
+  live.bodies.set("/accounts/a/balance", { balance: "1.00" });
+  await connect();
+  const { run } = observe("detail", ["/accounts"], () => live.liveGet("/accounts/a/balance"));
+  await tick(1);
+  live.bodies.set("/accounts/a/balance", { balance: "2.00" });
+  live.push("/accounts/a/balance");
+  await tick(50);
+  expect(run).toHaveBeenCalledTimes(2);
+});
+
+it.each(["not_live", "too_large"])("falls back to HTTP after %s, and remembers it", async (code) => {
+  await connect();
+  live.handle = (socket, frame) => {
+    if (frame.type === "subscribe") socket.receive({ type: "error", id: frame.id, code });
+  };
+  const { run } = observe("export", ["/audit/export"]);
+  await tick(1);
+  observe("export-again", ["/audit/export"]);
+  await tick(1);
+  expect(live.httpReads).toEqual(["/audit/export", "/audit/export"]);
+  expect(live.socket.sent).toHaveLength(1);
+  // Read over HTTP, refreshed by a write's row notice.
+  live.changed({ bulk: true });
+  await tick(50);
+  expect(run).toHaveBeenCalledTimes(2);
+  // Another query string of the same path is still asked for on the socket.
+  observe("export-other", ["/audit/export?limit=5"]);
+  await tick(1);
+  expect(live.socket.sent).toHaveLength(2);
+});
+
+it("re-subscribes with ETags after a reconnect and on a refetch notice", async () => {
+  live.bodies.set("/accounts", [1]);
+  await connect();
+  observe("accounts", ["/accounts"]);
+  await tick(1);
+  live.socket.onclose?.({ code: 1012 });
+  await tick(1_001);
+  expect(live.sockets).toHaveLength(2);
+  live.open();
+  await tick(1);
+  expect(live.socket.sent[0]).toEqual({
+    type: "subscribe", id: "q1", path: "/accounts", query: {}, etag: live.etag("/accounts"),
+  });
+  live.socket.receive({ type: "refetch", ids: ["q1"] });
+  await tick(1);
+  expect(live.socket.sent).toHaveLength(2);
+});
+
+it("unsubscribes once no active query reads a subscription", async () => {
+  live.bodies.set("/accounts", [1]);
+  await connect();
+  observe("accounts", ["/accounts"]);
+  await tick(1);
+  unsubscribers.splice(0).forEach((stop) => stop());
+  await tick(20_000);
+  expect(live.socket.sent.at(-1)).toEqual({ type: "unsubscribe", id: "q1" });
+});
+
+it("hands row notices and update bursts to the provider", async () => {
+  live.bodies.set("/accounts", [1]);
+  live.bodies.set("/budgets", [2]);
+  const onChanged = vi.fn();
+  const onUpdates = vi.fn();
+  liveBridge.start(client, { onChanged, onUpdates });
+  await tick(1);
+  live.open();
+  await tick(1);
+  observe("accounts", ["/accounts"]);
+  observe("budgets", ["/budgets"]);
+  await tick(1);
+  live.changed({ entities: [{ type: "account", id: "a" }], request_ids: ["r"] });
+  expect(onChanged).toHaveBeenCalledWith({
+    type: "changed", entities: [{ type: "account", id: "a" }], request_ids: ["r"], token_id: undefined,
+  });
+  live.bodies.set("/accounts", [3]);
+  live.bodies.set("/budgets", [4]);
+  live.push("/accounts");
+  await tick(10);
+  live.push("/budgets");
+  await tick(50);
+  expect(onUpdates).toHaveBeenCalledTimes(1);
+  expect([...onUpdates.mock.calls[0][0]]).toHaveLength(2);
+});
+
+it("reads over HTTP when an answer does not come, and asks again next time", async () => {
+  live.bodies.set("/accounts", [1]);
+  await connect();
+  live.handle = () => {};
+  const { run } = observe("accounts", ["/accounts"]);
+  await tick(15_001);
+  expect(run).toHaveBeenCalledTimes(1);
+  expect(live.httpReads).toEqual(["/accounts"]);
+  // The server stays silent, so this read waits again: do not await it.
+  void client.invalidateQueries();
+  await tick(1);
+  expect(live.socket.sent.filter((frame) => frame.type === "subscribe")).toHaveLength(2);
+  await tick(15_001);
+});
+
+it("waits for a tab closed for a newer one to be looked at, then reconnects slowly", async () => {
+  await connect();
+  live.socket.onclose?.({ code: 4429 });
+  await tick(120_000);
+  expect(live.sockets).toHaveLength(1);
+  expect(liveBridge.connected).toBe(false);
+  window.dispatchEvent(new Event("focus"));
+  await tick(29_000);
+  expect(live.sockets).toHaveLength(1);
+  await tick(1_001);
+  expect(live.sockets).toHaveLength(2);
+  // Evicted again: the next wait is longer.
+  live.open();
+  await tick(1);
+  live.socket.onclose?.({ code: 4429 });
+  window.dispatchEvent(new Event("focus"));
+  await tick(30_001);
+  expect(live.sockets).toHaveLength(2);
+  await tick(30_000);
+  expect(live.sockets).toHaveLength(3);
+});
+
+it("refreshes HTTP-only reads in the update batch, without cancelling one under way", async () => {
+  live.bodies.set("/accounts", [1]);
+  await connect();
+  const answer = live.handle.bind(live);
+  live.handle = () => {};
+  const { run } = observe("accounts", ["/accounts"]);
+  await tick(15_001);
+  expect(live.httpReads).toEqual(["/accounts"]);
+  live.handle = answer;
+  const invalidate = vi.spyOn(client, "invalidateQueries");
+  live.changed({ bulk: true });
+  live.changed({ bulk: true });
+  expect(invalidate).not.toHaveBeenCalled();
+  await tick(50);
+  expect(invalidate).toHaveBeenCalledTimes(1);
+  expect(invalidate.mock.calls[0][1]).toEqual({ cancelRefetch: false });
+  expect(run).toHaveBeenCalledTimes(2);
+  // The socket answered that refresh: row notices no longer refetch it.
+  expect(live.httpReads).toEqual(["/accounts"]);
+  invalidate.mockClear();
+  live.changed({ bulk: true });
+  await tick(50);
+  expect(invalidate).not.toHaveBeenCalled();
+});

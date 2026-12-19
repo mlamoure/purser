@@ -220,10 +220,15 @@ def _line_of(content: str, offset: int) -> int:
 
 
 def _parse_amount(raw: str) -> Decimal:
+    """Decimal only; an infinity or a NaN is refused as garbage is (#1401),
+    as the CSV imports refuse it, never left to fail later."""
     try:
-        return Decimal(raw.replace(",", "").replace("$", "").strip())
+        value = Decimal(raw.replace(",", "").replace("$", "").strip())
     except InvalidOperation as exc:
         raise QifParseError(f"invalid QIF amount: {raw!r}") from exc
+    if not value.is_finite():
+        raise QifParseError(f"invalid QIF amount: {raw!r}")
+    return value
 
 
 def _lenient_amount(record: dict[str, str]) -> Decimal:
@@ -346,19 +351,20 @@ def parse(
             record = {}
             split_lines.clear()
             return
-        splits = build_splits()
+        try:
+            splits = build_splits()
+            amount = _parse_amount(record.get("T") or record["U"])
+            when = parse_date(record["D"], date_format=date_format)
+        except QifParseError as exc:
+            # Name the row (#1013, #1401): the line of its date in the file.
+            raise QifParseError(f"line {_line_of(content, date_offset)}: {exc}") from None
         split_lines.clear()
         # With split lines, L is only a summary (--Split--, or in some
         # exporters the first line's category): the lines categorize the row.
         category, transfer = (None, None) if splits else parse_category_label(record.get("L", ""))
-        try:
-            when = parse_date(record["D"], date_format=date_format)
-        except QifParseError as exc:
-            # Name the row (#1013): the line of its date in the file.
-            raise QifParseError(f"line {_line_of(content, date_offset)}: {exc}") from None
         txn = QifTransaction(
             date=when,
-            amount=_parse_amount(record.get("T") or record["U"]),
+            amount=amount,
             payee=record.get("P", "").strip() or None,
             memo=record.get("M", "").strip() or None,
             category=category,

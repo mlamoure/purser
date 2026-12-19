@@ -160,7 +160,7 @@ def create_transfer(
         specs=specs,
         date=date,
         payee_name=payee_name,
-        description=description or f"Transfer {from_account.name} -> {to_account.name}",
+        description=description,
         requested_status=requested_status,
         origin=origin,
         token=token,

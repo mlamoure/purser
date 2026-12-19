@@ -1844,6 +1844,64 @@ def transfer_sentence(
     )
 
 
+def rule_names(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, tuple[str, str]]:
+    """Each rule's type and short name, what it matches → what it does ("Whole Foods →
+    Groceries", "WHOLEFDS → Whole Foods"; a transfer_link rule its sentence),
+    for the rows it touched (#1484): one read for the rules and one for the
+    accounts they name. Any state: an archived rule is still named."""
+    from purser.ledger.accounts import SECURITIES_PATH
+
+    rules = list(session.scalars(select(Rule).where(Rule.id.in_(set(ids))))) if ids else []
+    account_ids = {
+        a for rule in rules for a in (*(rule.account_ids or []), rule.category_id) if a is not None
+    }
+    names = (
+        {
+            account.id: account
+            for account in session.scalars(select(Account).where(Account.id.in_(account_ids)))
+        }
+        if account_ids
+        else {}
+    )
+    out: dict[uuid.UUID, tuple[str, str]] = {}
+    for rule in rules:
+        if rule.type == TYPE_TRANSFER_LINK:
+            out[rule.id] = (rule.type, rule_sentence(session, rule) or "a transfer rule")
+            continue
+        if rule.match_text:
+            subject = rule.match_text
+        elif rule.account_ids:
+            subject = " or ".join(names[a].name for a in rule.account_ids if a in names)
+        elif any(
+            v is not None
+            for v in (
+                rule.amount_exact,
+                rule.amount_min,
+                rule.amount_max,
+                rule.direction,
+                rule.effective_from,
+            )
+        ):
+            # Matched on amount, direction or date only: no words to quote.
+            subject = "a rule"
+        else:
+            subject = "every transaction"
+        if rule.type == TYPE_RENAME:
+            target = rule.payee_name or "?"
+        else:
+            category = names.get(rule.category_id) if rule.category_id else None
+            if category is None:
+                target = "?"
+            elif str(category.path) == SECURITIES_PATH:
+                target = "Securities trade"
+            elif category.is_virtual:
+                target = category.name
+            else:
+                target = f"[{category.name}]"
+        out[rule.id] = (rule.type, f"{subject} → {target}")
+    return out
+
+
 def rule_sentence(session: Session, rule: Rule) -> str | None:
     """:func:`transfer_sentence` for a stored rule; None for other types."""
     if rule.type != TYPE_TRANSFER_LINK or rule.pair_account_a is None:

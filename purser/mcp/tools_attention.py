@@ -55,7 +55,14 @@ from purser.privacy import NOTHING, Emits
 # the first round measures about 15,020 and with every type but split
 # entries about 13,840, so the budget is 15,000 and the same holds: only
 # the last type gives up its first item when every type is busy.
-BUDGET_CHARS = 15000
+# Since #1457 (decision 399) there are fifteen: Stale prices (about 640
+# characters as a group with its first item: one account, its stale line
+# and one Record price call); an occurrence a schedule entered (#1453,
+# decision 398) is an Unmatched entries item, no new group. With all
+# fifteen busy the first round measures about 15,720 and with every type
+# but split entries about 14,540, so the budget is 15,700 and the same
+# holds.
+BUDGET_CHARS = 15700
 DEFAULT_LIMIT = 3
 
 _ITEM = "groups[].items[]"
@@ -103,6 +110,15 @@ class AttentionCombination(TypedDict):
     total: NotRequired[str | None]
     difference: NotRequired[str | None]
     same_payee: bool
+
+
+class AttentionStaleHolding(TypedDict):
+    """A line valued at a stale price (#1457): its symbol, the date of the
+    price it is valued at, and its value at that price."""
+
+    symbol: str
+    price_as_of: str
+    value: str | None
 
 
 class AttentionItem(TypedDict):
@@ -161,6 +177,10 @@ class AttentionItem(TypedDict):
     # and the warning to show; ``account`` is the closed account's path.
     rule: NotRequired[str]
     message: NotRequired[str]
+    # Stale prices (#1457): the account's lines valued at a stale price, the
+    # first five, largest first; holding_count when there are more.
+    holdings: NotRequired[list[AttentionStaleHolding]]
+    holding_count: NotRequired[int]
 
 
 class AttentionAccount(TypedDict):
@@ -425,9 +445,12 @@ async def needs_attention(
     payments, deposits and transfers past their date with nothing recorded
     yet: a schedule's occurrence, a one-off planned ahead, an uncleared
     imported row), unmatched_entries (a manual transaction recorded after the
-    fact that no bank row has matched, only the entry match window plus 2
-    days past it (7 by default): nothing is owed, its bank row is what is
-    missing), reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
+    fact, or a schedule's occurrence entered on its date, that no bank row
+    has matched, only the entry match window plus 2 days past it (7 by
+    default): for a manual transaction nothing is owed, its bank row is what
+    is missing; for a scheduled one ask whether it was paid, paid from
+    another account or came in at another amount),
+    reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
     rows with the opposite sign, so it may have changed how it signs
     amounts; the item carries pairs, advice and the account's settings_url;
     tell the person, never change a setting yourself; Acknowledge once they
@@ -454,7 +477,13 @@ async def needs_attention(
     item with rows, oldest_date, newest_date and q, the search_transactions
     q that lists them; categorize them with update_transaction or a rule;
     its actions, Snooze 30d and Don't show this again, are
-    dismiss_recommendation calls, for when the person says so). Done for
+    dismiss_recommendation calls, for when the person says so), stale_prices
+    (one item per brokerage account whose holdings are valued at a price
+    older than the price_stale_days setting: account, holdings (the first 5
+    lines, each symbol, price_as_of and value at that price; holding_count
+    when more); url opens the account's holdings; Record price is
+    record_price, needing the date and close, and the symbol when the item
+    names several; ask the person for the price, never guess one). Done for
     you (done):
     confirmed_automatically (what schedules' rules confirmed and the rows the
     import matched to a split entry in the last 7 days; nothing to decide —

@@ -233,6 +233,9 @@ and the bank's (Purser counts the money in transit).
   amount and its own **Keep** ("the feed won't send this row",
   `POST /merges/keep`, MCP `keep_split_entries`; `GET /merges?account=`
   marks it `no_counterpart` and counts such entries in `reconcile_count`).
+  When a split has lines on several accounts (a paycheck with lines to a
+  retirement plan and a savings account, say), name the account whose line
+  you keep with `account`.
   A split you make by editing a file-imported transaction can also wait
   for the destination's bank row. Its waiting lines appear in **Merge…**
   and qualify for **Account reconciliation** by the same timing and receipt
@@ -260,12 +263,12 @@ and the bank's (Purser counts the money in transit).
 
 **Remove split** in the editor, `DELETE /transactions/{id}/split` or MCP
 `unsplit_transaction` turns the row back into one category — the one you
-give, else the uncategorized placeholder. A split whose account line a row
-settles is unmerged first. A row that comes back with no category
+give, else the uncategorized placeholder. If a bank row has settled an
+account line, choose **Unmerge** before removing the split. A row that comes back with no category
 [needs review](../../how-to/review-new-transactions/) again, as any bank row
 with no category does.
 
-## Split like last time
+## Recommended split
 
 When a new bank row arrives from a payee you (or your agent) split on that
 account before, for a similar amount, Purser puts a **split** card in the
@@ -278,8 +281,14 @@ amount difference on the largest category line, and an account line settled
 by the one row on that account that exactly matches it, when there is
 exactly one. **Split like this** applies it; **Edit…** opens the editor prefilled and
 saves through the card; reject remembers your answer for that row, or for
-the payee on that account. The row itself carries a **Split like last
-time?** tag in its register, which opens the same card in place. A payee includes every name a
+the payee on that account. The row itself shows **Recommended split** in its
+Category cell in the register: pointing at it or tabbing to it previews the
+lines, their total (the row's amount) and the split they were copied from,
+and clicking it opens the same card in place. While a match is proposed for
+the row (**Recommended match**) the split is not offered, in the register or
+in the inbox: the match decides what the row becomes. **Not this one** brings
+the split back; **Match** withdraws it, and undoing the match brings it
+back. A payee includes every name a
 [rename rule](../../how-to/rules/#renaming-consolidates-history-not-just-new-rows) merged into it, so a payroll your bank
 words several ways counts as one payee, for the card and for a rejection. A
 card is never applied on its own, and a split a QIF import brought in never

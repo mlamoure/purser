@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.encoders import jsonable_encoder
@@ -143,7 +144,11 @@ def create_app() -> FastAPI:
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         # Starlette does not propagate lifespan into mounted apps; enter the
         # MCP app's own lifespan so its session manager runs in this loop.
-        async with mcp_wrapper.app.lifespan(mcp_wrapper.app), live_listener.running():
+        async with (
+            mcp_wrapper.app.lifespan(mcp_wrapper.app),
+            live_listener.running(),
+            live_hub.running(),
+        ):
             yield
 
     app = FastAPI(
@@ -160,6 +165,21 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
     app.state.agent_ui_listener = live_listener
+    from purser.live import topics as live_topics
+    from purser.live.hub import Hub
+    from purser.live.routes import router as client_live_router
+
+    # /live (#1331): one hub per serve process, fed by the same listener.
+    live_hub = Hub(app, live_listener)
+    app.state.live_hub = live_hub
+
+    def openapi() -> dict[str, Any]:
+        # Each GET's live declaration (x-purser-live) is part of the spec.
+        if app.openapi_schema is None:
+            app.openapi_schema = live_topics.annotate(app, FastAPI.openapi(app))
+        return app.openapi_schema
+
+    app.openapi = openapi  # type: ignore[method-assign]
 
     from purser.admin import security
     from purser.admin.throttle import LoginThrottle
@@ -221,6 +241,7 @@ def create_app() -> FastAPI:
 
     app.add_exception_handler(expected_service.AlreadySettled, settled_handler)
 
+    from purser.admin.oauth import discovery_router, oauth_router
     from purser.admin.routes import audit_router, auth_router, tokens_router, users_router
     from purser.agent_ui.errors import RequestError
     from purser.api.accounts import categories_router
@@ -231,12 +252,15 @@ def create_app() -> FastAPI:
     from purser.api.attention import router as attention_router
     from purser.api.budgets import router as budgets_router
     from purser.api.categorize import router as categorize_router
+    from purser.api.charts import router as charts_router
     from purser.api.config import clock_router
     from purser.api.config import router as config_router
+    from purser.api.connect import router as connect_router
     from purser.api.csv_import import router as csv_router
     from purser.api.expected import router as expected_router
     from purser.api.feed import router as feed_router
     from purser.api.historical_edits import router as historical_edits_router
+    from purser.api.investments import router as investments_router
     from purser.api.loans import router as loans_router
     from purser.api.lots import router as lots_router
     from purser.api.matching import router as matching_router
@@ -259,7 +283,10 @@ def create_app() -> FastAPI:
     from purser.api.webhooks import router as webhooks_router
 
     app.include_router(auth_router)
+    app.include_router(discovery_router)
+    app.include_router(oauth_router)
     app.include_router(live_router)
+    app.include_router(client_live_router)
     app.include_router(users_router)
     app.include_router(tokens_router)
     app.include_router(audit_router)
@@ -283,7 +310,9 @@ def create_app() -> FastAPI:
     app.include_router(suggestions_router)
     app.include_router(attention_router)
     app.include_router(forecast_router)
+    app.include_router(charts_router)
     app.include_router(networth_router)
+    app.include_router(investments_router)
     app.include_router(holdings_router)
     app.include_router(positions_router)
     app.include_router(lots_router)
@@ -301,6 +330,7 @@ def create_app() -> FastAPI:
     app.include_router(presentation_router)
     app.add_exception_handler(RequestError, request_error)
     app.include_router(clock_router)
+    app.include_router(connect_router)
 
     @app.api_route("/mcp", methods=["GET", "POST", "DELETE"], include_in_schema=False)
     async def mcp_no_slash() -> RedirectResponse:
@@ -311,6 +341,7 @@ def create_app() -> FastAPI:
     app.mount("/mcp", mcp_wrapper)
 
     @app.get("/llms.txt", tags=["meta"], response_class=PlainTextResponse)
+    @live_topics.live()
     async def llms_txt() -> str:
         """Agent-facing tool guide, generated from the same source as the
         MCP describe tool."""
@@ -325,11 +356,13 @@ def create_app() -> FastAPI:
         status_code=307,
         responses={307: {"description": "Redirect to the Corresponding Source"}},
     )
+    @live_topics.not_live("redirect, not a read")
     def source() -> RedirectResponse:
         """Redirect to this instance's configured source code URL."""
         return RedirectResponse(get_settings().source_url, status_code=307)
 
     @app.get("/healthz", tags=["meta"])
+    @live_topics.live()
     def healthz(session: DbSession) -> JSONResponse:
         """Liveness and readiness, and which build answers (#951): the
         version, the commit and build time the image was stamped with

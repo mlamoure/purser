@@ -750,9 +750,7 @@ def test_a_held_leg_skips_categorization_and_links_through_a_description_edit(
     if day1_state == "confirmed":
         response = client.post(f"/matching/{first_match}/confirm")
         assert response.status_code == 200, response.text
-    correction = client.patch(
-        f"/transactions/{held_row}", json={"description": "Revised description"}
-    )
+    correction = client.patch(f"/transactions/{held_row}", json={"payee": "Revised description"})
     assert correction.status_code == 200, correction.text
 
     # An applicable rule leaves the held bank line alone.

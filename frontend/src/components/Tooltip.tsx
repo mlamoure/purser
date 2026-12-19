@@ -169,18 +169,22 @@ export function FollowCard({
   top,
   width,
   hidden,
+  pinned = false,
   children,
 }: {
   left: number;
   top: number;
   width: number;
   hidden: boolean;
+  /** Kept open by a click until Esc or a click elsewhere (#1442). */
+  pinned?: boolean;
   children: React.ReactNode;
 }) {
   return (
     <div
       aria-hidden="true"
       data-testid="chart-day-card"
+      data-pinned={pinned || undefined}
       className={cn(DETAIL, "pointer-events-none absolute z-30", hidden ? "hidden" : "flex flex-col gap-1")}
       style={{ left, top, width }}
     >

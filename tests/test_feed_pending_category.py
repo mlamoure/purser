@@ -246,6 +246,17 @@ class TestTheChoiceCarries:
         row = feed.only_row()
         assert (row["category_path"], row["category_source"]) == (PETS, "person")
 
+    def test_a_pending_rows_source_is_listed_without_asking_for_it(self, feed: Feed) -> None:
+        """The register's "Confirm category" reads a pending bank row's
+        source, so the list fills it without ``with_category_provenance``
+        (#1484); a posted row's waits for the flag."""
+        feed.rule("Example Vet", DINING)
+        feed.sync([_pending()])
+        resp = feed.client.get("/transactions", params={"account": CHECKING})
+        assert resp.status_code == 200, resp.text
+        (row,) = resp.json()["items"]
+        assert (row["status"], row["category_source"]) == ("pending", "rule")
+
     def test_the_next_row_of_the_payee_learns_it(
         self, feed: Feed, posted_as: Callable[[dict[str, Any]], dict[str, Any]]
     ) -> None:
@@ -431,7 +442,7 @@ class TestARuleOrMemorysAnswerIsAskedAgain:
         feed.sync([_pending()])
         pending = feed.only_row()
         assert (pending["category_path"], pending["category_source"]) == (DINING, "rule")
-        edit = {"category": DINING} if confirm else {"description": "Receipt checked"}
+        edit = {"category": DINING} if confirm else {"memo": "Receipt checked"}
         response = feed.client.patch(f"/transactions/{pending['id']}", json=edit)
         assert response.status_code == 200, response.text
         assert feed.only_row()["category_source"] == ("person" if confirm else "rule")

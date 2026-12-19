@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
 import { routeOverview } from "../../test/overview";
-import { netWorthHistoryOut } from "../../test/fixtures";
+import { netWorthChartOut } from "../../test/fixtures";
 import { NetWorthCard } from "./NetWorthCard";
 
 const potential = (overrides = {}) => ({
@@ -16,10 +16,10 @@ const potential = (overrides = {}) => ({
   ...overrides,
 });
 
-/** The query of each /networth/history read, in order. */
+/** The query of each net worth chart read, in order. */
 function historyCalls() {
   return apiMock.GET.mock.calls
-    .filter(([path]) => path === "/networth/history")
+    .filter(([path]) => path === "/charts/net-worth")
     .map(([, init]) => (init as { params: { query: { range?: string } } }).params.query);
 }
 
@@ -29,8 +29,7 @@ const buttons = (card: HTMLElement) =>
 describe("NetWorthCard", () => {
   it("shows the figure, the server's change over a year, and Assets and Liabilities", async () => {
     routeOverview({
-      networth: { as_of: "2026-11-17", breakdown: [], net_worth: "1120.00", assets: "1500.00", liabilities: "380.00" },
-      history: netWorthHistoryOut(),
+      netWorth: netWorthChartOut({ net_worth: "1120.00", assets: "1500.00", liabilities: "-380.00" }),
     });
     renderWithProviders(<NetWorthCard />);
 
@@ -50,8 +49,8 @@ describe("NetWorthCard", () => {
 
   it("shows a fall in red with its sign", async () => {
     routeOverview({
-      history: netWorthHistoryOut({
-        points: [{ date: "2025-11-17", net_worth: "500.00" }, { date: "2026-11-17", net_worth: "250.00" }],
+      netWorth: netWorthChartOut({
+        points: [{ date: "2025-11-17", value: "500.00" }, { date: "2026-11-17", value: "250.00" }],
         change: "-250.00",
         change_pct: "-50.00",
       }),
@@ -65,8 +64,8 @@ describe("NetWorthCard", () => {
   it("switches the range and reads that window", async () => {
     routeOverview({
       over: {
-        "GET /networth/history": (init) =>
-          ok(init.params?.query?.range === "ytd" ? netWorthHistoryOut({ range: "ytd", start: "2026-01-01" }) : netWorthHistoryOut()),
+        "GET /charts/net-worth": (init) =>
+          ok(init.params?.query?.range === "ytd" ? netWorthChartOut({ range: "ytd", start: "2026-01-01" }) : netWorthChartOut()),
       },
     });
     renderWithProviders(<NetWorthCard />);
@@ -77,7 +76,7 @@ describe("NetWorthCard", () => {
   });
 
   it("opens at the window the address names", async () => {
-    routeOverview({ over: { "GET /networth/history": (init) => ok(netWorthHistoryOut({ range: init.params?.query?.range as "6m" })) } });
+    routeOverview({ over: { "GET /charts/net-worth": (init) => ok(netWorthChartOut({ range: init.params?.query?.range as "6m" })) } });
     renderWithProviders(<NetWorthCard />, { route: "/?networth=6m" });
     expect(await screen.findByTestId("networth-change")).toHaveTextContent("in the past 6 months");
     expect(historyCalls()).toEqual([{ range: "6m" }]);
@@ -89,12 +88,12 @@ describe("NetWorthCard", () => {
     const held = new Promise<void>((r) => (release = r));
     routeOverview({
       over: {
-        "GET /networth/history": async (init) => {
+        "GET /charts/net-worth": async (init) => {
           if (init.params?.query?.range === "ytd") {
             await held;
-            return ok(netWorthHistoryOut({ range: "ytd", start: "2026-01-01" }));
+            return ok(netWorthChartOut({ range: "ytd", start: "2026-01-01" }));
           }
-          return ok(netWorthHistoryOut());
+          return ok(netWorthChartOut());
         },
       },
     });
@@ -121,10 +120,10 @@ describe("NetWorthCard", () => {
     const held = new Promise<void>((r) => (release = r));
     routeOverview({
       over: {
-        "GET /networth/history": async (init) => {
-          if (init.params?.query?.range === "6m") return ok(netWorthHistoryOut({ range: "6m", start: "2026-05-17" }));
+        "GET /charts/net-worth": async (init) => {
+          if (init.params?.query?.range === "6m") return ok(netWorthChartOut({ range: "6m", start: "2026-05-17" }));
           await held;
-          return ok(netWorthHistoryOut());
+          return ok(netWorthChartOut());
         },
       },
     });
@@ -141,12 +140,12 @@ describe("NetWorthCard", () => {
 
   it("offers only the windows a short history covers, and opens at All", async () => {
     routeOverview({
-      history: netWorthHistoryOut({
+      netWorth: netWorthChartOut({
         range: "all",
         start: "2026-10-08",
         history_start: "2026-10-08",
         ranges: ["1m", "all"],
-        points: [{ date: "2026-10-08", net_worth: "0.00" }, { date: "2026-11-17", net_worth: "20.00" }],
+        points: [{ date: "2026-10-08", value: "0.00" }, { date: "2026-11-17", value: "20.00" }],
         change: "20.00",
         change_pct: null,
       }),
@@ -162,17 +161,16 @@ describe("NetWorthCard", () => {
   it("reaches back past ten years, with 5Y and 10Y offered", async () => {
     routeOverview({
       over: {
-        "GET /networth/history": (init) =>
+        "GET /charts/net-worth": (init) =>
           ok(
-            netWorthHistoryOut({
+            netWorthChartOut({
               range: (init.params?.query?.range as "all" | undefined) ?? "1y",
               history_start: "2003-04-01",
               ranges: ["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"],
               ...(init.params?.query?.range === "all"
                 ? {
                     start: "2003-04-01",
-                    interval_days: 30,
-                    points: [{ date: "2003-04-01", net_worth: "1000.00" }, { date: "2026-11-17", net_worth: "1500.00" }],
+                    points: [{ date: "2003-04-01", value: "1000.00" }, { date: "2026-11-17", value: "1500.00" }],
                     change: "500.00",
                     change_pct: "50.00",
                   }
@@ -192,12 +190,12 @@ describe("NetWorthCard", () => {
 
   it("shows no switch when the history covers one window", async () => {
     routeOverview({
-      history: netWorthHistoryOut({
+      netWorth: netWorthChartOut({
         range: "all",
         start: "2026-11-01",
         history_start: "2026-11-01",
         ranges: ["all"],
-        points: [{ date: "2026-11-01", net_worth: "5.00" }, { date: "2026-11-17", net_worth: "20.00" }],
+        points: [{ date: "2026-11-01", value: "5.00" }, { date: "2026-11-17", value: "20.00" }],
         change: "15.00",
         change_pct: "300.00",
       }),
@@ -219,7 +217,7 @@ describe("NetWorthCard", () => {
 
   it("draws no chart and no change from a single data point", async () => {
     routeOverview({
-      history: netWorthHistoryOut({ points: [{ date: "2026-11-17", net_worth: "20.00" }], ranges: ["all"], range: "all" }),
+      netWorth: netWorthChartOut({ points: [{ date: "2026-11-17", value: "20.00" }], ranges: ["all"], range: "all" }),
     });
     renderWithProviders(<NetWorthCard />);
     expect(await screen.findByText("Not enough history yet to draw a trend.")).toBeInTheDocument();
@@ -228,7 +226,7 @@ describe("NetWorthCard", () => {
   });
 
   it("shows a failed history read as an error", async () => {
-    routeOverview({ over: { "GET /networth/history": fail(500, "database unavailable") } });
+    routeOverview({ over: { "GET /charts/net-worth": fail(500, "database unavailable") } });
     renderWithProviders(<NetWorthCard />);
     expect(await screen.findByText("Could not load the net worth history: database unavailable")).toBeInTheDocument();
   });

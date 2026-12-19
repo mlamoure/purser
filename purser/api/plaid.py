@@ -29,6 +29,7 @@ from purser.config import get_settings
 from purser.crypto import EncryptionKeyMissing
 from purser.db import DbSession
 from purser.feed import plaid_link
+from purser.live.topics import CLOCK, FEEDS, SETTINGS, live
 
 UNAVAILABLE = "Plaid is not available in this version of Purser."
 
@@ -155,6 +156,7 @@ def _error(exc: Exception) -> HTTPException:
 
 
 @router.get("", dependencies=[disclose(NOTHING)])
+@live(FEEDS, SETTINGS)
 def plaid_status(token: AdminToken, session: DbSession) -> PlaidStatusOut:
     """Whether Plaid keys are set (never the keys), the environment, Purser's
     estimated Item count, the links it holds and its latest link sessions
@@ -229,6 +231,7 @@ def start_plaid_link(
 
 
 @router.get("/links/{session_id}", dependencies=[disclose(NOTHING)])
+@live(FEEDS, CLOCK)
 def get_plaid_link(
     session_id: uuid.UUID, token: AdminSessionToken, session: DbSession
 ) -> PlaidSessionOut:

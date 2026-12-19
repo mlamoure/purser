@@ -75,9 +75,10 @@ export const payoff: PayoffOut = {
     original: {
       ...curve("2053-05-01", "560672.48", "560672.48"),
       points: [
-        { date: terms.started_on, balance_owed: "450000.00", cumulative_interest: null },
-        { date: asOf, balance_owed: "430000.00", cumulative_interest: null },
-        { date: "2053-05-01", balance_owed: "0.00", cumulative_interest: null },
+        { date: terms.started_on, balance_owed: "450000.00", cumulative_interest: "0.00" },
+        { date: "2026-10-31", balance_owed: "431000.00", cumulative_interest: "84500.00" },
+        { date: "2026-11-30", balance_owed: "430000.00", cumulative_interest: "86800.00" },
+        { date: "2053-05-01", balance_owed: "0.00", cumulative_interest: "560672.48" },
       ],
     },
     what_if: null,

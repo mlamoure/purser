@@ -1,6 +1,6 @@
 ---
 title: Set up Purser with your AI
-description: Step-by-step instructions an AI agent follows to take a machine with Docker to a running Purser, on that machine or the home network, with itself connected over MCP.
+description: Give your agent these instructions to install Purser with Docker, connect over MCP and verify your setup.
 ---
 
 This page is written for an AI agent (Claude Code, Codex, an OpenClaw agent or
@@ -72,6 +72,7 @@ docker version --format '{{.Server.Os}}/{{.Server.Arch}}'
 docker compose version
 curl --version | head -n 1
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8000/
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8443/
 docker volume ls --filter name=purser-pgdata --format '{{.Name}}'
 ```
 
@@ -81,6 +82,7 @@ docker volume ls --filter name=purser-pgdata --format '{{.Name}}'
 | Compose | `Docker Compose version v2` or later | `'compose' is not a docker command`: see [No Docker yet](#no-docker-yet). |
 | curl | any version | Install curl, or ask the human to. |
 | Port 8000 | `000` (nothing answers) | Another program uses port 8000. Pick another port, for example 8010, check it the same way, and use it wherever this page says 8000. Step 4 records it. |
+| Port 8443 | `000` (nothing answers) | Another program uses port 8443, which Purser's apps connect to over HTTPS. Pick another port, for example 8453, and check it the same way. Step 4 records it. |
 | Existing volume | no output | An earlier Purser install exists. Stop and ask the human; an existing database needs its original encryption key, not a new one. |
 
 You do not need Git, Python, Node or a database on the host, and nothing is
@@ -96,7 +98,7 @@ Docker already works, and it stops with instructions if Docker Desktop or
 OrbStack is installed but not running:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.5/scripts/install-docker-macos.sh
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.6/scripts/install-docker-macos.sh
 bash install-docker-macos.sh
 ```
 
@@ -129,17 +131,17 @@ into it:
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.5/docker-compose.yml
-grep -c 'image: ghcr.io/mlamoure/purser:v2026.12.5' docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.6/docker-compose.yml
+grep -c 'image: ghcr.io/mlamoure/purser:v2026.12.6' docker-compose.yml
 ```
 
 If `mkdir` reports that `purser` already exists, stop and ask the human: it may
 hold an earlier installation and its key. The last command must print `1`.
 Every later command runs in this `purser` directory.
 
-This page installs the latest release, 2026.12.5. Each release has its own
+This page installs the latest release, 2026.12.6. Each release has its own
 compose file at the same address under its own tag (`vYYYY.M.PATCH`), and that
-file names the matching image, here `ghcr.io/mlamoure/purser:v2026.12.5`,
+file names the matching image, here `ghcr.io/mlamoure/purser:v2026.12.6`,
 published for linux/amd64 and linux/arm64.
 
 ## 3. Pull the images
@@ -189,6 +191,7 @@ each (never open the file to do it):
 | When | Append to `.env` |
 | --- | --- |
 | Port 8000 was taken in step 1 | `echo 'PURSER_HOST_PORT=8010' >> .env`, with the port you chose |
+| Port 8443 was taken in step 1 | `echo 'PURSER_HTTPS_HOST_PORT=8453' >> .env`, with the port you chose |
 | The household's time zone is not UTC | `echo 'PURSER_TIMEZONE=America/New_York' >> .env`, with the IANA name of the zone the human lives in. `timedatectl show -p Timezone --value` (Linux) or `readlink /etc/localtime` (macOS) shows the host's; ask if the host's zone is UTC or you are unsure. |
 
 Purser uses the time zone to decide which day a bill is due and when the daily
@@ -400,7 +403,8 @@ Otherwise show the human the plan as a table (bank, the bank's name for the
 account, proposed name, proposed type) and ask them to confirm or correct it.
 Say these three things with it:
 
-- The account type cannot be changed after mapping, so it is worth a look.
+- After mapping, the type can change only among checking, savings and cash,
+  so it is worth a look.
 - A line with `confident: false` is one where the bank's data does not settle
   what the account is: ask what it is instead of offering the proposal. When
   the line has a `note`, the bank names a cash product but also lists
@@ -445,6 +449,13 @@ answers on, and that their encryption key and admin password are the two
 secrets only they hold.
 
 ## 10. Optional next steps
+
+Recommend an app for the computer the person uses each day, which may
+differ from the server. On Linux, offer the [Purser for Linux early
+preview and pairing instructions](../../how-to/clients/). Let the person
+verify the server and sign in themselves. On a Mac, recommend the web app
+and mention that Purser for Mac is coming soon. Everyone can keep using
+the web app at the address from step 6.
 
 - **Live bank data**: if SimpleFIN was skipped, the human connects it later
   under **Settings**, then **Connections**, by pasting a setup token there. Details:
@@ -508,11 +519,22 @@ What to know, and to tell the human:
   are refused, and so is a malformed line: Purser then does not start, and its
   log names the entry. Give the machine a fixed address in the router so that
   it does not change.
-- **Plain HTTP.** On the home network the admin password and your token travel
-  unencrypted. That is the supported setup for a network the human trusts.
-  Purser has no certificate support of its own; a human who wants encryption,
-  or access from outside the home, puts their own HTTPS reverse proxy in front
-  ([Put Purser behind a reverse proxy](../../how-to/reverse-proxy/)).
+- **Plain HTTP for browsers and agents.** On the home network the admin
+  password and your token travel unencrypted. That is the supported setup for
+  a network the human trusts. A human who wants encryption for the browser and
+  agents, or access from outside the home, puts their own HTTPS reverse proxy
+  in front ([Put Purser behind a reverse proxy](../../how-to/reverse-proxy/)).
+- **HTTPS for Purser's apps.** The native Purser apps never use plain HTTP:
+  they connect to the HTTPS port (8443, or the `PURSER_HTTPS_HOST_PORT` you
+  chose), published on the same addresses. Its certificate comes from a
+  certificate authority Purser creates for itself, and an app trusts it only
+  after pairing with **Settings**, **Agents & API**, **Signed-in devices**, **Connect a
+  device**, or with the QR code
+  `docker compose exec purser purser admin connect-link` prints on the Docker
+  host, which does not depend on the network. A browser opened at that port
+  warns; that is expected, and the browser stays on the HTTP address. Never
+  tell the human to add Purser's certificate to the computer's or browser's
+  trusted certificates.
 - **The setup page is open, the setup is not.** Until the admin account
   exists, anyone who can reach the address sees the first-run wizard, but
   creating the admin needs the setup code from Purser's log (step 6). Hand
@@ -663,7 +685,7 @@ Read the application log with `docker compose logs purser --tail 50`.
 | The container restarts and the log shows `PURSER_ENCRYPTION_KEY is not set (nor PURSER_ENCRYPTION_KEY_FILE)` | No `.env` with a key in the `purser` directory: step 4 did not finish, or the file was removed or edited. Compose starts the containers without a key; Purser itself refuses. | For a new installation, repeat step 4 in the `purser` directory. For one that has run before, have the human put the key they stored back into `.env`. Then run `docker compose up -d`. |
 | The log shows `PURSER_ENCRYPTION_KEY is not a valid Fernet key` and the container restarts | The value is truncated or not a Purser key. | Have the human compare `.env` with the stored key. |
 | The log shows `PURSER_ENCRYPTION_KEY does not match this database` with two fingerprints | The database volume was created with a different key, usually an earlier install. | Stop. Ask the human for the original key. Never delete the volume to get past this. |
-| `docker compose up` fails with `port is already allocated` or `address already in use` | Another program uses the host port. | Append `PURSER_HOST_PORT=8010` (or another free port) to `.env`, run `docker compose up -d` again, and use that port wherever this page says 8000. |
+| `docker compose up` fails with `port is already allocated` or `address already in use` | Another program uses one of the host ports: 8000, or 8443 (the HTTPS port for Purser's apps). The message names it. | For 8000, append `PURSER_HOST_PORT=8010` (or another free port) to `.env`, run `docker compose up -d` again, and use that port wherever this page says 8000. For 8443, append `PURSER_HTTPS_HOST_PORT=8453` (or another free port) and run `docker compose up -d` again. |
 | The log shows `PURSER_TIMEZONE must be an IANA time zone name` | The zone name in `.env` is not an IANA name. | Ask the human to correct the `PURSER_TIMEZONE` line (for example `America/New_York`), then `docker compose up -d`. |
 | `/healthz` gets no answer | The app is still starting or exited. | Wait for the loop in step 5; then check `docker compose ps` and the log. |
 | `/healthz` returns HTTP 503 with `{"status":"error","database":"down"}` | Purser cannot reach PostgreSQL. | Check `docker compose ps postgres` and `docker compose logs postgres`. |

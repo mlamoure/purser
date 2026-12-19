@@ -1,14 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Navigate, useLocation, useSearchParams } from "react-router-dom";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
 import { formatMoney } from "../../lib/money";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
+import { RowMenu } from "../../components/RowMenu";
 import { QueryState } from "../../components/QueryState";
 import { capitalize } from "../../lib/labels";
 import { accountNamesQuery, usePathNames } from "../../lib/names";
+import { SettingsTabs } from "./Layout";
 import { actionWords, predicateWords } from "./ruleSentence";
 
 type RuleState = "draft" | "active" | "disabled" | "archived";
@@ -66,23 +68,48 @@ export const rulesQuery = {
   },
 };
 
-const GROUPS: { type: string; title: string; help: string }[] = [
+/** A kind of rule and its card, one per tab (#1488): Categorize, Rename,
+ * Transfers, each at its own path under /settings/rules. */
+const GROUPS: { type: RuleKind; path: string; title: string; help: string }[] = [
   {
     type: "transfer_link",
+    path: "transfers",
     title: "Transfers",
     help: "Pairs of transactions on two of your accounts that Purser links as one transfer, or a split's account line and the row that settles it. Made when you tick \"Link these automatically from now on\" as you link two transactions.",
   },
   {
     type: "categorize",
+    path: "",
     title: "Categorize",
     help: "Transactions a rule files to a category (or marks as a securities trade) as they arrive. In evaluation order: within a kind, the first match wins.",
   },
   {
     type: "rename",
+    path: "rename",
     title: "Rename",
     help: "Payees a rule renames as transactions arrive.",
   },
 ];
+
+export type RuleKind = "categorize" | "rename" | "transfer_link";
+
+/** The tab a kind of rule lives on: /settings/rules for Categorize. */
+const tabPath = (kind: string) => {
+  const path = GROUPS.find((g) => g.type === kind)?.path ?? "";
+  return `/settings/rules${path ? `/${path}` : ""}`;
+};
+
+/** Settings -> Rules' tabs (#1488, D6): Categorize, Rename and Transfers, each
+ * label with that kind's live rules (every state but deleted). */
+export function RulesTabs() {
+  const rules = useQuery(rulesQuery);
+  const counts = rules.data
+    ? Object.fromEntries(
+        GROUPS.map((g) => [g.path, rules.data.filter((r) => r.type === g.type && r.state !== "archived").length]),
+      )
+    : undefined;
+  return <SettingsTabs counts={counts} />;
+}
 
 /** The count a refusal asks to confirm ("... would link 3 ..."), if any. */
 function confirmCount(message: string): number | null {
@@ -93,19 +120,21 @@ function confirmCount(message: string): number | null {
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /**
- * Settings -> Rules (decision 241): Transfers, Categorize and Rename. A
+ * Settings -> Rules (decision 241): one kind of rule per tab (#1488),
+ * Categorize, Rename or Transfers, each today's card for that kind. A
  * draft never executes; a paused rule neither. Activating or editing a
  * transfer rule so it would link pairs now asks to confirm that count, and
  * the confirmed links are made at once. `?rule=<id>` opens that rule's editor
- * (the link's "Adjust..." and "Edit" land here).
+ * (the link's "Adjust..." and "Edit" land here), on the rule's own tab.
  */
-export default function Rules() {
+export default function Rules({ kind }: { kind: RuleKind }) {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<{ rule: Rule; count: number } | null>(null);
   const rules = useQuery(rulesQuery);
   const editing = params.get("rule");
+  const { search } = useLocation();
 
   const setState = useMutation({
     mutationFn: async (vars: { id: string; state: RuleState; confirmLinks?: number }) => {
@@ -144,6 +173,10 @@ export default function Rules() {
   if (!rules.data) return <QueryState query={rules} what="rules" />;
 
   const all = rules.data;
+  // A link to a rule opens its own tab, keeping the address's query.
+  const linked = editing ? all.find((r) => r.id === editing) : undefined;
+  if (linked && linked.type !== kind && GROUPS.some((g) => g.type === linked.type))
+    return <Navigate to={`${tabPath(linked.type)}${search}`} replace />;
   const open = (id: string | null) => {
     const next = new URLSearchParams(params);
     if (id) next.set("rule", id);
@@ -175,7 +208,7 @@ export default function Rules() {
           </div>
         </Card>
       )}
-      {GROUPS.map((group) => {
+      {GROUPS.filter((g) => g.type === kind).map((group) => {
         const live = all.filter((r) => r.type === group.type && r.state !== "archived");
         const deleted = all.filter((r) => r.type === group.type && r.state === "archived");
         return (
@@ -250,32 +283,35 @@ function TransferRuleItem({
         </div>
         <Badge variant={STATE_VARIANT[rule.state] ?? "default"}>{STATE_WORDS[rule.state]}</Badge>
       </div>
-      <div className="mt-2 flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" onClick={onEdit}>
-          {editing ? "Close" : "Edit"}
-        </Button>
-        {rule.state === "active" ? (
-          <Button size="sm" variant="outline" onClick={() => onSetState("disabled")}>
-            Pause
-          </Button>
-        ) : (
+      {/* The rule's own actions in one ⋯ menu (#1498, decision 418); a
+          draft's Activate stays a button, the decision it waits for. */}
+      <div className="mt-2 flex flex-wrap items-center justify-end gap-2">
+        {rule.state === "draft" && (
           <Button size="sm" onClick={onActivate}>
-            {rule.state === "draft" ? "Activate" : "Resume"}
+            Activate
           </Button>
         )}
-        <Button
-          size="sm"
-          variant="destructive"
-          onClick={() => {
-            if (window.confirm("Delete this rule? It stops linking at once; the links it made stay."))
-              onSetState("archived");
-          }}
-        >
-          Delete
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => setShowLinks(!showLinks)}>
-          {showLinks ? "Hide its links" : "Its links"}
-        </Button>
+        <RowMenu
+          name={rule.sentence ?? "Transfer rule"}
+          actions={[
+            { key: "edit", label: editing ? "Close the editor" : "Edit…", onSelect: onEdit },
+            ...(rule.state === "active"
+              ? [{ key: "pause", label: "Pause", onSelect: () => onSetState("disabled") }]
+              : rule.state === "disabled"
+                ? [{ key: "resume", label: "Resume", onSelect: onActivate }]
+                : []),
+            { key: "links", label: showLinks ? "Hide its links" : "Show its links", onSelect: () => setShowLinks(!showLinks) },
+            {
+              key: "delete",
+              label: "Delete…",
+              destructive: true,
+              onSelect: () => {
+                if (window.confirm("Delete this rule? It stops linking at once; the links it made stay."))
+                  onSetState("archived");
+              },
+            },
+          ]}
+        />
       </div>
       {editing && <TransferRuleEditor rule={rule} onDone={onEdit} />}
       {showLinks && <RuleLinks rule={rule} />}
@@ -533,30 +569,36 @@ function RuleTable({
               <Badge variant={STATE_VARIANT[rule.state] ?? "default"}>{STATE_WORDS[rule.state]}</Badge>
             </Td>
             <Td>
-              <div className="flex gap-2">
-                {rule.state !== "active" && rule.state !== "archived" && (
-                  <Button size="sm" onClick={() => onActivate(rule)}>
-                    {rule.state === "draft" ? "Activate" : "Resume"}
-                  </Button>
-                )}
-                {rule.state === "active" && (
-                  <Button size="sm" variant="outline" onClick={() => onSetState({ id: rule.id, state: "disabled" })}>
-                    Pause
-                  </Button>
-                )}
-                {rule.state !== "archived" && (
-                  <Button
-                    size="sm"
-                    variant="destructive"
-                    onClick={() => {
-                      if (window.confirm("Delete this rule? It stops running immediately."))
-                        onSetState({ id: rule.id, state: "archived" });
-                    }}
-                  >
-                    Delete
-                  </Button>
-                )}
-              </div>
+              {/* The rule's own actions in one ⋯ menu (#1498, decision 418);
+                  a draft's Activate stays a button, the decision it waits for. */}
+              {rule.state !== "archived" && (
+                <div className="flex items-center justify-end gap-2">
+                  {rule.state === "draft" && (
+                    <Button size="sm" onClick={() => onActivate(rule)}>
+                      Activate
+                    </Button>
+                  )}
+                  <RowMenu
+                    name={predicateWords(rule.predicate, name)}
+                    actions={[
+                      ...(rule.state === "active"
+                        ? [{ key: "pause", label: "Pause", onSelect: () => onSetState({ id: rule.id, state: "disabled" }) }]
+                        : rule.state === "disabled"
+                          ? [{ key: "resume", label: "Resume", onSelect: () => onActivate(rule) }]
+                          : []),
+                      {
+                        key: "delete",
+                        label: "Delete…",
+                        destructive: true,
+                        onSelect: () => {
+                          if (window.confirm("Delete this rule? It stops running immediately."))
+                            onSetState({ id: rule.id, state: "archived" });
+                        },
+                      },
+                    ]}
+                  />
+                </div>
+              )}
             </Td>
           </tr>
         ))}

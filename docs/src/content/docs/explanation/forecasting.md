@@ -51,6 +51,12 @@ per account and first breach date. The event stream, webhooks and `whats_new`
 can report the warning. Calling `forecast_balance(account, days)` reads the
 projection and emits no event.
 
+The projection's `first_shortfall` is the first day the expected balance is
+below the floor, counted from today after what is due today. When today's
+balance is already below it, `opening_shortfall` is true, even if a deposit
+due today lifts the line back above. The account chart then says the account
+"is below zero now" (or below its minimum) rather than naming a later day.
+
 ### Minimum balance
 
 In the Purser UI, use **Account options → Set minimum balance…** on a checking,
@@ -85,6 +91,11 @@ forecaster expands the rules on the fly, so a 180-day call still shows every
 occurrence. Those events are flagged `projected` — the rule expects them, but
 no instance row exists yet to edit or match — while events with a
 `transaction_id` are instances you can enter, skip, override or mark paid.
+REST events (`GET /forecast` and the balance chart read) also name each
+occurrence the way **Bills & income** and **Needs attention** do: the
+`schedule_id` and the rule slot it fills (`occurrence_date`; both null on a
+one-off expected row), with the `payee` (null on a transfer, which `label`
+names).
 Once an occurrence enters, its pending row counts in the opening balance
 on each account it touches. A late planned bill stays in Needs attention.
 The uncleared rows of a
@@ -194,6 +205,29 @@ to a **Today** divider, and the forecast carries on from the same point as
 a dashed line that steps on the days money moves. Today's point is the
 starting balance the account header shows, so the line is continuous; the
 events due today or overdue are the step at Today.
+
+Each day with scheduled transactions has a mark in a row under the dates
+and, unless the window is too long for the days to stand apart (under 2 px
+a day, as with a year of forecast), a ring on the forecast line. A vertical
+guide line follows the pointer, and the pointer snaps to a scheduled day
+when it comes within about 12 px of one, so you need not land on the exact
+day. The day's card lists its scheduled transactions by payee, with the
+description under the payee when it says something else, the amount signed
+as the register shows it, and the balance after them. Click a day that has
+a card (or press Enter on it) to keep the card open while you move away;
+Esc or a click anywhere else closes it. On a touch screen the card stays
+after you lift your finger, and dragging moves it along the line. With the
+chart focused, the arrow keys move a day at a time and `[` and `]` jump to
+the previous or next scheduled day; a screen reader hears the card's text.
+
+A legend under the chart names what it draws, and each key explains itself
+when you hover or focus it: **Balance** (or **Amount owed**), **Forecast**
+with how many scheduled transactions it follows (**No scheduled
+transactions** when there are none and the line is flat), **Estimate
+range** when estimated amounts shade a band, and, when a bill's match waits
+for you, **1 match to confirm**, which opens Needs attention. When estimates
+at the edge of their range could take the balance under its minimum (or
+zero), a warning line says **Could dip to ... on ...**.
 
 Two ranges are chosen separately: **History** (1M, 3M, 6M, YTD, 1Y, 5Y,
 10Y, All; only the windows the account's history covers) is how far back to

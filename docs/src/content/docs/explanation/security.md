@@ -189,17 +189,116 @@ and whether the answer returned identifiable data. See
 copy of itself or grant itself stronger scopes. An **admin-scoped API token can
 create tokens**, just as an admin's browser session can. Reserve that scope for
 trusted administration; it does not distinguish a human caller from automation.
+A signed-in app never creates tokens, even an administrator's (see
+[What only the browser can do](#what-only-the-browser-can-do)).
 
 ## Who can revoke a token
 
 Any token can revoke itself. A person signed in to the web UI sees and revokes
-every token of their own account under **Settings -> Agents & API** (the **Tokens** and **Sign-ins** tabs): their other sessions,
+every token of their own account under **Settings -> Agents & API** (the **Tokens** tab;
+their browsers and apps are on **Signed-in devices**, below),
 and, for the admin, every agent token, since agent tokens are created under the
-admin's account. An `admin`-scoped token can revoke any token. Any other agent
+admin's account. An `admin`-scoped API token can revoke any token; an administrator's app
+only their own (see
+[What only the browser can do](#what-only-the-browser-can-do)). Any other agent
 token sees only itself in `GET /tokens` and can revoke only itself. A request
 to revoke any other token gets the same `404` as a token that does not exist,
 so a leaked read-only token can neither sign the admin out, nor cut off the
 other agents, nor confirm that another token exists.
+
+## Signed-in devices
+
+To add a desktop, follow [Connect to your server](../../how-to/clients/#connect-to-your-server).
+
+Every browser and every app signed in to Purser is one **signed-in device**
+(an OAuth grant), listed under **Settings -> Agents & API -> Signed-in
+devices** with its name, when it signed in and when it was last used. Each
+person sees their own; an administrator sees everyone's. **Revoke** signs that
+device out at once: its tokens stop working and its live connection closes.
+Signing out, changing your password or redeeming a reset code signs your other
+devices out the same way.
+
+Native Purser apps sign in through Purser's own OAuth 2.1 authorization
+server, so the app never sees your password and never learns whether you used
+a password or single sign-on:
+
+- The app reads `/.well-known/oauth-authorization-server` (RFC 8414), which
+  also names this server's version and the oldest app version it accepts.
+- It opens your browser at `/oauth/authorize` with PKCE (`S256`) and `state`,
+  both required, and a return address on your own machine
+  (`http://127.0.0.1:<port>/callback`, RFC 8252). You sign in on Purser's page
+  as usual, then allow the app in one line: "Purser for Linux on your device
+  will act as you." An unknown app, or a return address it may not use, gets
+  an error page and is never redirected to.
+- The app exchanges the one-time code (good for 60 seconds) at `/oauth/token`
+  for an access token that lasts 15 minutes and a refresh token. Every refresh
+  replaces both tokens at once, with no grace window: the old ones stop
+  working, so an app must refresh one request at a time and use only the
+  newest tokens, and a live connection or event subscription opened with
+  the old access token ends: the app opens it again with the new one.
+  Presenting an already used refresh token again, however long ago it was
+  replaced, means a copy was taken, so Purser revokes that device entirely.
+  A code used twice is treated the same way.
+- An app that goes unused for `PURSER_GRANT_TTL_DAYS` (90 days by default) must
+  sign in again. `/oauth/revoke` (RFC 7009) signs the app out from the app
+  itself. It accepts any refresh token the app ever had, current or long
+  replaced, so whoever holds an old one can sign that app out, as presenting
+  it to `/oauth/token` would (a reused token revokes the device).
+
+An app acts with your own authority, exactly as your browser does: what it
+writes is recorded as yours, not an agent's. Agent tokens are unchanged; you
+still create them, in the browser, and hand them to your agent.
+
+### What only the browser can do
+
+Administration and new credentials come only from a browser signed in to
+Purser's web app, never from an app, even one an administrator signed in:
+
+- every administrator action: users and roles, reset codes, settings
+  (General, Security, single sign-on, market data, AI), connections, Plaid,
+  webhooks, event subscriptions and callbacks, the audit log and the
+  encryption key;
+- the administrator-only settings inside other forms, such as an account's
+  bank feed settings, and replacing an account's feed when mapping accounts;
+- creating an API token, including one that replaces an agent's token;
+- changing your password, whose answer is a new browser session;
+- allowing another device to sign in (the consent step of `/oauth/authorize`);
+- renaming or revoking another person's devices and tokens.
+
+An app that asks gets `403` with a `detail` whose `code` is
+`browser_sign_in_required` and whose `message` says to do it in the web app in
+a browser; the MCP tools answer the same way. The rule follows the device, not
+how its token is sent: an app's access token presented as the browser's
+session cookie is refused too. Reading, writing your own data and the agent
+are unchanged, and **revoking your own stays allowed everywhere**: an app can
+sign itself out and rename or revoke your other devices and your tokens. On
+an app, Signed-in devices lists only your own devices, even for an
+administrator; another person's are managed from the browser, so a copied app
+token cannot keep signing out the browsers its owner signs in with.
+
+The reason is the refresh token. It lasts up to `PURSER_GRANT_TTL_DAYS` and
+sits in the computer's keyring, where any program running as you can read it.
+If it could administer Purser, whoever copied it could mint an API token that
+never expires, or sign in a device of their own, and keep access after you
+revoke the app. API tokens are not affected: an administrator gave one its
+scopes in the browser, and its scopes still decide.
+
+Three things to know when you run Purser for apps:
+
+- **Behind a proxy that terminates TLS**, list the proxy in
+  `FORWARDED_ALLOW_IPS` (see
+  [Put Purser behind a reverse proxy](../../how-to/reverse-proxy/#forwarded-headers-and-forwarded_allow_ips)). Purser describes itself to
+  an app using the address and scheme the request arrived with; without
+  trusting the proxy it sees plain `http`, and an app that connected over
+  `https` refuses the mismatch.
+- **Single sign-on from an app** works only when the app connects through
+  `PURSER_PUBLIC_URL`: the identity provider always sends the browser back
+  there, so a sign-in started at another address cannot resume.
+- **Purser never asks the identity provider again** once someone has signed
+  in. A person signed in only through SSO and then disabled at the provider
+  keeps any signed-in app until it goes unused for `PURSER_GRANT_TTL_DAYS` or
+  an administrator revokes it under **Signed-in devices**, just as a browser
+  keeps its session until it ends.
 
 ## Reads are audited too
 
@@ -342,14 +441,16 @@ A password is never shown, logged or written to the audit log, and only its
 argon2 hash is stored. It can be changed or reset three ways, and in each the
 person types the new password into Purser's own page:
 
-- **Change password** (Settings, Agents & API, Sign-ins) needs the current
-  password and a person's own sign-in: an API token is refused whatever its
-  scopes. Wrong current passwords count toward
-  [sign-in throttling](#sign-in-throttling) for that email. Every browser
-  session of the person ends, and the browser in use gets a fresh one, so a
+- **Change password** (Settings, Agents & API, Signed-in devices) needs the current
+  password and a person signed in to the web app in a browser: an API token is
+  refused whatever its scopes, and so is an app
+  ([What only the browser can do](#what-only-the-browser-can-do)). Wrong current passwords count toward
+  [sign-in throttling](#sign-in-throttling) for that email. Every other
+  signed-in device of the person (browser or app) is signed out, and the
+  browser in use gets a fresh session, so a
   copy of its old cookie stops working. A reset code already handed out stays
   valid.
-- **An administrator** chooses **Reset password** on Settings, Users. Purser
+- **An administrator** chooses **Reset password…** in a user's **⋯** menu on Settings, Users. Purser
   shows a one-time reset code once, which the administrator hands over; the
   administrator never knows the new password. It works once, for 24 hours. Only
   an administrator's own sign-in may issue one, never an API token.
@@ -454,6 +555,63 @@ same provider until an admin unlinks it; a verified email moves it to a
 different provider. Emails match regardless of letter case. Only an admin can change the SSO settings, and
 password sign-in stays available whatever they say. The full list of checks is
 in [Single sign-on with OIDC](../../how-to/oidc/#what-purser-checks).
+
+## HTTPS for the Purser apps
+
+The native Purser apps carry live financial data and stay signed in, and an
+app cannot tell your home network from another that hands out the same
+addresses. So they never use plain HTTP: Purser serves them HTTPS on a second
+port with a certificate of its own. On its first start Purser creates a small
+certificate authority; its private key is stored encrypted with your
+encryption key, like Purser's other secrets, and is used only to sign the
+server certificate. That certificate is made in memory by each start, never
+stored, names only the addresses Purser knows, and is replaced with a fresh
+key before it expires and when those addresses change.
+
+An app learns which authority to trust from **Connect a device** (a link and a
+QR code under **Settings**, **Agents & API**, **Signed-in devices**), which carries the
+authority's SHA-256 fingerprint. The app then trusts that authority for that
+Purser and nothing else: no "trust this certificate?" prompt, and no setting
+that turns the check off. Only a person signed in to the web app can read the
+link; an API token cannot, so pairing never passes through an agent. The link
+holds no secret, and signing in still happens in the app.
+
+Pairing trusts what the link says the first time. The page that shows it is
+served over the plain HTTP address, so someone who can alter traffic on your
+network while you pair could hand the app a fingerprint of their own. Pair on
+a network you trust, or check out of band: `purser admin connect-link` on the
+machine Purser runs on (`docker compose exec purser purser admin
+connect-link`) prints the same link, the fingerprint and a QR code without
+that network. Browsers and agents keep the HTTP port, or your own HTTPS
+reverse proxy.
+
+Never add Purser's certificate authority to an operating system's, phone's
+or browser's trusted certificates. A trusted authority vouches for every
+website, and Purser's cannot be limited to Purser's own names (they differ
+for every installation and change with your network), so anyone who obtained
+its key could impersonate any site to that device. The apps trust it for
+Purser alone.
+
+If the HTTPS port cannot be served (the port is taken, the authority cannot
+be read), Purser logs an error and keeps serving the HTTP port, and
+**Connect a device** shows the reason instead of a link (the host command
+checks the served certificate itself before it prints one);
+`PURSER_HTTPS_PORT=0` turns it off. A copy started inert serves none.
+
+### Replace Purser's certificate authority
+
+`purser admin rotate-key` re-encrypts the authority's private key with
+everything else but does not replace the authority. If you believe its key
+was exposed (a database dump and the encryption key both left your
+control), replace it:
+
+1. Stop every `purser serve` process.
+2. Delete the authority: `docker compose exec postgres psql -U purser -d
+   purser -c 'DELETE FROM certificate_authority;'`.
+3. Start Purser again. The first start creates a new authority (the log line
+   `https port ready` names its fingerprint).
+4. Pair every device again with **Connect a device**: the apps trust only the
+   old authority, so they refuse the new one until they are paired.
 
 ## Requests from other sites
 

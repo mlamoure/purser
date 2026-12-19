@@ -12,6 +12,7 @@ from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.db import DbSession, consistent_read
+from purser.live.topics import FINANCE, LEDGER, SCHEDULES, live
 from purser.loan_schemas import PayoffOut, RateInput, TermDate, TermsInput, TermsOut, WhatIfInput
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
@@ -40,6 +41,7 @@ def _handle(error: ledger.LedgerError) -> HTTPException:
 
 
 @router.get("/{account_id}/loan-terms", dependencies=[disclose(_terms_disclosure)])
+@live(LEDGER, SCHEDULES)
 def get_loan_terms(account_id: UUID, token: ReadToken, session: DbSession) -> TermsOut | None:
     """Read the loan's terms and each recorded rate period."""
     consistent_read(session)
@@ -116,6 +118,7 @@ def delete_loan_rate(
 
 
 @router.get("/{account_id}/payoff", dependencies=[disclose(_payoff_disclosure)])
+@live(*FINANCE)
 def get_loan_payoff(
     account_id: UUID,
     token: ReadToken,

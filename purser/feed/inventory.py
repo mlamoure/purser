@@ -208,7 +208,7 @@ def _connection_entry(
         login = login_for(envelope.institution_of(payload, sf_account))
         external_id = sf_account.get("id")
         account = mapped.get(external_id)
-        balance_date = drift.parse_balance_date(sf_account.get("balance-date"))
+        balance_date = drift.balance_day(sf_account.get("balance-date"))
         age = (today - balance_date).days if balance_date else None
         issue = account_issue.get(str(external_id)) if external_id else None
         name = sf_account.get("name")

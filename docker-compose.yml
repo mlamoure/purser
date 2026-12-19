@@ -2,7 +2,7 @@
 # Migrations run automatically on startup.
 #
 # This file is all an installation needs: download it from the release tag
-# (https://raw.githubusercontent.com/mlamoure/purser/v2026.12.5/docker-compose.yml)
+# (https://raw.githubusercontent.com/mlamoure/purser/v2026.12.6/docker-compose.yml)
 # into an empty directory. Compose pulls the published multi-arch image below
 # (linux/amd64 + linux/arm64) the first time it is missing locally; nothing is
 # built. In a clone of the repository, `docker compose build` builds the image
@@ -12,7 +12,7 @@
 services:
   purser:
     # Kept equal to "v" + pyproject.toml's version (tests/test_compose.py).
-    image: ghcr.io/mlamoure/purser:v2026.12.5
+    image: ghcr.io/mlamoure/purser:v2026.12.6
     build: .
     restart: unless-stopped
     cap_drop: [ALL]
@@ -45,12 +45,19 @@ services:
       # this tells it, so Settings can show how it is reached. Keep the two
       # defaults equal.
       PURSER_BIND_ADDRESS: ${PURSER_BIND_ADDRESS:-127.0.0.1}
+      # The HTTPS port's published port, for the "Connect a device" link that
+      # native clients pair with (Purser's own certificate authority signs
+      # it). Keep the two defaults equal.
+      PURSER_HTTPS_HOST_PORT: ${PURSER_HTTPS_HOST_PORT:-8443}
       # The household time zone, an IANA name such as America/New_York.
       # Settings -> General overrides it later.
       PURSER_TIMEZONE: ${PURSER_TIMEZONE:-UTC}
     ports:
       # PURSER_HOST_PORT moves Purser off 8000 when another program has it.
       - "${PURSER_BIND_ADDRESS:-127.0.0.1}:${PURSER_HOST_PORT:-8000}:8000"
+      # HTTPS for native clients (the Purser apps); browsers and agents use
+      # the port above. PURSER_HTTPS_HOST_PORT moves it off a taken port.
+      - "${PURSER_BIND_ADDRESS:-127.0.0.1}:${PURSER_HTTPS_HOST_PORT:-8443}:8443"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/healthz')"]
       interval: 30s

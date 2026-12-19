@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
 from itertools import pairwise
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -25,6 +25,9 @@ from purser import clock, events
 from purser.feed import envelope
 from purser.logging import get_logger
 from purser.models import Account, AuditLog, Connection, Posting, RawFetch, Transaction
+
+if TYPE_CHECKING:
+    from purser import clearing
 
 log = get_logger(__name__)
 
@@ -41,6 +44,14 @@ ELIGIBLE_TYPES = frozenset({"checking", "savings", "cash", "credit_card"})
 def checked_type(account_type: str, *, feed_balance_is_cash: bool) -> bool:
     """Whether an account of this type, with this opt-in, is drift-checked."""
     return account_type in ELIGIBLE_TYPES or (account_type == "brokerage" and feed_balance_is_cash)
+
+
+# The account page's comparison with the bank (``feed/snapshot.py``, #1456,
+# decision 394) reaches further than the post-sync check: a loan's postings
+# against the lender's balance, and a brokerage's cash plus its holdings at the
+# fetch's own values against the broker's balance. The check above, its events
+# and its basis history stay with ``ELIGIBLE_TYPES``.
+COMPARED_TYPES = ELIGIBLE_TYPES | {"loan", "brokerage"}
 
 
 _QUANT = Decimal("0.0001")  # canonical NUMERIC(20,4) string form
@@ -80,18 +91,33 @@ class DriftComparison:
     bank_pending: Decimal | None = None
 
 
-def parse_balance_date(raw: object) -> date | None:
-    """SimpleFIN ``balance-date`` (unix epoch) -> UTC date; None when absent or
-    garbage (the field is optional in practice — no fast-path gate then)."""
+def parse_balance_instant(raw: object) -> datetime | None:
+    """SimpleFIN ``balance-date`` (unix epoch) -> its UTC instant; None when
+    absent or garbage (the field is optional in practice)."""
     if isinstance(raw, bool) or not isinstance(raw, int | float | str):
         return None
     try:
         ts = int(raw)
         if ts <= 0:
             return None
-        return datetime.fromtimestamp(ts, tz=UTC).date()
+        return datetime.fromtimestamp(ts, tz=UTC)
     except (ValueError, OverflowError, OSError):
         return None
+
+
+def parse_balance_date(raw: object) -> date | None:
+    """``balance-date`` -> UTC date, the frame of imported rows' dates, which
+    the emission gate compares it with (no fast-path gate when None)."""
+    instant = parse_balance_instant(raw)
+    return instant.date() if instant is not None else None
+
+
+def balance_day(raw: object) -> date | None:
+    """``balance-date`` -> the household's ledger day of that instant (#1465,
+    decision 402): the day a balance counts on for the true-up, staleness,
+    its age and what a person reads."""
+    instant = parse_balance_instant(raw)
+    return clock.ledger_date(instant) if instant is not None else None
 
 
 def _parse_reported(sf_account: dict[str, Any]) -> Decimal | None:
@@ -317,12 +343,19 @@ def compare_with_history(
 
 
 def _explained(
-    session: Session, accounts: list[Account], today: date
+    session: Session,
+    accounts: list[Account],
+    today: date,
+    sides: "dict[clearing.SideKey, clearing.Side] | None" = None,
 ) -> dict[uuid.UUID, tuple[Decimal, Decimal]]:
+    """``sides``: the accounts' ``balance_sides`` when the caller already
+    read them (one read per request, #1432)."""
     from purser import clearing
 
+    if sides is None:
+        sides = clearing.balance_sides(session, accounts, today)
     amounts: dict[uuid.UUID, tuple[Decimal, Decimal]] = {}
-    for (_, account_id), side in clearing.balance_sides(session, accounts, today).items():
+    for (_, account_id), side in sides.items():
         local, pending = amounts.get(account_id, (Decimal(0), Decimal(0)))
         if side.mark.status == "not_cleared":
             local += side.amount
@@ -351,11 +384,35 @@ def live_compare(
     reported = _parse_reported(sf_account)
     if reported is None:
         return None
+    return compare_account(
+        session,
+        account=account,
+        reported=reported,
+        balance_date=parse_balance_date(sf_account.get("balance-date")),
+        blocks=blocks,
+        through=through,
+    )
+
+
+def compare_account(
+    session: Session,
+    *,
+    account: Account,
+    reported: Decimal,
+    balance_date: date | None,
+    blocks: Sequence[dict[str, Any]] | None = None,
+    through: date | None = None,
+    sides: "dict[clearing.SideKey, clearing.Side] | None" = None,
+) -> DriftComparison:
+    """``reported`` against the account's postings through ``through`` (the
+    ledger day), on the basis its history or pin selects: ``live_compare``
+    for a drift-checked account, and the account page's comparison for any
+    account whose register can be set against a bank figure (#1456)."""
     today = through or clock.ledger_today()
     posted, pending, _ = _ledger_sums(session, [account.id], through=today).get(
         account.id, (Decimal(0), Decimal(0), None)
     )
-    local, bank_pending = _explained(session, [account], today).get(
+    local, bank_pending = _explained(session, [account], today, sides).get(
         account.id, (Decimal(0), Decimal(0))
     )
     if blocks is None:
@@ -370,7 +427,7 @@ def live_compare(
         reported=reported,
         posted=posted,
         pending=pending,
-        balance_date=parse_balance_date(sf_account.get("balance-date")),
+        balance_date=balance_date,
         pinned_basis=pinned_basis(account),
         bank_posted=pending - local - bank_pending,
         bank_pending=pending - local,

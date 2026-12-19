@@ -34,8 +34,8 @@ import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
-from decimal import Decimal
-from typing import TYPE_CHECKING, Any
+from decimal import ROUND_HALF_UP, Decimal
+from typing import TYPE_CHECKING, Any, Literal, get_args
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -494,17 +494,90 @@ class FeedHolding:
     market_value: Decimal | None
 
 
+def holdings_day(raw_fetch: RawFetch) -> date:
+    """The day a fetch's holdings are stored under: the ledger day of the
+    fetch (#1465, decision 402), as a loan's or a property's reported balance
+    is dated. A fetch in the household's evening is that day's, never the
+    next UTC day's."""
+    from purser import clock
+
+    return clock.ledger_date(raw_fetch.fetched_at)
+
+
 def holding_symbol(holding: dict[str, Any]) -> str:
     return str(holding.get("symbol") or holding.get("description") or "UNKNOWN")
 
 
-def feed_holding(holding: dict[str, Any]) -> FeedHolding:
-    """A missing, empty or zero-like (falsy) figure is stored as NULL."""
+# What an account's feed's ``cost_basis`` is when it is neither shares x
+# purchase price nor the purchase price itself (``accounts.feed_cost_basis``,
+# decision 339): the holding's total (SimpleFIN's convention, the default), the
+# cost per share, or a figure not to use.
+CostBasisIs = Literal["total", "per_share", "ignore"]
+COST_BASIS_IS: tuple[str, ...] = get_args(CostBasisIs)
+
+
+# A figure rounded to the cent is off by at most half a cent: a purchase price
+# by that much a share, a total by that much once.
+PRICE_ROUNDING = Decimal("0.005")
+
+
+def _figure(holding: dict[str, Any], key: str) -> Decimal | None:
+    """A missing, empty or zero-like (falsy) figure is NULL."""
+    return Decimal(str(holding[key])) if holding.get(key) else None
+
+
+def _total(quantity: Decimal, per_share: Decimal) -> Decimal:
+    """A per-share figure times the share count, rounded to the basis
+    column's four places as Postgres rounds (half away from zero)."""
+    return (quantity * per_share).quantize(core.QUANT, ROUND_HALF_UP)
+
+
+def feed_holding(holding: dict[str, Any], *, cost_basis_is: str) -> FeedHolding:
+    """A missing, empty or zero-like (falsy) figure is stored as NULL; a
+    zero purchase price is no price.
+
+    The cost basis stored is the holding's total (decision 339). SimpleFIN
+    sends ``cost_basis`` as the total and ``purchase_price`` per share, but
+    some institutions put the per-share cost in ``cost_basis``, and a
+    ``purchase_price`` need not be the average cost (a last buy's price):
+
+    1. no ``cost_basis``: ``shares`` times ``purchase_price`` when both are
+       sent and the setting is not ``ignore``, else unknown;
+    2. a ``cost_basis`` within cent-rounding of ``shares`` times
+       ``purchase_price`` (within ``shares`` x 0.005 for the price plus 0.005
+       for the total) is the total, kept as sent;
+    3. else a ``cost_basis`` equal to ``purchase_price`` is per share (times
+       ``shares``; unknown without them);
+    4. else ``cost_basis`` as the account's setting ``cost_basis_is`` reads
+       it: ``total`` as sent, ``per_share`` times ``shares``, ``ignore`` NULL.
+    """
+    quantity = _figure(holding, "shares")
+    sent = _figure(holding, "cost_basis")
+    price = _figure(holding, "purchase_price") or None
+    basis: Decimal | None
+    if sent is None:
+        basis = (
+            _total(quantity, price)
+            if quantity is not None and price is not None and cost_basis_is != "ignore"
+            else None
+        )
+    elif (
+        quantity is not None
+        and price is not None
+        and abs(sent - quantity * price) <= abs(quantity) * PRICE_ROUNDING + PRICE_ROUNDING
+    ):
+        basis = sent
+    elif sent == price or cost_basis_is == "per_share":
+        basis = _total(quantity, sent) if quantity is not None else None
+    elif cost_basis_is == "ignore":
+        basis = None
+    else:
+        basis = sent
     return FeedHolding(
         symbol=holding_symbol(holding),
-        quantity=Decimal(str(holding["shares"])) if holding.get("shares") else None,
-        cost_basis=Decimal(str(holding["cost_basis"])) if holding.get("cost_basis") else None,
-        market_value=Decimal(str(holding["market_value"])) if holding.get("market_value") else None,
+        quantity=quantity,
+        cost_basis=basis,
+        market_value=_figure(holding, "market_value"),
     )
 
 
@@ -557,7 +630,7 @@ def _import_holdings(
     if account.holdings_source == "manual":
         result.skipped_manual = len(holdings)
         return result
-    as_of = raw_fetch.fetched_at.date()
+    as_of = holdings_day(raw_fetch)
     symbols = [holding_symbol(holding) for holding in holdings]
     switched_at = account.holdings_source_changed_at
     taken_before_switch = switched_at is not None and raw_fetch.fetched_at <= switched_at
@@ -587,7 +660,7 @@ def _import_holdings(
             session.delete(tombstone)
             changed = True
         session.flush()
-        stored = feed_holding(holding)
+        stored = feed_holding(holding, cost_basis_is=account.feed_cost_basis)
         session.add(
             HoldingsSnapshot(
                 account_id=account.id,
@@ -890,6 +963,8 @@ def _import_account(
                 continue
 
         payee_name = sf_tx.get("payee") or description or None
+        # The bank's own payee text, before any rename rule (#1484).
+        bank_payee = payee_name
 
         # The broker's own copy of a trade's cash Purser already posted (#408,
         # decision 103): imported as usual below, then linked as the trade's
@@ -934,6 +1009,7 @@ def _import_account(
         rule_category = shaped.category_id
 
         from_memory = False
+        defaulted = False
         system_leg = False
         if rule_category is not None:
             category = ledger.resolve_account(session, str(rule_category))
@@ -975,6 +1051,17 @@ def _import_account(
                 account=account,
                 income=amount > 0,
             )
+            if account.type == "loan" and amount > 0 and not from_memory:
+                # A row that pays a loan down repeats a payment the paying
+                # account books (decision 403): it is born in Balance
+                # adjustments, never income, and asks nothing; a charge
+                # (interest, a fee, a draw) adds to the debt and still asks.
+                # A categorize rule and a provider-stated trade are decided
+                # above and never reach here; payee memory wins over it.
+                from purser import reconciliation
+
+                category = reconciliation.category(session)
+                defaulted = True
         from purser import voids
 
         stage_posted = (
@@ -1007,30 +1094,57 @@ def _import_account(
             staged[tx.id] = tx
         if shaped.applied:
             rules_service.mark_applied(session, shaped.applied)
-            audit.record(
-                session,
-                actor_token_id=None,
-                action="transaction.categorize" if rule_category else "transaction.rename",
-                entity_type="transaction",
-                entity_id=tx.id,
-                after={
-                    "category": category.path if rule_category else None,
-                    "payee": payee_name if rule_category is None else None,
-                    "source": "rule",
-                    "stage": "import",
-                    "rule_ids": [str(r) for r in shaped.applied],
-                },
-            )
-        if from_memory:
+            # One audit row per rule, each naming its rule, so the row's
+            # history says which rule renamed it (and from what) and which
+            # set its category (#1484).
+            renamed_by = [r for r in shaped.applied if r != shaped.categorize_rule_id]
+            if renamed_by:
+                audit.record(
+                    session,
+                    actor_token_id=None,
+                    action="transaction.rename",
+                    entity_type="transaction",
+                    entity_id=tx.id,
+                    after={
+                        "payee": payee_name,
+                        "renamed_from": bank_payee,
+                        "source": "rule",
+                        "stage": "import",
+                        "rule_id": str(renamed_by[0]),
+                    },
+                )
+            if rule_category and shaped.categorize_rule_id is not None:
+                audit.record(
+                    session,
+                    actor_token_id=None,
+                    action="transaction.categorize",
+                    entity_type="transaction",
+                    entity_id=tx.id,
+                    after={
+                        "category": category.path,
+                        "source": "rule",
+                        "stage": "import",
+                        "rule_id": str(shaped.categorize_rule_id),
+                    },
+                )
+        if from_memory or defaulted:
             # Same audit shape as the categorization pass — the accept/correct
-            # corpus and the register's provenance badge stay uniform.
+            # corpus and the row's category_source and history stay uniform. The
+            # loan default is automation too, never a person's choice
+            # (``hand_entries._category_choice`` reads this record). ``basis``
+            # says why, for the row's history (#1484).
             audit.record(
                 session,
                 actor_token_id=None,
                 action="transaction.categorize",
                 entity_type="transaction",
                 entity_id=tx.id,
-                after={"category": category.path, "source": "deterministic", "stage": "import"},
+                after={
+                    "category": category.path,
+                    "source": "deterministic",
+                    "basis": "loan_payment" if defaulted else "payee_history",
+                    "stage": "import",
+                },
             )
         if posted_twin is not None and voided_pending is not None:
             from purser import voids

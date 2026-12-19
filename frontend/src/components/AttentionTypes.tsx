@@ -15,6 +15,7 @@ import {
   useInfiniteQuery,
   useMutation,
   useQuery,
+  useQueries,
   useQueryClient,
   type UseQueryResult,
 } from "@tanstack/react-query";
@@ -30,15 +31,19 @@ import {
   confirmableInBulk,
   matchDifference,
   type MatchOutcome,
+  type MatchDraft,
   SuggestionCard,
   type SuggestionOut,
 } from "./SuggestionCard";
-import { Badge, Button, buttonVariants, Card, ErrorText } from "./ui";
-import { attentionCardId, linkedCardClass, useScrollToCard } from "./attentionLink";
+import CompetingMatches, { type MatchChoices } from "./CompetingMatches";
+import { Badge, Button, buttonVariants, Card, ErrorText, Input } from "./ui";
+import { attentionCardId, holdingsTabPath, linkedCardClass, useScrollToCard } from "./attentionLink";
 import { type Bill, BillButtons, billName, BillNotices, BillPanel, billPath, useBillActions } from "./LateBillActions";
 import { inventoryQuery } from "../pages/settings/FeedStatus";
 import { type Rule, rulesQuery } from "../pages/settings/Rules";
 import { type SplitEntries } from "./register/Merge";
+import { portfolioQuery } from "./HoldingsTable";
+import { useLedgerToday } from "../lib/clock";
 
 type ReviewSummary = components["schemas"]["ReviewSummary"];
 type ReviewAccount = components["schemas"]["ReviewAccountSummary"];
@@ -79,6 +84,7 @@ export function bodyOf(type: AttentionType):
   | "rules_to_closed_accounts"
   | "split_entries"
   | "uncategorized_other"
+  | "stale_prices"
   | "suggestions"
   | "none" {
   switch (type.key) {
@@ -93,6 +99,7 @@ export function bodyOf(type: AttentionType):
     case "rules_to_closed_accounts":
     case "split_entries":
     case "uncategorized_other":
+    case "stale_prices":
       return type.key;
   }
   return type.kinds.some((k) => CARD_KINDS.includes(k.kind)) ? "suggestions" : "none";
@@ -264,14 +271,14 @@ function LateBillFacts({
   if (unbroken)
     return (
       <>
-        <span className="whitespace-nowrap">{amount}</span> ·{" "}
+        <span className="whitespace-nowrap font-semibold tabular-nums text-foreground">{amount}</span> ·{" "}
         <span className="whitespace-nowrap">{when}</span> ·{" "}
         <span className="whitespace-nowrap">{daysAgo(b.aging_days)}</span>
       </>
     );
   return (
     <>
-      {amount} · {when} · {daysAgo(b.aging_days)}
+      <span className="font-semibold tabular-nums text-foreground">{amount}</span> · {when} · {daysAgo(b.aging_days)}
     </>
   );
 }
@@ -314,12 +321,12 @@ export function LateBillsList({
       {bills.length === 0 ? (
         empty
       ) : (
-        <ul className="divide-y divide-border">
+        <ul className="space-y-2">
           {bills.map((b) => (
             <li
               key={b.transaction_id}
               id={attentionCardId(b.transaction_id)}
-              className={`space-y-2 py-2 text-sm ${b.transaction_id === focus ? linkedCardClass : ""}`}
+              className={`space-y-2 rounded-lg border border-border bg-card p-3 text-sm ${b.transaction_id === focus ? linkedCardClass : ""}`}
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 break-words">
@@ -401,7 +408,7 @@ export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: str
                 <div className="min-w-0 break-words">
                   <p className="font-medium">{r.label}</p>
                   <p className="text-xs text-muted-foreground">
-                    {r.account_name} · {formatMoney(r.posted_amount)} on{" "}
+                    {r.account_name} · <span className="font-medium tabular-nums text-foreground">{formatMoney(r.posted_amount)}</span> on{" "}
                     {formatDate(r.posted_date)} · attached to the split of{" "}
                     {formatDate(r.split_date)}
                   </p>
@@ -420,7 +427,7 @@ export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: str
               <div className="min-w-0 break-words">
                 <p className="font-medium">{r.label}</p>
                 <p className="text-xs text-muted-foreground">
-                  {r.account_name} · {formatMoney(r.posted_amount)} on {formatDate(r.posted_date)}{" "}
+                  {r.account_name} · <span className="font-medium tabular-nums text-foreground">{formatMoney(r.posted_amount)}</span> on {formatDate(r.posted_date)}{" "}
                   ·{" "}
                   {
                     matchDifference({
@@ -756,8 +763,44 @@ function KindCards({
   const fetched = pages.data?.pages.flat() ?? [];
   const fetchedIds = new Set(fetched.map((c) => c.id));
   const cards = [...[...kept.values()].filter((k) => !fetchedIds.has(k.card.id)).map((k) => k.card), ...fetched];
+  const [keptPairs, setKeptPairs] = useState<Map<string, MatchChoices>>(() => new Map());
+  const ambiguous = fetched.filter((card) => card.kind === "match" && card.draft.reason === "ambiguous");
+  const competitors = useQueries({
+    queries: ambiguous.map((card) => ({
+      queryKey: ["suggestions", "competitor", card.id],
+      queryFn: async () => {
+        const { data, error } = await api.GET("/matching/competing-proposal/{suggestion_id}", {
+          params: { path: { suggestion_id: card.id } },
+        });
+        if (error) throw new Error(errorDetail(error));
+        return data ?? null;
+      },
+    })),
+  });
+  const groupKey = (choices: MatchChoices) => choices.map((choice) => choice.suggestionId).sort().join("/");
+  const grouped = new Map(keptPairs);
+  ambiguous.forEach((card, i) => {
+    const other = competitors[i].data;
+    if (!other) return;
+    const choices: MatchChoices = [
+      { suggestionId: card.id, matchId: other.source_match_id, draft: card.draft as unknown as MatchDraft },
+      { suggestionId: other.suggestion_id, matchId: other.match_id, draft: other.draft as unknown as MatchDraft },
+    ];
+    choices.sort((a, b) => a.suggestionId.localeCompare(b.suggestionId));
+    const key = groupKey(choices);
+    if (grouped.has(key) || choices.some((choice) => kept.has(choice.suggestionId))) return;
+    grouped.set(key, choices);
+  });
+  const byMember = new Map<string, string>();
+  for (const [key, choices] of grouped) {
+    for (const choice of choices) byMember.set(choice.suggestionId, key);
+  }
+  const pendingPairs = new Set(ambiguous.filter((_, i) => competitors[i].isPending).map((card) => card.id));
+  const renderedPairs = new Set<string>();
+  const cardById = new Map(cards.map((card) => [card.id, card]));
+  const displayedIds = new Set([...cardById.keys(), ...[...keptPairs.values()].map(([first]) => first.suggestionId)]);
   const bulk = fetched.filter((c) => !kept.has(c.id) && confirmableInBulk(c));
-  const focusShown = !!focus && fetchedIds.has(focus);
+  const focusShown = !!focus && (byMember.has(focus) || (fetchedIds.has(focus) && !pendingPairs.has(focus)));
   useEffect(() => {
     if (focus && !focusShown && pages.hasNextPage && !pages.isFetchingNextPage)
       void pages.fetchNextPage();
@@ -786,7 +829,7 @@ function KindCards({
   return (
     <div className="space-y-3">
       {pages.isPending && <p role="status">Loading suggestions…</p>}
-      {pages.isSuccess && !pages.isPlaceholderData && !cards.length && (
+      {pages.isSuccess && !pages.isPlaceholderData && !cards.length && !grouped.size && (
         <p role="status" className="text-sm text-muted-foreground">
           No open suggestions of this kind now.
         </p>
@@ -812,15 +855,56 @@ function KindCards({
           {bulkError && <ErrorText>{bulkError}</ErrorText>}
         </div>
       )}
-      {cards.map((s) => (
-        <div key={s.id} id={attentionCardId(s.id)} className={s.id === focus ? linkedCardClass : undefined}>
-          <SuggestionCard
-            suggestion={s}
-            outcome={kept.get(s.id)?.outcome}
-            onDecided={kind === "match" ? (outcome) => keep(s, outcome) : undefined}
-          />
-        </div>
-      ))}
+      {[...displayedIds].map((id) => {
+        const key = byMember.get(id);
+        if (key) {
+          if (renderedPairs.has(key)) return null;
+          renderedPairs.add(key);
+          const choices = grouped.get(key)!;
+          const focused = choices.some((choice) => choice.suggestionId === focus);
+          const template = cards.find((card) => choices.some((choice) => choice.suggestionId === card.id));
+          const individualCards = template && choices.map((choice) => {
+            const card = cards.find((candidate) => candidate.id === choice.suggestionId)
+              ?? { ...template, id: choice.suggestionId, draft: choice.draft };
+            return <SuggestionCard key={card.id} suggestion={card} outcome={kept.get(card.id)?.outcome}
+              onDecided={(outcome) => keep(card, outcome)} />;
+          });
+          return (
+            <div key={key} className={focused ? linkedCardClass : undefined}>
+              {choices.map((choice) => <div key={choice.suggestionId} id={attentionCardId(choice.suggestionId)} />)}
+              <CompetingMatches
+                choices={choices}
+                individualCards={individualCards}
+                onConfirmed={() => setKeptPairs((m) => new Map(m).set(key, choices))}
+                onUndone={() => setKeptPairs((m) => {
+                  const next = new Map(m);
+                  next.delete(key);
+                  return next;
+                })}
+              />
+            </div>
+          );
+        }
+        const s = cardById.get(id);
+        if (!s) return null;
+        const lookup = competitors[ambiguous.findIndex((card) => card.id === s.id)];
+        if (pendingPairs.has(s.id)) return <p key={s.id} role="status">Checking for competing matches…</p>;
+        return (
+          <div key={s.id} id={attentionCardId(s.id)} className={s.id === focus ? linkedCardClass : undefined}>
+            {lookup?.isError && (
+              <div className="mb-2 flex flex-wrap items-center gap-2">
+                <ErrorText>Could not look up competing matches. {lookup.error.message}</ErrorText>
+                <Button size="sm" variant="outline" onClick={() => void lookup.refetch()}>Retry comparison</Button>
+              </div>
+            )}
+            <SuggestionCard
+              suggestion={s}
+              outcome={kept.get(s.id)?.outcome}
+              onDecided={kind === "match" ? (outcome) => keep(s, outcome) : undefined}
+            />
+          </div>
+        );
+      })}
       {pages.hasNextPage && (
         <Button
           variant="outline"
@@ -835,7 +919,7 @@ function KindCards({
 }
 
 /** A type's suggestion cards: each kind it holds in the summary's order
- * (Payment variations: confirmations, then price changes), each paged on
+ * (Confirm matches: confirmations, then price changes), each paged on
  * its own. A preview shows the first `limit` across the kinds. A linked
  * card is looked for only in its own kind: one read of the suggestion names
  * the kind when the type holds several, so no other kind pages for it. On
@@ -946,7 +1030,7 @@ export function CompactCard({
   return (
     <li className="min-w-0">
       <Card className="flex h-full flex-col gap-1 rounded-lg p-3 text-sm sm:p-3">
-        <p className="break-words font-medium">{name}</p>
+        <p className="break-words font-semibold">{name}</p>
         {account && <p className="break-words text-xs text-muted-foreground">{account}</p>}
         <p className="break-words text-xs text-muted-foreground">{fact}</p>
         {badges && <div className="flex flex-wrap gap-1">{badges}</div>}
@@ -1199,5 +1283,141 @@ export function BankConnectionCards({ logins }: { logins: BankLogin[] }) {
         />
       ))}
     </CompactGrid>
+  );
+}
+
+/* ---------------------------------------------------------- stale prices */
+
+type PortfolioAccount = components["schemas"]["PortfolioAccountOut"];
+type PortfolioLine = components["schemas"]["PortfolioLineOut"];
+/** An account with its holdings valued at a stale price (#1457). */
+export type StaleAccount = { account: PortfolioAccount; lines: PortfolioLine[] };
+
+/** Stale prices (#1457, decision 399): the Holdings page's read
+ * (GET /holdings/portfolio), each open brokerage account with its lines
+ * the server flags `stale_price`; `account` keeps one. */
+export function useStalePrices(account: string) {
+  return useQuery({
+    ...portfolioQuery({}),
+    select: (data: components["schemas"]["PortfolioOut"]): StaleAccount[] =>
+      data.accounts
+        .filter((a) => !account || a.account_id === account)
+        .map((a) => ({ account: a, lines: a.lines.filter((l) => l.stale_price) }))
+        .filter((a) => a.lines.length > 0),
+  });
+}
+
+/** Each account with holdings on an old price: every such line with the
+ * value at that price and the price's date, and Record price, which opens
+ * a small form for a newer close (POST /prices, as MCP record_price);
+ * Open holdings goes to the account. */
+export function StalePricesList({ accounts, focus }: { accounts: StaleAccount[]; focus: string | null }) {
+  useScrollToCard(focus, accounts.some((a) => a.account.account_id === focus));
+  return (
+    <ul className="space-y-3">
+      {accounts.map(({ account, lines }) => (
+        <li
+          key={account.account_id}
+          id={attentionCardId(account.account_id)}
+          className={`space-y-2 rounded-lg border border-border bg-card p-3 text-sm ${account.account_id === focus ? linkedCardClass : ""}`}
+        >
+          <p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+            <span className="font-medium">{account.name}</span>
+            <Link
+              className="text-primary underline"
+              to={holdingsTabPath(account.account_id)}
+              aria-label={`Open holdings: ${account.name}`}
+            >
+              Open holdings
+            </Link>
+          </p>
+          <ul className="space-y-2">
+            {lines.map((line) => (
+              <StalePriceLine key={line.symbol} line={line} currency={account.currency} />
+            ))}
+          </ul>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function StalePriceLine({ line, currency }: { line: PortfolioLine; currency: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <li className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="min-w-0 break-words">
+          <span className="font-medium">{line.symbol}</span>{" "}
+          <span className="text-muted-foreground">
+            · {formatMoney(line.market_value, { currency })} at the price of {formatDate(line.price_as_of)}
+          </span>
+        </p>
+        <Button
+          size="sm"
+          variant="outline"
+          aria-expanded={open}
+          aria-label={`Record price: ${line.symbol}`}
+          onClick={() => setOpen((was) => !was)}
+        >
+          Record price
+        </Button>
+      </div>
+      {open && <RecordPriceForm symbol={line.symbol} onDone={() => setOpen(false)} />}
+    </li>
+  );
+}
+
+/** A newer close of `symbol`, by hand: its price per share and its date
+ * (the ledger day unless changed; never later). Every holding of the
+ * symbol is valued from it. */
+function RecordPriceForm({ symbol, onDone }: { symbol: string; onDone: () => void }) {
+  const today = useLedgerToday();
+  const [date, setDate] = useState(today);
+  const [close, setClose] = useState("");
+  const qc = useQueryClient();
+  const record = useMutation({
+    mutationFn: async () => {
+      const { error } = await api.POST("/prices", { body: { symbol, date, close: close.trim() } });
+      if (error) throw new Error(errorDetail(error));
+    },
+    onSuccess: () => {
+      for (const key of ["holdings-portfolio", "holdings-summary", "positions", "accounts", "account"])
+        void qc.invalidateQueries({ queryKey: [key] });
+      onDone();
+    },
+  });
+  return (
+    <form
+      className="flex flex-wrap items-end gap-2"
+      aria-label={`Record price: ${symbol}`}
+      onSubmit={(e) => {
+        e.preventDefault();
+        record.mutate();
+      }}
+    >
+      <label className="space-y-1 text-xs">
+        <span className="block text-muted-foreground">Price per share</span>
+        <Input
+          className="w-32"
+          inputMode="decimal"
+          placeholder="12.34"
+          value={close}
+          onChange={(e) => setClose(e.target.value)}
+          autoFocus
+        />
+      </label>
+      <label className="space-y-1 text-xs">
+        <span className="block text-muted-foreground">Date</span>
+        <Input className="w-44" type="date" max={today} value={date} onChange={(e) => setDate(e.target.value)} />
+      </label>
+      <Button type="submit" size="sm" disabled={record.isPending || !close.trim() || !date}>
+        Save price
+      </Button>
+      <Button type="button" size="sm" variant="ghost" onClick={onDone}>
+        Cancel
+      </Button>
+      {record.error && <ErrorText>{record.error.message}</ErrorText>}
+    </form>
   );
 }

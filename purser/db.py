@@ -45,6 +45,10 @@ def text_in(column: Any, values: Collection[str]) -> ColumnElement[bool]:
 POOL_SIZE = 10
 MAX_OVERFLOW = 40
 POOL_TIMEOUT = 5
+# What one serve process can hold at once (its pool and its live listener),
+# and about what the worker's scheduler threads use (decision 376).
+SERVE_PROCESS_CONNECTIONS = POOL_SIZE + MAX_OVERFLOW + 1
+WORKER_CONNECTIONS = 10
 
 
 @lru_cache
@@ -52,7 +56,7 @@ def get_engine() -> Engine:
     # hide_parameters: a database error's text (logged when a job or a sync
     # fails) names the statement but never its bound values, which can be a
     # row's figures or a provider's ids (#688 slice 2 review, L3).
-    return create_engine(
+    engine = create_engine(
         get_settings().database_url,
         pool_pre_ping=True,
         hide_parameters=True,
@@ -60,6 +64,25 @@ def get_engine() -> Engine:
         max_overflow=MAX_OVERFLOW,
         pool_timeout=POOL_TIMEOUT,
     )
+    event.listen(engine, "connect", _jit_off)
+    return engine
+
+
+def _jit_off(dbapi_connection: Any, _record: Any) -> None:
+    """JIT compilation off on each new connection (#1433): Purser's statements
+    are short reads and writes, but the planner cannot estimate a recursive
+    lineage walk, prices it far above jit_above_cost and compiles it on every
+    run: on a 6,000-row account the register's review count spent 0.5 s of
+    0.8 s compiling. A session-level SET, outside any transaction so a
+    rollback keeps it, rather than a startup ``options`` parameter, which
+    would replace one the database URL sets and which some poolers refuse."""
+    autocommit = dbapi_connection.autocommit
+    dbapi_connection.autocommit = True
+    try:
+        with dbapi_connection.cursor() as cursor:
+            cursor.execute("SET jit = off")
+    finally:
+        dbapi_connection.autocommit = autocommit
 
 
 @lru_cache

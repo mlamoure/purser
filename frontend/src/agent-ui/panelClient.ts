@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
+import { holdingPinKey } from "./holdingAnchors";
 
 type Schemas = components["schemas"];
 export type Thread = Schemas["RequestOut"];
@@ -9,7 +10,7 @@ export type ThreadItem = Schemas["CompactItem"] | Schemas["PanelItem"];
 export type ThreadChanges = Schemas["ChangesOut"] | Schemas["PanelChangesOut"];
 
 export const threadListKey = ["agent-requests", "threads"] as const;
-export const transactionPinsKey = ["agent-requests", "pins"] as const;
+export const pinsKey = ["agent-requests", "pins"] as const;
 export const threadKey = (id: string) => ["agent-requests", "thread", id] as const;
 export const changesKey = (id: string, answerId?: string) => ["agent-requests", "changes", id, answerId ?? null] as const;
 
@@ -29,9 +30,14 @@ export async function getThreads(before: ThreadItem | null, signal?: AbortSignal
   return data;
 }
 
-export async function getTransactionPins(signal?: AbortSignal) {
+export type Pin = { id: string; expiresAt: number | null };
+export type Pins = { transactions: Map<string, Pin>; holdings: Map<string, Pin> };
+
+/** The newest eligible thread per transaction and per holding (keyed by
+ * `holdingPinKey`), each with when its pin lapses. */
+export async function getPins(signal?: AbortSignal): Promise<Pins> {
   const limit = 100;
-  const pins = new Map<string, { id: string; expiresAt: number | null }>();
+  const pins: Pins = { transactions: new Map(), holdings: new Map() };
   let before: string | undefined;
   let beforeId: string | undefined;
   while (!signal?.aborted) {
@@ -44,8 +50,13 @@ export async function getTransactionPins(signal?: AbortSignal) {
       const expiresAt = item.status === "answered" && item.answered_at
         ? Date.parse(item.answered_at) + 7 * 24 * 60 * 60 * 1_000
         : null;
+      const pin = { id: item.id, expiresAt };
       for (const id of item.transaction_ids) {
-        if (!pins.has(id)) pins.set(id, { id: item.id, expiresAt });
+        if (!pins.transactions.has(id)) pins.transactions.set(id, pin);
+      }
+      for (const holding of item.holdings ?? []) {
+        const key = holdingPinKey(holding.symbol, holding.account_id);
+        if (!pins.holdings.has(key)) pins.holdings.set(key, pin);
       }
     }
     const last = data.at(-1);

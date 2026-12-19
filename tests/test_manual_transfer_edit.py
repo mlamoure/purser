@@ -71,7 +71,7 @@ def _transfer(
                 "to_account": to,
                 "amount": amount,
                 "date": (today() - timedelta(days=days_ago)).isoformat(),
-                "description": "Monthly saving",
+                "memo": "Monthly saving",
                 "status": status,
             },
         )
@@ -145,7 +145,7 @@ class TestInPlace:
         assert _legs(client, transfer) == {CHECKING: D("-125.00"), SAVINGS: D("125.00")}
 
     @pytest.mark.parametrize("side", [CHECKING, SAVINGS])
-    def test_a_pending_transfer_takes_a_date_and_a_description_from_either_side(
+    def test_a_pending_transfer_takes_a_date_and_a_memo_from_either_side(
         self, client: TestClient, migrated_engine: Engine, side: str
     ) -> None:
         transfer = _transfer(client, "100.00", "pending")
@@ -155,14 +155,14 @@ class TestInPlace:
                 f"/transactions/{transfer}",
                 json={
                     "date": moved,
-                    "description": "Holiday fund",
+                    "memo": "Holiday fund",
                     "payee": "Reserve",
                     "account": side,
                 },
             )
         )
         assert edited["id"] == transfer
-        assert (edited["date"], edited["description"], edited["payee"]) == (
+        assert (edited["date"], edited["memo"], edited["payee"]) == (
             moved,
             "Holiday fund",
             "Reserve",
@@ -170,7 +170,7 @@ class TestInPlace:
         # One row, seen from both registers, with the same date and words.
         for account in (CHECKING, SAVINGS):
             row = _row(client, account, transfer, ["pending"])
-            assert (row["date"], row["description"]) == (moved, "Holiday fund")
+            assert (row["date"], row["memo"]) == (moved, "Holiday fund")
         assert _legs(client, transfer) == {CHECKING: D("-100.00"), SAVINGS: D("100.00")}
         with purser.db.get_sessionmaker()() as session:
             actions = session.scalars(
@@ -203,7 +203,6 @@ class TestPosted:
             "amount": amount,
             "date": moved,
             "payee": "Reserve",
-            "description": "Holiday fund",
         }
         seen = _preview(client, transfer, body)
         # The preview names the entry, removes nothing and shows both
@@ -222,11 +221,7 @@ class TestPosted:
         assert head == transfer
         detail = _ok(client.get(f"/transactions/{head}"))
         assert detail["is_transfer"] is True and detail["status"] == "posted"
-        assert (detail["date"], detail["payee"], detail["description"]) == (
-            moved,
-            "Reserve",
-            "Holiday fund",
-        )
+        assert (detail["date"], detail["payee"]) == (moved, "Reserve")
         assert _legs(client, head) == {CHECKING: D("-125.00"), SAVINGS: D("125.00")}
         # Reversal and replacement: the original stays posted and corrected.
         with migrated_engine.connect() as conn:
@@ -302,8 +297,8 @@ class TestPosted:
 
     def test_a_label_edit_stays_one_request(self, client: TestClient) -> None:
         transfer = _transfer(client, "100.00", "posted")
-        edited = _ok(client.patch(f"/transactions/{transfer}", json={"description": "Holiday"}))
-        assert edited["id"] == transfer and edited["description"] == "Holiday"
+        edited = _ok(client.patch(f"/transactions/{transfer}", json={"memo": "Holiday"}))
+        assert edited["id"] == transfer and edited["memo"] == "Holiday"
         assert _legs(client, edited["id"]) == {CHECKING: D("-100.00"), SAVINGS: D("100.00")}
 
 

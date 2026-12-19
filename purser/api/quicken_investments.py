@@ -22,7 +22,7 @@ from sqlalchemy.exc import DataError
 from sqlalchemy.orm import Session
 
 from purser import networth, quicken_investments
-from purser.admin import security
+from purser.admin import grants
 from purser.admin.auth import WriteToken, require_read
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import service_overrides
@@ -78,13 +78,13 @@ def _commit(
     source = quicken.read(path, standalone=True)
     targets = _targets(body.account_map)
     options = _options(body.account_options)
-    if not security.is_admin(token.scopes):
+    if not grants.acts_as_admin(session, token):
         # Choosing an account's holdings source is an admin's (decision 88).
         switching = quicken_investments.requires_admin(
             session, source, account_map=targets, account_options=options
         )
         if switching:
-            raise needs_admin(switching)
+            raise needs_admin(session, token, switching)
     result = quicken_investments.commit(
         session,
         source,

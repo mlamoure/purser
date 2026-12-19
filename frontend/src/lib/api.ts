@@ -1,16 +1,19 @@
 import createClient, { type Middleware } from "openapi-fetch";
 import type { paths } from "../api/schema";
 import { limitConcurrency } from "./limitFetch";
+import { liveFetch } from "./live";
 
 /** Requests the app keeps in flight at once (#941): well under what the
  * server's database pool can serve, whatever the browser or a proxy allows. */
 const MAX_REQUESTS_IN_FLIGHT = 4;
 
 // The SPA consumes the SAME public REST API agents use (session cookie auth).
+// While /live is open, a query's GET reads its subscription instead (#1331);
+// those reads take no HTTP slot.
 export const api = createClient<paths>({
   baseUrl: "/",
   credentials: "include",
-  fetch: limitConcurrency((...args) => globalThis.fetch(...args), MAX_REQUESTS_IN_FLIGHT),
+  fetch: liveFetch(limitConcurrency((...args) => globalThis.fetch(...args), MAX_REQUESTS_IN_FLIGHT)),
 });
 
 // Mid-session expiry (#220): when any request 401s, notify the app shell so
@@ -22,6 +25,11 @@ let onUnauthorized: (() => void) | null = null;
 
 export function setOnUnauthorized(handler: (() => void) | null): void {
   onUnauthorized = handler;
+}
+
+/** The session ended outside a request (the live socket closed with 4401). */
+export function notifyUnauthorized(): void {
+  onUnauthorized?.();
 }
 
 const unauthorizedMiddleware: Middleware = {

@@ -5,6 +5,13 @@ import { renderWithProviders } from "../../test/render";
 import { meQuery } from "../../lib/me";
 import MarketData from "./MarketData";
 
+/** Choose `item` from the ⋯ menu of the row named `name` (#1498). */
+async function choose(user: ReturnType<typeof renderWithProviders>["user"], name: string, item: string) {
+  await user.click(await screen.findByRole("button", { name: `More actions for ${name}` }));
+  await user.click(await screen.findByRole("menuitem", { name: item }));
+}
+
+
 /** The provider and Fetch now are admin-only (#542). */
 function renderMarketData(scopes = ["read", "write", "admin"]) {
   const view = renderWithProviders(<MarketData />);
@@ -125,7 +132,7 @@ describe("Settings, Market data (#390, #678)", () => {
     expect(await screen.findByText(/Purser prices 2 symbols/)).toHaveTextContent(
       "Purser prices 2 symbols. Stale: ACME. No price: TEST. Each holding and where its price comes from is on the Investments page.",
     );
-    expect(screen.getByRole("link", { name: "Investments" })).toHaveAttribute("href", "/holdings");
+    expect(screen.getByRole("link", { name: "Investments" })).toHaveAttribute("href", "/investments");
     // The reason travels with the status: what went wrong, not only where.
     expect(screen.getByText(/Last failure: ACME \(HTTP 404, not found\)/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Fetch now" }));
@@ -230,7 +237,7 @@ describe("Settings, Market data (#390, #678)", () => {
         body: { skip_providers: false, aliases: { tiingo: "", eodhd: "TEST.TO", coinbase: "" } },
       }),
     );
-    await user.click(screen.getByRole("button", { name: "Remove ACME" }));
+    await choose(user, "ACME", "Remove");
     await waitFor(() =>
       expect(apiMock.DELETE).toHaveBeenCalledWith("/prices/symbols/{symbol}", {
         params: { path: { symbol: "ACME" } },
@@ -443,7 +450,7 @@ describe("Settings, Market data (#390, #678)", () => {
       const vod = screen.getByRole("row", { name: /VOD/ });
       expect(within(vod).queryByText("crypto")).not.toBeInTheDocument();
 
-      await user.click(within(bitcoin).getByRole("button", { name: "Edit" }));
+      await choose(user, "BITCOIN", "Edit");
       expect(screen.getByLabelText("Type")).toHaveValue("crypto");
       expect(screen.getByLabelText("Coinbase pair")).toHaveValue("BTC-USD");
       await user.click(screen.getByLabelText(/Don.t fetch prices for this symbol/));
@@ -659,5 +666,139 @@ describe("Settings, Market data (#390, #678)", () => {
       // Crypto prices are off: no crypto test.
       expect((await cryptoCard()).queryByRole("button", { name: "Test crypto prices" })).not.toBeInTheDocument();
     });
+  });
+});
+
+describe("Settings, Market data: benchmarks (#1344)", () => {
+  const card = async () => within(await screen.findByRole("region", { name: "Benchmarks" }));
+
+  it("adds a preset and another symbol, makes one the default and saves the list", async () => {
+    mockApi({
+      "GET /config": ok({ ...CONFIG, values: { ...CONFIG.values, price_benchmarks: ["SPY"] } }),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "PUT /config": ok(CONFIG),
+    });
+    const { user } = renderMarketData();
+    const benchmarks = await card();
+    expect(benchmarks.getByRole("list", { name: "Benchmarks" })).toHaveTextContent("S&P 500 (SPY)default");
+    expect(benchmarks.getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.click(benchmarks.getByRole("button", { name: "+ US bonds (BND)" }));
+    await user.type(benchmarks.getByLabelText("Another symbol"), "gspc.indx");
+    await user.click(benchmarks.getByRole("button", { name: "Add" }));
+    await user.click(benchmarks.getByRole("button", { name: "Make BND the default" }));
+    await user.click(benchmarks.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { price_benchmarks: ["BND", "SPY", "GSPC.INDX"] } }),
+    );
+  });
+
+  it("saves an empty list: compare with nothing", async () => {
+    mockApi({
+      "GET /config": ok({ ...CONFIG, values: { ...CONFIG.values, price_benchmarks: ["SPY"] } }),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "PUT /config": ok(CONFIG),
+    });
+    const { user } = renderMarketData();
+    const benchmarks = await card();
+    await user.click(benchmarks.getByRole("button", { name: "Remove SPY" }));
+    expect(benchmarks.getByText("No benchmark: performance is compared with nothing.")).toBeInTheDocument();
+    await user.click(benchmarks.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { price_benchmarks: [] } }));
+  });
+
+  it("is not offered to a member", async () => {
+    mockApi({ "GET /prices/status": ok(STATUS), "GET /prices/symbols": ok([]) });
+    renderMarketData(["read"]);
+    await screen.findByText("ACME");
+    expect(screen.queryByRole("region", { name: "Benchmarks" })).not.toBeInTheDocument();
+  });
+});
+
+describe("Settings, Market data: the class ETFs of Your target mix (#1347, decision 374)", () => {
+  const card = async () => within(await screen.findByRole("region", { name: "Class ETFs" }));
+  const DEFAULTS = { us_stocks: "VTI", international_stocks: "VXUS", bonds: "BND", cash: "BIL", real_estate: "VNQ" };
+  const withEtfs = (etfs: Record<string, string>) => ({ ...CONFIG, values: { ...CONFIG.values, price_class_benchmarks: etfs } });
+
+  it("edits one ETF per class and saves the whole map, an empty field clearing its class", async () => {
+    mockApi({
+      "GET /config": ok(withEtfs(DEFAULTS)),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "PUT /config": ok(withEtfs(DEFAULTS)),
+    });
+    const { user } = renderMarketData();
+    const etfs = await card();
+    expect(etfs.getByLabelText("US stocks")).toHaveValue("VTI");
+    expect(etfs.getByLabelText("Commodities")).toHaveValue("");
+    expect(etfs.getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.clear(etfs.getByLabelText("Bonds"));
+    await user.type(etfs.getByLabelText("Commodities"), "qgld");
+    await user.click(etfs.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
+        body: {
+          price_class_benchmarks: {
+            us_stocks: "VTI", international_stocks: "VXUS", bonds: "", cash: "BIL", real_estate: "VNQ",
+            commodities: "QGLD", crypto: "", other: "",
+          },
+        },
+      }),
+    );
+  });
+
+  it("restores the defaults", async () => {
+    mockApi({
+      "GET /config": ok({ ...withEtfs({ us_stocks: "QTOT" }), overridden: ["price_class_benchmarks"] }),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "DELETE /config/{key}": ok(withEtfs(DEFAULTS)),
+    });
+    const { user } = renderMarketData();
+    const etfs = await card();
+    expect(etfs.getByLabelText("Bonds")).toHaveValue("");
+    await user.click(etfs.getByRole("button", { name: "Restore defaults" }));
+    await waitFor(() =>
+      expect(apiMock.DELETE).toHaveBeenCalledWith("/config/{key}", { params: { path: { key: "price_class_benchmarks" } } }),
+    );
+    await waitFor(() => expect(etfs.getByLabelText("Bonds")).toHaveValue("BND"));
+  });
+
+  it("shows a refused symbol as a plain message", async () => {
+    mockApi({
+      "GET /config": ok(withEtfs(DEFAULTS)),
+      "GET /prices/status": ok(STATUS),
+      "GET /prices/symbols": ok([]),
+      "PUT /config": fail(422, "symbol 'not a ticker' is not a ticker"),
+    });
+    const { user } = renderMarketData();
+    const etfs = await card();
+    await user.type(etfs.getByLabelText("Other"), "not a ticker");
+    await user.click(etfs.getByRole("button", { name: "Save" }));
+    expect(await etfs.findByText(/is not a ticker/)).toBeInTheDocument();
+  });
+
+  it("lists, to every session, each class ETF with its newest close and whether a target uses it", async () => {
+    mockApi({
+      "GET /prices/status": ok({
+        ...STATUS,
+        class_benchmarks: [
+          { class: "us_stocks", symbol: "VTI", price_as_of: "2026-10-13", price_only: false, in_use: true },
+          { class: "bonds", symbol: "BND", price_as_of: null, price_only: false, in_use: true },
+          { class: "real_estate", symbol: "VNQ", price_as_of: null, price_only: false, in_use: false },
+        ],
+      }),
+      "GET /prices/symbols": ok([]),
+    });
+    renderMarketData(["read"]);
+    const list = await screen.findByRole("list", { name: "Class ETFs" });
+    const items = within(list).getAllByRole("listitem").map((li) => li.textContent);
+    expect(items).toEqual([
+      "US stocks: VTI, latest close Oct 13, 2026 · in a target",
+      "Bonds: BND, no close yet · in a target",
+      "Real estate: VNQ, no close yet",
+    ]);
+    expect(screen.queryByRole("region", { name: "Class ETFs" })).not.toBeInTheDocument();
   });
 });

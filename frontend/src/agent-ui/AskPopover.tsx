@@ -14,10 +14,12 @@ const modes: SegmentedOption<AgentMode>[] = [
 export function AskPopover({
   compose,
   agent,
+  questions = [],
   draft,
   setDraft,
   onMode,
   onRemove,
+  onAddItem,
   onClose,
   onSend,
   pending,
@@ -26,10 +28,14 @@ export function AskPopover({
 }: {
   compose: AgentCompose;
   agent: AgentPresence;
+  /** Starting questions for what was picked, to send or edit. */
+  questions?: string[];
   draft: string;
   setDraft: (text: string) => void;
   onMode: (mode: AgentMode) => void;
   onRemove: (item: PickedItem) => void;
+  /** Pick one more item for this request; absent at the limit. */
+  onAddItem?: () => void;
   onClose: () => void;
   onSend: () => void;
   pending: boolean;
@@ -95,7 +101,31 @@ export function AskPopover({
               </li>
             ))}
           </ul>
+          {onAddItem && (
+            <button
+              type="button"
+              className="-mt-1.5 rounded-md text-xs font-medium text-agent hover:underline focus-visible:ring-2 focus-visible:ring-agent"
+              onClick={onAddItem}
+            >
+              + add another item
+            </button>
+          )}
           <Segmented label="Request mode" options={modes} value={compose.mode} onChange={onMode} className="w-fit max-w-full rounded-md" />
+          {questions.length > 0 && (
+            <ul aria-label="Starting questions" className="flex flex-wrap gap-1.5">
+              {questions.map((question) => (
+                <li key={question}>
+                  <button
+                    type="button"
+                    className="rounded-md border border-agent-border px-2 py-1 text-left text-xs text-agent hover:bg-agent-soft focus-visible:ring-2 focus-visible:ring-agent"
+                    onClick={() => { setDraft(question); text.current?.focus(); }}
+                  >
+                    {question}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
           <textarea
             ref={text}
             aria-label="Your message"

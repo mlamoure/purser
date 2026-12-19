@@ -15,6 +15,7 @@ spec:
   ingress:
     - ports:
         - port: http
+        - port: https
       from:
         {{- with .Values.networkPolicy.apiIngressFrom }}
         {{- toYaml . | nindent 8 }}

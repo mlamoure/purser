@@ -40,6 +40,7 @@ from purser import rules as rules_service
 from purser import suggestions as suggestions_service
 from purser.admin import security
 from purser.core import ledger as core
+from purser.db import id_in
 from purser.feed.reconcile import PENDING_MATCH_WINDOW_DAYS
 from purser.ledger import LedgerError
 from purser.ledger.accounts import _assert_accounts_open
@@ -172,25 +173,35 @@ def own_leg(tx: Transaction) -> Posting | None:
 def current_backers(session: Session, tx: Transaction) -> list[Transaction]:
     """The bank rows merged into split ``tx`` (void, ``superseded_by`` → it),
     never an expected it settles (``transfers.linked_original_clause``)."""
+    return current_backers_many(session, [tx])[tx.id]
+
+
+def current_backers_many(
+    session: Session, txs: list[Transaction]
+) -> dict[uuid.UUID, list[Transaction]]:
+    """``current_backers`` for many splits in one read (#1434)."""
     from purser import transfers  # function-local: transfers imports matching
 
-    if tx.split_account_id is None:
-        return []
-    return list(
-        session.execute(
-            select(Transaction)
-            .options(
-                selectinload(Transaction.postings).selectinload(Posting.account),
-                selectinload(Transaction.payee),
-            )
-            .where(
-                Transaction.superseded_by == tx.id,
-                Transaction.status == "void",
-                transfers.linked_original_clause(),
-            )
-            .order_by(Transaction.date, Transaction.created_at, Transaction.id)
-        ).scalars()
-    )
+    out: dict[uuid.UUID, list[Transaction]] = {tx.id: [] for tx in txs}
+    ids = [tx.id for tx in txs if tx.split_account_id is not None]
+    if not ids:
+        return out
+    for row in session.execute(
+        select(Transaction)
+        .options(
+            selectinload(Transaction.postings).selectinload(Posting.account),
+            selectinload(Transaction.payee),
+        )
+        .where(
+            id_in(Transaction.superseded_by, ids),
+            Transaction.status == "void",
+            transfers.linked_original_clause(),
+        )
+        .order_by(Transaction.date, Transaction.created_at, Transaction.id)
+    ).scalars():
+        assert row.superseded_by is not None
+        out[row.superseded_by].append(row)
+    return out
 
 
 def _split_events(session: Session, head_id: uuid.UUID) -> list[Event]:
@@ -199,11 +210,23 @@ def _split_events(session: Session, head_id: uuid.UUID) -> list[Event]:
     along the split's correction chain: a merge re-splits a posted split
     without changing its lines (#1042), so the lines a person wrote stay
     recorded on an earlier row of the chain."""
-    chain = [head_id, *bank_lineage.correction_ancestry(session, [head_id])[head_id]]
-    found = session.execute(
-        select(Event).where(Event.entity_id.in_(chain), Event.type.in_(_BACKING_EVENTS))
-    ).scalars()
-    return sorted(found, key=lambda e: (e.at, int((e.payload or {}).get("seq", 0))))
+    return _split_events_many(session, [head_id])[head_id]
+
+
+def _split_events_many(session: Session, head_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[Event]]:
+    """``_split_events`` for many splits in one read (#1434); each row
+    belongs to one correction chain."""
+    ancestry = bank_lineage.correction_ancestry(session, head_ids)
+    owner = {row_id: head for head in head_ids for row_id in [head, *ancestry[head]]}
+    out: dict[uuid.UUID, list[Event]] = {head: [] for head in head_ids}
+    for event in session.execute(
+        select(Event).where(id_in(Event.entity_id, owner), Event.type.in_(_BACKING_EVENTS))
+    ).scalars():
+        assert event.entity_id is not None
+        out[owner[event.entity_id]].append(event)
+    for found in out.values():
+        found.sort(key=lambda e: (e.at, int((e.payload or {}).get("seq", 0))))
+    return out
 
 
 def _next_seq(session: Session, head_id: uuid.UUID) -> int:
@@ -235,8 +258,13 @@ def _event_lines(session: Session, head_id: uuid.UUID) -> list[dict[str, Any]]:
     """The lines of the latest ``transaction.split`` on ``head_id`` (their
     order and backing ids), with backing handed on, attached or detached by
     later events."""
+    return _lines_of_events(_split_events(session, head_id))
+
+
+def _lines_of_events(split_events: list[Event]) -> list[dict[str, Any]]:
+    """``_event_lines`` from a split's events, read already."""
     lines: list[dict[str, Any]] = []
-    for event in _split_events(session, head_id):
+    for event in split_events:
         payload = event.payload or {}
         if event.type == EVENT_SPLIT:
             lines = [dict(line) for line in payload.get("lines", [])]
@@ -291,13 +319,51 @@ def describe_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
     ``equity.split_clearing`` and is shown as its ``[Account]`` line. A
     split never written through this module (a QIF import) lists its lines
     largest first."""
+    return describe_lines_many(session, [tx])[tx.id]
+
+
+def describe_lines_many(
+    session: Session, txs: list[Transaction]
+) -> dict[uuid.UUID, list[dict[str, Any]]]:
+    """``describe_lines`` for many splits, their merges, backing rows and
+    events read once for all of them (#1434: a register page of other
+    accounts' splits read each split's lines several times, one split at a
+    time)."""
     from purser import merges  # function-local: merges imports this module
 
-    own = own_leg(tx)
-    if tx.split_account_id is None or own is None:
-        return []
-    legs = [p for p in tx.postings if p is not own]
-    held = merges.assign_postings(session, tx, legs)
+    out: dict[uuid.UUID, list[dict[str, Any]]] = {tx.id: [] for tx in txs}
+    work: list[tuple[Transaction, list[Posting]]] = []
+    for tx in txs:
+        own = own_leg(tx)
+        if tx.split_account_id is None or own is None:
+            continue
+        work.append((tx, [p for p in tx.postings if p is not own]))
+    if not work:
+        return out
+    held = merges.assign_postings_many(session, work)
+    backers_of = current_backers_many(session, [tx for tx, _ in work])
+    recorded_of = {
+        head: _lines_of_events(found)
+        for head, found in _split_events_many(session, [tx.id for tx, _ in work]).items()
+    }
+    records: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for live in {m.id: m for _, m in held.values()}.values():
+        if live.kind == merges.KIND_FEED_ROWS:
+            records[live.id] = [r.id for r in merges.record_rows(session, live)]
+    for tx, legs in work:
+        out[tx.id] = _describe(tx, legs, held, backers_of[tx.id], recorded_of[tx.id], records)
+    return out
+
+
+def _describe(
+    tx: Transaction,
+    legs: list[Posting],
+    held: "dict[uuid.UUID, tuple[Account, Any]]",
+    backers: list[Transaction],
+    recorded: list[dict[str, Any]],
+    records: dict[uuid.UUID, list[uuid.UUID]],
+) -> list[dict[str, Any]]:
+    """One split's lines from what ``describe_lines_many`` read."""
 
     def target_account(p: Posting) -> Account:
         return held[p.id][0] if p.id in held else p.account
@@ -306,11 +372,9 @@ def describe_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
         account = target_account(p)
         return f"[{account.path}]" if not account.is_virtual else str(account.path)
 
-    backers = current_backers(session, tx)
     backer_account = {
         b.id: next(p.account_id for p in b.postings if not p.account.is_virtual) for b in backers
     }
-    recorded = _event_lines(session, tx.id)
     ordered: list[tuple[Posting, list[uuid.UUID]]] = []
     remaining = list(legs)
     for recorded_line in recorded:
@@ -340,10 +404,6 @@ def describe_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
             if posting.account_id == account_id and not posting.account.is_virtual:
                 ids.append(backer_id)
                 break
-    records: dict[uuid.UUID, list[uuid.UUID]] = {}
-    for live in {m.id: m for _, m in held.values()}.values():
-        if live.kind == merges.KIND_FEED_ROWS:
-            records[live.id] = [r.id for r in merges.record_rows(session, live)]
     out: list[dict[str, Any]] = []
     for posting, ids in ordered:
         account = target_account(posting)
@@ -1730,6 +1790,89 @@ def _still_splittable(session: Session, card: Suggestion) -> bool:
     return own_leg(_load(session, head.id)) is not None
 
 
+def _the_match_s_card(draft: suggestions_service.SplitDraft, expected_ids: set[str]) -> bool:
+    """The card a confirmed match gave the row itself (decision 189, ``ask``):
+    its schedule's lines, or the manual entry's (``template_id`` is the
+    entry)."""
+    return draft.schedule_id is not None or str(draft.template_id) in expected_ids
+
+
+def withdraw_for_match(
+    session: Session,
+    posted_id: uuid.UUID,
+    *,
+    match_id: uuid.UUID,
+    expected_id: uuid.UUID,
+    actor_token_id: uuid.UUID | None,
+) -> bool:
+    """A confirmed match settled this bank row: its open "split like last
+    time?" card is withdrawn (#1486, decision 412), as the row now takes
+    what the match gives it. The match's own card (its schedule's or its
+    manual entry's lines, decision 189) stays. The withdrawal names the
+    match, so undoing the match opens the card again
+    (:func:`reopen_after_unmatch`)."""
+    root = bank_lineage.correction_roots(session, [posted_id])[posted_id]
+    card = session.execute(
+        select(Suggestion).where(
+            Suggestion.fingerprint == suggestions_service.split_fingerprint(root),
+            Suggestion.status == suggestions_service.STATUS_OPEN,
+        )
+    ).scalar_one_or_none()
+    if card is None or _the_match_s_card(
+        suggestions_service.SplitDraft.model_validate(card.draft), {str(expected_id)}
+    ):
+        return False
+    return suggestions_service._close_card(
+        session,
+        card,
+        status=suggestions_service.STATUS_WITHDRAWN,
+        actor_token_id=actor_token_id,
+        reason="matched",
+        withdraw_context={"match_id": str(match_id)},
+    )
+
+
+def reopen_after_unmatch(
+    session: Session, *, head: Transaction, match_id: uuid.UUID, actor_token_id: uuid.UUID | None
+) -> bool:
+    """Undoing a match opens again the split card confirming it withdrew
+    (:func:`withdraw_for_match`), as "Not this one" does for a proposal: the
+    row is what it was before the match. A card a person decided, or one
+    withdrawn for another reason, stays as it is."""
+    from purser.models import AuditLog
+
+    root = bank_lineage.correction_roots(session, [head.id])[head.id]
+    card = session.execute(
+        select(Suggestion).where(
+            Suggestion.fingerprint == suggestions_service.split_fingerprint(root),
+            Suggestion.status == suggestions_service.STATUS_WITHDRAWN,
+        )
+    ).scalar_one_or_none()
+    if card is None or card.subject_account_id is None:
+        return False
+    last = session.execute(
+        select(AuditLog)
+        .where(AuditLog.entity_id == card.id, AuditLog.action == "suggestion.withdraw")
+        .order_by(*audit.latest_first())
+        .limit(1)
+    ).scalar_one_or_none()
+    after = ((last.before_after or {}).get("after") or {}) if last is not None else {}
+    if after.get("reason") != "matched" or after.get("match_id") != str(match_id):
+        return False
+    suggestions_service._reopen(
+        session,
+        card,
+        draft=card.draft,
+        evidence=card.evidence,
+        confidence=card.confidence,
+        subject_account_id=card.subject_account_id,
+        subject_payee_id=card.subject_payee_id,
+        counterparty_account_id=card.counterparty_account_id,
+        actor_token_id=actor_token_id,
+    )
+    return True
+
+
 def sync_split_suggestions(
     session: Session, *, actor_token_id: uuid.UUID | None = None
 ) -> dict[str, int]:
@@ -1750,7 +1893,34 @@ def sync_split_suggestions(
             )
         ).scalars()
     )
+    # A card on a row a confirmed match settled goes too, unless it is the
+    # match's own (#1486, decision 412): a sweep that raced a confirm, a
+    # match carried to the row, a card open before this rule.
+    drafts = {c.id: suggestions_service.SplitDraft.model_validate(c.draft) for c in open_cards}
+    heads = bank_lineage.current_rows(session, [d.transaction_id for d in drafts.values()])
+    head_rows = {
+        t.id: t
+        for t in session.scalars(select(Transaction).where(Transaction.id.in_(set(heads.values()))))
+    }
+    confirmed = {
+        row_id: {str(m.expected_id): m.id for m in matches if m.state == "confirmed"}
+        for row_id, matches in matching._live_matches_on_lineage(
+            session, list(head_rows.values())
+        ).items()
+    }
     for card in open_cards:
+        settling = confirmed.get(heads[drafts[card.id].transaction_id], {})
+        if settling and not _the_match_s_card(drafts[card.id], set(settling)):
+            if suggestions_service._close_card(
+                session,
+                card,
+                status=suggestions_service.STATUS_WITHDRAWN,
+                actor_token_id=actor_token_id,
+                reason="matched",
+                withdraw_context={"match_id": str(next(iter(settling.values())))},
+            ):
+                stats["split_cards_withdrawn"] += 1
+            continue
         if not _still_splittable(session, card) and suggestions_service._close_card(
             session,
             card,
@@ -1761,6 +1931,14 @@ def sync_split_suggestions(
             stats["split_cards_withdrawn"] += 1
     since = clock.ledger_today() - timedelta(days=CARD_WINDOW_DAYS)
     rows = _splittable_bank_rows(session, since)
+    # A row a confirmed match settled takes what the match gives it: no
+    # card of its own (#1486, decision 412).
+    settled = {
+        row_id
+        for row_id, matches in matching._live_matches_on_lineage(session, rows).items()
+        if any(m.state == "confirmed" for m in matches)
+    }
+    rows = [r for r in rows if r.id not in settled]
     roots = bank_lineage.correction_roots(session, [r.id for r in rows])
     for row in rows:
         fingerprint = suggestions_service.split_fingerprint(roots[row.id])

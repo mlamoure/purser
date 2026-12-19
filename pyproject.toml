@@ -1,6 +1,6 @@
 [project]
 name = "purser"
-version = "2026.12.5"
+version = "2026.12.6"
 description = "The privately hosted finance back-end, designed for use by your personal AI Agent"
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.121",  # Depends(scope=...) (#941)
-    "uvicorn[standard]>=0.30",
+    "uvicorn[standard]>=0.56",  # ssl_context_factory (the HTTPS port, #1332)
     "sqlalchemy>=2.1",
     "psycopg[binary]>=3.2",
     "pydantic>=2.7",
@@ -18,6 +18,7 @@ dependencies = [
     "typer>=0.12",
     "structlog>=24.1",
     "cryptography>=42",
+    "segno>=1.6",  # the connection link as a terminal QR code (purser admin connect-link)
     "python-dateutil>=2.9",
     "httpx>=0.27",
     "argon2-cffi>=25.1.0",
@@ -41,6 +42,7 @@ dev = [
     "python-multipart>=0.0.32",
     "types-jsonschema>=4.26.0.20260518",
     "pytest-xdist>=3.6",
+    "pytest-timeout>=2.3",
 ]
 e2e = [
     "playwright>=1.64.1",
@@ -78,3 +80,16 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# A per-test time limit (#1444, pytest-timeout), for every run: CI's fast gate,
+# the nightly full suite and local runs. A hung test fails with a traceback
+# ending where it stopped instead of holding the CI job until its deadline. It
+# covers the test's fixtures too: a hang in reset_db is a hang. The slowest
+# ordinary test takes under 40 s on a loaded 32-core box and CI runs about three
+# times slower, so 300 s leaves room; a test that needs longer carries its own
+# @pytest.mark.timeout, never a higher limit here. `signal` raises inside the
+# stuck test (on each xdist worker's main thread) and the run goes on;
+# tests/timeouts.py makes that raise reach past Hypothesis. `thread` would end
+# the whole process, and under xdist lose the traceback. --timeout=0 turns it
+# off for a debugging session.
+timeout = 300
+timeout_method = "signal"

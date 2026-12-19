@@ -16,13 +16,21 @@ export function pickItems(items: PickedItem[], next: PickedItem): PickedItem[] {
   return [...others, next];
 }
 
-export function PickStrip({ mode, name, cancel }: { mode: AgentMode; name: string; cancel: () => void }) {
+export function PickStrip({ mode, name, cancel, adding = false }: {
+  mode: AgentMode;
+  name: string;
+  cancel: () => void;
+  /** Picking one more item for an open request. */
+  adding?: boolean;
+}) {
   return (
     <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-md border border-agent-border bg-agent-soft px-3 py-2 text-sm text-agent">
       <Crosshair size={16} aria-hidden="true" />
       <span className="min-w-40 flex-1" role="status">
-        {mode === "question"
-          ? `Pick what to ask ${name} about: a row, a chart, a budget line, a bill, an account figure.`
+        {adding
+          ? "Click another item to add it to your request."
+          : mode === "question"
+          ? `Pick what to ask ${name} about: a row, a chart, a budget line, a bill, an account figure, a holding or a lot.`
           : `Pick what ${name} should change…`}
       </span>
       <button type="button" onClick={cancel} className="shrink-0 rounded text-xs focus-visible:ring-2 focus-visible:ring-agent">

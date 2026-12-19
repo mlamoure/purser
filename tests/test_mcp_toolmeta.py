@@ -43,6 +43,7 @@ FEED_PROVEN = {
         "tests/test_starting_balance.py::TestMcp::test_the_tool_sets_repeats_and_removes"
     ),
     "map_feed_accounts": "tests/test_feed_mapping.py::TestMcp::test_plan_then_apply_over_mcp",
+    "mark_cleared": "tests/test_clearing_marks.py::TestMcp::test_mark_cleared_over_mcp",
 }
 
 
@@ -204,6 +205,9 @@ def _extra_read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]
         ("read_skill", {"name": "budgets"}),
         ("get_transaction_history", {"transaction_id": seeded["tx_ids"][0]}),
         ("preview_link_rule", {"transaction_ids": seeded["tx_ids"][:2]}),
+        ("investment_performance", {"by": "account"}),
+        ("asset_mix", {"location": "group"}),
+        ("sell_estimate", {"account": "assets.broker", "symbol": "CNRB", "quantity": "1"}),
     ]
 
 
@@ -365,6 +369,48 @@ class TestIdempotent:
 
             return args
 
+        def closed_lot() -> dict[str, Any]:
+            """A closed lot of its own, recorded by a closed-only capture."""
+            from sqlalchemy import text
+
+            # Closed lots are a feed account's record of a sale (decision 366).
+            made = admin_client.post(
+                "/accounts",
+                json={"name": "Feed broker", "type": "brokerage", "path": "assets.cnr_feed"},
+            )
+            assert made.status_code == 201, made.text
+            capture = {
+                "account": "assets.cnr_feed",
+                "as_of": (today() - timedelta(days=3)).isoformat(),
+                "completeness": "partial",
+                "captured_at": "2026-11-01T17:00:00+00:00",
+                "positions": [
+                    {
+                        "symbol": "CNRC",
+                        "lots": [],
+                        "closed": [
+                            {
+                                "acquired_on": (today() - timedelta(days=500)).isoformat(),
+                                "sold_on": (today() - timedelta(days=30)).isoformat(),
+                                "quantity": "2",
+                                "proceeds": "30.00",
+                                "cost_basis": "20.00",
+                            }
+                        ],
+                    }
+                ],
+            }
+            plan = call("upsert_lots", capture)
+            call("upsert_lots", {**capture, "dry_run": False, "expect_hash": plan["plan_hash"]})
+            with migrated_engine.connect() as conn:
+                found = conn.execute(
+                    text(
+                        "SELECT id FROM lot_dispositions WHERE capture_id IS NOT NULL "
+                        "ORDER BY created_at DESC LIMIT 1"
+                    )
+                ).scalar()
+            return {"disposition_id": str(found)}
+
         def lot_id() -> dict[str, Any]:
             page = call("list_lots", {"account": "assets.broker", "symbol": "CNRY"})
             return {"lot_id": page["lots"][0]["lot_id"]}
@@ -454,6 +500,8 @@ class TestIdempotent:
                 {"transaction_id": reconciled["adjustment_tx_id"]},
             ),
             ("reverse_value_change", {"transaction_id": seeded["value_change"]}),
+            # A repeat writes nothing: the memo is already that text (#1487).
+            ("set_memo", {"transaction_id": seeded["tx_ids"][0], "memo": "Synthetic note"}),
             ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
             ("unsplit_transaction", {"transaction_id": seeded["tx_ids"][3]}),
             # A repeat is refused: the entry is already kept, then the keep
@@ -488,10 +536,36 @@ class TestIdempotent:
             ("end_schedule", {"schedule_id": seeded["schedules"][0], "action": "end"}),
             ("update_account", {"account": "assets.checking", "name": "Everyday", "hidden": True}),
             ("set_symbol_settings", {"symbol": "SYNCOIN", "kind": "crypto", "coinbase": ""}),
+            ("set_target_mix", {"group": "other", "mix": {"us_stocks": "60", "bonds": "40"}}),
             ("reverse_position_event", {"event_id": recount["event_id"]}),
             ("reopen_position", {"position_id": emptied["position_id"]}),
+            (
+                "record_position_events",
+                commit(
+                    "record_position_events",
+                    {
+                        "account": "assets.broker",
+                        "symbol": "CNBT",
+                        "note": "synthetic history",
+                        "events": [
+                            {
+                                "kind": "buy",
+                                "occurred_on": (today() - timedelta(days=9)).isoformat(),
+                                "quantity": "3",
+                            },
+                            {
+                                "kind": "sell",
+                                "occurred_on": (today() - timedelta(days=4)).isoformat(),
+                                "quantity": "1",
+                                "proceeds_to": "none",
+                            },
+                        ],
+                    },
+                ),
+            ),
             ("upsert_lots", commit("upsert_lots", lots)),
             ("void_lot", lot_id),
+            ("void_closed_lot", closed_lot),
             ("upsert_awards", commit("upsert_awards", awards)),
             (
                 "record_vest",

@@ -58,13 +58,14 @@ def serve_options(env: pytest.MonkeyPatch, logs: list[Any] | None = None) -> dic
 
     captured: dict[str, Any] = {}
 
-    def run(app: str, **kwargs: Any) -> None:
-        captured.update(kwargs, app=app)
+    def run(_renewer: object, *, https_port: int, **kwargs: Any) -> list[int]:
+        captured.update(kwargs)
+        return []
 
     env.setattr(cli, "_run_migrations_checked", lambda: None)
     env.setattr(cli, "configure_logging", lambda _level: None)
     env.setattr("purser.search.textcache.start_background", lambda: None)
-    env.setattr("uvicorn.run", run)
+    env.setattr("purser.servers.run", run)
     # The module logger caches its output on first use, and an earlier test's
     # configure_logging may have bound it to a stream since closed (another
     # CliRunner's). A fresh logger under capture_logs writes nowhere.
@@ -150,9 +151,10 @@ class TestServeOptions:
         options = serve_options(env)
         assert options["proxy_headers"] is False
         assert "forwarded_allow_ips" not in options
-        # The rest is as before.
-        assert options["app"] == "purser.api.app:create_app"
+        # The rest is as before: one app, built by the server (#1332 serves
+        # it on the HTTPS port too, purser.servers).
         assert options["factory"] is True
+        assert options["app"]() is options["app"]()
 
     def test_the_start_says_which(self, env: pytest.MonkeyPatch) -> None:
         logs: list[Any] = []

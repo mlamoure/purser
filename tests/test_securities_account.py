@@ -134,7 +134,7 @@ class TestNothingChosenBooksToIt:
     def test_the_trade_row_itself_is_locked(
         self, trade: dict[str, str], admin_client: TestClient
     ) -> None:
-        for body in ({"category": "expenses.groceries"}, {"description": "renamed"}):
+        for body in ({"category": "expenses.groceries"}, {"payee": "Renamed"}):
             resp = admin_client.patch(f"/transactions/{trade['cash']}", json=body)
             assert resp.status_code == 422 and "securities trade" in resp.text
         resp = admin_client.patch(

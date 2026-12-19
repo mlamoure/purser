@@ -3,9 +3,17 @@
 # Purser: brokerage holdings
 
 A brokerage account's holdings come **from the bank feed** (SimpleFIN) or
-are **entered in Purser** (`holdings_source` `manual`, which an admin sets on
-the account). Amounts and quantities are decimal strings. Every write below needs
+are **entered in Purser** (`holdings_source` `manual`, set when the account is
+created, or by an admin later). Amounts and quantities are decimal strings. Every write below needs
 the `write` scope; without it, tell the human the figures instead.
+
+Each brokerage account also has a kind (`investment_kind`: brokerage,
+stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other), a
+group (brokerage, retirement, other) and a tax type (taxable, tax_deferred,
+tax_free), shown by `list_accounts`. When the human says what an account is
+("that one is my Roth IRA"), set it with `update_account(account,
+investment_kind="roth_ira")`: the group and tax type follow unless they say
+otherwise. None of the three changes a value or net worth.
 
 ## Reading holdings
 
@@ -19,6 +27,14 @@ stale_price, no_price, value_out_of_range, top[]}`, `totals.market_value` and
   order, a page at a time: call again with `cursor` set to `next_cursor` until
   it is null (`totals` is then that account's own). Pages are not a snapshot:
   changes between calls can affect which positions appear.
+- A position's `cost_basis` is its total basis, or null when unknown (it then
+  has no gain). On a feed account whose basis is far below the value on every
+  line (a gain near 100%), the bank may send the cost per share where Purser
+  expects the total. Tell the human: an admin says how the feed sends it
+  (`update_account(account, feed_cost_basis="per_share")`, or `"ignore"`
+  for a figure not to use; it needs an admin token, otherwise the human sets
+  it under Account options -> Bank feed settings). It applies from the next
+  sync.
 - A position with `market_value: null` adds nothing to net worth: say so, never
   read it as 0. Without a price it has none yet; with
   `value_out_of_range: true` it has a close but the value is too large to
@@ -33,6 +49,81 @@ stale_price, no_price, value_out_of_range, top[]}`, `totals.market_value` and
 - A position marked `unpriceable` has a description where the ticker should
   be: no recorded price can value it, so never call `record_price` for it;
   tell the human instead.
+
+## Performance
+
+For "how did my investments do", "what did I earn apart from what I put in",
+"how does this account compare with the S&P 500" or a holding's or a lot's
+return, call `investment_performance`: Purser computes every figure, so never
+add or divide rows yourself. Scope: all investment accounts, `group`
+(brokerage, retirement, other), `tax_treatment`, `account`, `symbol` (a
+holding) or `lot`; period `1m` to `all`, or `start` and `end`
+(`end` alone is "as of"). Report `figures.gain` with `money_added`, and
+`your_return` (money-weighted; a yearly rate over a year: say "a year"). Give
+the benchmark's `return` and `difference_points` only when it has no `reason`;
+otherwise say why (`no_provider`, `pending`, `no_closes`, `no_total_return`).
+`by: "account"`, `"holding"`, `"tax_treatment"` or `"asset_class"` gives a short table; `series_uri` is the full
+daily series. A figure with a `reason` is not known: say so, never estimate
+it. Uncategorized rows on these accounts count as return
+(`figures.uncategorized`); when they are large, suggest categorizing them.
+
+## Asset mix
+
+For "what is my asset mix", "how much is in bonds" or "where are my stocks",
+call `asset_mix`: Purser counts each fund by what it holds, so never add the
+classes up yourself. `asset_class` lists one class's holdings, `location`
+adds where each class sits by tax type or account group, and `series_uri` is
+the mix over time, which counts past days with today's mixes.
+
+### Classify a fund
+
+A holding with no mix is unclassified; Purser never guesses one, and neither
+do you. To classify one, find the fund's fact sheet (or the plan's fund page)
+and set its mix with `set_symbol_settings(symbol, mix={"us_stocks": "54",
+"international_stocks": "36", "bonds": "9", "cash": "1"})`: each class's
+percent, adding up to exactly 100; a class left out is 0. Use the symbol as
+`asset_mix` lists it, a fund's description included. When the fact sheet's
+figures do not add up to 100 (rounding, or a negative cash line from leverage
+or pending trades), put the difference in the largest class and set cash to
+0 instead of a negative figure. A single stock is all one class: ask the
+human when you do not know where the company is. `asset_mix` lists up to 12
+unclassified symbols at a time, largest first; after classifying them, read
+again for the next. To get past funds you cannot classify, pass `offset`: the
+number you left unclassified, or `symbols_next_offset` when you classified
+none. `mix={}` clears a mix.
+
+### A target mix
+
+A person may set their own target mix for all investment accounts, an account
+group or one account; each scope has its own. Set it only with the shares the
+person gives you, never ones you choose: `set_target_mix(mix={"us_stocks":
+"60", "bonds": "40"}, group="retirement")` (no `account` or `group` for all
+accounts; `mix={}` clears it). `asset_mix` for the same scope then answers
+`target`: each class's target, share and drift in points and dollars. Report
+the drift as a distance from the person's target; Purser never says what to
+buy or sell, and neither do you.
+
+## Tax view
+
+For "what did I sell this year", "what are my gains", "which losses could I
+use" or "what turns long-term soon", call `tax_summary` (the taxable accounts
+of a scope, `year` none for this one): the gains sold and not sold yet by
+term, dividends and interest, the losses, the lots turning long-term within
+90 days, and with `section` the year's sales, the holdings not sold yet or
+the lots worth less than cost, whole rows a page at a time. Read the figures
+it gives; never add rows up yourself. Purser reports gains and terms, not tax
+owed, and detects no wash sale: say so, and that the broker's 1099-B is the
+filing record. A feed account's sales exist only once the broker's closed
+lots are captured (`upsert_lots`).
+
+For "what if I sell 50 shares" or "which lots would a sale use", call
+`sell_estimate` (account, symbol, quantity, and a method or the lots named):
+the lots it draws, the proceeds at the latest close and the gain by term. It
+records nothing. To compare methods, call it again with another; never add
+rows yourself. A method draws on lots only: when it says shares are not in a
+lot, a real sale recorded in Purser names which shares it sells. On a feed
+account the broker's own method decides the real sale. Purser estimates no
+tax.
 
 ## Buy and sell rows on a feed account
 
@@ -169,10 +260,28 @@ lot keeps its total basis and holding period: never record a split as a
 `record_position` recount, which loses the basis per share. When the broker
 paid cash for a fractional share, pass `cash_in_lieu` (a decimal string,
 to the cent) and, if the position
-tracks lots, `lot_method` or `lots`, as for a sale. Tell the human the shares
+tracks lots, `lot_method` or `lots` as for a sale (the account's method
+when every share is in a lot). Tell the human the shares
 before and after from the answer. A wrong split is undone with
 `reverse_position_event(event_id)` (its cash in lieu goes with it), then
 recorded again.
+
+## Loading a history in one call
+
+To load many events of one holding from a broker's history (purchases,
+sales, counts, splits, vests of an award), send them together with
+`record_position_events(account, symbol, events=[...])`: each event is what
+`POST /positions/{id}/events` takes (`kind`, `occurred_on`, `quantity`,
+`price`, `proceeds_to`, `funded_from`, `lot_method`, `lot`, ...), and a vest of
+an award adds `award` and `ordinal` with `gross_quantity`, `withheld_quantity`
+and `price` (the fair market value). Events of one day go in the order you list
+them. The default is a dry run: check `refused` (the event it names and why),
+then commit with `dry_run=false` and `expect_hash` set to the answer's
+`plan_hash`. Nothing is written unless every event is accepted, and the whole
+history is checked once at the end, so a purchase and the sale that emptied it
+go in together even behind a lot capture already loaded. Sending the exact
+same batch again is a no-op (`retry`). Ask for per-event detail with
+`detail_offset` only when you need the event ids.
 
 ## Tax lots
 
@@ -202,8 +311,29 @@ basis_per_share | cost_basis, plan, acquisition}]}])`:
   `possible_duplicate` in a partial capture, means the buy's details differ
   from the broker's (another date or quantity): check them with the human.
 
-On a position that tracks lots every `record_sale` names its lots (the
-broker's own lot choice when shown; else ask the human or use `lot_method`).
+On a position that tracks lots, name the lots a `record_sale` drew on when
+the broker shows its own lot choice. Otherwise a sale whose shares are all in
+lots that day uses the account's method (first in unless the human changed it
+with `update_account(account, lot_method=...)`, which you set only when they
+say which lots their broker sells first). A sale with shares outside every
+lot is refused (`allocation_required`): ask the human which lots or
+`unallocated` shares were sold. A `record_transfer_out` always names its lots
+or `lot_method`.
+
+On an account whose holdings come from the feed, `upsert_lots` works the same
+way, but the feed stays the share count: the capture never recounts, its lots
+must fit in what the feed reported on `as_of` (`insufficient_unallocated`
+otherwise: capture again after the next fetch), and the rest is not in a lot.
+Never record purchases or sales there (the feed has them); record a split with
+`record_split` and no `cash_in_lieu`, and link a vest to its captured lot.
+`list_holdings` says where each line's cost comes from (`cost_source`: the lots
+when they hold every share the feed reports, else the feed's figure), and
+`list_lots` shows `over_count` when the lots hold more than the feed: a sale
+whose closed lots are not captured yet, never one to infer. Record such a sale
+from the broker's realized gains report: `upsert_lots` with `closed` rows per
+symbol (`acquired_on`, `sold_on`, `quantity`, `proceeds`, `cost_basis`, the
+lot's `external_ref` when shown; `partial` when only closed rows are sent).
+Void a wrong one with `void_closed_lot(disposition_id)`.
 
 ## Equity awards
 
@@ -239,3 +369,9 @@ date. References are withheld from your answers unless you pass
   one that linked a captured lot releases it, so link it again.
 - A wrongly adopted lot: `void_lot` (after reversing any sale that drew on
   it). A wrong basis: `correct_lot_basis`.
+- An award's name (its Vesting card's title) and a lot's name (its plan
+  label) are the human's: when they want one called something else,
+  `update_award(award, plan="...")` renames an award and
+  `correct_lot_basis(lot_id, plan="...")` renames a lot, leaving its basis
+  alone. `plan_source` says who named a lot or an award (`capture` or
+  `person`); later captures keep a name the person set.

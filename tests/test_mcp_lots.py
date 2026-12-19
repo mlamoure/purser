@@ -142,19 +142,42 @@ def test_sale_by_reference_and_realized_gains(
         "trade_date": today().isoformat(),
         "proceeds_to": "none",
     }
-    [refused, sold, gains] = _mcp_call(
+    # Every share is in a lot: a sale naming none draws first in, the
+    # account's default (decision 370), so SYN-0002, the oldest.
+    [by_default, sold, gains] = _mcp_call(
         live_server.url,
         tokens["agent"],
         [
             ("record_sale", sale),
-            ("record_sale", {**sale, "lots": [{"lot": "SYN-0002", "quantity": "1"}]}),
+            ("record_sale", {**sale, "lots": [{"lot": "SYN-0000", "quantity": "1"}]}),
             ("realized_gains", {"account": "assets.plan", "year": today().year}),
         ],
     )
-    assert "allocation_required" in refused["error"] or "names them" in refused["error"]
+    assert by_default["lots"]["dispositions"] == 1
+    assert by_default["lots"]["realized_gain"] == "27.8765"  # 80 - 52.123456 per share
     assert sold["lots"]["dispositions"] == 1 and sold["lots"]["terms"] == ["short"]
-    assert sold["lots"]["realized_gain"] == "27.8765"  # 80 - 52.123456 per share
-    assert gains["short"]["disposals"] == 1 and gains["short"]["realized_gain"] == "27.88"
+    assert sold["lots"]["realized_gain"] == "29.8765"  # 80 - 50.123456 per share
+    assert gains["short"]["disposals"] == 2 and gains["short"]["realized_gain"] == "57.75"
+    # Shares outside every lot: the sale must name them.
+    [_bought, refused] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [
+            (
+                "record_buy",
+                {
+                    "account": "assets.plan",
+                    "symbol": "SYNT",
+                    "quantity": "1",
+                    "price": "70",
+                    "trade_date": today().isoformat(),
+                    "unallocated": True,
+                },
+            ),
+            ("record_sale", sale),
+        ],
+    )
+    assert "allocation_required" in refused["error"] or "names them" in refused["error"]
 
 
 def test_stale_preview_is_refused(live_server: LiveServer, tokens: dict[str, str]) -> None:
@@ -255,6 +278,38 @@ def test_awards_vest_and_net_worth(live_server: LiveServer, tokens: dict[str, st
     entry = holdings["accounts"][0]
     assert entry["unvested"][0]["units"] == "20"
     assert entry["top"][0]["quantity"] == "6.5"
+    # The person renames the award (decision 337): by grant reference with
+    # its account, or by id; a reader cannot.
+    award_id = listing["awards"][0]["award_id"]
+    assert listing["awards"][0]["plan_source"] == "capture"
+    [renamed, nothing, by_id, after] = _mcp_call(
+        live_server.url,
+        tokens["agent"],
+        [
+            (
+                "update_award",
+                {"award": "SYN-GRANT-1", "account": "assets.plan", "plan": "Hire grant"},
+            ),
+            ("update_award", {"award": award_id}),
+            ("update_award", {"award": award_id, "note": "from the offer letter"}),
+            ("list_awards", {"account": "assets.plan"}),
+        ],
+    )
+    assert (renamed["award_id"], renamed["named"], renamed["plan_source"]) == (
+        award_id,
+        True,
+        "person",
+    )
+    assert "nothing to change" in nothing["error"]
+    assert by_id["named"] is True and by_id["plan_source"] == "person"
+    assert (after["awards"][0]["plan"], after["awards"][0]["plan_source"]) == (
+        "Hire grant",
+        "person",
+    )
+    [denied] = _mcp_call(
+        live_server.url, tokens["reader"], [("update_award", {"award": award_id, "plan": "x"})]
+    )
+    assert "requires scope: write" in denied["error"]
 
 
 def test_conflict_resolution_workflow(live_server: LiveServer, tokens: dict[str, str]) -> None:

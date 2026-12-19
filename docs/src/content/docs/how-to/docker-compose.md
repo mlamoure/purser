@@ -15,7 +15,7 @@ and how to run them from then on.
 
 | Service | What it does |
 | --- | --- |
-| `purser` | The published image for one release (`ghcr.io/mlamoure/purser:v<version>`, linux/amd64 and linux/arm64). Its default command, `purser serve`, applies database migrations, starts the scheduled jobs (bank sync, matching and the other daily jobs) in the same process, then serves the web UI, the REST API and `/mcp` on port 8000. It runs with every Linux capability dropped and `no-new-privileges`, and restarts unless you stop it. |
+| `purser` | The published image for one release (`ghcr.io/mlamoure/purser:v<version>`, linux/amd64 and linux/arm64). Its default command, `purser serve`, applies database migrations, starts the scheduled jobs (bank sync, matching and the other daily jobs) in the same process, then serves the web UI, the REST API and `/mcp` on port 8000, and the same API over HTTPS on port 8443 for the native Purser apps (see [HTTPS for the Purser apps](#https-for-the-purser-apps)). It runs with every Linux capability dropped and `no-new-privileges`, and restarts unless you stop it. |
 | `postgres` | PostgreSQL 16. Its data lives in the named volume `purser-pgdata`. It is not published on any host port: only containers on the Compose network reach it. |
 
 `purser` waits until `postgres` reports healthy before it starts. Purser keeps
@@ -41,14 +41,15 @@ PURSER_TIMEZONE=America/New_York
 | `POSTGRES_PASSWORD` | `purser` | The database password, given to both containers. See [Set the database password](#set-the-database-password). |
 | `PURSER_TIMEZONE` | `UTC` | The household's time zone, an IANA name. **Settings**, **General** overrides it later. |
 | `PURSER_HOST_PORT` | `8000` | The port on the Docker host. Change it when another program already uses 8000. A Compose setting only. |
-| `PURSER_BIND_ADDRESS` | `127.0.0.1` | The host interface the published port listens on. Compose passes it to Purser too, which shows how it is reached under **Settings**, **General**. |
+| `PURSER_HTTPS_HOST_PORT` | `8443` | The Docker host's port for HTTPS, which the native Purser apps connect to. Change it when another program already uses 8443. Compose passes it to Purser, which puts it in the "Connect a device" link. |
+| `PURSER_BIND_ADDRESS` | `127.0.0.1` | The host interface both published ports listen on. Compose passes it to Purser too, which shows how it is reached under **Settings**, **General**. |
 | `PURSER_PUBLIC_URL` | `http://localhost:8000` (with your `PURSER_HOST_PORT`) | The address people and agents use to reach Purser. |
 | `PURSER_ALLOWED_HOSTS` | none | The machine's other names on the home network, exact and comma-separated. See [Another machine on your home network](#another-machine-on-your-home-network). |
 
 The `.env` file only fills in the compose file. `docker-compose.yml` passes the
 `purser` container its database URL, the encryption key (`PURSER_ENCRYPTION_KEY`
 or `PURSER_ENCRYPTION_KEY_FILE`), `PURSER_PUBLIC_URL`, `PURSER_ALLOWED_HOSTS`,
-`PURSER_BIND_ADDRESS` and `PURSER_TIMEZONE`, and nothing else, so another line
+`PURSER_BIND_ADDRESS`, `PURSER_HTTPS_HOST_PORT` and `PURSER_TIMEZONE`, and nothing else, so another line
 in `.env` (for example `PURSER_LOG_LEVEL`) does not reach Purser. Set other variables in an override
 file (below), or set the [runtime-editable ones](../../reference/configuration/#runtime-editable)
 in the Purser UI under **Settings**.
@@ -323,8 +324,10 @@ setup for a home network you trust:
   exists to stop DNS rebinding, and a malformed line stops Purser at startup
   with a log line naming the entry. Links and connection steps keep using
   `PURSER_PUBLIC_URL`. Give the machine a fixed address in your router.
-- **Unencrypted.** The admin password and agent tokens cross your home network
-  in the clear. Purser has no certificate support of its own.
+- **Unencrypted for browsers and agents.** The admin password and agent
+  tokens cross your home network in the clear on the HTTP port. The native
+  Purser apps use the HTTPS port instead, published on the same address
+  ([HTTPS for the Purser apps](#https-for-the-purser-apps)).
 - **The setup page is open until the admin exists, the setup is not.** Other
   machines can open the wizard, but creating the admin needs the
   [setup code](#the-first-run-and-the-setup-code) from Purser's log. You can
@@ -340,6 +343,58 @@ an address agents cannot use.
 To go back to this machine only, remove the `PURSER_BIND_ADDRESS`,
 `PURSER_PUBLIC_URL` and `PURSER_ALLOWED_HOSTS` lines from `.env`, then run
 `docker compose up -d`.
+
+### HTTPS for the Purser apps
+
+The [Linux early preview](../clients/) opens a browser for sign-in.
+Use an [HTTPS reverse proxy](../reverse-proxy/) with a certificate your
+browser and desktop trust. The built-in certificate described below
+covers the app connection alone.
+
+The native Purser apps never use plain HTTP, whatever the network: an app
+cannot tell your home network from another that hands out the same addresses.
+Purser serves them HTTPS on a second port, 8443 inside the container,
+published on `PURSER_BIND_ADDRESS` at `PURSER_HTTPS_HOST_PORT` (8443). The HTTP
+port is unchanged, and browsers and agents keep using it.
+
+- **Its certificate comes from Purser itself.** On its first start Purser
+  creates a small certificate authority of its own and keeps its private key
+  encrypted with your encryption key, like its other secrets. Each start signs
+  a server certificate from it that names the addresses Purser knows:
+  the host of `PURSER_PUBLIC_URL`, the names in `PURSER_ALLOWED_HOSTS`,
+  `localhost` and the container's own. Purser replaces the certificate before
+  it expires, and when those addresses change, with nothing for you to do.
+- **Apps pair with it.** **Settings**, **Agents & API**, **Signed-in devices**,
+  **Connect a device** shows a link and a QR code, and so does
+  `docker compose exec purser purser admin connect-link` on the Docker host. They carry the HTTPS
+  address and the fingerprint of Purser's certificate authority; the app
+  trusts that authority for this Purser and nothing else, so renewals and
+  address changes never need pairing again. The address in the link is
+  `PURSER_PUBLIC_URL`'s host on `PURSER_HTTPS_HOST_PORT`: set up the home
+  network as above and the link works from your other machines.
+- **Pair on a network you trust, or check out of band.** The web page that
+  shows the link comes over the plain HTTP address, so someone able to alter
+  traffic on your network while you pair could swap the fingerprint. The
+  host command prints the same link and fingerprint without that network:
+  pair from its QR code, or compare its fingerprint with the one the app
+  shows before you accept.
+- **Browsers are not meant to use it.** A browser opened at the HTTPS port
+  warns, because it does not know Purser's certificate authority. Keep using
+  the HTTP address. There is no setting that turns certificate checks off.
+- **Never trust Purser's authority system-wide.** Do not add its certificate
+  to an operating system's, phone's or browser's trusted certificates. A
+  trusted authority vouches for every website, and Purser's cannot be limited
+  to Purser's own names, so anyone who obtained its key could then
+  impersonate any site to that device. The apps trust it for Purser alone.
+- **Turning it off.** `PURSER_HTTPS_PORT=0` in an override file serves HTTP
+  alone; the apps then have nothing to connect to. If the port cannot be
+  served (taken by another program, say), Purser logs an
+  `https port not served` error naming the cause, keeps serving HTTP, and
+  **Connect a device** shows the reason instead of a link.
+- **With a reverse proxy.** When `PURSER_PUBLIC_URL` is an `https://` address
+  (your own reverse proxy, Tailscale HTTPS or Caddy), the link sends apps there
+  and tells them to check its certificate the ordinary way; the HTTPS port is
+  then not needed.
 
 ### Beyond your home network
 
@@ -387,6 +442,48 @@ Run **exactly one worker**. The jobs take no lock against each other, so a
 second worker would run every scheduled job again: each bank sync, matching
 run and webhook delivery pass would happen twice. Do not scale the `worker` service, and do not
 run a second copy of the stack against the same database.
+
+### Serve with several processes
+
+This is optional: Purser runs one serve process unless you ask for more, and
+one is enough for most households. One `purser serve` process runs the work of
+one request at a time, so when several people, tabs or agents read at once,
+their requests wait for each other. With the worker split in place, the
+`purser` container can run several serve processes on the same ports. Set the
+number in `.env`:
+
+```bash
+PURSER_SERVE_PROCESSES=2
+```
+
+then `docker compose up -d`. Two to four suit most machines; more than the
+machine's CPU cores gains nothing.
+
+- **Sign-in throttling is counted in each process.** With four processes a
+  password guesser gets up to four times the attempts before a lockout; the
+  same holds for the setup code, password-reset requests and webhook
+  verification handshakes.
+- `purser serve` refuses to start with more than one process unless
+  `PURSER_DISABLE_SCHEDULER` is set and the worker runs the jobs, as
+  `docker-compose.split.yml` does.
+- Each process keeps its own copy of the search text, so memory grows with the
+  number of processes and with the ledger: with 50,000 transactions each
+  process used about 290 MiB, plus about 150 MiB for the process that starts
+  them.
+- Each process can open up to 51 database connections under load, and the
+  worker about 10. `docker-compose.split.yml` raises Postgres's limit to 250
+  connections, enough for four processes. For more processes, or with a
+  database of your own, set `max_connections` to at least 51 for each process
+  plus 13. When the limit is too low, the log says
+  `database connections may run out` at start, with the numbers.
+- If one process stops unexpectedly, the others stop too and the container
+  restarts with all of them.
+
+Sessions, agent tokens and the agent socket work the same whichever process
+answers. A change, including a settings change, reaches the other processes'
+answers and the web app's live updates as soon as its notice does, normally
+within a second. The worker can take up to 30 seconds to see a settings
+change, as it always could.
 
 ## Data and the named volume
 

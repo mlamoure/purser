@@ -84,6 +84,28 @@ class TestProposeType:
         assert proposals.propose_type(account) == expected
 
 
+class TestProposeKind:
+    """A brokerage proposal's kind comes from the same words of the bank's
+    name that propose the type (decision 336): no other heuristic."""
+
+    @pytest.mark.parametrize(
+        ("name", "kind"),
+        [
+            ("Rollover IRA", "traditional_ira"),
+            ("Roth IRA (1111)", "roth_ira"),
+            ("Example 401(k) Plan", "401k"),
+            ("Example 403b", "401k"),
+            ("Roth 401k", "roth_401k"),
+            ("401k Roth Contributions", "roth_401k"),
+            ("Individual Brokerage", "brokerage"),
+            ("Retirement Savings Plan", "brokerage"),
+            ("Account (4444)", "brokerage"),
+        ],
+    )
+    def test_the_kind_rests_on_the_name(self, name: str, kind: str) -> None:
+        assert proposals.propose_kind(name) == kind
+
+
 def _rows() -> list[dict[str, Any]]:
     """Two posted rows dated back from the test's day (built per test, #533)."""
     return [_old_tx(20, "-40.00", "Hardware Store"), _old_tx(3, "900.00", "Acme Payroll")]
@@ -369,6 +391,33 @@ class TestApply:
             False,
         )
 
+    def test_a_brokerage_line_proposes_its_kind_and_takes_the_persons(
+        self, harness: FeedHarness
+    ) -> None:
+        _ready(harness)
+        agent = _agent(harness)
+        lines = _by_bank_name(_plan(agent))
+        assert lines["Account"]["investment_kind"] == "brokerage"
+        assert "investment_kind" not in lines["Everyday Checking"]
+        refused = agent.post(
+            "/connections/map-accounts",
+            json={
+                "accounts": [
+                    {"ref": lines["Everyday Checking"]["ref"], "investment_kind": "roth_ira"}
+                ]
+            },
+        )
+        assert refused.status_code == 422 and "investment_kind" in refused.text
+        resp = agent.post(
+            "/connections/map-accounts",
+            json={"accounts": [{"ref": lines["Account"]["ref"], "investment_kind": "roth_ira"}]},
+        )
+        assert resp.status_code == 200, resp.text
+        [line] = resp.json()["results"]
+        assert line["investment_kind"] == "roth_ira"
+        stored = {a["path"]: a for a in agent.get("/accounts").json()}[line["account"]]
+        assert (stored["investment_group"], stored["tax_treatment"]) == ("retirement", "tax_free")
+
     def test_mapping_onto_an_existing_account_and_ignoring_on_request(
         self, harness: FeedHarness
     ) -> None:
@@ -546,6 +595,37 @@ class TestReplacingAFeed:
         assert asked.status_code == 422 and "needs admin scope" in asked.text
         assert (self._feed_of("assets.everyday_checking"), _counts()) == before
         assert self._feed_of("assets.everyday_checking") == ("ACT-CHK", uuid.UUID(connection_id))
+
+    def test_a_signed_in_app_cannot_replace_a_feed(
+        self, harness: FeedHarness, live_server: test_mcp.LiveServer
+    ) -> None:
+        """Decision 378: replace_feed is an administrator's, from the browser;
+        REST and MCP refuse an admin's app with browser_sign_in_required."""
+        from tests.test_oauth_grants import _signed_in
+
+        _, refs = self._mapped_checking(harness)
+        native = _signed_in(harness.client)["access_token"]
+        before = (self._feed_of("assets.everyday_checking"), _counts())
+        body = self._onto_checking(refs["Rainy Day Savings"], replace_feed=True)
+        app = TestClient(harness.client.app)
+        for dry_run in (True, False):
+            resp = app.post(
+                "/connections/map-accounts",
+                json={**body, "dry_run": dry_run},
+                headers={"Authorization": f"Bearer {native}"},
+            )
+            assert resp.status_code == 403, resp.text
+            assert resp.json()["detail"]["code"] == "browser_sign_in_required"
+        [refused] = test_mcp._mcp_call(
+            live_server.url, native, [("map_feed_accounts", {"accounts": body["accounts"]})]
+        )
+        assert "browser_sign_in_required" in refused["error"], refused
+        assert (self._feed_of("assets.everyday_checking"), _counts()) == before
+        # Without replace_feed the app maps as a writer does.
+        plan = app.post(
+            "/connections/map-accounts", json={}, headers={"Authorization": f"Bearer {native}"}
+        )
+        assert plan.status_code == 200, plan.text
 
     def test_an_admin_replaces_it_explicitly_and_the_audit_keeps_the_old_feed(
         self, harness: FeedHarness

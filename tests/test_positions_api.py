@@ -346,6 +346,28 @@ class TestAuditAndEvents:
             ]
             assert sorted(changes) == ["opened", "recorded", "recorded", "reversed"]
 
+    def test_an_all_digit_symbol_reaches_a_read_token(
+        self, manual: dict[str, str], admin_client: TestClient
+    ) -> None:
+        """A fund number or a numeric ticker is a symbol like any other
+        (#1222): the position records, and its ``position.updated`` events
+        reach a token without admin scope whole, the symbol as written. The
+        shares held, a decimal kept on purpose, stay as before."""
+        symbol = "912345678"
+        _create(
+            admin_client, manual["assets.broker"], symbol, quantity="3", as_of=today().isoformat()
+        )
+        reader = _headers(admin_client, ["read"])
+        for query in ("", "&withhold=amount,description,payee"):
+            resp = admin_client.get(f"/events?type=position.updated{query}", headers=reader)
+            assert resp.status_code == 200, resp.text
+            body = resp.json()
+            assert sorted(e["payload"]["change"] for e in body) == ["opened", "recorded"]
+            assert all(e["payload"]["symbol"] == symbol for e in body), body
+            assert all(e["undeclared"] is None for e in body), body
+            (recorded,) = [e for e in body if e["payload"]["change"] == "recorded"]
+            assert recorded["payload"]["quantity_held"] == "3"
+
 
 class TestSetQuantityBasis:
     """A set_quantity without cost_basis (#390 fix round 2): a re-count of the

@@ -210,7 +210,7 @@ def test_linked_transfer_ids_follow_each_side_after_unlink(
         assert detail.json()["id"] == outgoing
         assert detail.json()["is_transfer"]
 
-    edit = client.patch(f"/transactions/{incoming}", json={"description": "Example transfer"})
+    edit = client.patch(f"/transactions/{incoming}", json={"payee": "Example transfer"})
     assert edit.status_code == 200, edit.text
     assert edit.json()["id"] == outgoing
     restored = client.post(f"/transactions/{incoming}/unlink-transfer")
@@ -597,7 +597,7 @@ def test_sweep_sees_stable_ids_in_openapi_agents_events_and_webhooks(
         ("whats_new", {}, False),
         ("read_series", {"uri": f"purser://balance-history/{CHECKING}/30d"}, False),
         ("void_transaction", {"transaction_id": stable, "restore": True}, True),
-        ("update_transaction", {"transaction_id": stable, "description": "Example receipt"}, False),
+        ("update_transaction", {"transaction_id": stable, "payee": "Example receipt"}, False),
     ):
         answer = _mcp_raw(live_server.url, token, tool, args)
         assert bool(answer.is_error) == refused, answer.content

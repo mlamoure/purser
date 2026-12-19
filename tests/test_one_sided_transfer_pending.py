@@ -106,8 +106,9 @@ def test_expected_is_refused_and_the_words_say_pending(
     )
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"] == (
-        "Only Everyday has a bank feed, so this can't wait for the bank. Record it as pending: "
-        "it counts on both accounts now, and the bank's row on Everyday joins it when it arrives."
+        "Only Everyday's bank sends a row for this transfer, so this can't wait for the bank. "
+        "Record it as pending: it counts on both accounts now, and the bank's row on Everyday "
+        "joins it when it arrives."
     )
 
 

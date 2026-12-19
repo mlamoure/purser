@@ -100,11 +100,14 @@ def lock_symbol(session: Session, symbol: str) -> None:
 
 def share_symbols(session: Session, symbols: Iterable[str]) -> None:
     """Take these symbols shared for this transaction, in order, before a
-    write that makes a manual account hold them projects. A close being
-    recorded makes it wait (its projection then reads that close); a close
-    recorded meanwhile waits for it (and then sees the account). The caller
-    holds the account, which holds none of these symbols yet, so it is never
-    one a waiting close has locked: the two cannot deadlock."""
+    write that makes an account hold them (a new position, a switch back to
+    manual) projects. A close being recorded makes it wait (its projection
+    then reads that close); a close recorded meanwhile waits for it (and
+    then sees the account). The rule is symbol before account: a close
+    takes its symbol and then every account holding it (a closed position
+    or a feed account's past included, decision 340), so every writer takes
+    these BEFORE its account lock, and the two can never wait on each other
+    in a cycle."""
     for symbol in sorted(set(symbols)):
         session.execute(
             text("SELECT pg_advisory_xact_lock_shared(:ns, hashtext(:symbol))"),
@@ -163,6 +166,11 @@ def position_events(
                 PositionEvent.split_denominator,
                 PositionEvent.in_lieu_of,
                 PositionEvent.links_lot_id,
+                # What the performance series reads (#1344): whether shares
+                # moved with no cash, and who entered a recount.
+                PositionEvent.origin,
+                PositionEvent.funded_from,
+                PositionEvent.proceeds_to,
             )
         )
         .where(PositionEvent.position_id.in_(position_ids))
@@ -445,13 +453,15 @@ class ManualSpans:
     def holds(self, day: date) -> bool:
         return any((lo is None or lo <= day) and (hi is None or day <= hi) for lo, hi in self.gaps)
 
-    def ranges(self, *, lower: date, upper: date) -> list[tuple[date, date]]:
+    def ranges(self, *, lower: date, upper: date) -> list[tuple[date, date, bool]]:
+        """Each gap cut to ``lower``..``upper``, and whether it is open-ended
+        (the current period, the only one that may write past today)."""
         out = []
         for lo, hi in self.gaps:
             start = max(lower, lo) if lo is not None else lower
             end = min(upper, hi) if hi is not None else upper
             if start <= end:
-                out.append((start, end))
+                out.append((start, end, hi is None))
         return out
 
 
@@ -501,14 +511,25 @@ def first_feed_snapshot(session: Session, account_id: uuid.UUID) -> date | None:
     return first
 
 
-def spans_before_feed(session: Session, account_id: uuid.UUID) -> ManualSpans | None:
+def spans_before_feed(session: Session, account_id: uuid.UUID) -> ManualSpans:
     """The one period ``project_account(before_feed=True)`` writes: every
-    date before the account's first feed snapshot (decision 170). None when
-    the feed never snapshotted the account: it has no "before the feed"."""
+    date before the account's first feed snapshot (decision 170). No period
+    when the feed never snapshotted the account: it has no "before the
+    feed"."""
     first = first_feed_snapshot(session, account_id)
     if first is None:
-        return None
+        return ManualSpans(())
     return ManualSpans(((None, first - timedelta(days=1)),))
+
+
+def past_periods(session: Session, account_id: uuid.UUID) -> ManualSpans:
+    """The manual periods a feed-sourced account has behind it (decision
+    340): ``manual_spans`` without the current one, which on a feed account
+    is the feed's. So the days before the feed's first snapshot when they
+    hold manual rows (a history import's, or a manual account's switched to
+    the feed), and a period between two feed runs; never a day the account
+    holds no manual row before its feed history (#402)."""
+    return ManualSpans(manual_spans(session, account_id).gaps[:-1])
 
 
 def computed_rows(
@@ -544,11 +565,13 @@ def computed_rows(
         books = price_books(session, {p.symbol for p in positions}, upper=upper, start=window)
     rows: list[core.Row] = []
     try:
-        for lo, hi in ranges:
+        for lo, hi, open_ended in ranges:
             # Only the open-ended current period may write a set after today:
-            # an earlier period ends where a feed run begins, and a closed
-            # account takes no cash after it closed.
-            current = hi == upper == today
+            # an earlier period ends where a feed run begins (also when the
+            # feed dated that run's first day tomorrow, by UTC: cut at today
+            # it would look current), and a closed account takes no cash
+            # after it closed.
+            current = open_ended and hi == upper == today
             if window is not None and hi < window and not current:
                 continue  # wholly before the window
             rows.extend(
@@ -589,9 +612,13 @@ def project_account(
     ``from_date`` in line with its events and prices, outside the feed's
     runs, in its manual periods (``manual_spans``: an earlier one too, #402).
 
-    The caller holds the account's lock (``lock_accounts``). A feed-sourced
-    account is left alone: its positions are read-only history until it is
-    switched back. Only the rows from ``from_date`` on are computed and read
+    The caller holds the account's lock (``lock_accounts``). On a
+    feed-sourced account only the manual periods behind it follow
+    (``past_periods``, decision 340): the days before the feed a history
+    import wrote, say, take a close dated in them as a manual account's days
+    do; its positions stay read-only history until it is switched back, and
+    a period whose end no fetch has marked yet is left as it stands. Only
+    the rows from ``from_date`` on are computed and read
     (``computed_rows``, #404). Rows are compared on (date, position) and only
     the ones that differ are deleted and inserted; ``networth_dirty_from`` is
     lowered to the first changed date, so ``consume_watermark`` heals
@@ -612,9 +639,9 @@ def project_account(
     only: ManualSpans | None = None
     if before_feed:
         only = spans_before_feed(session, account.id)
-        if only is None:
-            return ProjectionResult(None, 0, 0)
     elif account.holdings_source != "manual":
+        only = past_periods(session, account.id)
+    if only is not None and not only.gaps:
         return ProjectionResult(None, 0, 0)
     rows, spans = computed_rows(
         session, account, today=today, start=from_date, books=books, spans=only
@@ -718,15 +745,13 @@ def project_account(
     return ProjectionResult(changed_from, len(fresh), len(stale_ids))
 
 
-def manual_accounts_holding(session: Session, symbol: str) -> list[uuid.UUID]:
-    """Manual accounts with any position in ``symbol``, open or closed: a
-    backdated close moves the history of a position sold since, too."""
+def accounts_holding(session: Session, symbol: str) -> list[uuid.UUID]:
+    """Accounts with any position in ``symbol``, open or closed: a backdated
+    close moves the history of a position sold since, too, and the manual
+    periods behind a feed account (``past_periods``, decision 340)."""
     return list(
         session.execute(
-            select(Position.account_id)
-            .join(Account, Account.id == Position.account_id)
-            .where(Position.symbol == symbol, Account.holdings_source == "manual")
-            .distinct()
+            select(Position.account_id).where(Position.symbol == symbol).distinct()
         ).scalars()
     )
 
@@ -743,15 +768,10 @@ def symbols_of(session: Session, account_ids: Iterable[uuid.UUID]) -> set[str]:
     )
 
 
-def manual_accounts_with_positions(session: Session) -> list[uuid.UUID]:
-    return list(
-        session.execute(
-            select(Position.account_id)
-            .join(Account, Account.id == Position.account_id)
-            .where(Account.holdings_source == "manual")
-            .distinct()
-        ).scalars()
-    )
+def accounts_with_positions(session: Session) -> list[uuid.UUID]:
+    """Every account with a position: what the daily price job re-projects
+    (a feed account's past manual periods included, decision 340)."""
+    return list(session.execute(select(Position.account_id).distinct()).scalars())
 
 
 def end_manual_period(

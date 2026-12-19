@@ -55,7 +55,7 @@ automatic passes take each with SKIP LOCKED and never wait for a person.
 import itertools
 import uuid
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
@@ -68,6 +68,7 @@ from purser import audit, balances, clock, events, matching, voids
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser.core import ledger as core
+from purser.db import id_in
 from purser.ledger import LedgerError
 from purser.logging import get_logger
 from purser.models import (
@@ -290,32 +291,71 @@ def assign_postings_many(
     return out
 
 
+class PageReads:
+    """One register page's split entries and account coverages, read once
+    and shared by everything the page computes from them (#1434): the "no
+    matching row yet" badge, the entry states, the unmatched reasons. Each
+    read the same rows per split before, two or three times a page."""
+
+    def __init__(self, session: Session) -> None:
+        self.session = session
+        self._entries: dict[uuid.UUID, list[Entry]] = {}
+        self._coverage: dict[uuid.UUID, Coverage] = {}
+
+    def prefetch(self, heads: list[Transaction]) -> None:
+        """Read the entries of every split of ``heads`` not read yet, at once."""
+        unread = [head for head in heads if head.id not in self._entries]
+        if unread:
+            self._entries.update(split_entries_many(self.session, unread))
+
+    def entries(self, head: Transaction) -> list[Entry]:
+        found = self._entries.get(head.id)
+        if found is None:
+            found = self._entries[head.id] = split_entries(self.session, head)
+        return found
+
+    def coverage(self, account: Account) -> "Coverage":
+        found = self._coverage.get(account.id)
+        if found is None:
+            found = self._coverage[account.id] = coverage(self.session, account)
+        return found
+
+
 def split_entries(session: Session, head: Transaction) -> list[Entry]:
     """The ``[Account]`` lines of split ``head`` as entries, in line order."""
+    return split_entries_many(session, [head])[head.id]
+
+
+def split_entries_many(session: Session, heads: list[Transaction]) -> dict[uuid.UUID, list[Entry]]:
+    """``split_entries`` for many splits, their lines read together
+    (``splits.describe_lines_many``, #1434)."""
     from purser import splits  # function-local: splits imports this module
 
-    if head.split_account_id is None:
-        return []
-    root = bank_lineage.correction_roots(session, [head.id])[head.id]
-    out: list[Entry] = []
-    for index, line in enumerate(splits.describe_lines(session, head)):
-        if line["kind"] != "account":
-            continue
-        account = session.get(Account, uuid.UUID(str(line["account_id"])))
-        assert account is not None
-        out.append(
-            Entry(
-                head=head,
-                root=root,
-                index=index,
-                account=account,
-                amount=core.quantize(line["amount"]),
-                memo=line["memo"],
-                merge_id=line.get("merge_id"),
-                merge_kind=line.get("merge_kind"),
-                legacy=bool(line.get("legacy_backing_ids")),
+    out: dict[uuid.UUID, list[Entry]] = {head.id: [] for head in heads}
+    split_heads = [head for head in heads if head.split_account_id is not None]
+    if not split_heads:
+        return out
+    roots = bank_lineage.correction_roots(session, [head.id for head in split_heads])
+    lines_of = splits.describe_lines_many(session, split_heads)
+    for head in split_heads:
+        for index, line in enumerate(lines_of[head.id]):
+            if line["kind"] != "account":
+                continue
+            account = session.get(Account, uuid.UUID(str(line["account_id"])))
+            assert account is not None
+            out[head.id].append(
+                Entry(
+                    head=head,
+                    root=roots[head.id],
+                    index=index,
+                    account=account,
+                    amount=core.quantize(line["amount"]),
+                    memo=line["memo"],
+                    merge_id=line.get("merge_id"),
+                    merge_kind=line.get("merge_kind"),
+                    legacy=bool(line.get("legacy_backing_ids")),
+                )
             )
-        )
     return out
 
 
@@ -397,8 +437,9 @@ def open_entries(
     heads = _load(session, session.execute(query).scalars())
     wanted = set(account_ids) if account_ids is not None else None
     out = []
+    entries_of = split_entries_many(session, heads)
     for head in heads:
-        for entry in split_entries(session, head):
+        for entry in entries_of[head.id]:
             if entry.settled:
                 continue
             if wanted is not None and entry.account.id not in wanted:
@@ -419,11 +460,17 @@ class Coverage:
     covered_through: date | None  # the last day the figure covers
 
 
-def coverage(session: Session, account: Account) -> Coverage:
+# ``first_feed_row`` not given: ``feed_reach`` reads it.
+_UNREAD: Any = object()
+
+
+def coverage(session: Session, account: Account, *, first_feed_row: Any = _UNREAD) -> Coverage:
     """The day the account's feed coverage starts (#1042 A3/A6): the
     starting balance's horizon (rows before it are what the starting balance
     stands for, decision 123) or its ``feed_start``, whichever is later; on
-    an account with neither, the feed's own reach (``feed_reach``)."""
+    an account with neither, the feed's own reach (``feed_reach``).
+    ``first_feed_row``: the account's entry of ``first_feed_rows`` when the
+    caller read many accounts' at once."""
     from purser import starting_balance
 
     days: list[date] = []
@@ -440,10 +487,34 @@ def coverage(session: Session, account: Account) -> Coverage:
     # No starting figure (a SimpleFIN feed-holdings account has none, §7.5):
     # the feed's own reach. An entry dated before it is history the feed
     # never delivers (the true-up corrects it); one dated after it waits.
-    return Coverage(start=feed_reach(session, account), covered_by=None, covered_through=None)
+    return Coverage(
+        start=feed_reach(session, account, first_feed_row=first_feed_row),
+        covered_by=None,
+        covered_through=None,
+    )
 
 
-def feed_reach(session: Session, account: Account) -> date | None:
+def first_feed_rows(session: Session, account_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, date]:
+    """``{account: the date of its first imported feed row}`` for the
+    accounts that have one, in one read (#1434: a register page's rows touch
+    many accounts)."""
+    if not account_ids:
+        return {}
+    return dict(
+        session.execute(
+            select(Posting.account_id, func.min(Transaction.date))
+            .join(Transaction, Transaction.id == Posting.transaction_id)
+            .where(
+                id_in(Posting.account_id, account_ids),
+                Transaction.origin == core.Origin.IMPORT.value,
+                Transaction.source_fetch_id.is_not(None),
+            )
+            .group_by(Posting.account_id)
+        ).all()
+    )
+
+
+def feed_reach(session: Session, account: Account, *, first_feed_row: Any = _UNREAD) -> date | None:
     """The earliest day the account's feed has reached: the earliest of its
     first imported feed row, its connection's first fetch window (the first
     sync reaches ``FIRST_SYNC_DAYS`` behind it, a backfill further,
@@ -455,15 +526,11 @@ def feed_reach(session: Session, account: Account) -> date | None:
     if account.connection_id is None:
         return None
     candidates: list[date] = []
-    first_row = session.execute(
-        select(func.min(Transaction.date))
-        .join(Posting, Posting.transaction_id == Transaction.id)
-        .where(
-            Posting.account_id == account.id,
-            Transaction.origin == core.Origin.IMPORT.value,
-            Transaction.source_fetch_id.is_not(None),
-        )
-    ).scalar()
+    first_row = (
+        first_feed_rows(session, [account.id]).get(account.id)
+        if first_feed_row is _UNREAD
+        else first_feed_row
+    )
     if first_row is not None:
         candidates.append(first_row)
     window = feed_service._first_fetch_window_start(session, account.connection_id)
@@ -488,12 +555,18 @@ def feed_connected(account: Account) -> bool:
 def is_waiting(entry: Entry, cover: Coverage) -> bool:
     """A3: a split entry on a feed-connected account, made by a person or an
     agent, dated on or after the start of the feed's coverage, neither
-    settled nor kept."""
+    settled nor kept. An entry on a loan or property never waits (decision
+    406): that account follows its balance, the true-up holds nothing back
+    for it (decision 390), so nothing on its register waits for its bank;
+    a lender's row of exactly the leg still settles it (``is_matchable``)."""
+    from purser import hand_entries
+
     return (
         entry.merge_kind is None
         and not entry.legacy
         and _written_split(entry.head)
         and feed_connected(entry.account)
+        and hand_entries.sends_own_rows(entry.account)
         and (cover.start is None or entry.date >= cover.start)
     )
 
@@ -573,11 +646,20 @@ def entry_state(entry: Entry, cover: Coverage) -> str:
     """What the register shows on an entry still on its account:
     ``waiting``, ``kept``, ``covered_by_starting_balance``,
     ``before_feed`` (dated before a feed with
-    no starting figure: the true-up corrects it) or ``no_feed``."""
+    no starting figure: the true-up corrects it), ``no_feed`` or
+    ``follows_balance`` (a loan or property with a feed: nothing there waits
+    for a bank row, decision 406). ``follows_balance`` is read before the
+    coverage checks, so a line dated before coverage on such an account
+    reads it too: a loan has no starting-balance row, and its feed's balance
+    covers every date alike."""
+    from purser import hand_entries
+
     if entry.kept:
         return "kept"
     if not feed_connected(entry.account):
         return "no_feed"
+    if not hand_entries.sends_own_rows(entry.account):
+        return "follows_balance"
     if cover.start is not None and entry.date < cover.start:
         if cover.covered_through is not None and entry.date <= cover.covered_through:
             return f"covered_by_{cover.covered_by}"
@@ -1105,8 +1187,15 @@ def _plan(
             for e in split_entries(session, head):
                 if (ref.line is None or e.line == ref.line) and not e.settled:
                     found.add(e.account.id)
-        if len(found) != 1:
-            raise MergeError("name the account (the entries' lines book to several accounts)")
+        if len(found) > 1:
+            raise MergeError(
+                "the entries' lines book to several accounts: name one with account (path or id)"
+            )
+        if not found:
+            raise MergeError(
+                "no entry names a waiting [Account] line (a category line, or one already "
+                "settled or kept)"
+            )
         account_id = next(iter(found))
     account = _lock_account(session, account_id, skip_locked=skip_locked)
     if account.is_virtual:
@@ -1469,14 +1558,22 @@ def keep(
     entries: list[EntryRef],
     token: ApiToken | None,
     dry_run: bool = False,
+    account_ref: str | None = None,
 ) -> dict[str, Any]:
     """Keep split entries as they are (#1042 A3: "the feed won't send this
     row"): they stop waiting, so the brokerage true-up is free to correct
     them and the account's reconciliation stops listing them. No ledger
-    change; Unmerge on the record takes it back."""
+    change; Unmerge on the record takes it back. ``account_ref`` names the
+    account whose lines are kept when the entries book to several (#1478,
+    decision 408), as a merge's does."""
     _require_write(token, "keeping a split entry")
     plan = _plan(
-        session, refs=entries, row_ids=[], account_ref=None, kind=KIND_KEPT, skip_locked=False
+        session,
+        refs=entries,
+        row_ids=[],
+        account_ref=account_ref,
+        kind=KIND_KEPT,
+        skip_locked=False,
     )
     if dry_run:
         return {"dry_run": True, **plan.out}

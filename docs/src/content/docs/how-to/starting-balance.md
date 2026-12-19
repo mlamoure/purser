@@ -118,7 +118,7 @@ Purser refuses a starting balance (HTTP 422, `detail.code`) rather than guess:
 | `account_type` | Not a checking, savings, cash or credit-card account. |
 | `not_connected`, `connection_disabled`, `account_closed` | No bank feeds this account now. |
 | `no_snapshot`, `account_missing`, `ambiguous_account`, `no_bank_balance` | The latest sync has no usable balance for it. |
-| `currency_unknown`, `currency_mismatch` | The bank's balance is in another currency. |
+| `currency_mismatch` | The bank's balance is in another currency. A feed that sends no currency is in the account's. |
 | `stale_balance` | The bank's balance is older than the stale-feed threshold: sync the connection first. |
 
 ## Take it out

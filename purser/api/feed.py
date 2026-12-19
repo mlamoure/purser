@@ -10,8 +10,9 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
 
 from purser import networth
-from purser.admin import security
-from purser.admin.auth import AdminToken, ReadToken, WriteToken
+from purser.admin import grants, security
+from purser.admin.auth import AdminToken, ReadToken, WriteToken, browser_only
+from purser.api.accounts import InvestmentKind
 from purser.api.disclosure import NOTHING, disclose
 from purser.crypto import EncryptionKeyMissing
 from purser.db import DbSession
@@ -19,6 +20,7 @@ from purser.decimals import PlainDecimal
 from purser.feed import service
 from purser.feed.simplefin import SimpleFinError
 from purser.feed.sync_window import through_matching
+from purser.live.topics import CLOCK, FEEDS, LEDGER, live
 
 router = APIRouter(prefix="/connections", tags=["connections"])
 
@@ -93,6 +95,10 @@ class ProposalOut(BaseModel):
     # account arriving through a second login at the same bank.
     duplicate_of: str | None = None
     note: str | None = None
+    # A brokerage proposal's investment kind, from the same words of the
+    # bank's name that propose the type (decision 336); null otherwise. Send
+    # it as `create.investment_kind` to keep it.
+    investment_kind: InvestmentKind | None = None
 
 
 class DiscoveredOut(BaseModel):
@@ -223,6 +229,8 @@ class InventoryConnectionOut(BaseModel):
 class MapRequest(BaseModel):
     external_id: str
     account_id: uuid.UUID | None = None
+    # A new account: name, type, path, currency and, for a brokerage account,
+    # investment_kind (the proposal's, or the person's choice; decision 336).
     create: dict[str, str] | None = None
     # Start the account from the bank's reported balance once its rows are
     # in (decision 123). The mapping form sends true unless it is unticked.
@@ -512,13 +520,13 @@ def create_connection(
 
 
 @router.get("/inventory", dependencies=[disclose(NOTHING)])
+@live(FEEDS, LEDGER, CLOCK)
 def feed_inventory(token: ReadToken, session: DbSession) -> list[InventoryConnectionOut]:
     """Every account SimpleFIN delivers, connected or not, grouped by bank
     login: the login's issue, and per account whether it feeds a ledger
     account, how old its bank balance is, whether holdings and transactions
     arrive, and any account-level issue. Read scope; account numbers and
     SimpleFIN ids are withheld from non-admin API tokens (#482)."""
-    from purser.admin import security
     from purser.feed import inventory
 
     redact = security.withholds_external_ids(token.kind, token.scopes)
@@ -528,6 +536,7 @@ def feed_inventory(token: ReadToken, session: DbSession) -> list[InventoryConnec
 
 
 @router.get("", dependencies=[disclose(NOTHING)])
+@live(FEEDS, LEDGER, CLOCK)
 def list_connections(token: ReadToken, session: DbSession) -> list[HealthOut]:
     from purser.feed import providers
 
@@ -652,6 +661,7 @@ def trigger_refetch(
 
 
 @router.get("/{connection_id}/discovered", dependencies=[disclose(NOTHING)])
+@live(FEEDS, LEDGER)
 def discovered_accounts(
     connection_id: uuid.UUID, token: AdminToken, session: DbSession
 ) -> list[DiscoveredOut]:
@@ -708,7 +718,7 @@ class MapAccountItem(BaseModel):
     type: str | None = Field(
         default=None,
         description="checking, savings, credit_card, cash, brokerage, loan or property. "
-        "It cannot be changed after mapping.",
+        "After mapping it can change only among checking, savings and cash.",
     )
     path: str | None = None
     account: str | None = Field(
@@ -733,6 +743,12 @@ class MapAccountItem(BaseModel):
         "rows: the later of its own feed start and the day after its last posted row, so a "
         "bank account that comes back under a new id cannot bring that history in twice "
         "(decision 207).",
+    )
+    investment_kind: InvestmentKind | None = Field(
+        default=None,
+        description="A new brokerage account's kind: brokerage, stock_plan, traditional_ira, "
+        "roth_ira, 401k, roth_401k, hsa, 529 or other (decision 336). Default: the plan's "
+        "`investment_kind`, from the bank's name. It fills the account's group and tax type.",
     )
 
 
@@ -771,16 +787,21 @@ def map_accounts(body: MapAccountsRequest, token: WriteToken, session: DbSession
     whole batch is checked first and lands whole or not at all; ``dry_run``
     answers the same without writing. Mapping imports what was already
     fetched and, by default, starts a cash or card account from the bank's
-    balance. **An account's type cannot be changed afterwards**, so confirm
-    the plan with the person before applying it.
+    balance. **An account's type can change afterwards only among checking,
+    savings and cash**, so confirm the plan with the person before applying it.
 
     A line onto an existing account that already takes a feed is refused,
     naming that feed, unless it says ``replace_feed`` and the token is an
     admin's (decision 134); such a line names the feed it replaces in
-    ``replaces``, the dry run included.
+    ``replaces``, the dry run included. An admin's ``replace_feed`` from a
+    signed-in app is 403 ``browser_sign_in_required`` (decision 378).
 
     The bank's account ids and balances are never part of the answer."""
     from purser.feed import proposals
+
+    replacing = any(item.replace_feed for item in body.accounts or [])
+    if replacing and security.is_admin(token.scopes) and not grants.from_browser(session, token):
+        raise browser_only(session, token)
 
     try:
         if body.accounts is None:
@@ -790,7 +811,7 @@ def map_accounts(body: MapAccountsRequest, token: WriteToken, session: DbSession
             items=[item.model_dump(exclude_none=True) for item in body.accounts],
             actor_token_id=token.id,
             dry_run=body.dry_run,
-            may_replace=security.is_admin(token.scopes),
+            may_replace=grants.acts_as_admin(session, token),
         )
     except service.FeedError as exc:
         raise _wrap(exc) from exc

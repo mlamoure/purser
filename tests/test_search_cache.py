@@ -21,13 +21,14 @@ from sqlalchemy import Engine, create_engine, select, text
 from sqlalchemy.orm import Session
 
 import purser.config
-from purser import crypto
+from purser import crypto, memos
 from purser import ledger as ledger_service
 from purser.core import ledger as core
 from purser.core.search_query import fold, parse, text_matches
 from purser.db import get_sessionmaker
-from purser.models import Transaction
+from purser.models import Transaction, TransactionMemo
 from purser.search import textcache
+from tests import bank_text
 from tests.conftest import TEST_ENCRYPTION_KEY, reset_db, today
 from tests.test_mcp import live_server  # noqa: F401 (fixture re-export)
 from tests.test_privacy import seeded  # noqa: F401 (fixture re-export)
@@ -138,7 +139,8 @@ def _seed_api(client: TestClient) -> None:
 
 
 def _create(client: TestClient, description: str, status: str = "pending") -> str:
-    resp = client.post(
+    resp = bank_text.post(
+        client,
         "/transactions",
         json={
             "account": "assets.checking",
@@ -147,6 +149,24 @@ def _create(client: TestClient, description: str, status: str = "pending") -> st
             "date": "2026-03-02",
             "description": description,
             "status": status,
+        },
+    )
+    assert resp.status_code == 201, resp.text
+    return str(resp.json()["id"])
+
+
+def _create_payee(client: TestClient, payee: str) -> str:
+    """A pending manual row whose searchable text is its payee: a manual
+    write takes no description (decision 413)."""
+    resp = client.post(
+        "/transactions",
+        json={
+            "account": "assets.checking",
+            "category": "expenses.dining",
+            "amount": "-12.50",
+            "date": "2026-03-02",
+            "payee": payee,
+            "status": "pending",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -167,10 +187,10 @@ class TestMutableRows:
 
     def test_a_pending_edit(self, admin_client: TestClient, cache: None) -> None:
         _seed_api(admin_client)
-        tx = _create(admin_client, "ALPHA ROASTERS")
+        tx = _create_payee(admin_client, "ALPHA ROASTERS")
         textcache.warm()
         assert [i["id"] for i in _search(admin_client, "alpha")] == [tx]
-        resp = admin_client.patch(f"/transactions/{tx}", json={"description": "BRAVO BAKERY"})
+        resp = admin_client.patch(f"/transactions/{tx}", json={"payee": "BRAVO BAKERY"})
         assert resp.status_code == 200, resp.text
         assert _search(admin_client, "alpha") == []
         assert [i["id"] for i in _search(admin_client, "bravo")] == [tx]
@@ -203,9 +223,9 @@ class TestMutableRows:
 
     def test_a_pending_row_edited_then_posted(self, admin_client: TestClient, cache: None) -> None:
         _seed_api(admin_client)
-        tx = _create(admin_client, "CHARLIE CAFE")
+        tx = _create_payee(admin_client, "CHARLIE CAFE")
         textcache.warm()
-        assert admin_client.patch(f"/transactions/{tx}", json={"description": "DELTA DINER"})
+        assert admin_client.patch(f"/transactions/{tx}", json={"payee": "DELTA DINER"})
         assert admin_client.post(f"/transactions/{tx}/post").status_code == 200
         assert _search(admin_client, "charlie") == []
         (row,) = _search(admin_client, "delta")
@@ -443,6 +463,8 @@ _OPS = st.lists(
         ),
         st.tuples(st.just("edit"), st.integers(0, 40), st.sampled_from(_WORDS)),
         st.tuples(st.just("memo"), st.integers(0, 40), st.sampled_from(_MEMOS)),
+        # The row's own memo (decision 413): any status, posted included.
+        st.tuples(st.just("note"), st.integers(0, 40), st.sampled_from(_MEMOS)),
         st.tuples(st.just("payee"), st.integers(0, 40), st.sampled_from(_PAYEES[1:])),
         st.tuples(st.just("post"), st.integers(0, 40)),
         st.tuples(st.just("void"), st.integers(0, 40)),
@@ -494,9 +516,11 @@ def _add(
     return tx.id
 
 
-def _brute_force(listing: list[Transaction], q: str) -> list[uuid.UUID]:
-    """The reference: the grammar's text clauses over every loaded row."""
+def _brute_force(session: Session, listing: list[Transaction], q: str) -> list[uuid.UUID]:
+    """The reference: the grammar's text clauses over every loaded row; a
+    row's memos are its lines' memos and its own (decision 413)."""
     clauses = parse(q).text
+    notes = dict(session.execute(select(TransactionMemo.stable_id, TransactionMemo.memo)).all())
     return [
         t.id
         for t in listing
@@ -504,7 +528,7 @@ def _brute_force(listing: list[Transaction], q: str) -> list[uuid.UUID]:
             clauses,
             payee=fold(t.payee.name) if t.payee else "",
             description=fold(t.description) if t.description else "",
-            memos=[fold(p.memo) for p in t.postings if p.memo],
+            memos=[fold(m) for m in (*(p.memo for p in t.postings), notes.get(t.stable_id)) if m],
         )
     ]
 
@@ -580,6 +604,11 @@ class TestParity:
                     ids.append(_add(session, accounts, cat, *op[1:]))
                 elif op[0] == "commit":
                     session.commit()
+                elif op[0] == "note" and ids:
+                    tx = session.get(Transaction, ids[op[1] % len(ids)])
+                    if tx is not None:
+                        memos._store(session, tx.stable_id, op[2])
+                        session.flush()
                 elif ids:
                     tx = session.get(Transaction, ids[op[1] % len(ids)])
                     if tx is None or tx.status != "pending":
@@ -593,14 +622,14 @@ class TestParity:
                     else:
                         tx.status = "posted" if op[0] == "post" else "void"
                     session.flush()
-            for q, statuses, which, collapsed, offset, limit in queries:
+            for q, statuses, which, voided, offset, limit in queries:
                 scope = {
                     "account_ref": None if which is None else accounts[which],
                     "statuses": statuses,
-                    "include_collapsed": collapsed,
+                    "include_voided": voided,
                 }
                 listing, _ = ledger_service.search_transactions(session, **scope, limit=10_000)
-                expected = _brute_force(listing, q)
+                expected = _brute_force(session, listing, q)
                 for engine in ("cache", "cold"):
                     textcache._store = store if engine == "cache" else None
                     page, total = ledger_service.search_transactions(

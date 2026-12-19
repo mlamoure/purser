@@ -15,6 +15,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
 from purser import sharing
@@ -93,6 +94,9 @@ def build(path: Path, transactions: int = TRANSACTIONS) -> tuple[Path, list[str]
     return store.close(), names
 
 
+# Its own time limit (#1444): about 3 minutes on a loaded developer box, and
+# CI runs about three times slower.
+@pytest.mark.timeout(1200)
 def test_thirty_thousand_transactions_over_fifty_accounts(
     admin_client: TestClient, tmp_path: Path
 ) -> None:

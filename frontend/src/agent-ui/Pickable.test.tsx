@@ -13,6 +13,14 @@ it("registers every picked kind in the OpenAPI anchor enumeration", () => {
     schedule_item: { kind: "schedule_item", schedule_id: "schedule" },
     chart: { kind: "chart", chart: "net_worth", range: "1y", series: ["net worth"] },
     page: { kind: "page", route: "/", title: "Overview" },
+    figure: { kind: "figure", figure: "your_gain", period: "1y" },
+    performance_breakdown: { kind: "performance_breakdown", by: "holding", period: "1y" },
+    holding: { kind: "holding", symbol: "QHOLD", columns: "simple" },
+    lot: { kind: "lot", account_id: "account", symbol: "QHOLD", lot_id: "lot" },
+    allocation: { kind: "allocation", view: "mix" },
+    tax_summary: { kind: "tax_summary", year: 2026, part: "sold" },
+    sale: { kind: "sale", disposition_id: "disposition", year: 2026 },
+    sell_estimate: { kind: "sell_estimate", position_id: "position", quantity: "10", method: "fifo" },
   } satisfies Record<Anchor["kind"], Anchor>;
   const { container } = render(
     <>

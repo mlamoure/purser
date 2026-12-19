@@ -242,7 +242,7 @@ describe("ScheduleForm Advanced: the bank's payee (#1186, decision 224)", () => 
   };
   const noVerdict = { ...PREVIEW, rows: PREVIEW.rows.map((r) => ({ ...r, matches: null })), matched: 0 };
 
-  function open(over: Partial<ScheduleOut> = {}, fresh = false) {
+  function open(over: Partial<ScheduleOut> = {}, fresh = false, bankPayeeText?: string) {
     routes();
     mockApi({
       "POST /schedules": ok(existing()),
@@ -250,7 +250,13 @@ describe("ScheduleForm Advanced: the bank's payee (#1186, decision 224)", () => 
         ok((init.params?.query as { text?: string }).text ? PREVIEW : noVerdict),
     });
     return renderWithProviders(
-      <ScheduleForm accounts={accounts} existing={fresh ? undefined : existing(over)} onDone={vi.fn()} onCancel={vi.fn()} />,
+      <ScheduleForm
+        accounts={accounts}
+        existing={fresh ? undefined : existing(over)}
+        bankPayeeText={bankPayeeText}
+        onDone={vi.fn()}
+        onCancel={vi.fn()}
+      />,
     );
   }
   const previewQueries = () =>
@@ -277,6 +283,19 @@ describe("ScheduleForm Advanced: the bank's payee (#1186, decision 224)", () => 
     await waitFor(() => expect(previewQueries().at(-1)).toEqual({ account: "a-1", mode: "contains", text: "example gym" }));
   });
 
+  it("opens at contains with a payee card's bank text, saving nothing until Save (decision 397)", async () => {
+    const { user } = open({}, false, "EXAMPLE GYM MEMBERSHIP");
+    expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByLabelText("Match the bank's payee")).toHaveValue("contains");
+    expect(screen.getByLabelText("Bank payee text (required)")).toHaveValue("EXAMPLE GYM MEMBERSHIP");
+    await waitFor(() =>
+      expect(previewQueries().at(-1)).toEqual({ account: "a-1", mode: "contains", text: "EXAMPLE GYM MEMBERSHIP" }),
+    );
+    expect(apiMock.PATCH).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(patchBody()).toMatchObject({ payee_match: "contains", payee_match_text: "EXAMPLE GYM MEMBERSHIP" });
+  });
+
   it("lists the account's recent bank descriptions with no verdict while the rule is automatic", async () => {
     const { user } = open();
     await user.click(screen.getByRole("button", { name: "Advanced" }));
@@ -287,10 +306,10 @@ describe("ScheduleForm Advanced: the bank's payee (#1186, decision 224)", () => 
     expect(screen.queryByLabelText("Bank payee text (required)")).not.toBeInTheDocument();
     // What a rule does is visible help.
     expect(
-      screen.getByText(/only\s+bank rows whose payee or description pass it can match this schedule; case, accents and\s+punctuation are ignored/),
+      screen.getByText(/only\s+bank rows whose payee or bank text pass it can match this schedule; case, accents and\s+punctuation are ignored/),
     ).toBeInTheDocument();
 
-    const preview = screen.getByRole("region", { name: "Recent bank descriptions on this account" });
+    const preview = screen.getByRole("region", { name: "Recent bank text on this account" });
     const rows = await within(preview).findAllByRole("listitem");
     expect(previewQueries()).toEqual([{ account: "a-1", mode: "automatic" }]);
     // Payee, the description when it differs, the last date and the count.
@@ -319,7 +338,7 @@ describe("ScheduleForm Advanced: the bank's payee (#1186, decision 224)", () => 
     await waitFor(() => expect(previewQueries().at(-1)).toEqual({ account: "a-1", mode: "contains", text: "example gym" }));
     expect(previewQueries().filter((q) => q.text !== undefined)).toHaveLength(1);
 
-    const preview = screen.getByRole("region", { name: "Recent bank descriptions on this account" });
+    const preview = screen.getByRole("region", { name: "Recent bank text on this account" });
     expect(await within(preview).findByText("The rule takes 3 of the 6 recent bank rows.")).toBeInTheDocument();
     const rows = within(preview).getAllByRole("listitem");
     expect(within(rows[0]).getByText("matches")).toBeInTheDocument();

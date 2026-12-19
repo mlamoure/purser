@@ -88,7 +88,7 @@ export default function Selection() {
         )}
         {aiStatus.data?.configured && ids.length > 0 && (
           <div className="mb-4 space-y-1">
-            <Hint text="Send these transactions to the AI model you set up to choose their categories, whether or not they have one. The payee, description and amount of each are sent to it.">
+            <Hint text="Send these transactions to the AI model you set up to choose their categories, whether or not they have one. The payee, bank text and amount of each are sent to it.">
               <Button variant="outline" disabled={ask.isPending || !rows.data} onClick={() => ask.mutate()}>
                 {ask.isPending ? "Sending…" : "Send to AI for categorization"}
               </Button>
@@ -114,7 +114,7 @@ export default function Selection() {
                   <Th>Date</Th>
                   <Th>Account</Th>
                   <Th>Payee</Th>
-                  <Th>Description</Th>
+                  <Th>Bank text</Th>
                   <Th>Category</Th>
                   <Th className="text-right">Amount</Th>
                 </tr>

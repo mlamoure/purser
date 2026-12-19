@@ -145,7 +145,17 @@ def test_payoff_tracks_the_dedicated_category_and_approved_comparisons(
     paid = D(payoff["interest_paid_to_date"])
     assert payoff["history"][-1]["date"] == payoff["as_of"]
     assert D(payoff["history"][-1]["cumulative_interest"]) == paid
-    assert all(p["cumulative_interest"] is None for p in payoff["curves"]["original"]["points"])
+    # The Original schedule runs from the loan's start, so its interest climbs
+    # from nothing to its lifetime interest (decision 350).
+    original = payoff["curves"]["original"]
+    assert original["points"][0]["date"] == payoff["started_on"]
+    assert D(original["points"][0]["cumulative_interest"]) == 0
+    assert original["points"][-1]["date"] == payoff["original_payoff_on"]
+    lifetime = D(original["interest_still_to_pay"])
+    assert lifetime > paid
+    assert D(original["points"][-1]["cumulative_interest"]) == lifetime
+    climbing = [D(p["cumulative_interest"]) for p in original["points"]]
+    assert climbing == sorted(climbing)
     for key in ("required", "scheduled", "what_if"):
         curve = payoff["curves"][key]
         opening, closing = curve["points"][0], curve["points"][-1]

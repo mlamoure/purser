@@ -24,6 +24,7 @@ const row = (over: Partial<TransactionOut> = {}): TransactionOut => ({
   schedule_pinned: false,
   split_lines: 0,
   split_unbacked: false,
+  clearing_marked: false,
   securities_trade: false,
   securities_trade_locked: false,
   balance_adjustment: false,

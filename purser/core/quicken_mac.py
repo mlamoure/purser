@@ -326,12 +326,25 @@ class QuickenFile:
     # log: recent changes may be missing), ``wal_copied`` (read through a
     # private copy that included its log).
     notes: set[str] = field(default_factory=set)
+    # ``account``'s index by name (#930): built on first lookup, rebuilt when
+    # ``accounts`` is replaced or changes length.
+    _by_name: dict[str, QuickenAccount] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    _indexed: tuple[list[QuickenAccount], int] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def account(self, name: str) -> QuickenAccount | None:
-        for account in self.accounts:
-            if account.name == name:
-                return account
-        return None
+        """The first account named ``name`` (a name can repeat), or None."""
+        indexed = self._indexed
+        if indexed is None or indexed[0] is not self.accounts or indexed[1] != len(self.accounts):
+            by_name: dict[str, QuickenAccount] = {}
+            for account in self.accounts:
+                by_name.setdefault(account.name, account)
+            self._by_name = by_name
+            self._indexed = (self.accounts, len(self.accounts))
+        return self._by_name.get(name)
 
 
 # ---------------------------------------------------------------------------

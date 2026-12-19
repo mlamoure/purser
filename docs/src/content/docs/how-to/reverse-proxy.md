@@ -3,11 +3,17 @@ title: Put Purser behind a reverse proxy
 description: Serve Purser over HTTPS with Caddy, nginx or Traefik, keep port 8000 private, trust only the proxy's forwarded headers, and keep MCP streaming and imports working.
 ---
 
-Purser serves plain HTTP on port 8000. That is how it is used on the machine it
-runs on and, if you choose, from other machines on your home network (see
+Purser serves plain HTTP on port 8000 for browsers and agents. That is how it
+is used on the machine it runs on and, if you choose, from other machines on
+your home network (see
 [Another machine on your home network](../docker-compose/#another-machine-on-your-home-network)).
-For anything beyond your home network, or if you want encryption inside it,
-put your own HTTPS reverse proxy in front. Purser does not test or support
+Its second port, 8443, is HTTPS with a certificate of Purser's own, for the
+native Purser apps only ([HTTPS for the Purser apps](../docker-compose/#https-for-the-purser-apps)).
+For anything beyond your home network, or if you want encryption for browsers
+and agents inside it, put your own HTTPS reverse proxy in front. With
+`PURSER_PUBLIC_URL` set to its `https://` address, the "Connect a device" link
+sends the apps through the proxy too, with ordinary certificate checks, and
+port 8443 can stay private like port 8000. Purser does not test or support
 internet-facing setups; what follows is what a proxy needs. This page gives working
 examples for Caddy, nginx and Traefik with the
 [Docker Compose](../docker-compose/) setup, then explains each setting they
@@ -264,6 +270,13 @@ that does not send `Sec-Fetch-Site` and opens Purser at a name that is
 neither `PURSER_PUBLIC_URL` nor in `PURSER_ALLOWED_HOSTS` has its writes
 checked against the address it used, which is `https` only when the proxy is
 trusted.
+
+Native Purser apps need the proxy trusted too. The app sign-in describes
+Purser by the address and scheme each request arrived with (as the OAuth
+standards require), so with an untrusted proxy
+`/.well-known/oauth-authorization-server` names `http://` addresses, and an
+app that connected over `https` refuses to sign in. See
+[Signed-in devices](../../explanation/security/#signed-in-devices).
 
 To check it, make one failed sign-in from another machine and look at the
 `auth.login_failed` entry in the audit log: it should show that machine's

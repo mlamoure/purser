@@ -127,7 +127,6 @@ export default function Transactions() {
           query: {
             ...accountQuery,
             status: STATUS_QUERY[statusFilter],
-            with_category_provenance: true,
             limit: PAGE_SIZE,
             offset,
             ...(sentQ ? { q: sentQ } : {}),
@@ -215,7 +214,7 @@ export default function Transactions() {
               <Input
                 type="search"
                 aria-label="Search transactions"
-                placeholder="Search payee, description, memo…"
+                placeholder="Search payee, bank text, memo…"
                 className="bg-background pl-8"
                 value={q}
                 onChange={(e) => setQ(e.target.value)}

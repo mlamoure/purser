@@ -67,6 +67,10 @@ start until the admin account exists (the same code in each):
 kubectl logs deploy/purser-api | grep setup_code
 ```
 
+Once setup is complete, [choose a Purser app](../clients/). To try the
+Linux early preview, make sure your desktop can reach the server over
+HTTPS. The port-forward above provides browser access only.
+
 ## Postgres: external or bundled
 
 `postgres.mode` chooses the database:
@@ -153,6 +157,28 @@ The startup probe calls `/healthz` and allows five minutes by default
 outage takes the pod out of the Service. Liveness checks only that the server
 accepts connections, so a database outage does not restart the pod.
 
+## HTTPS for the Purser apps
+
+The API pod also serves HTTPS on port 8443, for the native Purser apps; the
+Service carries it as the port named `https` (`service.httpsPort`, 8443).
+Browsers and agents keep using port 8000. The certificate comes from a
+certificate authority Purser creates in its database on the first start (its
+private key encrypted with your encryption key), is signed in each pod for the
+addresses Purser knows, and is replaced before it expires; see
+[HTTPS for the Purser apps](../docker-compose/#https-for-the-purser-apps). The
+probes use port 8000: one process serves both ports.
+
+The "Connect a device" link (**Settings**, **Agents & API**, **Signed-in devices**)
+names `PURSER_PUBLIC_URL`'s host on `service.httpsPort`, so publish both ports
+on that address (a LoadBalancer Service, or your own TCP route) and list any
+other name in `env.PURSER_ALLOWED_HOSTS`. With a NodePort Service the port
+clients reach is the node port, not `service.httpsPort`: set
+`env.PURSER_HTTPS_HOST_PORT` to it. `kubectl exec deploy/purser-api -- purser
+admin connect-link` prints the link and the fingerprint from inside the pod. With the ingress (an
+`https://` public URL) the link sends apps to the ingress with ordinary
+certificate checks instead, and port 8443 need not be published.
+`networkPolicy.enabled` admits both ports from the same peers.
+
 ## Optional worker split
 
 By default the API process also runs the scheduler. To split jobs onto a
@@ -168,13 +194,21 @@ to one replica, refuses `api.replicas` above 1 while there is no worker, and
 uses the `Recreate` strategy for whichever Deployment runs the scheduler, so an
 old and a new pod never overlap during a rollout.
 
+With the worker enabled, each API pod can optionally run several serve
+processes: set `env.PURSER_SERVE_PROCESSES`. Sign-in throttling then counts
+in each process, so N processes allow N times the password guesses (see
+[Serve with several processes](../docker-compose/#serve-with-several-processes)
+for memory and connections, and raise the pod's `api.resources` to match).
+Count each process like a replica for the database's `max_connections`.
+
 Both roles apply database migrations when they start. They take turns on a
 Postgres advisory lock, so pods starting together are safe: the second waits
 for the first, then finds the schema already current.
 
 ## Ingress and TLS
 
-The ingress is off by default, and the Service is a ClusterIP on port 8000.
+The ingress is off by default, and the Service is a ClusterIP on port 8000
+(and 8443 for the Purser apps).
 `ingress.enabled=true` (with `ingress.host`, `className`, `tls` and
 `annotations`) exposes it. Set `ingress.tls` to a Secret holding the
 certificate, or terminate TLS in front of the ingress:
@@ -224,7 +258,7 @@ every client as one address. Throttle counts live in each pod: with
 
 ## Network policy
 
-`networkPolicy.enabled=true` limits ingress to the API port to the peers in
+`networkPolicy.enabled=true` limits ingress to the API ports (HTTP and HTTPS) to the peers in
 `networkPolicy.apiIngressFrom` (by default, pods in the release's namespace;
 add your ingress controller's namespace), refuses all ingress to the worker,
 and lets only this release's Purser pods reach the bundled database. Egress is
@@ -244,6 +278,8 @@ yourself. It checks that:
   are admitted and become ready;
 - first-run setup, writes over REST and an agent's read over MCP work through
   `kubectl port-forward`;
+- the Service's HTTPS port answers a client that pins the certificate
+  authority the "Connect a device" link names, and refuses one that does not;
 - a replaced API pod serves the same data;
 - `helm upgrade` with `worker.enabled=true` leaves exactly one scheduler and
   the data unchanged;

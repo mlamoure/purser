@@ -37,7 +37,7 @@ from purser import ledger as ledger_service
 from purser.core import holdings as core
 from purser.core import lots as core_lots
 from purser.decimals import plain
-from purser.holdings import lotbook, projection
+from purser.holdings import held, lotbook, projection
 from purser.holdings import service as holdings
 from purser.ledger import LedgerError
 from purser.models import (
@@ -45,6 +45,7 @@ from purser.models import (
     ApiToken,
     HoldingsCapture,
     Lot,
+    LotDisposition,
     Position,
     RawFetch,
 )
@@ -55,8 +56,10 @@ COMPLETENESS = (COMPLETE, PARTIAL)
 KEEP = "keep"
 REPLACE = "replace"
 BASIS_POLICIES = (KEEP, REPLACE)
-MAX_ROWS = 2000
-MAX_SYMBOLS = 50
+# Measured by tests/test_lot_capture_benchmark.py (decision 367): a broker's
+# CSV of twenty funds over ten years of reinvestments fits.
+MAX_ROWS = 10_000
+MAX_SYMBOLS = 200
 CLOCK_SKEW = timedelta(minutes=10)
 RAW_SOURCE = "capture"
 
@@ -100,10 +103,33 @@ class LotIn:
 
 
 @dataclass(frozen=True)
+class ClosedIn:
+    """A closed lot from the broker's report (decision 366): shares acquired
+    on ``acquired_on`` and sold on ``sold_on`` for ``proceeds`` (None: they
+    left with no sale). ``external_ref``/``plan``/``ordinal`` name the lot
+    drawn on; ``occurrence`` tells identical sales apart; ``term`` is the
+    broker's; ``wash_sale_adjustment`` its disallowed loss."""
+
+    acquired_on: date
+    sold_on: date
+    quantity: Decimal
+    proceeds: Decimal | None = None
+    cost_basis: Decimal | None = None
+    basis_per_share: Decimal | None = None
+    external_ref: str | None = None
+    plan: str | None = None
+    ordinal: int | None = None
+    occurrence: int | None = None
+    term: str | None = None
+    wash_sale_adjustment: Decimal | None = None
+
+
+@dataclass(frozen=True)
 class SymbolIn:
     symbol: str
     lots: tuple[LotIn, ...]
     name: str | None = None
+    closed: tuple[ClosedIn, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -127,6 +153,7 @@ class SymbolPreview:
     rows: tuple[core_lots.CaptureRow, ...]
     inputs: tuple[LotIn, ...]
     name: str | None
+    closed: tuple[ClosedIn, ...] = ()  # the broker's closed lots (decision 366)
 
 
 @dataclass(frozen=True)
@@ -173,6 +200,23 @@ def _canonical_lot(lot: LotIn) -> dict[str, Any]:
     }
 
 
+def _canonical_closed(row: ClosedIn) -> dict[str, Any]:
+    return {
+        "acquired_on": row.acquired_on.isoformat(),
+        "sold_on": row.sold_on.isoformat(),
+        "quantity": _q(row.quantity, core.QUANTITY_QUANT),
+        "proceeds": _q(row.proceeds, core.MONEY_QUANT),
+        "cost_basis": _q(row.cost_basis, core.MONEY_QUANT),
+        "basis_per_share": _q(row.basis_per_share, core.PRICE_QUANT),
+        "external_ref": lotbook.normalize_ref(row.external_ref) if row.external_ref else None,
+        "plan": row.plan.strip() if row.plan else None,
+        "ordinal": row.ordinal,
+        "occurrence": row.occurrence or 1,
+        "term": row.term,
+        "wash_sale_adjustment": _q(row.wash_sale_adjustment, core.MONEY_QUANT),
+    }
+
+
 def _canonical(capture: LotCaptureIn, account: Account) -> tuple[str, str]:
     """(the whole request, its economic content) as canonical JSON. The
     content leaves out the as-of, the captured-at, the source note and row
@@ -182,9 +226,25 @@ def _canonical(capture: LotCaptureIn, account: Account) -> tuple[str, str]:
     for p in capture.positions:
         symbol = holdings.symbol_of(p.symbol)
         rows = [_canonical_lot(lot) for lot in p.lots]
-        positions.append({"symbol": symbol, "name": holdings.name_of(p.name), "lots": rows})
+        closed = [_canonical_closed(row) for row in p.closed]
+        positions.append(
+            {
+                "symbol": symbol,
+                "name": holdings.name_of(p.name),
+                "lots": rows,
+                **({"closed": closed} if closed else {}),
+            }
+        )
         economic.append(
-            {"symbol": symbol, "lots": sorted(json.dumps(r, sort_keys=True) for r in rows)}
+            {
+                "symbol": symbol,
+                "lots": sorted(json.dumps(r, sort_keys=True) for r in rows),
+                **(
+                    {"closed": sorted(json.dumps(r, sort_keys=True) for r in closed)}
+                    if closed
+                    else {}
+                ),
+            }
         )
     whole = {
         "kind": "lots",
@@ -231,8 +291,8 @@ def _validate(capture: LotCaptureIn, today: date, now: datetime) -> None:
         raise LedgerError("a capture lists at least one symbol")
     if len(capture.positions) > MAX_SYMBOLS:
         raise LedgerError(f"a capture lists at most {MAX_SYMBOLS} symbols")
-    if sum(len(p.lots) for p in capture.positions) > MAX_ROWS:
-        raise LedgerError(f"a capture lists at most {MAX_ROWS} lots")
+    if sum(len(p.lots) + len(p.closed) for p in capture.positions) > MAX_ROWS:
+        raise LedgerError(f"a capture lists at most {MAX_ROWS} lots, open and closed together")
     seen: set[str] = set()
     for p in capture.positions:
         symbol = holdings.symbol_of(p.symbol)
@@ -273,6 +333,130 @@ def _rows(symbol: str, lots_in: Sequence[LotIn], as_of: date) -> list[core_lots.
         return core_lots.validate_rows(rows, as_of)
     except core_lots.LotError as exc:
         raise LedgerError(f"{symbol}: {exc}") from exc
+
+
+def _closed_rows(
+    symbol: str, closed_in: Sequence[ClosedIn], as_of: date
+) -> list[core_lots.ClosedRow]:
+    """The capture's closed rows, checked: a sale on or before ``as_of`` and
+    on or after its acquisition, shares above zero, a known term, and
+    identical sales told apart by ``occurrence``."""
+    rows: list[core_lots.ClosedRow] = []
+    for i, row in enumerate(closed_in):
+        where = f"{symbol} closed row {i}"
+        try:
+            quantity = core.check_quantity(row.quantity, f"{where}: quantity")
+            if quantity <= 0:
+                raise ValueError(f"{where}: quantity is above zero")
+            if row.sold_on > as_of:
+                raise ValueError(f"{where}: sold_on is after the capture's as_of")
+            if row.sold_on < row.acquired_on:
+                raise ValueError(f"{where}: sold_on is before acquired_on")
+            if row.term is not None and row.term not in ("short", "long"):
+                raise ValueError(f"{where}: term is short or long")
+            if (row.occurrence or 1) < 1 or (row.ordinal is not None and row.ordinal < 1):
+                raise ValueError(f"{where}: ordinal and occurrence start at 1")
+            if row.proceeds is not None:
+                core.check_money(row.proceeds, f"{where}: proceeds")
+            if row.wash_sale_adjustment is not None:
+                core.check_money(row.wash_sale_adjustment, f"{where}: wash_sale_adjustment")
+            basis = core_lots.normalize_basis(quantity, row.basis_per_share, row.cost_basis)
+        except (ValueError, core_lots.LotError) as exc:
+            raise LedgerError(str(exc)) from exc
+        rows.append(
+            core_lots.ClosedRow(
+                index=i,
+                acquired_on=row.acquired_on,
+                sold_on=row.sold_on,
+                quantity=quantity,
+                proceeds=row.proceeds,
+                basis=basis,
+                ref=lotbook.ref_index(row.external_ref) if row.external_ref else None,
+                plan=lotbook.plan_index(row.plan) if row.plan else None,
+                ordinal=row.ordinal,
+                occurrence=row.occurrence or 1,
+                term=row.term,
+                wash=row.wash_sale_adjustment,
+            )
+        )
+    keys = [r.key for r in rows]
+    if len(set(keys)) != len(keys):
+        raise LedgerError(
+            f"{symbol}: two closed rows sell the same shares of the same day on the same day; "
+            "give each its occurrence (1, 2, ...)"
+        )
+    return rows
+
+
+def _recorded(loaded: lotbook.Loaded | None, book: core_lots.Book) -> list[core_lots.Recorded]:
+    """The position's live dispositions as a closed row's identity reads
+    them: an event's (with a lot) is occurrence 1, a capture's carries its own."""
+    if loaded is None:
+        return []
+    live = {d.id for d in book.disposals}
+    acquired = {lot.id: lot.acquired_on for lot in loaded.lots}
+    out = []
+    for row in loaded.disposals:
+        day = row.acquired_on or (acquired.get(row.lot_id) if row.lot_id else None)
+        if row.id not in live or day is None:
+            continue
+        out.append(
+            core_lots.Recorded(
+                (day, row.disposed_on, Decimal(row.quantity), row.occurrence or 1),
+                row.capture_id is not None,
+                Decimal(row.proceeds) if row.proceeds is not None else None,
+                Decimal(row.cost_basis) if row.cost_basis is not None else None,
+                row.term,
+                Decimal(row.wash_sale_adjustment) if row.wash_sale_adjustment is not None else None,
+            )
+        )
+    return out
+
+
+def _check_where(
+    symbol: str,
+    rows: Sequence[core_lots.ClosedRow],
+    facts: Sequence[core.Event],
+    origins: dict[uuid.UUID, str],
+    own: "held.OwnDays | None",
+    account: Account,
+) -> None:
+    """Where a closed row is taken (decision 366): on the feed's days and in
+    a period of imported counts only. An account whose holdings are entered
+    in Purser takes its sales as events (``record_sale``, naming the lots),
+    and so does any period of an account's own days that holds events
+    recorded in Purser: a closed row there would record the sale twice."""
+    if not rows:
+        return
+    if account.holdings_source == "manual":
+        raise LedgerError(
+            f"{symbol}: {account.path} has holdings entered in Purser, which takes its sales "
+            "as events: record the sale with record_sale (or POST /positions/{id}/events) "
+            "naming its lots, not from a closed-lot report"
+        )
+    # The days Purser's events are the count; None: every day is.
+    spans = own.ranges if own is not None else ((None, None),)
+    recorded = [
+        e.occurred_on for e in core.effective_events(facts) if origins.get(e.id) != "import"
+    ]
+    for row in rows:
+        span = next(
+            (
+                (lo, hi)
+                for lo, hi in spans
+                if (lo is None or lo <= row.sold_on) and (hi is None or row.sold_on <= hi)
+            ),
+            None,
+        )
+        if span is None:
+            continue  # a feed day: the closed-lot report is the record
+        lo, hi = span
+        if any((lo is None or lo <= d) and (hi is None or d <= hi) for d in recorded):
+            raise LedgerError(
+                f"{symbol} closed row {row.index}: its sale day falls in a period whose "
+                "holdings were entered in Purser, which records sales as events (record_sale, "
+                "naming the lots), not from a closed-lot report"
+            )
 
 
 def latest_capture(
@@ -327,7 +511,7 @@ def _state(
             )
             for r in (loaded.lots if loaded else [])
         ),
-        "disposals": sorted(str(d.event_id) + str(d.lot_id) for d in book.disposals),
+        "disposals": sorted(str(d.id) for d in book.disposals),
         "latest": latest.isoformat() if latest else None,
     }
 
@@ -350,16 +534,26 @@ def preview(
     today: date | None = None,
     now: datetime | None = None,
     account: Account | None = None,
+    request_key: str | None = None,
 ) -> Preview:
-    """The plan of a lot capture; writes nothing (decision 107)."""
+    """The plan of a lot capture; writes nothing (decision 107).
+    ``request_key``: what makes the exact request again a retry, when not
+    the whole canonical request (a CSV import's file and mapping, decision
+    367: its as-of and upload time are left out)."""
     today = today or clock.ledger_today()
     now = now or datetime.now(UTC)
     if account is None:
         account = ledger_service.resolve_account(session, capture.account)
-    holdings.require_manual(account)
+    holdings.require_lot_account(account)
     _validate(capture, today, now)
+    # The feed is the count (decision 365): a capture is reconciled with the
+    # feed's count on its as-of day and never recounts.
+    feed = held.feeds_count(account)
+    # On any account, lots meet the events only on the days they are the
+    # count: a hand-tracked account that was on the feed has days that are not.
+    own = held.own_days(session, account)
     whole, content = _canonical(capture, account)
-    request_hash = keyed(whole)
+    request_hash = keyed(request_key if request_key is not None else whole)
     content_hash = keyed(content)
     existing = session.execute(
         select(HoldingsCapture).where(
@@ -384,12 +578,12 @@ def preview(
         rows = _rows(symbol, p.lots, capture.as_of)
         position = holdings.open_position(session, account.id, symbol)
         facts: list[core.Event] = []
+        origins: dict[uuid.UUID, str] = {}
         loaded: lotbook.Loaded | None = None
         if position is not None:
-            facts = [
-                projection.event_fact(r)
-                for r in projection.position_events(session, [position.id]).get(position.id, [])
-            ]
+            event_rows = projection.position_events(session, [position.id]).get(position.id, [])
+            facts = [projection.event_fact(r) for r in event_rows]
+            origins = {r.id: r.origin for r in event_rows}
             loaded = lotbook.load(session, [position.id]).get(position.id)
         book = lotbook.book(loaded, facts)
         disposed = {d.lot_id for d in book.disposals if d.lot_id is not None}
@@ -405,8 +599,15 @@ def preview(
             if r.id in live_ids
         ]
         newest = latest_capture(session, account.id, "lots", symbol)
-        stale = is_stale(capture.as_of, capture.captured_at, newest)
+        # Closed rows are dated history: only an open list can be stale
+        # (decision 366).
+        stale = bool(p.lots) and is_stale(capture.as_of, capture.captured_at, newest)
+        closed = _closed_rows(symbol, p.closed, capture.as_of)
+        _check_where(symbol, closed, facts, origins, own, account)
         latest = newest[0] if newest is not None else None
+        feed_held = (
+            held.symbol_quantity_on(session, account.id, symbol, capture.as_of) if feed else None
+        )
         try:
             plan = core_lots.plan_capture(
                 rows,
@@ -417,6 +618,11 @@ def preview(
                 complete=capture.completeness == COMPLETE,
                 stale=stale,
                 replace_basis=capture.basis_policy == REPLACE,
+                feed_held=feed_held,
+                own_count=own,
+                also_days=own.firsts if own is not None else (),
+                closed=closed,
+                recorded=_recorded(loaded, book),
             )
         except core.OutOfRange as exc:
             raise LedgerError(f"{symbol}: {exc}") from exc
@@ -430,6 +636,7 @@ def preview(
                 tuple(rows),
                 p.lots,
                 p.name,
+                p.closed,
             )
         )
         states.append(
@@ -438,6 +645,8 @@ def preview(
                 "newest": str(newest),
                 "state": _state(position, facts, loaded, book, latest),
                 "plan": _plan_json(plan),
+                # A new fetch moves the feed's count: the plan read it.
+                **({"feed_held": str(feed_held)} if feed_held is not None else {}),
             }
         )
     plan_hash = keyed(
@@ -465,12 +674,21 @@ def commit(
     token: ApiToken | None,
     today: date | None = None,
     now: datetime | None = None,
+    request_key: str | None = None,
+    raw: tuple[str, str] | None = None,
 ) -> Applied:
-    """Apply a previewed capture under the account lock (decision 107)."""
+    """Apply a previewed capture under the account lock (decision 107).
+    ``request_key`` is ``preview``'s; ``raw`` (source, text) is what is
+    archived raw-first instead of the canonical request (a lot CSV file,
+    ``lot_csv``, decision 367)."""
     today = today or clock.ledger_today()
     resolved = ledger_service.resolve_account(session, capture.account)
+    # Symbols before the account (#415, decision 340): a new position.
+    projection.share_symbols(session, [holdings.symbol_of(p.symbol) for p in capture.positions])
     account = projection.lock_account(session, resolved.id)
-    planned = preview(session, capture, today=today, now=now, account=account)
+    planned = preview(
+        session, capture, today=today, now=now, account=account, request_key=request_key
+    )
     if planned.already_applied is not None:
         return Applied(
             preview=planned,
@@ -486,13 +704,14 @@ def commit(
     skipped = tuple(s.symbol for s in planned.symbols if s.plan.conflicts)
 
     # Raw-first: the verbatim request before anything it plans is written.
-    raw = RawFetch(
+    source, archived = raw if raw is not None else (RAW_SOURCE, planned.canonical)
+    raw_row = RawFetch(
         connection_id=None,
-        source=RAW_SOURCE,
-        content_hash=hashlib.sha256(planned.canonical.encode()).hexdigest(),
-        payload_enc=crypto.encrypt(planned.canonical),
+        source=source,
+        content_hash=hashlib.sha256(archived.encode()).hexdigest(),
+        payload_enc=crypto.encrypt(archived),
     )
-    session.add(raw)
+    session.add(raw_row)
     session.flush()
 
     new_ids: dict[tuple[str, int], uuid.UUID] = {}
@@ -507,12 +726,16 @@ def commit(
         as_of=capture.as_of,
         captured_at=capture.captured_at,
         completeness=capture.completeness,
-        symbols=[s.symbol for s in applying],
-        request_hash=planned.request_hash,
+        # Lot freshness and staleness read the open lists only (decision 366).
+        symbols=[s.symbol for s in applying if s.inputs],
+        # A ``request_key`` (a CSV file, decision 367) answers the file only
+        # once it applied in full: a commit that skipped a symbol stores the
+        # whole request's hash, so the same file plans again later.
+        request_hash=keyed(planned.canonical) if skipped else planned.request_hash,
         content_hash=planned.content_hash,
         plan_hash=planned.plan_hash,
         repeat_of=planned.repeat_of,
-        raw_fetch_id=raw.id,
+        raw_fetch_id=raw_row.id,
         source_note=capture.source_note,
         result=result,
         origin=holdings._lot_origin(token),
@@ -522,10 +745,11 @@ def commit(
     session.flush()
 
     project_from: date | None = None
-    for s in applying:
-        first = _apply_symbol(session, account, s, record, new_ids, token=token, today=today)
-        if first is not None:
-            project_from = first if project_from is None else min(project_from, first)
+    with held.memo(session):  # the account's own days, read once
+        for s in applying:
+            first = _apply_symbol(session, account, s, record, new_ids, token=token, today=today)
+            if first is not None:
+                project_from = first if project_from is None else min(project_from, first)
     if project_from is not None:
         projection.project_account(session, account, from_date=project_from, today=today)
     audit.record(
@@ -589,6 +813,43 @@ def _result(
     }
 
 
+def _record_closed(
+    session: Session,
+    position: Position,
+    record: HoldingsCapture,
+    c: core_lots.Change,
+    row: ClosedIn,
+) -> date:
+    """One closed lot as a disposition the capture owns (decision 366): it
+    draws on the lot ``c`` names, or stands with no lot. No event, no share
+    count, no cash. Returns the day it changes the lots from."""
+    cost = Decimal(c.detail["cost_basis"]) if "cost_basis" in c.detail else None
+    acquired = row.acquired_on
+    if c.lot_id is not None:
+        lot = session.get(Lot, c.lot_id)
+        assert lot is not None
+        acquired = lot.acquired_on
+    proceeds = row.proceeds.quantize(core.MONEY_QUANT) if row.proceeds is not None else None
+    session.add(
+        LotDisposition(
+            capture_id=record.id,
+            position_id=position.id,
+            lot_id=c.lot_id,
+            acquired_on=acquired,
+            disposed_on=row.sold_on,
+            quantity=c.quantity,
+            cost_basis=cost,
+            proceeds=proceeds,
+            realized_gain=proceeds - cost if proceeds is not None and cost is not None else None,
+            term=c.detail["term"],
+            method="specific",
+            occurrence=int(c.detail["occurrence"]),
+            wash_sale_adjustment=row.wash_sale_adjustment,
+        )
+    )
+    return row.sold_on
+
+
 def _apply_symbol(
     session: Session,
     account: Account,
@@ -628,6 +889,10 @@ def _apply_symbol(
             defer_projection=True,
         )
     by_row = {r.index: r for r in s.rows}
+    for c in changes:
+        if c.kind in ("closed_lot", "closed_record"):
+            assert c.row is not None
+            first = min(first, _record_closed(session, position, record, c, s.closed[c.row]))
     # Where each lot starts counting: a captured lot a standing buy links
     # counts from that buy's date, so a basis it takes re-projects from there
     # (decision 167).
@@ -715,12 +980,16 @@ def _apply_symbol(
             )
         elif c.kind == "assign_plan":
             # The broker's plan label on a buy's plan-less lot the capture
-            # met halfway (decision 167): set once, by trigger.
+            # met halfway (decision 167): its identity is set once, by
+            # trigger; the label shown only while the person set none
+            # (decision 337).
             assert c.row is not None and c.lot_id is not None
             given = s.inputs[c.row]
             lot = session.get(Lot, c.lot_id)
             assert lot is not None and given.plan and lot.plan_bidx is None
-            lot.plan = given.plan.strip()
+            kept = lot.plan_set_by_person
+            if not kept:
+                lot.plan = given.plan.strip()
             lot.plan_bidx = lotbook.plan_index(given.plan)
             audit.record(
                 session,
@@ -728,7 +997,13 @@ def _apply_symbol(
                 action="lot.plan",
                 entity_type="lot",
                 entity_id=lot.id,
-                after={"capture_id": str(record.id), "plan": "set"},
+                # The identity is set either way; the label only while the
+                # person named none.
+                after={
+                    "capture_id": str(record.id),
+                    "plan": "kept_persons_label" if kept else "set",
+                    "identity": "set",
+                },
             )
     session.flush()
     holdings._check_timeline(session, position)

@@ -17,7 +17,7 @@ const accountQueries = () =>
 beforeEach(() => mockApi({ "GET /connections": ok([]) }));
 
 describe("Accounts page (#542)", () => {
-  it("leads with the account name and a type in words, the path second (#541)", async () => {
+  it("leads with the account name, its type on the icon, the path second, then where it syncs from (#541, #1489)", async () => {
     mockApi({
       "GET /accounts": ok([
         accountOut({ id: "a-cc", name: "Rewards Card", path: "liabilities.card", type: "credit_card", balance: "-380.0000" }),
@@ -30,11 +30,48 @@ describe("Accounts page (#542)", () => {
     // The first cell is the name (a link to the register), the path below it.
     expect(within(cells[0]).getByRole("link")).toHaveAttribute("href", "/accounts/a-cc");
     expect(cells[0].textContent).toBe("Rewards Cardliabilities.card");
-    expect(within(row).getByText("Credit card")).toBeInTheDocument();
+    // The type is the icon's: named on hover and to a screen reader, never
+    // repeated in words (#1489).
+    const icon = within(row).getByRole("img", { name: "Credit card" });
+    expect((await hoverTip(icon)).textContent).toBe("Credit card");
+    expect(within(row).queryByText("Credit card")).not.toBeInTheDocument();
     expect(within(row).queryByText("credit_card")).not.toBeInTheDocument();
-    expect(within(row).getByText("-$380.00")).toBeInTheDocument();
+    expect(cells.slice(1).map((c) => c.textContent)).toEqual(["Entered by hand", "", "-$380.00"]);
     const headers = screen.getAllByRole("columnheader").map((h) => h.textContent);
-    expect(headers).toEqual(["Account", "Type", "Balance"]);
+    expect(headers).toEqual(["Account", "Synced through", "Last synced", "Balance"]);
+  });
+
+  it("says where a fed account syncs from and when, in the account page's words (#1489)", async () => {
+    const fetched = new Date(Date.now() - 2 * 3_600_000).toISOString();
+    mockApi({
+      "GET /connections": ok([connectionOut({ id: "conn-1", last_fetch_at: fetched })]),
+      "GET /accounts": ok([
+        accountOut({ id: "a-chk", name: "Everyday", connection_id: "conn-1", feed_provider: "simplefin" }),
+      ]),
+    });
+    renderWithProviders(<Accounts />);
+    const row = (await screen.findByRole("link", { name: "Everyday" })).closest("tr")!;
+    const cells = within(row).getAllByRole("cell");
+    expect(cells[1].textContent).toBe("SimpleFIN");
+    await waitFor(() => expect(cells[2].textContent).toMatch(/, \d{1,2}:\d{2} [AP]M · 2 hours ago$/));
+  });
+
+  it("lists investment accounts under their groups, each with its subtotal (#1343)", async () => {
+    mockApi({
+      "GET /accounts": ok([
+        accountOut({ id: "i-1", name: "Example IRA", type: "brokerage", investment_group: "retirement",
+          path: "assets.ira", balance: "2000.0000" }),
+        accountOut({ id: "i-2", name: "Example Brokerage", type: "brokerage", investment_group: "brokerage",
+          path: "assets.brokerage", balance: "500.0000" }),
+      ]),
+    });
+    renderWithProviders(<Accounts />);
+    const group = await screen.findByRole("rowgroup", { name: "Investments" });
+    const rows = within(group).getAllByRole("row").map((r) => r.textContent);
+    expect(rows[1]).toBe("Brokerage$500.00");
+    expect(rows[2]).toContain("Example Brokerage");
+    expect(rows[3]).toBe("Retirement$2,000.00");
+    expect(rows[4]).toContain("Example IRA");
   });
 
   it("loads hidden and closed accounts only when asked, and badges them", async () => {
@@ -121,12 +158,17 @@ describe("Accounts page — grouped like the Dashboard (#617)", () => {
     expect(within(banking).getAllByRole("link").map((l) => l.textContent)).toEqual(["Checking", "Savings"]);
     const property = screen.getByRole("rowgroup", { name: "Property" });
     const car = within(property).getByRole("link", { name: "Family Car" }).closest("tr")!;
-    expect(within(car).getByText("Asset · Car")).toBeInTheDocument();
+    expect(within(car).getByRole("img", { name: "Car" })).toBeInTheDocument();
     expect(within(car).getByText("assets.car")).toBeInTheDocument();
     expect(within(screen.getByRole("rowgroup", { name: "Other" })).getByRole("link", { name: "Mystery" })).toBeInTheDocument();
     const loans = screen.getByRole("rowgroup", { name: "Loans" });
     expect(within(loans).getAllByText("-$250,000.00")).toHaveLength(2); // subtotal and row
-    expect(screen.getAllByRole("columnheader").map((h) => h.textContent)).toEqual(["Account", "Type", "Balance"]);
+    expect(screen.getAllByRole("columnheader").map((h) => h.textContent)).toEqual([
+      "Account",
+      "Synced through",
+      "Last synced",
+      "Balance",
+    ]);
   });
 
   it("says Mixed currencies rather than adding dollars to euros", async () => {

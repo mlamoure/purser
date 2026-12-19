@@ -166,7 +166,7 @@ const REFRESH = [
   "transactions",
   "accounts",
   "account",
-  "balance-history",
+  "balance-chart",
   "proposed-matches",
   "suggestions",
   "auto-confirmed",

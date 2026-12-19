@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   accountTypeLabel,
+  assetClassColor,
+  assetClassLabel,
+  MIX_CLASSES,
   amountBasisLabel,
   capitalize,
   humanize,
@@ -41,5 +44,15 @@ describe("labels (#541)", () => {
     expect(humanize("wait_for_match")).toBe("Wait for match");
     expect(capitalize("payee contains \"ACME\"")).toBe("Payee contains \"ACME\"");
     expect(capitalize("")).toBe("");
+  });
+
+  it("names the asset classes (#1345) and gives each its colour variable", () => {
+    expect(assetClassLabel("us_stocks")).toBe("US stocks");
+    expect(assetClassLabel("international_stocks")).toBe("International stocks");
+    expect(assetClassLabel("unclassified")).toBe("Unclassified");
+    expect(MIX_CLASSES).toEqual([
+      "us_stocks", "international_stocks", "bonds", "cash", "real_estate", "commodities", "crypto", "other",
+    ]);
+    expect(assetClassColor("real_estate")).toBe("var(--asset-real-estate)");
   });
 });

@@ -171,7 +171,7 @@ the payee itself, pointing the raw payees at the friendly one. Nothing about
 any posted row changes, and because payee memory reads rows across the whole
 alias group, a category you chose under any of the old descriptors is that
 payee's memory from then on. A
-[split like last time](../../how-to/split-transactions/#split-like-last-time)
+[recommended split](../../how-to/split-transactions/#recommended-split)
 card reads the same group, so a split made under one descriptor is offered
 for rows under the others.
 
@@ -379,13 +379,18 @@ as before, and an entry no rule covers settles as it always has. See
 
 ## The Rules page
 
-**Settings -> Rules** groups the rules as **Transfers**, **Categorize** and
-**Rename**. A transfer rule reads as a sentence, says how many times it has
-linked and when it last did, and offers Edit, Pause (or Resume), Delete and
-**Its links**: the links it made that still stand, newest first, each with
+**Settings -> Rules** has a tab for each kind of rule: **Categorize** (where it
+opens), **Rename** and **Transfers**, each with the number of its rules that
+are not deleted. A link to one rule (`/settings/rules?rule=<id>`, as
+**Adjust...** and an agent's link make) opens the rule's own tab. A transfer
+rule reads as a sentence, says how many times it has
+linked and when it last did, and its **⋯** menu offers Edit…, Pause (or
+Resume), Delete… and **Show its links**: the links it made that still stand, newest first, each with
 Unlink (or Unmerge, for a split entry); `GET /rules/{id}/links` over REST.
-Categorize and rename rules read as words with account and category names —
-for example *On Checking, payee contains "acme"*, then *Category Fitness* —
+A draft rule keeps its **Activate** button beside the menu: that is the
+decision it waits for. Categorize and rename rules read as words with account and category names —
+for example *On Checking, payee contains "acme"*, then *Category Fitness*; a
+rule on the description reads *Bank text contains "CLEANING SVC"* —
 and keep the stored one-line form, with paths, under **As stored** for
 matching a rule against an audit row.
 

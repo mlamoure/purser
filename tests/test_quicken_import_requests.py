@@ -46,9 +46,7 @@ def _account(preview: dict[str, Any], name: str) -> dict[str, Any]:
 
 
 def _expected_payees(client: TestClient) -> list[str]:
-    page = client.get(
-        "/transactions", params={"status": "expected", "include_collapsed": True}
-    ).json()
+    page = client.get("/transactions", params={"status": "expected"}).json()
     return sorted(t["payee"] for t in page["items"])
 
 

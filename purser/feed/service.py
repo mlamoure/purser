@@ -295,7 +295,7 @@ def _account_results(
         else {}
     )
     reported = {
-        str(sf_account.get("id")): drift.parse_balance_date(sf_account.get("balance-date"))
+        str(sf_account.get("id")): drift.balance_day(sf_account.get("balance-date"))
         for sf_account in payload.get("accounts") or []
         if isinstance(sf_account, dict)
     }
@@ -901,12 +901,13 @@ def after_sync(matching_window: ExitStack | None = None) -> None:
     decision 189: a row a schedule or a hand entry settles takes its
     category before categorization asks about it), the categorization pass
     (DESIGN §11: rules, payee memory, then the configured model for misses,
-    posted rows included, as the system actor), then the net-worth watermark
+    posted rows included, as the system actor), then in the same session the
+    transfer cards again (decision 401), then the net-worth watermark
     (backdated feed rows dirty ``net_worth_daily``). Each in its own session.
     Matching can take a minute on a large ledger and the model longer, so a
     caller with an answer to give runs this after the answer. Never raises:
     a failing pass never stops the next."""
-    from purser import categorize, networth
+    from purser import categorize, networth, transfers
     from purser.db import get_sessionmaker
     from purser.matching import run_matching_job
 
@@ -921,6 +922,14 @@ def after_sync(matching_window: ExitStack | None = None) -> None:
         except Exception:
             session.rollback()
             log.exception("post-sync categorization failed")
+        try:
+            # The cards again, now that rules have filed the new rows: a pair
+            # both of whose rows are filed is no card (decision 401).
+            transfers.sync_candidate_suggestions(session)
+            session.commit()
+        except Exception:
+            session.rollback()
+            log.exception("post-sync transfer card sync failed")
     networth.consume_watermark()
 
 
@@ -1108,7 +1117,7 @@ def discover_accounts(session: Session, connection_id: uuid.UUID) -> list[dict[s
                 "currency": sf_account.get("currency", "USD"),
                 "balance": sf_account.get("balance"),
                 "available_balance": _available(sf_account, mapped),
-                "balance_date": drift.parse_balance_date(sf_account.get("balance-date")),
+                "balance_date": drift.balance_day(sf_account.get("balance-date")),
                 "mapped_account_id": mapped.id if mapped else None,
                 "mapped_account_path": mapped.path if mapped else None,
                 "mapped_account_name": mapped.name if mapped else None,
@@ -1140,6 +1149,7 @@ def _proposal_fields(proposal: Any) -> dict[str, Any] | None:
         "starting_balance": proposal.starting_balance,
         "duplicate_of": proposal.duplicate_of,
         "note": proposal.as_dict().get("note"),
+        "investment_kind": proposal.investment_kind,
     }
 
 
@@ -1378,6 +1388,7 @@ def map_account(
             type_=create.get("type", "checking"),
             path=create.get("path"),
             currency=create.get("currency", "USD"),
+            investment_kind=create.get("investment_kind"),
             actor_token_id=actor_token_id,
         )
     if account.is_virtual:

@@ -1237,13 +1237,13 @@ class TestSerialization:
         taken = threading.Lock()
         real_mint = service._mint_session
 
-        def mint(session: Session, user: User, method: str) -> str:
+        def mint(session: Session, user: User, method: str, **kwargs: Any) -> str:
             # The first session minted after this point is the sign-in's: hold
             # it after its lock and hash check, before the insert.
             if taken.acquire(blocking=False):
                 held.set()
                 assert release.wait(30), "the held sign-in was never released"
-            return real_mint(session, user, method)
+            return real_mint(session, user, method, **kwargs)
 
         monkeypatch.setattr(service, "_mint_session", mint)
         someone = _client(app, ELSEWHERE)

@@ -112,11 +112,142 @@ nothing is applied for that symbol:
 `skip_conflicts: true` applies the symbols that have no conflicts. It skips
 the others whole and still records the capture as evidence.
 
+## Lots on an account whose holdings come from the feed
+
+An account whose holdings come from the bank feed takes lots too. The feed
+stays its share count and value; the lots are the broker's record of what
+those shares cost and when they were bought.
+
+- The first capture of a symbol opens its position. A position already there
+  for the symbol (from a Quicken history, or from a time the account was
+  entered by hand) is the one the lots attach to.
+- A capture never changes the share count. Its lots must fit in what the
+  feed reports on `as_of`: more is the conflict `insufficient_unallocated`.
+  If the broker's list already holds shares the feed has not reported yet (a
+  reinvestment from today), capture again after the next fetch, or as of the
+  feed's day. Fewer lots than the feed reports leave the rest "not in a lot".
+- Purser never records a sale from a count the feed lowered. Until the
+  broker's closed lots are captured, the lots hold more than the feed: the
+  lots read shows it as `over_count`.
+- A holding's cost comes from its lots when they hold every share the feed
+  reports and every lot has a cost; otherwise it is the feed's own figure.
+  Each holding line says which (`cost_source`: `lots` or `feed`). After a
+  reinvestment the new shares are "not in a lot" and the cost is the feed's
+  until the next capture.
+- A vest you link to its lot counts as money you added on Performance, at
+  its fair market value, not as a gain.
+- Purchases, sales and counts are not recorded on such an account: the feed
+  has them. A stock split is (`record_split`, without cash in lieu), so the
+  lots split with the shares; a vest links its captured lot (`lot`).
+- A symbol the feed sends with no ticker (a plan fund named by a description)
+  takes no lots.
+- Switching the account to holdings entered in Purser keeps the lots. Then
+  record each holding's count as of the first day its holdings are entered
+  in Purser (`record_position`): until you do, lot writes for it are refused
+  there.
+
+### Import a lot CSV
+
+A broker's cost-basis or realized gains download loads as a capture. Open
+lots and closed lots (rows with a sale date) can be in one file.
+
+In the web app, open the account's **Holdings** tab and choose **Import
+lots**, then pick the file (a holding with no lots yet has the same button
+on its Lots card). The preview shows, per holding, the lots it would
+add, close and update, and what it refuses, with the reason. Choose
+**Import**, or **Import the rest** to leave the refused holdings out.
+
+- When some columns are not recognized, choose which column holds each of
+  them; the columns Purser found are already chosen. The browser remembers
+  your choices for the account. A download of one holding with no symbol
+  column asks for the symbol.
+- The date order is read from the file. When the file does not settle
+  whether the day or the month comes first, Purser asks: pick `MM/DD/YYYY`
+  or `DD/MM/YYYY` under **Dates**.
+- A file larger than 5,000,000 characters cannot be imported at once: split
+  it by symbol.
+- Set **As of** to the day the file was downloaded, and **Some lots only**
+  when the file does not list every open lot of its holdings. The preview
+  says the day the lots are as of.
+
+An agent or script sends the same file to `POST /accounts/<id>/lot-imports`
+with the file's text as `content`:
+
+- Columns are found by their usual names (symbol or ticker, date acquired,
+  quantity or shares, total cost or cost per share, date sold, proceeds,
+  term, wash sale). When a file has two columns for one, the more specific
+  is read ("Adjusted Cost Basis" over "Cost Basis"). When a file names them
+  differently, send `column_map` (field to header) for those fields: the
+  others are still found by name. "Price Per Share" and
+  "Source" are read only through it, since they are often today's price and
+  a description. A download of one holding with no symbol column takes
+  `symbol`.
+- Dates read as `YYYY-MM-DD`, `DD-Mon-YYYY` (`04-Mar-2024`), or slashed in
+  `date_format` order (`mdy` or `dmy`). Without `date_format` the order is
+  read from the file, where a part above 12 is the day; a file whose dates
+  do not settle it is a 422 `date_order_unknown`.
+- Amounts may carry a currency sign or code (`$`, `€`, `£`, `USD`),
+  separators and parentheses for negatives; market value and gain columns
+  are ignored.
+- A row Purser cannot read (no acquisition date, a quantity that is not a
+  number, a symbol that is not a ticker) is refused, naming its row and
+  column (422 `unreadable_file`). Columns it cannot find, or two columns of
+  one name, are a 422 `columns_not_found` listing the missing fields, the
+  file's own columns and the fields it found.
+  A file of more than 200 symbols or 10,000 rows is refused: split it by
+  symbol.
+- It is a dry run by default, like any capture: check the plan, then commit
+  with `"dry_run": false` and `expect_hash`.
+- Importing the same file again, with the same mapping, on any day, changes
+  nothing (`retry`): a new `as_of` is ignored, and the answer's `as_of` is
+  the first import's. When the first commit skipped a symbol for its
+  conflicts (`skip_conflicts`), the same file imported again is planned
+  again, so that symbol can apply once its conflict is gone.
+
+```json
+{
+  "content": "Symbol,Date Acquired,Quantity,Total Cost\nSYNTH,2024-03-04,60,480.00\n",
+  "as_of": "2026-12-01"
+}
+```
+
+### Closed lots: sales from the broker's report
+
+On an account whose holdings come from the feed, a sale is recorded from the
+broker's closed lots (its realized gains report), never from a count that
+fell. Send them in a capture's `closed` rows, per symbol: `acquired_on`,
+`sold_on`, `quantity`, `proceeds` (omit it when the shares left with no sale,
+a transfer or a gift), `cost_basis` or `basis_per_share`, and the lot's
+`external_ref` (or `plan` and `ordinal`) when the report shows it. Send the
+capture `partial` when it lists closed rows only.
+
+- A closed lot of a lot Purser held at the sale draws on that lot. One sold
+  before Purser held it stands as a closed lot of its own, with its own
+  acquisition date and cost.
+- The broker's `term` and `wash_sale_adjustment` are kept; the adjustment is
+  shown and never changes the gain.
+- Identical sales (the same acquisition day, sale day and shares) need
+  `occurrence` 1, 2, ...
+- A sale already recorded is skipped; one recorded with other figures is the
+  conflict `closed_differs`. `closed_exceeds_lot` and `basis_differs` mean
+  the lot or its cost disagrees with the report.
+- Closed rows are never stale, and they move no shares or cash.
+- A wrong closed lot is voided: `POST /lot-dispositions/<id>/void`, or
+  `void_closed_lot(disposition_id)` from an agent. To restore one voided by
+  mistake, capture it again.
+- An account whose holdings are entered in Purser takes sales as events
+  only (`record_sale`, naming the lots): closed rows are refused there, and
+  on the days of any earlier period when the account's holdings were entered
+  in Purser.
+- A closed row with no `ordinal` or `external_ref` that could be any of two
+  lots of its day and plan is the conflict `ambiguous_identity`: give it one.
+- A capture whose open lot list is older than one already captured is a
+  stale conflict: send the closed rows on their own instead.
+
 ## Sell or move shares from lots
 
-On a day a position's lots can be drawn on, a `sell` or `transfer_out` must
-name the lots it takes. Without them it is refused with
-`allocation_required`.
+On a day a position's lots can be drawn on, a `sell` or `transfer_out` draws
+on lots. Name them, or name a method:
 
 ```bash
 curl -X POST https://purser.example.com/positions/<position-id>/events \
@@ -135,6 +266,17 @@ curl -X POST https://purser.example.com/positions/<position-id>/events \
     lot has no basis.
 
   A method never takes unallocated shares.
+- **Lots sold first.** A `sell` that names neither, when every share of the
+  position is in a lot that day, draws by the account's own method: first
+  in unless changed. Change it under **Account options -> Kind and tax
+  type -> Lots sold first** (shown when the account's holdings are entered
+  in Purser), with `PATCH /accounts/<id>` `{"lot_method": "lifo"}`, or with
+  `update_account(account, lot_method="hifo")` from an agent. When the
+  broker drew other lots, reverse the sale and record it again naming them.
+- **Still named.** A `sell` with shares outside every lot that day, and every
+  `transfer_out`, are refused with `allocation_required` until they name
+  their lots or a method: only you know whether the shares outside every
+  lot were sold.
 - **Cash.** A sale's cash works exactly as on any position entered in Purser: the
   double-count check, `transaction_id` links and `settle_on` all apply.
 - **What is recorded.** Each disposition records its basis, its share of the
@@ -146,8 +288,47 @@ curl -X POST https://purser.example.com/positions/<position-id>/events \
 - **`transfer_out`** records shares that left with no price and no cash, such
   as a move to another broker. It is never a sale.
 
-Over MCP: `record_sale(..., lots=[{lot, quantity}])` or
-`record_sale(..., lot_method="fifo")`, and `record_transfer_out`.
+Over MCP: `record_sale(..., lots=[{lot, quantity}])`,
+`record_sale(..., lot_method="fifo")` or `record_sale(...)` alone for the
+account's method, and `record_transfer_out`.
+
+### See what a sale would do
+
+Before you sell, ask what the sale would draw. Nothing is recorded. On the
+**Tax** tab, **What if I sell…** opens a dialog: pick a holding, the shares,
+and First bought, Highest cost, Last bought or **Choose lots**; it shows the
+proceeds, the gain by term and the lots the sale would use, and
+**Ask your agent about this sale** hands it to your agent. The same estimate
+over the API:
+
+```bash
+curl -X POST https://purser.example.com/positions/<position-id>/sell-estimate \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"quantity": "15", "method": "hifo"}'
+```
+
+- **Which shares.** `method` is `fifo`, `lifo` or `hifo`; with neither a
+  method nor `lots` it is the account's own method. Or name the pieces:
+  `lots: [{lot_id, quantity}]`, with `{"lot_id": "unallocated", ...}` for
+  shares outside every lot, adding up to `quantity`.
+- **What it answers.** The lots the sale would draw, each with its shares,
+  basis, part of the proceeds, gain, term and `long_from` (the day it is
+  long-term from); the proceeds at the latest close, with no fees; and the
+  gain by term over the lots whose basis is known.
+- **Shares outside every lot.** A method draws on lots only. When the
+  holding has shares outside every lot, `not_in_lot` counts them and
+  `lots_only` is true: a sale recorded in Purser has to name which shares it
+  sells. When the lots hold fewer shares than you asked, the estimate covers
+  the lots (`beyond_lots` is the rest).
+- **Lots captured today** can be drawn on from tomorrow (`from_tomorrow`).
+- **No estimate** for a holding with no lots (`no_lots`) or whose lots hold
+  more than the account (`over_count`): bring the lots up to date first.
+- **A feed account.** The broker's own lot method decides which shares the
+  real sale uses (`holdings_source: "feed"`).
+
+Over MCP: `sell_estimate(account, symbol, quantity, method="fifo")`, or
+`lots=[{lot, quantity}]`. Call it again with another method to compare.
+Purser estimates no tax.
 
 ## Record a purchase against a captured lot
 
@@ -214,8 +395,8 @@ buy undoes its cash and releases the lot, which stays and counts from its
 capture day again; a basis the buy filled goes back to unknown, so the
 corrected buy fills it at its own price. The reversal is refused while a sale
 draws on the lot before the capture day, or draws on a basis the buy filled.
-The lot cannot be voided while the buy stands. In the Purser UI, **Record buy** on the
-Positions tab offers "This purchase is lot…" with the day's captured lots.
+The lot cannot be voided while the buy stands. In the Purser UI, **Record buy…** (a position's **⋯** menu) under
+**Edit positions** (on the account's Holdings tab) offers "This purchase is lot…" with the day's captured lots.
 
 ## Load awards and record vests
 
@@ -311,8 +492,10 @@ comes on the first page.
 
 ## View lots and vesting
 
-In the Purser UI, open **Investments** or the account's **Holdings** card and
-select the symbol of a position entered in Purser. **Lots** lists open lots
+In the Purser UI, open **Investments** or the account's **Holdings** tab and
+select a symbol (or select its arrow to see its lots in the table). A symbol
+the account no longer holds is listed under **Sold holdings** below the
+table. **Lots** lists open lots
 oldest first, with shares left, basis, value and term. Turn on **Show closed
 lots** to see fully disposed lots, including those from an earlier position
 in the same symbol. Select an acquisition date to see how the lot opened,
@@ -327,7 +510,25 @@ the holding even before the first vest. The holding's **Vesting** card
 shows the next vest and separates delivered shares from units withheld for
 tax. A recorded vest can link to its lot. On a fully vested award with vest
 rows, select **Show schedule** to expand it. **Edit positions** opens the
-account's Positions tab.
+account's positions.
+
+On an account whose holdings come from the feed the page is the same, with
+these differences:
+
+- The shares, value and price are the feed's. The **Cost basis** tile says
+  whether the cost is from your lots or from the feed.
+- Shares the feed reports beyond the lots show as **Not in a lot**. When the
+  lots hold more than the feed reports, the card says so: a sale whose
+  closed lots are not captured yet. The card's **Total** is then what the
+  lots add up to, while the tiles above keep the feed's figures.
+- **Show closed lots** also lists the broker's closed lots that drew on no
+  lot of Purser's, with the sale date, proceeds (or "no sale"), cost, gain,
+  term and any wash-sale adjustment. A lot's drawer lists the closed lots
+  that drew on it, with the capture they came from. **Void** removes a wrong
+  one after you confirm.
+- A symbol with no lots yet shows an empty Lots card; ask your agent to
+  capture the broker's lot list.
+- There is no **Edit positions**: the feed is the share count.
 
 ## Read it back
 
@@ -338,6 +539,12 @@ account's Positions tab.
   - the lots' total basis
   - `capture`: when the broker's lots were last captured
 
+  With `returns=true` each lot also carries `total_return` (its cost grown
+  with the security's total return, dividends included) and
+  `benchmark_return`, both from its purchase to today or to its sale; the
+  benchmark is the first in Settings, Market data unless `benchmark` names
+  another (or `none`).
+
   The price's own date, `price_as_of` on the position, is a different kind
   of freshness.
 - **One lot:** `GET /lots/{id}` returns a lot and every disposition that
@@ -345,8 +552,69 @@ account's Positions tab.
 - **Realized gains:** `GET /accounts/{id}/realized-gains?year=2026` (MCP
   `realized_gains`) gives totals by term. Shares without a basis or proceeds
   are counted, never valued as 0. Purser computes no tax.
+- **Sales for a tax year:** `GET /investments/tax/sales?year=2026` lists
+  every lot sold that year across your taxable accounts (an `account` or a
+  `group` narrows it), with totals by term. Accounts that are not taxable
+  are named in `left_out`. A sale recorded without lots shows its running
+  average cost (`cost_source: "average"`) and no term. An account whose
+  holdings come from the feed lists its sales only once the broker's closed
+  lots are imported, and `feed_accounts` says when its lots were last
+  imported. `GET /investments/tax/sales.csv?year=2026` downloads the same
+  sales in Form 8949 column order, (a) to (h), then the part and the
+  account. A figure Purser does not know is left empty, and so is the cost
+  of a sale at average cost. Purser computes no tax: your broker's 1099-B is
+  the record to file from.
+- **Not sold yet:** `GET /investments/tax/unsold` shows what selling today
+  would realize across your taxable accounts. `view=holding` (the default)
+  lists each holding with its lots' gain by term, `view=lot` every lot from
+  the largest loss down, and `view=losses` only the lots worth less than
+  they cost. Each lot says the day it turns long-term (`long_from`). Shares
+  outside every lot, and lots with no cost or no price, are named in
+  `excluded` and left out of the totals.
+- **The tax picture:** `GET /investments/tax?year=2026` (MCP `tax_summary`)
+  gives the Tax tab's figures for your taxable accounts: the gain sold that
+  year by term, the gain not sold yet and the losses by term, the year's
+  dividends and interest, and the lots turning long-term within 90 days.
+  Each figure is the total of its list above. The MCP tool's `section`
+  (`sales`, `unsold`, `losses`) lists the rows a page at a time.
 - **Captures:** `GET /accounts/{id}/captures` lists the account's captures,
   newest first.
+
+## Name an award or a lot
+
+An award's name, the title of its Vesting card, and a lot's plan label start
+as the text the capture brought in (usually the broker's plan name). They are
+yours to change:
+
+```bash
+curl -X PATCH https://purser.example.com/awards/<award-id> \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"plan": "Signing grant"}'
+
+curl -X PATCH https://purser.example.com/lots/<lot-id> \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"plan": "Employee purchase plan"}'
+```
+
+In the Purser UI, select **Rename** beside an award's name on its Vesting
+card, or beside a lot's name in the lot's details. Beside the name, Purser
+says where it came from: "named by you", "named by the capture of" the
+capture's date, or "named when it was recorded" for a lot a buy named.
+`GET /lots/{id}` dates the capture in `plan_named_on`.
+
+An agent renames an award with `update_award` and a lot with
+`correct_lot_basis`, each with `plan`. A `null` or blank
+`plan` clears the name. A lot's name alone leaves its basis as it is, and is
+accepted even after a sale drew on the lot.
+
+A name you set stays: a later capture of the same award or lot keeps it, and
+still recognises the lot by the broker's own label, so nothing is adopted
+twice. Each award and lot says where its name came from: `plan_source` is
+`capture` (it came with the record: the capture or import that adopted it,
+or the buy that opened it) or `person` (set as above), and an award's
+`created_at` dates the capture that brought it in. Both changes are audited
+(`award.update`, `lot.plan`); the audit records that a name was set or
+cleared, never its text.
 
 ## Correct a mistake
 
@@ -381,14 +649,16 @@ descriptions leaves out plan labels; one that withholds amounts leaves out a
 lot's basis (its per-share figure too), proceeds and gains, the price and
 fees of each position event (including a split's cash-in-lieu sale) and a
 vest's fair market value. Share counts stay. Realized-gain totals are
-aggregates and always stay. See
+aggregates and always stay. The sales CSV is made of single amounts, so a
+download that withholds amounts is refused. See
 [Privacy and agents](../../explanation/privacy-and-agents/).
 
 ## Not covered
 
 These are out of scope:
 
-- tax forms and tax computation
+- tax computation and wash-sale detection (the sales CSV follows Form 8949's
+  columns; a broker's wash-sale adjustment is shown, never worked out)
 - ESPP qualifying flags
 - corporate actions other than stock splits (a split keeps every lot's basis
   and holding period: see

@@ -94,6 +94,9 @@ class ForecastResult(TypedDict):
     end_balance: str
     min_balance: str | None
     is_credit_card: NotRequired[bool]
+    # Today's opening balance is already below the floor (min_balance, else
+    # zero; #1333). Present only when true.
+    opening_shortfall: NotRequired[bool]
     low: ForecastLow
     coverage: ForecastCoverage
     # Fitted to the character budget, the low's event always included, in
@@ -774,6 +777,53 @@ class RecordSplitResult(TypedDict):
 
 
 # --------------------------------------------------------------------------
+# record_position_events (#909, decision 368)
+# --------------------------------------------------------------------------
+
+
+class BatchRefusal(TypedDict):
+    item: int | None  # its index in events (null: no item on the day a rule broke)
+    code: str
+    message: str
+    day: str | None
+
+
+class BatchItemDetail(TypedDict):
+    item: int
+    kind: str
+    occurred_on: str
+    quantity: str | None
+    cash: str | None  # posted | linked
+    lot: str | None  # opened | linked
+    dispositions: int
+    vest: str | None  # recorded | already_recorded
+    event_id: str | None  # null on a dry run
+
+
+class RecordPositionEventsResult(TypedDict):
+    dry_run: bool
+    applied: bool
+    retry: bool  # the exact request was committed before: its answer
+    plan_hash: str | None
+    position_id: str | None
+    capture_id: str | None
+    items: int
+    counts: dict[str, int]
+    first_date: str | None
+    last_date: str | None
+    cash_posted: int
+    cash_linked: int
+    lots_opened: int
+    lots_linked: int
+    dispositions: int
+    vests: int
+    quantity_held: str | None
+    refused: BatchRefusal | None
+    detail: NotRequired[list[BatchItemDetail]]
+    next_detail_offset: NotRequired[int | None]
+
+
+# --------------------------------------------------------------------------
 # reverse_position_event (#390 phase 1b, decision 103)
 # --------------------------------------------------------------------------
 
@@ -832,10 +882,26 @@ class CaptureLotInput(TypedDict):
     acquisition: NotRequired[str]
 
 
+class CaptureClosedInput(TypedDict):
+    acquired_on: str
+    sold_on: str
+    quantity: str
+    proceeds: NotRequired[str]
+    cost_basis: NotRequired[str]
+    basis_per_share: NotRequired[str]
+    external_ref: NotRequired[str]
+    plan: NotRequired[str]
+    ordinal: NotRequired[int]
+    occurrence: NotRequired[int]
+    term: NotRequired[str]
+    wash_sale_adjustment: NotRequired[str]
+
+
 class CapturePositionInput(TypedDict):
     symbol: str
     lots: list[CaptureLotInput]
     name: NotRequired[str]
+    closed: NotRequired[list[CaptureClosedInput]]
 
 
 class CaptureVestInput(TypedDict):
@@ -864,6 +930,7 @@ class LotLine(TypedDict):
     term_if_sold_today: str  # short | long
     basis_per_share: NotRequired[str | None]  # null: unknown; withheld with single amounts
     plan: NotRequired[str | None]
+    plan_source: NotRequired[str]  # capture | person (decision 337)
     external_ref: NotRequired[str | None]
     remaining_basis: NotRequired[str | None]
     vest_linked: NotRequired[bool]
@@ -954,6 +1021,7 @@ class AwardLine(TypedDict):
     due_unrecorded: int
     grant_ref: NotRequired[str | None]
     plan: NotRequired[str | None]
+    plan_source: NotRequired[str]  # capture | person (decision 337)
 
 
 class AwardVestLine(TypedDict):
@@ -1012,6 +1080,15 @@ class RealizedGainsResult(TypedDict):
     note: str
 
 
+class ClosedLotVoidResult(TypedDict):
+    disposition_id: str
+    position_id: str
+    lot_id: str | None
+    sold_on: str
+    quantity: str
+    voided: bool
+
+
 class LotChangeResult(TypedDict):
     lot_id: str
     position_id: str
@@ -1033,6 +1110,13 @@ class VestStatusResult(TypedDict):
     vest_id: str
     award_id: str
     status: str
+
+
+class AwardUpdateResult(TypedDict):
+    award_id: str
+    symbol: str
+    named: bool  # the award has a name (the name itself is not repeated)
+    plan_source: str | None  # capture | person (decision 337)
 
 
 # --------------------------------------------------------------------------

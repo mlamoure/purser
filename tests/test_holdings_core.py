@@ -299,6 +299,34 @@ class TestProjectionRows:
             (D0 + timedelta(days=1), Decimal("0"), Decimal("0")),
         ]
 
+    def test_a_round_trip_in_a_day_writes_a_zero_row(self) -> None:
+        """Bought and sold out the same day (#1344): the day's set carries a
+        zero row, so a reader of that day's trades finds the position."""
+        position = core.PositionFacts(
+            uuid.uuid4(),
+            "ACME",
+            [
+                ev(D0, "set_quantity", "0", seq=1),
+                ev(D0 + timedelta(days=2), "buy", "2", price="5", seq=2),
+                ev(D0 + timedelta(days=2), "sell", "2", seq=3),
+            ],
+        )
+        rows = core.projection_rows([position], {}, lower=D0, upper=D0 + timedelta(days=4))
+        assert [(r.as_of, r.quantity) for r in rows] == [
+            (D0, Decimal("0")),
+            (D0 + timedelta(days=2), Decimal("0")),
+        ]
+
+    def test_a_position_recorded_at_zero_writes_no_row(self) -> None:
+        """Only a round trip writes the zero row: a position recorded at zero
+        after the first set has no row (review of the #1344 fix)."""
+        held = core.PositionFacts(uuid.uuid4(), "ACME", [ev(D0, "buy", "2", price="5", seq=1)])
+        empty = core.PositionFacts(
+            uuid.uuid4(), "TEST", [ev(D0 + timedelta(days=2), "set_quantity", "0", seq=2)]
+        )
+        rows = core.projection_rows([held, empty], {}, lower=D0, upper=D0 + timedelta(days=4))
+        assert {r.symbol for r in rows} == {"ACME"}
+
     def test_price_dates_only_count_while_held(self) -> None:
         position = core.PositionFacts(
             uuid.uuid4(), "ACME", [ev(D0 + timedelta(days=3), "set_quantity", "1", seq=1)]

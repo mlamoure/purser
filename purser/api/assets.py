@@ -19,6 +19,7 @@ from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
+from purser.live.topics import FINANCE, live
 from purser.models import Account
 
 router = APIRouter(tags=["assets"])
@@ -93,6 +94,7 @@ def equity_summary(account: Account, report: equity.EquityLedger) -> EquitySumma
 
 
 @router.get("/accounts/{account_id}/equity", dependencies=[disclose(NOTHING)])
+@live(*FINANCE)
 def account_equity(account_id: uuid.UUID, token: ReadToken, session: DbSession) -> EquityOut:
     """Read current property equity, its ledger breakdown and monthly history.
 

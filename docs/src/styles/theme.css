@@ -11,3 +11,44 @@
 	--sl-color-accent: #046c3d;
 	--sl-color-accent-high: #0b3d25;
 }
+
+/* Keep long guides easy to scan without changing the splash or API layouts. */
+.sl-markdown-content > .sl-heading-wrapper :is(h2, h3) {
+	letter-spacing: -0.02em;
+	text-wrap: balance;
+}
+
+.sl-markdown-content > .sl-heading-wrapper:has(h2) {
+	border-top: 1px solid var(--sl-color-hairline-light);
+	padding-top: 1.5rem;
+}
+
+.sl-markdown-content > p,
+.sl-markdown-content > :is(ul, ol) > li {
+	text-wrap: pretty;
+}
+
+.sl-markdown-content a:not(.sl-anchor-link) {
+	text-underline-offset: 0.18em;
+}
+
+.sl-markdown-content > table th {
+	background: var(--sl-color-accent-low);
+	color: var(--sl-color-accent-high);
+}
+
+.sl-markdown-content > table :is(th, td) {
+	padding: 0.65rem 0.8rem;
+	vertical-align: top;
+}
+
+.sl-markdown-content > table tbody tr:nth-child(even) {
+	background: var(--sl-color-bg-nav);
+}
+
+.sl-markdown-content > blockquote {
+	padding: 0.875rem 1.25rem;
+	background: var(--sl-color-bg-nav);
+	border-inline-start-color: var(--sl-color-accent);
+	border-radius: 0 0.5rem 0.5rem 0;
+}

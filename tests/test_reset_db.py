@@ -5,6 +5,10 @@ CASCADE would carry one test's rows into the next, so every public table must
 be either reset or listed in ``KEPT`` with the reason it survives.
 """
 
+import sys
+import time
+
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
@@ -14,6 +18,7 @@ from tests.conftest import RESET_TABLES, reset_db
 KEPT = {
     "alembic_version": "migration state",
     "balance_watermark": "a singleton row: reset_db clears its cursors instead",
+    "certificate_authority": "a singleton row: the instance's own certificate authority (#1332)",
     "connections": "feed tests create fresh rows; raw_fetches references them",
     "encryption_canary": "seeded by migration 0007 to verify the encryption key",
     "encryption_keys": "the narrative-encryption keys the whole suite shares",
@@ -90,3 +95,25 @@ def test_every_table_outside_kept_is_empty_afterwards(
             for table in sorted(_public_tables(migrated_engine) - KEPT.keys())
         }
     assert {table: n for table, n in counts.items() if n} == {}
+
+
+def test_a_connection_left_idle_in_transaction_fails_the_reset_fast(
+    migrated_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#1419: a connection an earlier test left idle in transaction, here
+    after reading a setting by key, held a lock TRUNCATE waits for, and the
+    run stalled. The reset gives up after its lock timeout and names the
+    holder's last statement instead."""
+    monkeypatch.setattr(sys.modules[reset_db.__module__], "RESET_LOCK_TIMEOUT", "200ms")
+    with migrated_engine.connect() as holder:
+        holder.execute(text("SELECT value FROM app_settings WHERE key = 'timezone'"))
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="waited 200ms for a lock") as failure:
+            reset_db(migrated_engine)
+        assert time.monotonic() - started < 5
+        holders = str(failure.value)
+        assert (
+            "idle in transaction: SELECT value FROM app_settings WHERE key = 'timezone'" in holders
+        )
+        holder.rollback()
+    reset_db(migrated_engine)

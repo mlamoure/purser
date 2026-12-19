@@ -9,7 +9,7 @@ description: >-
   with a read + write token — the agent acts with the user's authority, and
   can request its own access but can never mint or widen it.
 metadata:
-  version: "1.36.0"
+  version: "1.37.0"
 ---
 <!--
 Source of skills/purser/SKILL.md, which scripts/export_skills.py generates:
@@ -33,22 +33,24 @@ Follow **Set up Purser with your AI**
 (https://mlamoure.github.io/purser/tutorials/ai-setup/) step by step: it
 takes a machine with Docker to a running, connected Purser and lists the
 expected output of every check. Purser is used on the machine it runs on and
-from other machines on the home network (plain HTTP); anything beyond the
-home network is the human's own project. In short:
+from other machines on the home network. The desktop app requires HTTPS.
+Follow the guide for network access and keep setup on the home network.
 
 1. Check prerequisites on the Docker host: Docker server `linux/amd64` or
-   `linux/arm64` (Apple Silicon included), Compose v2, curl, port 8000 free,
+   `linux/arm64` (Apple Silicon included), Compose v2, curl, ports 8000 and 8443 free,
    and no existing `purser-pgdata` volume (an existing database needs its
    original key: stop and ask). Git is not needed. No Docker: on a Mac run
    the guide's script (it installs Colima; Homebrew itself is a human step);
    on Linux stop and ask the human to install Docker Engine. Port 8000 taken:
    choose another and append `PURSER_HOST_PORT=8010` to `.env` in step 3.
+   For a busy HTTPS port, choose a free one and append, for example,
+   `PURSER_HTTPS_HOST_PORT=8453` in the same step.
 2. Download the release's compose file into a new directory and pull the
    published image (nothing is built):
 
    ```bash
    mkdir purser && cd purser
-   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.5/docker-compose.yml
+   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.6/docker-compose.yml
    docker compose pull
    ```
 
@@ -72,7 +74,7 @@ home network is the human's own project. In short:
    zone when it is not UTC: `echo 'PURSER_TIMEZONE=America/New_York' >> .env`.
 4. `docker compose up -d`, then `curl http://localhost:8000/healthz` until it
    returns `{"status":"ok","database":"ok"}`.
-5. If the human's browser or you run on another machine on the home network,
+5. If the browser, desktop app or agent runs on another machine on the home network,
    run the guide's home-network command now. It appends
    `PURSER_BIND_ADDRESS=0.0.0.0`, `PURSER_PUBLIC_URL=http://ADDRESS:PORT` and
    `PURSER_ALLOWED_HOSTS` (the machine's address, name and `<name>.local`) to
@@ -82,7 +84,7 @@ home network is the human's own project. In short:
 Install with Docker Compose as above. The one other supported deployment is
 the Helm chart, for a human who already runs Kubernetes and asks for it: follow
 https://mlamoure.github.io/purser/how-to/kubernetes-helm/ in place of steps 2
-to 5. There is no native macOS installer, and Purser is not on PyPI, so never
+to 5. There is no native macOS server installer, and Purser is not on PyPI, so never
 install the bare package name `purser`. When the host already
 keeps its Compose stacks in a repository, follow its conventions. Never delete a
 database volume to get past an error. Build the image from a source clone only
@@ -117,6 +119,14 @@ docker compose logs --no-log-prefix purser | grep -o '"setup_code": "[^"]*"' | t
    yourself (section 3); say once that a pasted token is also kept in the
    conversation's history and sent to your model provider. Never ask for
    `admin` scope.
+
+**Recommend a client after setup.** Base this on the person's desktop, which
+may differ from the server. On Linux, suggest the [Purser for Linux early
+preview](https://mlamoure.github.io/purser/how-to/clients/) if the desktop
+and browser both trust the server's HTTPS address. Otherwise offer the
+web app and the reverse proxy guide. Let the person sign in themselves. They don't need an agent
+token to pair the app. On Mac, recommend the web app and mention that Purser
+for Mac is coming soon. Everyone can keep using the web app.
 
 `GET /auth/setup/status` returns `{"setup_needed":false}` once the admin
 exists. If the human sees a sign-in page before creating the admin, stop:
@@ -186,8 +196,9 @@ ask about every line with `confident: false` (a `note` means the bank names a
 cash product but also lists investments in it), and point out any
 `action: ignore` (the same account through a second bank login). Then apply
 what they agreed to with `map_feed_accounts(accounts=[{"ref": ...}, ...])`,
-passing only the fields they corrected. The type cannot be changed after
-mapping, so never apply a plan the human has not seen.
+passing only the fields they corrected. After mapping the type can change
+only among checking, savings and cash, so never apply a plan the human has
+not seen.
 
 **After the first bank sync, check the balances against the bank.** Mapping
 gives each checking, savings, cash or credit-card account a starting balance
@@ -228,6 +239,11 @@ An admin-scoped API token can mint tokens; do not give routine agents that scope
 - Aggregate questions (spending, net worth, forecasts, unmatched bills) each
   have a dedicated tool — never page transactions and sum them yourself.
 - Amounts are decimal strings; negative = money out.
+- **Memo and bank text.** A transaction's `description` is bank text: what the
+  bank or the imported file said, which you read but never write. Its `memo`
+  is the person's own note, the line under the payee in the register: pass
+  `memo` to `create_transaction` / `update_transaction`, or call `set_memo` on
+  any row. A memo makes no correction, even on a posted row.
 - Sync respects SimpleFIN Bridge limits (24 fetches/day); `trigger_sync`
   when the user asks for fresh data, not on every question. `trigger_sync` and
   `refetch_feed` are the only tools that reach the bank feed, and both use that

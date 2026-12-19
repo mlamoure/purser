@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from purser import audit, crypto, event_catalog
 from purser.agent_ui import requests, settings
 from purser.models import AgentRequest, AgentRequestClaim, ApiToken, AuditLog, Event
+from tests import bank_text
 from tests.conftest import now, today
 from tests.test_mcp import live_server  # noqa: F401 (fixture)
 
@@ -261,7 +262,8 @@ def _account(client: TestClient, name: str, type_: str, category: bool = False) 
 
 
 def _transaction(client: TestClient, *, account: str, category: str) -> dict:
-    response = client.post(
+    response = bank_text.post(
+        client,
         "/transactions",
         json={
             "account": account,
@@ -783,7 +785,8 @@ def test_description_only_reference_respects_withhold(admin_client: TestClient) 
     cash = _account(admin_client, "Example cash", "checking")
     category = _account(admin_client, "Supplies", "category_expense", category=True)
     description = "Example private posted description"
-    tx = admin_client.post(
+    tx = bank_text.post(
+        admin_client,
         "/transactions",
         json={
             "account": cash["path"],
@@ -830,7 +833,8 @@ def test_complete_flat_edit_undo_and_no_void_hint_for_corrections(admin_client: 
     request_id = create_request(admin_client, mode="change")["id"]
     path = f"{QUEUE}/{request_id}"
     claim(admin_client, request_id, agent)
-    first = admin_client.post(
+    first = bank_text.post(
+        admin_client,
         "/transactions",
         headers=agent,
         json={

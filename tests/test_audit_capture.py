@@ -106,3 +106,80 @@ def test_audit_failure_never_fails_the_request(
     monkeypatch.setattr(audit, "record_call", boom)
     resp = admin_client.get("/accounts")
     assert resp.status_code == 200
+
+
+def test_call_row_is_built_off_the_event_loop(
+    admin_client: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parsing and walking a response body for its call row grows with the
+    response; on the event loop it held up every other request of the
+    process while it ran (#1435). It runs in the worker thread instead."""
+    import asyncio
+
+    from purser import sharing
+
+    original = sharing.summarize
+    on_loop: list[bool] = []
+
+    def watched(value: object, **kwargs: object) -> dict[str, object]:
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            on_loop.append(False)
+        else:
+            on_loop.append(True)
+        return original(value, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sharing, "summarize", watched)
+    assert admin_client.get("/accounts").status_code == 200
+    assert on_loop == [False]
+    assert len(_call_rows(db_session, "read")) == 1
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"",
+        b"[]",
+        b'[{"payee": "Example Store", "amount": "-12.50", "date": "2026-01-02"}]',
+        b'{"items": [{"description": "Example memo"}], "total": 1, "has_more": false}',
+        b'{"items": [], "other": []}',
+        b'"just a string"',
+        b'"[1, 2]"',
+        b"42",
+        b"null",
+        b"not json",
+        b"\xff\xfe broken",
+    ],
+)
+def test_one_parse_summarizes_and_counts_as_the_bytes_did(body: bytes) -> None:
+    """The call row reads one parse of the body (#1435); its sharing
+    summary, privacy payload and row count are what the bytes gave."""
+    import json
+
+    from purser import sharing
+    from purser.api import middleware
+
+    parsed = middleware._parse(body)
+    source = middleware._summary_source(body, parsed)
+    once = sharing.summarize(source, requested={"account": "assets.example"})
+    again = sharing.summarize(body, requested={"account": "assets.example"})
+    once.pop("captured_at")
+    again.pop("captured_at")
+    assert once == again
+    assert sharing.payload(source) == sharing.payload(body)
+
+    try:
+        reparsed = json.loads(body)
+    except ValueError:
+        expected = None
+    else:
+        expected = (
+            len(reparsed)
+            if isinstance(reparsed, list)
+            else len(lists[0])
+            if isinstance(reparsed, dict)
+            and len(lists := [v for v in reparsed.values() if isinstance(v, list)]) == 1
+            else None
+        )
+    assert middleware._row_count(body, parsed) == (expected if body else None)

@@ -34,6 +34,7 @@ from purser.api.schedules import ScheduleOut
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
+from purser.live.topics import LEDGER, SCHEDULES, live
 from purser.models import Match, Rule, Schedule, Transaction
 
 router = APIRouter(prefix="/suggestions", tags=["suggestions"])
@@ -64,7 +65,7 @@ class SuggestionOut(BaseModel):
             "transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on "
             "two accounts that nothing links automatically (draft = the pair; accept confirms "
             "the transfer, reject remembers it is not one). "
-            "split: split like last time? A new bank row from a payee with a split a person or "
+            "split: a recommended split. A new bank row from a payee with a split a person or "
             "an agent made for a close amount (draft = the row and the lines to apply; accept "
             "splits it). "
             "trade_rule: proposed by marking a row a securities trade (draft = a categorize "
@@ -332,6 +333,7 @@ def suggestion_out(
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def list_suggestions(
     token: ReadToken,
     session: DbSession,
@@ -382,6 +384,7 @@ def list_suggestions(
         disclose(Emits(payee=True, description=("[].label",), amount=("[].posted_amount",)))
     ],
 )
+@live(LEDGER, SCHEDULES)
 def attached_automatically(
     token: ReadToken,
     session: DbSession,
@@ -424,6 +427,7 @@ class SuggestionCountsOut(BaseModel):
 
 
 @router.get("/counts", dependencies=[disclose(NOTHING)])
+@live(LEDGER, SCHEDULES)
 def suggestion_counts(
     token: ReadToken, session: DbSession, account: str | None = None
 ) -> SuggestionCountsOut:
@@ -495,6 +499,7 @@ def suggestion_counts(
         )
     ],
 )
+@live(LEDGER, SCHEDULES)
 def get_suggestion(suggestion_id: uuid.UUID, token: ReadToken, session: DbSession) -> SuggestionOut:
     """One suggestion with its full evidence (the occurrences behind it)."""
     try:

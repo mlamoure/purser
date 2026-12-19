@@ -14,6 +14,7 @@ from purser import crypto
 from purser.db import get_sessionmaker
 from purser.models import Payee
 from purser.search import textcache
+from tests import bank_text
 from tests.test_mcp import live_server  # noqa: F401 (fixture re-export)
 
 ROWS = [
@@ -89,7 +90,8 @@ def ledger(admin_client: TestClient) -> dict[str, str]:
         assert c.post("/categories", json=body).status_code == 201, path
     ids: dict[str, str] = {}
     for key, account, category, amount, payee, description, status, day in ROWS:
-        resp = c.post(
+        resp = bank_text.post(
+            c,
             "/transactions",
             json={
                 "account": account,
@@ -103,7 +105,8 @@ def ledger(admin_client: TestClient) -> dict[str, str]:
         )
         assert resp.status_code == 201, resp.text
         ids[key] = resp.json()["id"]
-    resp = c.post(
+    resp = bank_text.post(
+        c,
         "/transactions/transfer",
         json={
             "from_account": "assets.checking",

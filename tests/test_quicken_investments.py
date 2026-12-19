@@ -21,6 +21,7 @@ Fixtures are synthetic: made-up securities and prices, no float.
 
 import json
 import tempfile
+import threading
 import uuid
 from collections.abc import Callable
 from datetime import date, timedelta
@@ -40,6 +41,7 @@ from purser.core import holdings as holdings_core
 from purser.core import ledger as core_ledger
 from purser.core import quicken_mac_investments as quicken
 from purser.holdings import prices, projection
+from purser.holdings import service as holdings_service
 from purser.ledger import LedgerError
 from purser.models import (
     Account,
@@ -403,9 +405,10 @@ class TestHistory:
     ) -> None:
         assert imported["positions_created"] == 2
         assert imported["splits_recorded"] == 1
-        # One count per change day, less the split day: the split event alone
-        # gives that day's count.
-        assert imported["quantities_recorded"] == (len(history.fund_counts) - 1) + len(
+        # One count per change day, less the split day and the day shares
+        # were added: the split event, and the shares-added buy (#1344),
+        # alone give that day's count.
+        assert imported["quantities_recorded"] == (len(history.fund_counts) - 2) + len(
             history.plan_counts
         )
         assert imported["conflicts"] == []
@@ -423,7 +426,14 @@ class TestHistory:
                 assert timeline.quantity_on(day) == history.count_on(history.fund_counts, day), day
                 day += timedelta(days=1)
             kinds = sorted(r.kind for r in rows)
-            assert kinds.count("split") == 1 and kinds.count("set_quantity") == 6
+            assert kinds.count("split") == 1 and kinds.count("set_quantity") == 5
+            (added,) = [r for r in rows if r.kind == "buy"]
+            assert (added.occurred_on, added.quantity, added.funded_from, added.price) == (
+                date(history.year, 7, 8),
+                D(4),
+                "none",
+                None,
+            )
             stored = session.execute(
                 select(PositionEvent).where(PositionEvent.position_id == position.id)
             ).scalars()
@@ -816,6 +826,101 @@ class TestFeedAccounts:
         assert _cash("assets.brokerage_one", eve) == history.cash_on(history.brokerage_cash, eve)
         assert _cash("assets.brokerage_one", first_feed) == 0
 
+    def test_an_import_and_a_close_of_its_symbol_do_not_deadlock(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        """A close takes its symbol, then every account holding it, a feed
+        account's history before the feed too (decision 340). An import takes
+        its symbols before its accounts, so a second import of the file waits
+        for a close of one of them instead of holding the account the close
+        waits for."""
+        account_id, first_feed = self._fed(admin_client, history)
+        assert (
+            _post(admin_client, IMPORT, history.path, self._request(first_feed)).status_code == 200
+        )
+        with db.get_sessionmaker()() as session:
+            symbol = (
+                session.execute(
+                    select(Position.symbol).where(Position.account_id == uuid.UUID(account_id))
+                )
+                .scalars()
+                .first()
+            )
+        assert symbol is not None
+        statuses: list[int] = []
+        pricer = db.get_sessionmaker()()
+        try:
+            projection.lock_symbol(pricer, symbol)  # the close has its symbol
+
+            def again() -> None:
+                resp = _post(admin_client, IMPORT, history.path, self._request(first_feed))
+                statuses.append(resp.status_code)
+
+            thread = threading.Thread(target=again)
+            thread.start()
+            thread.join(timeout=2)
+            assert thread.is_alive()  # waiting for the symbol, holding no account
+            prices.record_price(
+                pricer,
+                symbol=symbol,
+                price_date=first_feed - timedelta(days=30),
+                close=D("17"),
+                token=None,
+            )
+            pricer.commit()
+            thread.join(timeout=60)
+        finally:
+            pricer.close()
+        assert statuses == [200]
+
+    def test_a_new_position_and_an_import_of_its_symbol_do_not_deadlock(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        """Symbol before account, everywhere (decision 340): an import holds
+        the file's symbols and then locks the accounts it maps; a new
+        position in one of those symbols on one of those accounts takes the
+        symbol before the account, so it waits for the import holding
+        nothing the import needs."""
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        source = quicken.read(history.path)
+        importer = db.get_sessionmaker()()
+        try:
+            projection.lock_symbol(importer, "EXA")  # the import has its symbols
+
+            def position() -> None:
+                with db.get_sessionmaker()() as session:
+                    holdings_service.record_position(
+                        session,
+                        account_ref=account_id,
+                        symbol="EXA",
+                        quantity=D("30"),
+                        as_of=today(),
+                        token=None,
+                    )
+                    session.commit()
+
+            errors: list[BaseException] = []
+
+            def run() -> None:
+                try:
+                    position()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            thread = threading.Thread(target=run)
+            thread.start()
+            thread.join(timeout=2)
+            assert thread.is_alive()  # waiting for the symbol, holding no account
+            result = quicken_investments.commit(
+                importer, source, account_map={"Brokerage One": account_id}, token=None
+            )
+            assert result["conflicts"] == []
+            importer.commit()
+            thread.join(timeout=60)
+        finally:
+            importer.close()
+        assert errors == []
+
     def test_the_history_is_what_a_switch_to_manual_regenerates(
         self, admin_client: TestClient, history: History
     ) -> None:
@@ -886,6 +991,26 @@ class TestFeedAccounts:
         )
         # Hand-tracked now: a writer's token can run it again.
         assert _post(admin_client, IMPORT, history.path, request, headers=writer).status_code == 200
+
+    def test_a_signed_in_app_cannot_switch_an_account_to_hand_tracked(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        """Decision 378: the switch is an administrator's, from the browser."""
+        from tests.test_oauth_grants import _signed_in
+
+        _brokerage(admin_client, "Brokerage One", "assets.brokerage_one", manual=False)
+        request = self._request(None)
+        native = {"Authorization": f"Bearer {_signed_in(admin_client)['access_token']}"}
+        before = _counts()
+        preview = _post(admin_client, PREVIEW, history.path, request, headers=native)
+        assert preview.status_code == 200 and preview.json()["requires_admin"] is True
+        resp = _post(admin_client, IMPORT, history.path, request, headers=native)
+        assert resp.status_code == 403, resp.text
+        detail = resp.json()["detail"]
+        assert detail["code"] == "browser_sign_in_required"
+        assert "assets.brokerage_one" in detail["message"]
+        assert _counts() == before
+        assert _post(admin_client, IMPORT, history.path, request).status_code == 200
 
 
 class TestRequests:
@@ -1241,18 +1366,20 @@ class TestWhatIsLeftOut:
         request = {"account_map": {"Brokerage One": "assets.brokerage_one"}}
         preview = _post(admin_client, PREVIEW, path, request).json()
         plan = preview["accounts"][0]["plan"]
-        assert plan["negative_days"] == 1 and plan["quantities_to_record"] == 3
+        # The removal takes the 3 held; the count of 0 is then already given.
+        assert plan["negative_days"] == 1 and plan["quantities_to_record"] == 2
         assert _post(admin_client, IMPORT, path, request).status_code == 200
         with db.get_sessionmaker()() as session:
             counts = session.execute(
-                select(PositionEvent.occurred_on, PositionEvent.quantity).order_by(
-                    PositionEvent.occurred_on
-                )
+                select(
+                    PositionEvent.occurred_on, PositionEvent.kind, PositionEvent.quantity
+                ).order_by(PositionEvent.occurred_on, PositionEvent.created_at)
             ).all()
         assert counts == [
-            (date(y, 2, 1), D("3")),
-            (date(y, 3, 1), D("0")),
-            (date(y, 3, 9), D("4")),
+            (date(y, 2, 1), "set_quantity", D("3")),
+            (date(y, 3, 1), "transfer_out", D("3")),
+            (date(y, 3, 9), "buy", D("6")),
+            (date(y, 3, 9), "set_quantity", D("4")),
         ]
 
     def test_two_records_of_one_security_are_one_position(
@@ -1308,6 +1435,157 @@ class TestWhatIsLeftOut:
         assert _holdings(admin_client, "assets.brokerage_one", today()) == (
             D("42") * close
         ).quantize(MONEY)
+
+
+class TestSharesWithoutCash:
+    """Shares Added and Shares Removed (#1344, decision 343): each is its own
+    event before the day's count, so performance counts it as money added
+    or taken out."""
+
+    def _file(self, tmp_path: Path) -> tuple[Path, int]:
+        y = _year()
+        file = store.InvestmentStore(tmp_path / "data")
+        account = file.add_account("Brokerage One")
+        fund = file.add_security(FUND, "EXA")
+        file.add_action(account, fund, date(y, 2, 1), store.BUY, units="10", amount="-100")
+        # Shares in, and a buy from cash, on one day.
+        file.add_action(account, fund, date(y, 3, 1), store.ADD_SHARES, units="4")
+        file.add_action(account, fund, date(y, 3, 1), store.BUY, units="2", amount="-20")
+        file.add_action(account, fund, date(y, 4, 1), store.REMOVE_SHARES, units="-3")
+        # Shares in and a sale of as many: the count does not move.
+        file.add_action(account, fund, date(y, 5, 1), store.ADD_SHARES, units="1.5")
+        file.add_action(account, fund, date(y, 5, 1), store.SELL, units="-1.5", amount="15")
+        for month in range(1, 7):
+            file.add_quote(fund, date(y, month, 1), "10")
+        return file.close(), y
+
+    @staticmethod
+    def _events() -> list[tuple[date, str, Decimal, str | None, str]]:
+        with db.get_sessionmaker()() as session:
+            rows = session.execute(
+                select(
+                    PositionEvent.occurred_on,
+                    PositionEvent.kind,
+                    PositionEvent.quantity,
+                    PositionEvent.funded_from,
+                    PositionEvent.origin,
+                ).order_by(PositionEvent.occurred_on, PositionEvent.created_at)
+            ).all()
+        return [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
+
+    def test_each_is_an_event_before_the_days_count_and_only_once(
+        self, admin_client: TestClient, tmp_path: Path
+    ) -> None:
+        path, y = self._file(tmp_path)
+        _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        request = {"account_map": {"Brokerage One": "assets.brokerage_one"}}
+        assert _post(admin_client, IMPORT, path, request).status_code == 200
+        assert self._events() == [
+            (date(y, 2, 1), "set_quantity", D(10), None, "import"),
+            (date(y, 3, 1), "buy", D(4), "none", "import"),
+            (date(y, 3, 1), "set_quantity", D(16), None, "import"),
+            (date(y, 4, 1), "transfer_out", D(3), None, "import"),
+            (date(y, 5, 1), "buy", D("1.5"), "none", "import"),
+            (date(y, 5, 1), "set_quantity", D(13), None, "import"),
+        ]
+        with db.get_sessionmaker()() as session:
+            (audit,) = session.execute(
+                select(AuditLog.before_after).where(AuditLog.action == "position.import")
+            ).scalars()
+        assert audit["after"]["in_kind"] == 3 and audit["after"]["events"] == 6
+        before = _counts()
+        assert _post(admin_client, IMPORT, path, request).status_code == 200
+        assert _counts() == before
+        assert len(self._events()) == 6
+
+    def test_performance_counts_them_as_money_added(
+        self, admin_client: TestClient, tmp_path: Path
+    ) -> None:
+        path, y = self._file(tmp_path)
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        request = {"account_map": {"Brokerage One": "assets.brokerage_one"}}
+        assert _post(admin_client, IMPORT, path, request).status_code == 200
+        resp = admin_client.get(
+            "/investments/performance",
+            params={
+                "account": account_id,
+                "start": date(y, 2, 2).isoformat(),
+                "end": date(y, 5, 31).isoformat(),
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        figures = resp.json()["figures"]
+        # 4 shares in, 3 out and 1.5 in, at a close of 10; the trades from
+        # cash are inside, and nothing moved the price.
+        assert D(figures["money_added"]) == D("25.0000")
+        assert D(figures["market_gain"]) == 0
+
+    @staticmethod
+    def _standing() -> list[tuple[date, str, Decimal]]:
+        """The events that count, in the timeline's order."""
+        with db.get_sessionmaker()() as session:
+            (position_id,) = session.execute(select(Position.id)).scalars()
+            rows = projection.position_events(session, [position_id])[position_id]
+            facts = holdings_core.effective_events([projection.event_fact(r) for r in rows])
+        return [(e.occurred_on, e.kind, e.quantity) for e in facts]
+
+    def test_a_reimport_over_counts_recorded_before_takes_the_counts_out(
+        self, admin_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A file imported before shares added and removed were their own
+        events: re-imported, the day's stored count is reversed so the
+        removal goes before it, and nothing goes below zero."""
+        y = _year()
+        file = store.InvestmentStore(tmp_path / "data")
+        account = file.add_account("Brokerage One")
+        fund = file.add_security(FUND, "EXA")
+        file.add_action(account, fund, date(y, 2, 1), store.BUY, units="100", amount="-1000")
+        file.add_action(account, fund, date(y, 3, 1), store.REMOVE_SHARES, units="-60")
+        file.add_action(account, fund, date(y, 3, 1), store.SELL, units="-40", amount="400")
+        file.add_quote(fund, date(y, 2, 1), "10")
+        path = file.close()
+        _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        request = {"account_map": {"Brokerage One": "assets.brokerage_one"}}
+        with monkeypatch.context() as patched:
+            patched.setattr(quicken.FilePosition, "in_kind", lambda self: {})
+            assert _post(admin_client, IMPORT, path, request).status_code == 200
+        assert self._standing() == [
+            (date(y, 2, 1), "set_quantity", D(100)),
+            (date(y, 3, 1), "set_quantity", D(0)),
+        ]
+        result = _post(admin_client, IMPORT, path, request).json()
+        assert result["conflicts"] == []
+        assert self._standing() == [
+            (date(y, 2, 1), "set_quantity", D(100)),
+            (date(y, 3, 1), "transfer_out", D(60)),
+            (date(y, 3, 1), "set_quantity", D(0)),
+        ]
+        before = _counts()
+        assert _post(admin_client, IMPORT, path, request).status_code == 200
+        assert _counts() == before
+
+    def test_a_changed_quantity_replaces_the_event_recorded_before(
+        self, admin_client: TestClient, tmp_path: Path
+    ) -> None:
+        y = _year()
+
+        def write(added: str, name: str) -> Path:
+            file = store.InvestmentStore(tmp_path / name)
+            account = file.add_account("Brokerage One")
+            fund = file.add_security(FUND, "EXA")
+            file.add_action(account, fund, date(y, 2, 1), store.BUY, units="10", amount="-100")
+            file.add_action(account, fund, date(y, 3, 1), store.ADD_SHARES, units=added)
+            file.add_quote(fund, date(y, 2, 1), "10")
+            return file.close()
+
+        _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        request = {"account_map": {"Brokerage One": "assets.brokerage_one"}}
+        assert _post(admin_client, IMPORT, write("4", "first"), request).status_code == 200
+        assert _post(admin_client, IMPORT, write("5", "second"), request).status_code == 200
+        assert self._standing() == [
+            (date(y, 2, 1), "set_quantity", D(10)),
+            (date(y, 3, 1), "buy", D(5)),
+        ]
 
 
 class TestCash:
@@ -3083,6 +3361,271 @@ class TestWhatTheImportChangesBeyondTheFile:
         assert D(row["difference_without_left_out"]) == D(row["purser_net_worth"]) - D(
             row["file_net_worth_without_left_out"]
         )
+
+
+# A plan's own fund number, as a statement or a feed names a fund the file
+# knows by its ticker (#1219). Not all digits: those are #1222's.
+FUND_NUMBER = "FUND0412"
+
+
+class TestTheCutoffJoin:
+    """#1219: where a cutoff joins the file's history to the counts Purser
+    holds from that day, the preview and the reconciliation note every
+    position the file still holds there that Purser has no count of, and
+    every count that differs across the join. Notes only: the commit
+    writes what it wrote without them."""
+
+    def _cutoff(self, history: History) -> date:
+        return date(history.year + 1, 1, 15)
+
+    def _request(self, history: History, symbol: str | None = None) -> dict[str, Any]:
+        request: dict[str, Any] = {
+            "account_map": {"Brokerage One": "assets.brokerage_one"},
+            "account_options": {"Brokerage One": {"cutoff": self._cutoff(history).isoformat()}},
+        }
+        if symbol is not None:
+            request["security_map"] = {FUND: symbol}
+        return request
+
+    def _hand_count(
+        self, client: TestClient, account_id: str, symbol: str, day: date, q: str
+    ) -> None:
+        resp = client.post(
+            f"/accounts/{account_id}/positions",
+            json={"symbol": symbol, "quantity": q, "as_of": day.isoformat()},
+        )
+        assert resp.status_code == 201, resp.text
+
+    def _file_count(self, history: History) -> Decimal:
+        return history.count_on(history.fund_counts, self._cutoff(history) - timedelta(days=1))
+
+    def test_a_fund_held_under_another_symbol_after_the_cutoff(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        cutoff = self._cutoff(history)
+        held = self._file_count(history)
+        assert held > 0
+        self._hand_count(admin_client, account_id, FUND_NUMBER, cutoff, str(held))
+        request = self._request(history, "EXFND")
+        preview = _post(admin_client, PREVIEW, history.path, request).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["security"] == FUND and note["symbol"] == "EXFND"
+        assert note["note"] == "no_later_count"
+        assert note["file_on"] == (cutoff - timedelta(days=1)).isoformat()
+        assert D(note["file_quantity"]) == held
+        assert note["purser_on"] is None and note["purser_quantity"] is None
+        assert "map it to that symbol in investments.security_map" in note["detail"]
+        hint = "if you no longer hold it, end it with a count of 0 on the cutoff day"
+        assert hint in note["detail"]
+        (joined,) = preview["reconciliation"]["accounts"]
+        assert joined["cutoff_notes"] == [note]
+        # The commit writes what the preview planned, and its report repeats
+        # the notes.
+        result = _post(admin_client, IMPORT, history.path, request).json()
+        planned = _plan_of(preview, "Brokerage One")["quantities_to_record"]
+        assert planned > 0 and result["quantities_recorded"] == planned
+        # The file's count carries on beside the fund number.
+        later = cutoff + timedelta(days=40)
+        resp = admin_client.get(f"/accounts/{account_id}/positions")
+        assert {p["symbol"] for p in resp.json()} == {"EXFND", FUND_NUMBER}
+        assert _holdings(admin_client, "assets.brokerage_one", later) > 0
+        (reported,) = result["reconciliation"]["accounts"]
+        assert reported["cutoff_notes"] == [note]
+        assert _plan_of(result, "Brokerage One")["cutoff_notes"] == [note]
+        # Following the hint clears it: a count of 0 on the cutoff day ends
+        # the position there, and no count_differs takes its place.
+        (position,) = [
+            p
+            for p in admin_client.get(f"/accounts/{account_id}/positions").json()
+            if p["symbol"] == "EXFND"
+        ]
+        resp = admin_client.post(
+            f"/positions/{position['id']}/events",
+            json={"kind": "set_quantity", "occurred_on": cutoff.isoformat(), "quantity": "0"},
+        )
+        assert resp.status_code == 201, resp.text
+        again = _post(admin_client, PREVIEW, history.path, request).json()
+        assert _plan_of(again, "Brokerage One")["cutoff_notes"] == []
+        assert _plan_of(again, "Brokerage One")["later_counts"] == []
+        assert again["reconciliation"]["accounts"][0]["cutoff_notes"] == []
+
+    def test_a_zero_after_the_cutoff_day_is_still_a_step(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        later = self._cutoff(history) + timedelta(days=1)
+        self._hand_count(admin_client, account_id, "EXA", later, "0")
+        preview = _post(admin_client, PREVIEW, history.path, self._request(history)).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["note"] == "count_differs" and D(note["purser_quantity"]) == 0
+        assert note["purser_on"] == later.isoformat()
+
+    def test_mapped_to_the_symbol_purser_holds_there_is_nothing_to_note(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        held = self._file_count(history)
+        self._hand_count(admin_client, account_id, FUND_NUMBER, self._cutoff(history), str(held))
+        request = self._request(history, FUND_NUMBER)
+        preview = _post(admin_client, PREVIEW, history.path, request).json()
+        assert _plan_of(preview, "Brokerage One")["cutoff_notes"] == []
+        assert preview["reconciliation"]["accounts"][0]["cutoff_notes"] == []
+
+    def test_a_count_that_steps_at_the_cutoff(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        cutoff = self._cutoff(history)
+        self._hand_count(admin_client, account_id, "EXA", cutoff, "16.5")
+        request = self._request(history)
+        preview = _post(admin_client, PREVIEW, history.path, request).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["symbol"] == "EXA" and note["note"] == "count_differs"
+        assert note["file_on"] == (cutoff - timedelta(days=1)).isoformat()
+        assert D(note["file_quantity"]) == self._file_count(history)
+        assert note["purser_on"] == cutoff.isoformat() and D(note["purser_quantity"]) == D("16.5")
+        # The same join is said once, by the cutoff note.
+        assert _plan_of(preview, "Brokerage One")["later_counts"] == []
+        result = _post(admin_client, IMPORT, history.path, request).json()
+        assert result["reconciliation"]["accounts"][0]["cutoff_notes"] == [note]
+
+    def test_a_buy_before_pursers_first_count_continues_from_the_files(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        cutoff = self._cutoff(history)
+        resp = admin_client.post(f"/accounts/{account_id}/positions", json={"symbol": "EXA"})
+        assert resp.status_code == 201, resp.text
+        position = resp.json()["id"]
+        held = self._file_count(history)
+        events: list[dict[str, str]] = [
+            {
+                "kind": "buy",
+                "occurred_on": (cutoff + timedelta(days=3)).isoformat(),
+                "quantity": "2",
+                "price": "60.00",
+            },
+            {
+                "kind": "set_quantity",
+                "occurred_on": (cutoff + timedelta(days=40)).isoformat(),
+                "quantity": str(held + 2),
+            },
+        ]
+        for event in events:
+            resp = admin_client.post(f"/positions/{position}/events", json=event)
+            assert resp.status_code == 201, resp.text
+        preview = _post(admin_client, PREVIEW, history.path, self._request(history)).json()
+        assert _plan_of(preview, "Brokerage One")["cutoff_notes"] == []
+        assert _plan_of(preview, "Brokerage One")["later_counts"] == []
+
+    def _feed(self, history: History, rows: list[tuple[str, Decimal | None]]) -> date:
+        """``Brokerage One`` as a feed account whose first holdings, on the
+        cutoff, are ``rows``."""
+        first_feed = self._cutoff(history)
+        with db.get_sessionmaker()() as session:
+            made = ledger.create_account(
+                session,
+                name="Brokerage One",
+                type_="brokerage",
+                path="assets.brokerage_one",
+                actor_token_id=None,
+            )
+            for symbol, quantity in rows:
+                session.add(
+                    HoldingsSnapshot(
+                        account_id=made.id,
+                        as_of=first_feed,
+                        symbol=symbol,
+                        quantity=quantity,
+                        market_value=D("1000.00"),
+                    )
+                )
+            session.commit()
+        return first_feed
+
+    def test_a_feed_row_without_a_count_is_held_with_nothing_to_compare(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        self._feed(history, [("EXA", None)])
+        preview = _post(admin_client, PREVIEW, history.path, self._request(history)).json()
+        assert _plan_of(preview, "Brokerage One")["cutoff_notes"] == []
+
+    def test_feed_symbols_are_read_as_the_import_reads_a_symbol(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        self._feed(history, [(" exa ", D("16.5"))])
+        preview = _post(admin_client, PREVIEW, history.path, self._request(history)).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["note"] == "count_differs" and D(note["purser_quantity"]) == D("16.5")
+
+    def test_the_feed_hint_offers_no_cash_line_and_no_unnamed_holding(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        self._feed(
+            history,
+            [("CASH", None), ("UNKNOWN", D("5")), ("UNKNOWN #A1B2", D("3")), ("EXB", D("7"))],
+        )
+        renamed = self._request(history, "EXFND")
+        preview = _post(admin_client, PREVIEW, history.path, renamed).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["note"] == "no_later_count"
+        assert "if it is one of EXB there, map it" in note["detail"]
+        assert "CASH" not in note["detail"] and "UNKNOWN" not in note["detail"]
+
+    def test_a_feed_that_names_a_fund_by_description_is_not_offered_to_map(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        self._feed(history, [("EXAMPLE FUND A INDEX", D("28.75"))])
+        preview = _post(admin_client, PREVIEW, history.path, self._request(history)).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["note"] == "no_later_count"
+        assert "map it" not in note["detail"]
+        assert "EXAMPLE FUND A INDEX by description" in note["detail"]
+
+    def test_a_feed_account_is_compared_with_the_feeds_first_holdings(
+        self, admin_client: TestClient, history: History
+    ) -> None:
+        _account, first_feed = _fed_account(history)
+        assert first_feed == self._cutoff(history)
+        # The feed's first holdings count 28.75; the file 28.746912.
+        preview = _post(admin_client, PREVIEW, history.path, self._request(history)).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["note"] == "count_differs"
+        assert D(note["file_quantity"]) == self._file_count(history) != D("28.75")
+        assert note["purser_on"] == first_feed.isoformat()
+        assert D(note["purser_quantity"]) == D("28.75")
+        # Under a symbol the feed does not hold, the file's count has no
+        # count after it.
+        renamed = self._request(history, "EXFND")
+        preview = _post(admin_client, PREVIEW, history.path, renamed).json()
+        (note,) = _plan_of(preview, "Brokerage One")["cutoff_notes"]
+        assert note["note"] == "no_later_count" and note["symbol"] == "EXFND"
+        assert "if it is one of EXA there, map it" in note["detail"]
+
+    def test_the_command_line_prints_the_notes(
+        self, admin_client: TestClient, history: History, tmp_path: Path
+    ) -> None:
+        from typer.testing import CliRunner
+
+        from purser.cli import app
+
+        account_id = _brokerage(admin_client, "Brokerage One", "assets.brokerage_one")
+        self._hand_count(admin_client, account_id, "EXA", self._cutoff(history), "16.5")
+        request = self._request(history)
+        request_file = tmp_path / "request.json"
+        request_file.write_text(
+            json.dumps(
+                {
+                    "account_map": {"Brokerage One": "assets.brokerage_one", "Old Plan": None},
+                    "investments": {"account_options": request["account_options"]},
+                }
+            )
+        )
+        command = ["import-quicken", str(history.path), "--request", str(request_file)]
+        shown = CliRunner().invoke(app, command)
+        assert shown.exit_code == 0, shown.output
+        assert "at the cutoff: EXA:" in shown.output
 
 
 # A wallet whose file ticker a listed security also uses (#1017), priced by

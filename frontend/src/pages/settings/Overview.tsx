@@ -13,7 +13,7 @@ import { SETTINGS_GROUPS, useVisibleSections, type SettingsSection } from "./Lay
 import { bankGroups, connectionsQuery, isWaiting, needsLogin } from "./Connections";
 import { inventoryQuery } from "./FeedStatus";
 import { rulesQuery } from "./Rules";
-import { priceStatusQuery } from "./MarketData";
+import { priceStatusQuery } from "../../lib/prices";
 import { tokensQuery } from "./Tokens";
 import { usersQuery } from "./Users";
 

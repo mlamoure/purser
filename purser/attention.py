@@ -43,10 +43,11 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
+from decimal import Decimal
 from typing import Any, NotRequired, TypedDict
 from urllib.parse import urlencode
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from purser.config import get_settings
@@ -57,8 +58,9 @@ from purser.ledger import LedgerError
 # ``actions_for`` takes for those items (with a suggestion kind for a
 # suggestion).
 LATE_BILLS = "late_bills"
-# Late entries recorded after the fact (#1188, decision 232): waiting for a
-# bank row that has not come, never a bill.
+# Late entries recorded after the fact (#1188, decision 232), and
+# occurrences a schedule entered on their date (#1453, decision 398):
+# waiting for a bank row that has not come, never a bill.
 UNMATCHED_ENTRIES = "unmatched_entries"
 AUTO_CONFIRMED = "auto_confirmed"
 REVIEW = "review"
@@ -74,6 +76,9 @@ REVIEW_UNCATEGORIZED = "review:uncategorized"
 REVIEW_ADJUSTMENT = "review:reconciliation_adjustment"
 # Rows with no category that need no review (#796): one recommendation.
 UNCATEGORIZED_OTHER = "uncategorized_other"
+# Holdings valued at a stale price (#1457, decision 399): one recommendation
+# per brokerage account, naming the lines.
+STALE_PRICES = "stale_prices"
 # How long Snooze 30d hides it (by ledger day), as a suggestion's snooze.
 SNOOZE_DAYS = 30
 # What dismiss_recommendation takes for Other uncategorized transactions, and
@@ -145,7 +150,7 @@ TYPES: tuple[AttentionType, ...] = (
         "unmatched_entries",
         "Unmatched entries",
         "problem",
-        "Entries you recorded that no bank transaction has matched. "
+        "Entries you or a schedule recorded that no bank transaction has matched. "
         "Find the transaction or correct the entry.",
         source=UNMATCHED_ENTRIES,
     ),
@@ -181,9 +186,9 @@ TYPES: tuple[AttentionType, ...] = (
     ),
     AttentionType(
         "payment_variations",
-        "Payment variations",
+        "Confirm matches",
         "decide",
-        "A scheduled payment came in different from the plan.",
+        "Compare bank transactions with their planned payments before confirming.",
         kinds=("match",),
     ),
     AttentionType(
@@ -236,6 +241,14 @@ TYPES: tuple[AttentionType, ...] = (
         source=UNCATEGORIZED_OTHER,
     ),
     AttentionType(
+        "stale_prices",
+        "Stale prices",
+        "recommended",
+        "Holdings still valued at an old price, so the account's value and net worth may be "
+        "off. Record a newer price.",
+        source=STALE_PRICES,
+    ),
+    AttentionType(
         "confirmed_automatically",
         "Confirmed automatically",
         "done",
@@ -281,6 +294,9 @@ REVIEW_ACCOUNTS_SHOWN = 3
 # combinations (``combination_count`` says how many there are when more;
 # the item's url opens them all): one item stays inside the response budget.
 COMBINATIONS_SHOWN = 3
+# A stale prices item names at most this many of its account's lines
+# (``holding_count`` says how many there are when more), for the same reason.
+STALE_HOLDINGS_SHOWN = 5
 
 
 class Action(TypedDict):
@@ -305,7 +321,7 @@ _NEVER: dict[str, Any] = {"decision": "reject", "reject_scope": "counterparty"}
 # those that need a structured value a person cannot tap (Edit first, Edit &
 # accept, Edit…), are left out: the item's url opens the card for them.
 SUGGESTION_ACTIONS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
-    "match": (("Confirm", _ACCEPT), ("Not this one", _REJECT)),
+    "match": (("Confirm match", _ACCEPT), ("Not this one", _REJECT)),
     "transfer_pair": (
         ("Link as transfer", _ACCEPT),
         ("Snooze 30d", _SNOOZE),
@@ -361,13 +377,15 @@ MERGE = "Merge"
 # Other uncategorized transactions: hide it for 30 days, or for good.
 SNOOZE = "Snooze 30d"
 DONT_SHOW_AGAIN = "Don't show this again"
+# Stale prices: record a newer close of a symbol by hand.
+RECORD_PRICE = "Record price"
 
 # Every label an action can carry: the fixed set (tests pin it).
 LABELS: frozenset[str] = frozenset(
     {label for buttons in SUGGESTION_ACTIONS.values() for label, _ in buttons}
     | {*FIND_ROW.values(), *SETTLE.values(), FIND_TRANSACTION}
     | {CHANGE_DATE, SKIP_PAYMENT, CANCEL_PAYMENT, REMIND_TOMORROW}
-    | {SET_CATEGORY, ACCEPT_ADJUSTMENT, MERGE, SNOOZE, DONT_SHOW_AGAIN}
+    | {SET_CATEGORY, ACCEPT_ADJUSTMENT, MERGE, SNOOZE, DONT_SHOW_AGAIN, RECORD_PRICE}
 )
 
 
@@ -379,8 +397,9 @@ def actions_for(group: str, item: Mapping[str, Any]) -> list[Action]:
     of either review type) / ``auto_confirmed``; ``item`` carries the ids
     the calls need: ``id`` always; ``schedule_id``, ``flow``, ``connected``
     and ``one_time`` for a late bill or an unmatched entry (the unmatched
-    report's fields); ``reason`` and ``category`` for a review row. A kind
-    or source with no mapping gets no actions."""
+    report's fields); ``reason`` and ``category`` for a review row;
+    ``symbols`` for a stale prices item. A kind or source with no mapping
+    gets no actions."""
     item_id = str(item["id"])
     if group in SUGGESTION_ACTIONS:
         return [
@@ -482,6 +501,19 @@ def actions_for(group: str, item: Mapping[str, Any]) -> list[Action]:
                 arguments={"kind": UNCATEGORIZED_OTHER, "decision": decision},
             )
             for label, decision in ((SNOOZE, "snooze"), (DONT_SHOW_AGAIN, "never"))
+        ]
+    if group == STALE_PRICES:
+        # One call however many lines are stale: the symbol is given when
+        # there is one, else the person picks one of the item's.
+        symbols = list(item.get("symbols") or ())
+        one = len(symbols) == 1
+        return [
+            Action(
+                label=RECORD_PRICE,
+                tool="record_price",
+                arguments={"symbol": symbols[0]} if one else {},
+                needs=["date", "close"] if one else ["symbol", "date", "close"],
+            )
         ]
     return []
 
@@ -620,6 +652,13 @@ def feed_settings_url(account_id: object) -> str:
     which the Purser UI forwards to the account's page with its feed settings
     in view (landing on ``/`` for the reason ``register_url`` gives)."""
     return f"{_base()}/?{urlencode([('attention', 'feed'), ('account', str(account_id))])}"
+
+
+def holdings_url(account_id: object) -> str:
+    """An account's holdings in the Purser UI: ``/?attention=holdings&account=<id>``,
+    which the Purser UI forwards to the account's Holdings tab (landing on
+    ``/`` for the reason ``register_url`` gives)."""
+    return f"{_base()}/?{urlencode([('attention', 'holdings'), ('account', str(account_id))])}"
 
 
 def transactions_url(q: str, *, account: object | None = None) -> str:
@@ -781,6 +820,8 @@ class _Tally:
     bank_logins: tuple[dict[str, Any], ...] = ()
     split_entries: int = 0
     rules_to_closed: int = 0
+    # Brokerage accounts with a line valued at a stale price (#1457).
+    stale_prices: int = 0
 
     def count(self, t: AttentionType) -> int:
         if t.kinds:
@@ -794,6 +835,7 @@ class _Tally:
             BANK_CONNECTIONS: len(self.bank_logins),
             RULES_TO_CLOSED: self.rules_to_closed,
             SPLIT_ENTRIES: self.split_entries,
+            STALE_PRICES: self.stale_prices,
             # One recommendation, however many rows it is about, unless the
             # person snoozed or hid it.
             UNCATEGORIZED_OTHER: (
@@ -816,7 +858,8 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
     unmatched entries (one each),
     the review reasons, the recent uncategorized rows and the rows with no
     category that need no review (one) and what rules confirmed this week
-    (one), plus resolving ``account_ref``. A pending row an API token wrote
+    (one), the accounts with a stale price (one), plus resolving
+    ``account_ref``. A pending row an API token wrote
     is no type here (decision 226): it is a pending row like any other."""
     from purser import appsettings, clock, matching, review, split_backing
     from purser import ledger as ledger_service
@@ -876,6 +919,7 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
     from purser import rules as rules_service
 
     return _Tally(
+        stale_prices=stale_count(session, account),
         split_entries=merges.attention_count(session, account_id=account_id),
         rules_to_closed=len(rules_service.closed_target_rules(session, account_id=account_id)),
         bank_logins=tuple(bank_logins),
@@ -894,6 +938,104 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
         + split_backing.attached_automatically_count(session, account_id=account_id),
         days=days,
     )
+
+
+def stale_prices(session: Session, account: Any | None = None) -> list[tuple[Any, tuple[Any, ...]]]:
+    """``(account, lines)`` for every open brokerage account (by path, as
+    the Holdings page lists them) whose newest holdings have a line valued
+    at a stale price: ``stale_price`` of the holdings summary
+    (``holdings.summary.summarize``, decision 89). Given ``account``, that
+    account only (none unless it is an open brokerage account). The picture
+    reads it for its items; the counts read ``_stale_accounts`` alone, the
+    same accounts (tests pin the two to agree), so a summary on every page
+    never builds a holdings summary."""
+    from purser.holdings import summary as holdings_summary
+    from purser.models import Account
+
+    out = []
+    for brokerage in session.execute(
+        select(Account).where(Account.id.in_(_stale_accounts(account))).order_by(Account.path)
+    ).scalars():
+        lines = tuple(
+            line
+            for line in holdings_summary.summarize(session, brokerage).lines
+            if line.stale_price
+        )
+        if lines:
+            out.append((brokerage, lines))
+    return out
+
+
+def stale_count(session: Session, account: Any | None = None) -> int:
+    """How many accounts ``stale_prices`` lists, in one count query."""
+    stmt = select(func.count()).select_from(_stale_accounts(account).subquery())
+    return int(session.scalar(stmt) or 0)
+
+
+def _stale_accounts(account: Any | None) -> Any:
+    """SQL: the ids of the open brokerage accounts (``account`` alone when
+    given) whose newest holdings set on or before the ledger day
+    (``networth.latest_holdings``) holds a row valued at a price more than
+    ``price_stale_days`` old (``core.stale``): a row's stored price date, or
+    for a feed row the feed values at 0 the date of the close the overlay
+    values it from (``holdings.overlay``: the newest usable close on or
+    before the set's date; with none the row is unpriced, not stale). A
+    hand-tracked row of no shares and no cash in transit is no holding, as
+    ``latest_holdings`` leaves it out. The summary's ``stale_price`` rule
+    in one statement."""
+    from purser import appsettings, clock
+    from purser.holdings import overlay
+    from purser.models import Account, HoldingsSnapshot, SecurityPrice
+
+    today = clock.ledger_today()
+    cutoff = today - timedelta(days=int(appsettings.effective().price_stale_days))
+    newest = (
+        select(func.max(HoldingsSnapshot.as_of))
+        .where(HoldingsSnapshot.account_id == Account.id, HoldingsSnapshot.as_of <= today)
+        .correlate(Account)
+        .scalar_subquery()
+    )
+
+    def usable_close(since: Any = None) -> Any:
+        """A close the overlay can value the row from (``FEED_VALUE_SQL``),
+        dated on or before the set's date and, given ``since``, on or after it."""
+        return (
+            select(SecurityPrice.symbol)
+            .where(
+                SecurityPrice.symbol == func.upper(func.btrim(HoldingsSnapshot.symbol)),
+                SecurityPrice.price_date <= HoldingsSnapshot.as_of,
+                SecurityPrice.close > 0,
+                SecurityPrice.close < Decimal("1e14"),
+                *((SecurityPrice.price_date >= since,) if since is not None else ()),
+            )
+            .exists()
+        )
+
+    zero_valued = overlay.zero_valued_clause()
+    no_holding = and_(
+        HoldingsSnapshot.source == "manual",
+        HoldingsSnapshot.quantity == 0,
+        func.coalesce(HoldingsSnapshot.in_transit, 0) == 0,
+    )
+    stale_row = (
+        select(HoldingsSnapshot.id)
+        .where(
+            HoldingsSnapshot.account_id == Account.id,
+            HoldingsSnapshot.as_of == newest,
+            ~no_holding,
+            or_(
+                and_(~zero_valued, HoldingsSnapshot.price_as_of < cutoff),
+                and_(zero_valued, usable_close(), ~usable_close(cutoff)),
+            ),
+        )
+        .exists()
+    )
+    stmt = select(Account.id).where(
+        Account.type == "brokerage", Account.closed_at.is_(None), stale_row
+    )
+    if account is not None:
+        stmt = stmt.where(Account.id == account.id)
+    return stmt
 
 
 def _levels(rows: Sequence[Mapping[str, Any]], *, all_levels: bool) -> list[dict[str, Any]]:
@@ -1322,6 +1464,38 @@ def picture(
                     "actions": actions_for(UNCATEGORIZED_OTHER, {"id": t.key}),
                 }
             )
+
+        elif t.source == STALE_PRICES:
+            # One item per account: its lines valued at a stale price, each
+            # with the price's date and the value at that price, largest
+            # first (the holdings summary's order). Recording a newer close
+            # (record_price) is the decision; the url opens the holdings.
+            narrowed = session.get(Account, account_id) if account_id is not None else None
+            for brokerage, lines in stale_prices(session, narrowed)[:limit]:
+                symbols = [line.symbol for line in lines]
+                items.append(
+                    {
+                        "id": str(brokerage.id),
+                        "account": brokerage.name,
+                        "holdings": [
+                            {
+                                "symbol": line.symbol,
+                                "price_as_of": line.price_as_of.isoformat(),
+                                "value": _money(line.market_value),
+                            }
+                            for line in lines[:STALE_HOLDINGS_SHOWN]
+                        ],
+                        **(
+                            {"holding_count": len(lines)}
+                            if len(lines) > STALE_HOLDINGS_SHOWN
+                            else {}
+                        ),
+                        "url": holdings_url(brokerage.id),
+                        "actions": actions_for(
+                            STALE_PRICES, {"id": brokerage.id, "symbols": symbols}
+                        ),
+                    }
+                )
 
         elif t.source == AUTO_CONFIRMED:
             # What schedules' rules settled and what the matcher settled of

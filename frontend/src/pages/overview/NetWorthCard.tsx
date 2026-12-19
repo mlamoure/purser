@@ -5,7 +5,7 @@ import { useQuery } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
-import { compareMoney, formatMoney, moneySign, negateMoney } from "../../lib/money";
+import { formatMoney, moneySign } from "../../lib/money";
 import type { ChartPoint } from "../../lib/balanceChart";
 import { isHistory, offeredOptions, type HistoryRange } from "../../lib/accountChart";
 import { cn } from "../../lib/utils";
@@ -57,14 +57,6 @@ export function NetWorthCard() {
   const asked = params.get(RANGE_PARAM);
   const chosen = isHistory(asked) ? asked : null;
 
-  const networth = useQuery({
-    queryKey: ["networth"],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/networth", { params: { query: {} } });
-      if (error) throw new Error(errorDetail(error));
-      return data;
-    },
-  });
   const potential = useQuery({
     queryKey: ["networth", "potential"],
     queryFn: async () => {
@@ -73,10 +65,12 @@ export function NetWorthCard() {
       return data;
     },
   });
+  // One read (#1333): today's net worth, assets and liabilities, the
+  // history and its change, all the server's.
   const history = useQuery({
-    queryKey: ["networth", "history", chosen, today],
+    queryKey: ["networth", "chart", chosen, today],
     queryFn: async () => {
-      const { data, error } = await api.GET("/networth/history", {
+      const { data, error } = await api.GET("/charts/net-worth", {
         params: { query: chosen ? { range: chosen } : {} },
       });
       if (error) throw new Error(errorDetail(error));
@@ -90,7 +84,7 @@ export function NetWorthCard() {
   const points = useMemo<ChartPoint[] | null>(() => {
     const rows = data?.points;
     if (!rows || rows.length < 2) return null;
-    return rows.map((p) => ({ date: p.date, balance: p.net_worth }));
+    return rows.map((p) => ({ date: p.date, balance: p.value }));
   }, [data]);
 
   // The window the chart on screen shows (the server's answer: a window the
@@ -116,13 +110,12 @@ export function NetWorthCard() {
   if (data && !history.isPlaceholderData && drawKey !== shown) setDrawKey(shown);
   const phraseRange = drawKey ?? shown;
 
-  const change = points && data ? data.change : null;
-  // A window that opens near zero makes any percent absurd: past 1,000% the
-  // amount speaks alone.
-  const pct = data?.change_pct ?? null;
-  const pctShown = pct != null && compareMoney(pct.replace(/^-/, ""), "1000") < 0 ? pct : null;
+  const tiles = data?.tiles;
+  const change = points && tiles ? tiles.change : null;
+  // The server leaves the percent out from 1,000%: the amount speaks alone.
+  const pct = tiles?.change_pct ?? null;
   const sign = change ? (moneySign(change) < 0 ? "-" : moneySign(change) > 0 ? "+" : "") : "";
-  const pctText = pctShown != null ? ` (${sign}${trimZeros(pctShown.replace(/^-/, ""))}%)` : "";
+  const pctText = pct != null ? ` (${sign}${trimZeros(pct.replace(/^-/, ""))}%)` : "";
 
   const noHistory = data != null && data.history_start == null;
 
@@ -132,7 +125,6 @@ export function NetWorthCard() {
   );
   return (
     <Card {...chart.props} role="region" aria-label="Net worth" className="space-y-4">
-      {networth.error && <ErrorText>{networth.error.message}</ErrorText>}
       <TrendChart
         points={points}
         currency="USD"
@@ -155,7 +147,7 @@ export function NetWorthCard() {
           <div className="space-y-1">
             <h2 className="text-sm font-medium text-muted-foreground">Net worth</h2>
             <p className="text-3xl font-semibold leading-tight tracking-tight">
-              {formatMoney(networth.data?.net_worth)}
+              {formatMoney(tiles?.net_worth)}
             </p>
           </div>
         }
@@ -184,19 +176,14 @@ export function NetWorthCard() {
 
       <div className="flex flex-wrap gap-x-8 gap-y-3 border-t border-border pt-4">
         <div role="region" aria-label="Assets">
-          <StatTile label="Assets" value={formatMoney(networth.data?.assets)} />
+          <StatTile label="Assets" value={formatMoney(tiles?.assets)} />
         </div>
         <div role="region" aria-label="Liabilities">
-          {/* The API sends liabilities as a positive total (what is owed),
-              while each liability account's balance is negative. The tile
-              shows the same sign as those rows (-$380.00, not $380.00) so the
-              two never read as different amounts, and red marks it as owed;
-              Net worth is Assets plus this. */}
-          <StatTile
-            label="Liabilities"
-            tone="negative"
-            value={networth.data ? formatMoney(negateMoney(networth.data.liabilities)) : "—"}
-          />
+          {/* The chart read signs liabilities as each liability account's
+              balance is (-$380.00, not $380.00), so the two never read as
+              different amounts, and red marks it as owed; Net worth is
+              Assets plus this. */}
+          <StatTile label="Liabilities" tone="negative" value={tiles ? formatMoney(tiles.liabilities) : "—"} />
         </div>
       </div>
 

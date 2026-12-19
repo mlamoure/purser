@@ -78,7 +78,8 @@ FREE_TEXT_ARGS = frozenset({"description", "memo", "note", "notes", "text", "nam
 MIN_SUBSTRING = 2
 _NUMBER_RE = re.compile(r"^[-+]?\d[\d,]*(\.\d+)?$")
 # Identifiers are never value-scrubbed: an ltree path (``assets.mortgage``,
-# ``expenses.housing.rent``), a URI, a UUID or a reference. Accounts and
+# ``expenses.housing.rent``), a URI, a UUID, a reference, or an ISO date or
+# timestamp (the day of ``2026-12-15`` is no amount of 15, #1427). Accounts and
 # categories stay (the user names them), and a rewritten path or daily_uri
 # would break the agent's next call. A payee named exactly like one is
 # still replaced (the exact lookup runs first).
@@ -87,7 +88,8 @@ _IDENTIFIER_RE = re.compile(
     r"|\[[A-Za-z0-9_.]+\]"
     r"|[a-z][a-z0-9+.-]*://\S*"
     r"|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
-    r"|py_[a-z2-7]{10})$"
+    r"|py_[a-z2-7]{10}"
+    r"|\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?)$"
 )
 # A real minus sign: an estimated amount in a headline reads "≈ 95.00"
 # with U+2212 before the digits (#556), so the scrubbers know it as well as

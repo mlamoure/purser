@@ -50,6 +50,22 @@ class Settings(BaseSettings):
     inert: bool = False
     host: str = "0.0.0.0"
     port: int = 8000
+    # How many processes `purser serve` runs on its ports (#1435, decision
+    # 376): one Python process answers one request's Python work at a time,
+    # so reads in parallel need more than one. Above 1 the jobs run in a
+    # separate `purser worker` (PURSER_DISABLE_SCHEDULER), never in serve.
+    serve_processes: int = Field(default=1, ge=1, le=32)
+    # The HTTPS port native clients connect to (#1332, decision 362), served
+    # by `purser serve` beside the plain HTTP port above with a certificate
+    # from Purser's own certificate authority (purser.tls). Browsers and
+    # agents keep the HTTP port.
+    # 0 turns it off (decision 362, #1350 review).
+    https_port: int = Field(default=8443, ge=0, le=65535)
+    # The port clients reach the HTTPS port at, when the deployment publishes
+    # it on another (Compose passes its PURSER_HTTPS_HOST_PORT; the Helm chart
+    # its Service port). Only the "Connect a device" link reads it; unset
+    # means https_port.
+    https_host_port: int | None = Field(default=None, ge=1, le=65535)
     # External base URL of this instance (cookie security + OIDC redirect URI).
     public_url: str = "http://localhost:8000"
     # Other exact names this machine is reached by (#633, decision 132): its
@@ -71,6 +87,10 @@ class Settings(BaseSettings):
     # any request refreshes it via last_used_at).
     session_ttl_days: int = 7
     session_idle_hours: int = 8
+    # A signed-in device's sliding lifetime in days (#1330): a native client's
+    # grant ends this long after its last token refresh. Browser sign-ins
+    # follow the session lifetime above instead.
+    grant_ttl_days: int = 90
     # Password sign-in throttling (issue #212, DESIGN decision 59), in-memory
     # per process. Failures count per email (casefolded) and per client
     # address; at the limit, POST /auth/login answers 429 + Retry-After
@@ -172,6 +192,17 @@ class Settings(BaseSettings):
     # asked only of it, a security never.
     price_crypto_provider: str = "none"
     price_stale_days: int = 7
+    # Performance benchmarks (#1344, decision 345): up to five symbols the
+    # daily price job fetches for comparison, the first the default line.
+    # ETFs give total return; an index (``GSPC.INDX`` on EODHD) is price only.
+    price_benchmarks: Annotated[tuple[str, ...], NoDecode] = ("SPY",)
+    # The class ETFs of the blended benchmark "Your target mix" (#1347,
+    # decision 374): one symbol per asset class, comma-separated
+    # ``class=SYMBOL`` pairs in the environment. When set it is the whole
+    # map: a class it leaves out has none, and an empty value means none.
+    price_class_benchmarks: Annotated[dict[str, str], NoDecode] = Field(
+        default_factory=lambda: dict(_default_class_benchmarks())
+    )
     # Feed freshness (#480): a mapped account whose bank balance date is more
     # than this many days old is stale (feed.stale fires once per frozen date).
     feed_stale_days: int = 4
@@ -233,6 +264,28 @@ class Settings(BaseSettings):
             return parse_callback_origins(v)
         raise ValueError("PURSER_EVENT_CALLBACK_ORIGINS must be a comma-separated list of origins")
 
+    @field_validator("price_benchmarks", mode="before")
+    @classmethod
+    def _benchmarks(cls, v: object) -> tuple[str, ...]:
+        if isinstance(v, (str, list, tuple)):
+            from purser.core.holdings import parse_benchmarks
+
+            return parse_benchmarks(v)
+        raise ValueError("PURSER_PRICE_BENCHMARKS must be a comma-separated list of symbols")
+
+    @field_validator("price_class_benchmarks", mode="before")
+    @classmethod
+    def _class_benchmarks(cls, v: object) -> dict[str, str]:
+        if isinstance(v, (str, dict)):
+            from purser.core.holdings import parse_class_benchmarks
+            from purser.investments.allocation import CLASSES
+
+            try:
+                return parse_class_benchmarks(v, CLASSES)
+            except ValueError as exc:
+                raise ValueError(f"PURSER_PRICE_CLASS_BENCHMARKS: {exc}") from exc
+        raise ValueError("PURSER_PRICE_CLASS_BENCHMARKS must be comma-separated class=SYMBOL pairs")
+
     @field_validator("timezone")
     @classmethod
     def _iana_timezone(cls, v: str) -> str:
@@ -241,6 +294,17 @@ class Settings(BaseSettings):
         if not is_valid_timezone(v):
             raise ValueError(f"PURSER_TIMEZONE must be an IANA time zone name, got {v!r}")
         return v
+
+    @model_validator(mode="after")
+    def _two_ports(self) -> Self:
+        """The HTTPS port cannot be the HTTP port: one of the two servers
+        would fail to bind (#1332)."""
+        if self.https_port == self.port:
+            raise ValueError(
+                f"PURSER_HTTPS_PORT and PURSER_PORT are both {self.port}: the HTTPS port for "
+                "the Purser apps needs a port of its own (8443 by default), or 0 to turn it off"
+            )
+        return self
 
     @model_validator(mode="after")
     def _secrets_from_files(self) -> Self:
@@ -276,6 +340,12 @@ class Settings(BaseSettings):
     @property
     def cookie_secure(self) -> bool:
         return self.public_url.startswith("https://")
+
+
+def _default_class_benchmarks() -> dict[str, str]:
+    from purser.core.holdings import DEFAULT_CLASS_BENCHMARKS
+
+    return DEFAULT_CLASS_BENCHMARKS
 
 
 # Variables Purser no longer reads, with what replaced them; create_app logs a

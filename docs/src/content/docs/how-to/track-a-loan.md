@@ -16,7 +16,8 @@ period or balloon date shown in the terms. For an adjustable loan, enter
 the change dates and caps, then record rate changes when you have them.
 You can enter a future change with its effective date. If you leave the
 payment blank on that change, Purser recalculates it over the installments
-left. You can also enter the dated steps of a temporary buydown.
+left. For a temporary buydown, choose **+ Rate change** for each step
+and enter its effective date and rate.
 
 Choose an expense category used only for this loan's interest. Interest
 paid to date adds the category's postings through today to estimates from
@@ -33,15 +34,19 @@ and **Change balance** still write to the register as usual.
 ## Compare your payments
 
 The **Payoff** chart shows the loan's balance and cumulative interest in
-separate color families on the same currency scale. Recorded interest
-reaches **Interest paid to date** at **Today**. The projected interest lines
-start there and add each scenario's future interest. The **Original
-schedule** line shows balance alone.
+separate color families on the same currency scale, with values marked
+along it in round steps. Recorded interest reaches **Interest paid to
+date** at **Today**. The projected interest lines start there and add each
+scenario's future interest. The **Original schedule** lines show the
+balance and the interest the loan would have had on its original terms,
+from its start to its original payoff, so you can compare what you have
+paid with what would have been.
 
 Point at a date, tap it, or use the arrow keys to see its balance and
 interest. A future date lists every scenario, including an active what-if.
-A past date shows the recorded history. Select a past month or press
-Enter on it to open that month in the register.
+A past date shows the recorded history beside the original schedule.
+Select a past month or press Enter on it to open that month in the
+register.
 
 **Required payments** projects the loan using the terms. **Your schedule**
 uses your payment schedules from **Bills & income**. A transfer into the
@@ -92,7 +97,8 @@ Ask your agent to use `set_loan_terms` with the terms, then
 with `loan_payoff`, including any what-if amounts and dates in your
 question. REST clients can use `/accounts/{id}/loan-terms` and
 `/accounts/{id}/payoff`. Payoff points include `cumulative_interest` as a
-decimal string. Original schedule points return null in that field. Ask
+decimal string. The original schedule's runs from 0 at the loan's start to
+its lifetime interest. Ask
 your agent to use `account_equity` to read what
 built a property's equity. The REST route `/accounts/{id}/equity` also
 returns the chart's series.

@@ -219,6 +219,7 @@ function EncryptionCard({ initial }: { initial: ConfigOut }) {
 function SessionsCard({ initial }: { initial: ConfigOut }) {
   const [ttlDays, setTtlDays] = useState(String(initial.values.session_ttl_days));
   const [idleHours, setIdleHours] = useState(String(initial.values.session_idle_hours));
+  const [grantDays, setGrantDays] = useState(String(initial.values.grant_ttl_days));
   const [error, setError] = useState<string | null>(null);
   const save = useSaveConfig(setError);
   const id = useId();
@@ -227,8 +228,10 @@ function SessionsCard({ initial }: { initial: ConfigOut }) {
     <Card>
       <CardTitle>Session lifetime</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
-        How long a browser sign-in lasts, for everyone. Each person sees and revokes their own
-        sign-ins and agent tokens under <Link to="/settings/agents">Agents &amp; API</Link>.
+        How long a sign-in lasts, for everyone. A browser's lasts the session lifetime; an
+        app's (a native Purser client) lasts until it goes unused for the app lifetime. Each
+        person sees and signs out their own devices under{" "}
+        <Link to="/settings/agents/devices">Signed-in devices</Link>.
       </p>
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <div className="space-y-1">
@@ -253,15 +256,27 @@ function SessionsCard({ initial }: { initial: ConfigOut }) {
             onChange={(e) => setIdleHours(e.target.value)}
           />
         </div>
+        <div className="space-y-1">
+          <Label htmlFor={`${id}-grant`}>App lifetime when unused (days)</Label>
+          <Input
+            id={`${id}-grant`}
+            type="number"
+            min={1}
+            max={3650}
+            value={grantDays}
+            onChange={(e) => setGrantDays(e.target.value)}
+          />
+        </div>
       </div>
       <Button
         className="mt-4"
-        disabled={save.isPending || !Number(ttlDays) || !Number(idleHours)}
+        disabled={save.isPending || !Number(ttlDays) || !Number(idleHours) || !Number(grantDays)}
         onClick={() => {
           setError(null);
           save.mutate({
             session_ttl_days: Number(ttlDays),
             session_idle_hours: Number(idleHours),
+            grant_ttl_days: Number(grantDays),
           });
         }}
       >

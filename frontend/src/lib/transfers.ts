@@ -16,7 +16,7 @@
  * page) shows its rows through `acrossAccountsRow`, so a transfer is listed
  * under its outgoing account, reads "Transfer to <incoming account>" and
  * shows its amount as money out of that account. That label is the row's
- * name (#1186); its payee or description is the second line
+ * name (#1186); its payee or memo is the second line
  * (`transferSecondLine`). */
 
 import type { components } from "../api/schema";
@@ -26,18 +26,18 @@ import { transferLabel, type MoneyDirection, type PathName } from "./names";
 type TransactionOut = components["schemas"]["TransactionOut"];
 
 /** What a transfer row says under its "Transfer to X" name (#1186): its
- * payee and its description, when they add something. The description Purser
- * writes for a transfer entered without one ("Transfer Checking -> Savings")
- * and text that only repeats the name are left out; null when nothing is left. */
+ * payee and its memo (decision 413), when they add something. Text that only
+ * repeats the name is left out; null when nothing is left. The bank's text
+ * is in the row's History, not here. */
 export function transferSecondLine(
-  t: Pick<TransactionOut, "payee" | "description">,
+  t: Pick<TransactionOut, "payee" | "memo">,
   label: string,
 ): string | null {
   const said = new Set([label.trim().toLowerCase()]);
   const parts: string[] = [];
-  for (const raw of [t.payee, t.description]) {
+  for (const raw of [t.payee, t.memo]) {
     const text = raw?.trim();
-    if (!text || /^Transfer .+ -> .+$/.test(text) || said.has(text.toLowerCase())) continue;
+    if (!text || said.has(text.toLowerCase())) continue;
     said.add(text.toLowerCase());
     parts.push(text);
   }

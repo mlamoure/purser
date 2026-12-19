@@ -91,7 +91,7 @@ async def exercise_agent(url: str, token: str) -> None:
                 "amount": "-2.50",
                 "date_": "2026-07-16",
                 "status": "posted",
-                "description": "Synthetic MCP write",
+                "memo": "Synthetic MCP write",
             },
         )
         # The agent acts with the user's authority (#436): the requested
@@ -278,15 +278,13 @@ def test_first_run_agent_access_and_logout() -> None:
                     "date": "2026-07-15",
                     "status": "posted",
                     "payee": "Synthetic Shop",
-                    "description": "E2E encrypted narrative",
+                    "memo": "E2E encrypted narrative",
                 },
             )
             assert response.status == 201
             transaction = response.json()
             assert (
-                context.request.get(url + "/transactions/" + transaction["id"]).json()[
-                    "description"
-                ]
+                context.request.get(url + "/transactions/" + transaction["id"]).json()["memo"]
                 == "E2E encrypted narrative"
             )
             assert (

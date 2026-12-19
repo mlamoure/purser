@@ -53,6 +53,10 @@
 	display: block;
 }
 
+.lp-hero h1 span:last-child {
+	color: var(--lp-green);
+}
+
 .lp-hero-tagline {
 	margin-top: 1.25rem;
 	max-width: 34rem;
@@ -203,11 +207,58 @@
 	margin: 0;
 }
 
-/* Statement */
+/* Client choices stay in reading order on narrow screens. */
+.sl-markdown-content .lp-clients {
+	display: grid;
+	gap: 1rem;
+	margin-top: 1.75rem;
+}
 
-.sl-markdown-content .lp-section-statement h2 {
-	max-width: 22ch;
-	font-size: clamp(2rem, 1.2rem + 3.2vw, 3.25rem);
+.sl-markdown-content .lp-clients > div {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	margin: 0;
+	padding: clamp(1.25rem, 2vw, 1.75rem);
+	border: 1px solid var(--lp-edge);
+	border-radius: 1rem;
+	background: var(--lp-card);
+}
+
+.sl-markdown-content .lp-clients > .lp-linux {
+	background: var(--lp-panel);
+	border-color: var(--lp-green);
+}
+
+.sl-markdown-content .lp-clients p {
+	color: var(--lp-soft);
+	line-height: 1.55;
+}
+
+.sl-markdown-content .lp-clients strong {
+	display: inline-block;
+	padding: 0.2rem 0.625rem;
+	border-radius: 999px;
+	font-size: 0.875rem;
+	color: var(--lp-on-tint);
+	background: var(--lp-tint);
+}
+
+.sl-markdown-content .lp-linux strong {
+	color: var(--lp-amber-ink);
+	background: var(--lp-amber-bg);
+}
+
+.sl-markdown-content .lp-clients p:last-child {
+	margin-top: auto;
+	padding-top: 1.25rem;
+	font-weight: 600;
+}
+
+@media (min-width: 50rem) {
+	.sl-markdown-content .lp-clients {
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+	}
 }
 
 /* Ask your agent in the Purser UI: the lead feature, a large screenshot

@@ -286,8 +286,12 @@ def spending_summary(
     limit: int = 20,
     rollup: bool = False,
     account_filters: PostingAccountFilters = PostingAccountFilters(),
+    with_adjustments: bool = True,
 ) -> dict[str, Any]:
     """Server-side group-by so agents never sum rows in-context (DESIGN §10).
+
+    ``with_adjustments=False`` skips the balance-adjustments line (None) for
+    a caller that reads it from another summary (the spending chart read).
 
     Sums category-leg postings (expense categories positive by convention)
     grouped by category path, payee, or month. Returns the top `limit` groups
@@ -366,8 +370,16 @@ def spending_summary(
         "group_count": grand.group_count,
         "truncated": grand.group_count > len(groups),
         # Not spending (decision 182): on its own line, outside grand_total.
-        "balance_adjustments": balance_adjustments(
-            session, start=start, end=end, subtree=category_subtree, account_filters=account_filters
+        "balance_adjustments": (
+            balance_adjustments(
+                session,
+                start=start,
+                end=end,
+                subtree=category_subtree,
+                account_filters=account_filters,
+            )
+            if with_adjustments
+            else None
         ),
     }
 

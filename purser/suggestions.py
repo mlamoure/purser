@@ -69,7 +69,7 @@ from decimal import Decimal, InvalidOperation
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import String, and_, case, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased, selectinload
 
@@ -267,6 +267,7 @@ class MatchDraft(BaseModel):
     expected_id: uuid.UUID
     posted_id: uuid.UUID
     account: str
+    account_name: str | None = None
     label: str
     expected_date: date_value_type
     expected_amount: Decimal
@@ -291,6 +292,7 @@ class MatchDraft(BaseModel):
             "expected_id": str(self.expected_id),
             "posted_id": str(self.posted_id),
             "account": self.account,
+            "account_name": self.account_name,
             "label": self.label,
             "expected_date": self.expected_date.isoformat(),
             "expected_amount": str(self.expected_amount),
@@ -1499,12 +1501,19 @@ def _card_worthy(
     """An actionable proposal earns a card — except a bank row held for an
     expected TRANSFER (decision 65) while its other leg can still arrive: the
     merge usually settles it on its own, and the card would vanish a day
-    later. The sweep surfaces it once that window has passed."""
-    from purser import matching
+    later. The sweep surfaces it once that window has passed. A fed
+    account's row held for an account with no bank feed is the transfer's
+    only receipt (``replacement.receipt_target``, #1299): no other leg can
+    come, so its card shows at once (decision 396). A row from an account
+    with no feed (a file import) still waits."""
+    from purser import matching, replacement
 
     if not _actionable(session, match, expected, posted):
         return False
-    held = matching._hold_target(posted, expected) is not None
+    held = (
+        matching._hold_target(posted, expected) is not None
+        and replacement.receipt_target(expected, posted) is None
+    )
     return match.review_reason == "ambiguous" or not (
         held and posted.date >= clock.ledger_today() - held_card_wait()
     )
@@ -1539,6 +1548,10 @@ def _match_card(
     # Who the occurrence is for (#705): the payee, else a transfer's other
     # account — the bill's description is shown beside it only when it says more.
     label = matching.match_label(expected, other.account if other is not None else None)
+    if match.review_reason == "payee" and expected.payee is None:
+        # The question is about the payee: ask it by the payee the matcher
+        # compared (decision 405), a transfer schedule's, not its account.
+        label = matching._occurrence_payee(session, expected) or label
     description = (expected.description or "").strip() or None
     amount_estimated = False
     if expected.schedule_id is not None:
@@ -1547,6 +1560,7 @@ def _match_card(
         expected_id=expected.id,
         posted_id=posted.id,
         account=leg.account.path,
+        account_name=leg.account.name,
         label=label or leg.account.name,
         expected_date=expected.date,
         expected_amount=expected_amount,
@@ -1554,7 +1568,10 @@ def _match_card(
         posted_amount=posted_amount,
         variance=variance,
         schedule_id=expected.schedule_id,
-        posted_description=(posted.description or "").strip() or None,
+        # The bank's own text: its description, else its payee name.
+        posted_description=(posted.description or "").strip()
+        or (posted.payee.name.strip() if posted.payee else "")
+        or None,
         note=description if description is not None and description != label else None,
         amount_estimated=amount_estimated,
         reason=match.review_reason,
@@ -2999,6 +3016,34 @@ def _live_card_clause(session: Session) -> Any:
             Suggestion.fingerprint.in_(_live_match_fingerprints(session)),
         ),
         Suggestion.id.not_in(stale),
+        held_split_clause(),
+    )
+
+
+def held_split_clause() -> Any:
+    """SQL: the row is not a split card of a bank row a proposed match waits
+    on (#1486, decision 412): a match recommendation decides what such a row
+    becomes, so its split card is not offered until the proposal is rejected
+    (it comes back) or confirmed (it is withdrawn). A card names its row by
+    the first row of the row's correction chain; the proposal may sit on a
+    correction's replacement, so the walk follows ``reverses_id`` back
+    (replacement -> reversal -> the row it corrected). Part of the card
+    query itself: no statement of its own."""
+    walk = (
+        select(Match.posted_id.label("cur"))
+        .where(Match.state == "proposed")
+        .cte("held_split_walk", recursive=True)
+    )
+    replacement = aliased(Transaction)
+    reversal = aliased(Transaction)
+    walk = walk.union(
+        select(reversal.reverses_id)
+        .join(replacement, replacement.reverses_id == reversal.id)
+        .join(walk, walk.c.cur == replacement.id)
+        .where(reversal.reverses_id.is_not(None))
+    )
+    return Suggestion.fingerprint.not_in(
+        select(func.concat(SPLIT_PREFIX, cast(walk.c.cur, String)))
     )
 
 
@@ -3257,8 +3302,15 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
             if more == 0
             else f"{abs(more)} {'more' if more > 0 else 'less'} than scheduled"
         )
+        # A card raised because the bank words the payee its own way asks
+        # that question first (decision 397): it is no payment variation.
+        who = (
+            f"Is this {draft.get('label')}? "
+            if draft.get("reason") == "payee"
+            else f"{draft.get('label')}: "
+        )
         return (
-            f"{draft.get('label')}: {posted} on {draft.get('posted_date')} against {scheduled}"
+            f"{who}{posted} on {draft.get('posted_date')} against {scheduled}"
             f" scheduled {draft.get('expected_date')} on {names(draft.get('account'))}"
             f" — {difference}"
         )

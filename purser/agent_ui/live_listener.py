@@ -38,7 +38,10 @@ def publish(session: Session, notice: Notice) -> None:
     # these notices describe. Only Purser can read or authenticate a notice.
     payload = _seal(notice)
     if len(payload) >= _NOTIFY_LIMIT_BYTES:
-        payload = _seal({"type": "changed", "bulk": True})
+        fallback: Notice = {"type": "changed", "bulk": True}
+        if isinstance(notice.get("topics"), list):
+            fallback["topics"] = notice["topics"]
+        payload = _seal(fallback)
     session.execute(
         text("SELECT pg_notify(:channel, :payload)"),
         {"channel": CHANNEL, "payload": payload.decode("ascii")},
@@ -63,6 +66,9 @@ class Listener:
 
     @asynccontextmanager
     async def running(self) -> AsyncIterator[None]:
+        # One app can run under more than one event loop in turn (a test
+        # client entered twice); an Event binds to the first loop it waits in.
+        self._ready = asyncio.Event()
         task = asyncio.create_task(self._listen())
         try:
             yield

@@ -142,8 +142,9 @@ class WhatIfInput(BaseModel):
 class Point(BaseModel):
     date: date
     balance_owed: PlainDecimal
-    cumulative_interest: PlainDecimal | None = Field(
-        description="Cumulative interest since the loan began. Null for Original schedule."
+    cumulative_interest: PlainDecimal = Field(
+        description="Cumulative interest since the loan began; the Original schedule's "
+        "runs from 0 at the start to its lifetime interest."
     )
 
 

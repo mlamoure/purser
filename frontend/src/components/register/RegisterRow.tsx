@@ -6,7 +6,7 @@ import { transactionLabel } from "../../agent-ui/labels";
 import type { AgentMode, Filters } from "../../agent-ui/types";
 import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
 /* One row of a register (#112, restyled in #824): date, payee (a transfer
- * reads "Transfer to X" / "Transfer from X", its payee or description under
+ * reads "Transfer to X" / "Transfer from X", its payee or memo under
  * it, #1186) with what is worth knowing about the row as tags under it, the
  * category cell with the
  * decisions the row is waiting for, the amount, the balance (or, in a list
@@ -22,7 +22,9 @@ import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
 import { Fragment, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { MoreHorizontal } from "lucide-react";
+import { dropSavedTransferPair } from "../../lib/savedTransferPairs";
+import { RowTransferFinder, sideOf } from "./RowTransferFinder";
+import { CalendarClock, MoreHorizontal } from "lucide-react";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { invalidateBalanceChart } from "../../lib/accountChart";
@@ -38,6 +40,15 @@ import CategorySelect, { SECURITIES_TRADE_VALUE } from "../CategorySelect";
 import { LinkRuleOptions, type LinkFlags } from "../LinkRule";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
 import PaidPicker from "../PaidPicker";
+import {
+  RecommendedChip,
+  RecommendedMatchBody,
+  RecommendedSplitBody,
+  RecommendedTransferBody,
+  matchWords,
+  splitWords,
+  transferWords,
+} from "../Recommended";
 import { SplitCardBody } from "../SplitCard";
 import SplitEditor from "../SplitEditor";
 import { DetailCard, Explainer, Hint } from "../Tooltip";
@@ -269,6 +280,38 @@ function ExplainedTag({
   );
 }
 
+/** The calendar icon before a scheduled row's payee (#1485, decision 411):
+ * an occurrence of a schedule, or the bank row that paid one. Its tooltip
+ * says which and how often, and whether the person edited the occurrence;
+ * it is a link to the schedule's editor. */
+export function ScheduleIcon({ t }: { t: TransactionOut }) {
+  const schedule = t.schedule;
+  if (!schedule) return null;
+  // A bank row that settled an occurrence, or an occurrence posted as paid.
+  const paid = !t.schedule_id || t.status === "posted";
+  return (
+    <Explainer
+      name={`${paid ? "Paid" : "Expected from"} ${schedule.name} (${schedule.cadence})`}
+      body={
+        t.schedule_pinned
+          ? "You edited this occurrence: the schedule's changes leave it alone."
+          : paid
+            ? "This row paid one of the schedule's occurrences."
+            : "One of the schedule's occurrences."
+      }
+      action="Click to open the schedule."
+    >
+      <Link
+        to={`/schedules?edit=${schedule.id}`}
+        aria-label={`Scheduled: ${schedule.name}`}
+        className="mr-1.5 inline-flex shrink-0 items-center rounded-sm align-[-2px] text-primary hover:text-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
+        <CalendarClock className="h-[15px] w-[15px]" aria-hidden="true" />
+      </Link>
+    </Explainer>
+  );
+}
+
 /** Transfers, trade cash and asset value entries never split. */
 export function canSplit(t: TransactionOut): boolean {
   return (
@@ -317,35 +360,6 @@ export function ReviewTag({ reason }: { reason?: TransactionOut["review_reason"]
   );
 }
 
-/** Where a category came from (the audit trail's provenance), as a quiet
- * tag with an Explainer: `name` its title, `why` what it means, `action`
- * where to look further. */
-// A manual transaction's category and one chosen on the pending row read alike,
-// "manual" (#981): a person or an API token chose it either way, and the
-// row's history says who and when.
-const MANUAL_CATEGORY = {
-  label: "manual",
-  name: "Manual category",
-  why: "A person or an API token chose this category: on a manual transaction this row settled, or on the pending row before it posted.",
-};
-const PROVENANCE: Record<string, { label: string; name: string; why: string; action?: string }> = {
-  rule: { label: "by a rule", name: "Category from a rule", why: "A categorization rule set this category." },
-  ai: { label: "by AI", name: "Category chosen by AI", why: "The AI model you set up chose this category." },
-  deterministic: {
-    label: "automatic",
-    name: "Automatic category",
-    why: "Purser set this category from the payee's history or the bank's own category.",
-  },
-  hand_entry: MANUAL_CATEGORY,
-  person: MANUAL_CATEGORY,
-  schedule: {
-    label: "schedule",
-    name: "Category from a schedule",
-    why: "This row settled a scheduled transaction and took the schedule's category.",
-    action: "The row's history names the schedule.",
-  },
-};
-
 export type RegisterRowProps = {
   t: TransactionOut;
   /** The account the row is seen from: the register's, or the row's own in
@@ -355,7 +369,9 @@ export type RegisterRowProps = {
   agentFilters?: Filters;
   /** The register account's currency (USD when unknown). */
   currency?: string | null;
-  candidates: TransferCandidateOut[];
+  /** Transfer pairs a save just answered (decision 242): the saved row's
+   * recommendation until its own card (`t.transfer_card`) exists. */
+  savedPairs?: TransferCandidateOut[];
   proposed: MatchOut[];
   /** The register is a brokerage account whose holdings come from the feed:
    * its category picker offers "Securities trade" (#591, decision 119). */
@@ -378,7 +394,7 @@ export type RegisterRowProps = {
   threadPin?: string;
 };
 
-type Panel = "split" | "split-card" | "void" | "override" | "paid" | "find-transfer" | "accept" | "edit" | "partners" | "link" | "posted-edit" | null;
+type Panel = "split" | "split-card" | "void" | "override" | "paid" | "find-transfer" | "row-transfers" | "accept" | "edit" | "partners" | "link" | "posted-edit" | null;
 
 export function RegisterRow({
   t,
@@ -390,7 +406,7 @@ export function RegisterRow({
   showClearing = false,
   startEditing = false,
   currency,
-  candidates,
+  savedPairs = [],
   proposed,
   onEditApplied,
   aiConfigured = false,
@@ -428,7 +444,13 @@ export function RegisterRow({
   const credit = moneySign(t.amount) > 0;
   const direction = credit ? "credit" : "debit";
   const name = t.payee || t.description || `the ${formatDate(t.date)} transaction`;
-  const candidate = candidates.find((c) => c.outgoing_id === t.id || c.incoming_id === t.id);
+  // The row's open transfer card (decision 417), or the pair a save just
+  // answered for it (decision 242).
+  const candidate: TransferCandidateOut | undefined =
+    t.transfer_card ?? savedPairs.find((c) => c.outgoing_id === t.id || c.incoming_id === t.id);
+  // A pair picked in Find transfer… (a row with no inline recommendation).
+  const [foundPair, setFoundPair] = useState<TransferCandidateOut>();
+  const linkPair = candidate ?? foundPair;
   const match = proposed.find((m) => m.posted_id === t.id);
   const handEntry = isHandEntry(t);
   const isInstance = t.status === "expected" && !!t.schedule_id;
@@ -604,7 +626,8 @@ export function RegisterRow({
       if (err) throw new Error(errorDetail(err));
       return (data as { rule_id?: string } | undefined)?.rule_id;
     },
-    onSuccess: () => {
+    onSuccess: (_rule, pair) => {
+      dropSavedTransferPair(qc, pair);
       close();
       refresh();
     },
@@ -629,7 +652,10 @@ export function RegisterRow({
       });
       if (err) throw new Error(errorDetail(err));
     },
-    onSuccess: refresh,
+    onSuccess: (_done, pair) => {
+      dropSavedTransferPair(qc, pair);
+      refresh();
+    },
     onError: (e) => setError(e.message),
   });
 
@@ -737,7 +763,6 @@ export function RegisterRow({
   });
   const shownAiResult = asked;
 
-  const autoLinked = t.is_transfer && t.origin === "system";
   // A split loan payment (DESIGN §3.3, decision 62) is a transfer that ALSO
   // books an interest/fee remainder to a category. The select shows the
   // counterparty account; the remainder posting is shown under it, never
@@ -746,8 +771,6 @@ export function RegisterRow({
     t.is_transfer && t.remainder_amount != null && t.category_path
       ? { amount: t.remainder_amount, category: t.category_path }
       : null;
-  // A merge's record is booked to the merge, not a category it was given.
-  const provenance = t.category_source && !t.merge ? PROVENANCE[t.category_source] : null;
 
   // The "more actions" menu: everything that is not a decision the row is
   // waiting for.
@@ -770,6 +793,14 @@ export function RegisterRow({
   const editableTransfer = t.transfer_editable && (t.status === "expected" || t.status === "pending");
   if (editableTransfer && t.status === "pending" && !voided)
     actions.push({ key: "find-transfer", label: "Find transfer", onSelect: () => open("find-transfer") });
+  // A bank row with no inline recommendation (decision 417: rows show only
+  // their open card) finds its pairs over its whole history on demand.
+  if (
+    !candidate && !voided && t.origin === "import" && !t.is_transfer && t.split_lines === 0 &&
+    (t.status === "posted" || t.status === "pending") && !t.securities_trade && !t.value_change &&
+    !t.starting_balance && !t.balance_adjustment
+  )
+    actions.push({ key: "row-transfers", label: "Find transfer…", onSelect: () => open("row-transfers") });
   if (editableTransfer && !voided && panel !== "edit")
     actions.push({ key: "edit", label: "Edit transaction…", onSelect: () => open("edit") });
   if (enteredFlat && !voided && panel !== "edit")
@@ -800,7 +831,7 @@ export function RegisterRow({
     actions.push({
       key: "recategorize-ai",
       label: "Recategorize with AI",
-      hint: "Send this transaction to the AI model you set up to choose its category again. Its payee, description and amount are sent to it.",
+      hint: "Send this transaction to the AI model you set up to choose its category again. Its payee, bank text and amount are sent to it.",
       disabled: askModel.isPending,
       onSelect: () => askModel.mutate(),
     });
@@ -879,14 +910,9 @@ export function RegisterRow({
     );
   else if (t.status === "expected" && !handEntry)
     tags.push(<ExplainedTag key="expected" label="Expected" why="Not in the balance until the bank's row matches it" />);
-  // Who made a row, and when, is in its history (the History button, #981),
-  // not a tag: a token is not known to be an agent.
-  if (autoLinked)
-    tags.push(<ExplainedTag key="linked" hint label="auto-linked" why="Purser linked the two bank rows of this transfer" />);
-  if (t.schedule_pinned)
-    tags.push(
-      <ExplainedTag key="pinned" hint label="pinned" why="You edited this occurrence; the rule leaves it alone" />,
-    );
+  // Who made a row, how its category was chosen and who linked a transfer
+  // are in its history (the History button, #981, #1484), not tags: a tag is
+  // for what asks the person to act or changes the balance.
   // Whether a row needs review, and why, is the server's call (decision
   // 141): the same predicate as ?needs_review=true and the Overview's counts.
   // It clears when the reason is gone.
@@ -896,29 +922,9 @@ export function RegisterRow({
   const entryState = t.split_entry ? SPLIT_ENTRY_STATES[t.split_entry] : null;
   if (entryState)
     tags.push(<ExplainedTag key="split-entry" label={entryState.label} why={entryState.why} />);
-  // A waiting "Split like last time?" card for this row (#1080): the tag
-  // opens it here, as the suggestions inbox shows it.
-  if (t.split_card_id)
-    tags.push(
-      <Explainer
-        key="split-card"
-        name="Split like last time?"
-        body="Purser has a split ready for this row, copied from this payee's split closest in amount."
-        action="Open it to accept, edit or reject it."
-      >
-        <button
-          type="button"
-          className="rounded-full border border-dashed border-border px-2 text-xs text-muted-foreground hover:border-foreground hover:text-foreground"
-          aria-expanded={panel === "split-card"}
-          onClick={() => (panel === "split-card" ? close() : open("split-card"))}
-        >
-          Split like last time?
-        </button>
-      </Explainer>,
-    );
 
   // A transfer is named by its other account, from this account's side
-  // (#1186): "Transfer to Savings", its payee or description under it. A
+  // (#1186): "Transfer to Savings", its payee or memo under it. A
   // split or a merge that moves money between accounts keeps its payee: its
   // category cell says what it is.
   const transferName =
@@ -944,7 +950,9 @@ export function RegisterRow({
       agentUi.openPopover([item], mode, undefined, moreButton.current);
     }
   };
-  const secondLine = transferName ? transferSecondLine(t, transferName) : t.payee ? t.description : null;
+  // The row's second line is the person's memo (decision 413); the bank's
+  // text is in the row's History.
+  const secondLine = transferName ? transferSecondLine(t, transferName) : t.memo || null;
   const shownSplit = t.split_lines ? splitSummary(t, pathName, currency) : null;
   const shownCategory = shownSplit
     ? shownSplit.lines || shownSplit.label
@@ -1061,24 +1069,18 @@ export function RegisterRow({
     );
   }
 
-  // The other side of the pair (#1229): its account and date, "from" it
-  // when this row is the money in, "to" it when this row is the money out.
-  const outgoingSide = candidate?.outgoing_id === t.id;
-  const otherDescription = candidate
-    ? outgoingSide
-      ? candidate.incoming_description
-      : candidate.outgoing_description
+  const transferSide = candidate ? sideOf(candidate, t.id) : null;
+  // A recommended split (#1486, decision 412): the open split card's lines,
+  // previewed on hover and focus; a click opens the card. The server offers
+  // none while a match is proposed for the row.
+  const splitSource = t.split_card
+    ? {
+        date: t.split_card.copied_from_date,
+        amount: t.split_card.copied_from_amount,
+        payee: t.split_card.payee,
+        schedule: t.split_card.schedule,
+      }
     : null;
-  const otherAccount = candidate
-    ? outgoingSide
-      ? candidate.incoming_account_name
-      : candidate.outgoing_account_name
-    : null;
-  const otherDate = candidate ? (outgoingSide ? candidate.incoming_date : candidate.outgoing_date) : null;
-  const looksLike =
-    otherAccount && otherDate
-      ? `Looks like a transfer ${outgoingSide ? "to" : "from"} ${otherAccount} on ${formatDate(otherDate)}`
-      : `Looks like a transfer${otherDescription ? `: ${otherDescription}` : ""}`;
 
   return (
     <>
@@ -1090,7 +1092,7 @@ export function RegisterRow({
       >
         {showClearing && (
           <Td className="py-3 pl-4 pr-0 sm:pl-6">
-            <ClearingIndicator status={t.clearing_status} date={t.clearing_date} />
+            <ClearingIndicator t={t} accountId={registerAccountId} />
           </Td>
         )}
         <Td className={cn("whitespace-nowrap py-3 text-muted-foreground", !showClearing && "pl-4 sm:pl-6")}>
@@ -1100,21 +1102,13 @@ export function RegisterRow({
         </Td>
         <Td className="py-3">
           <div className="flex min-w-0 flex-col gap-0.5">
-            <span className="font-medium"><TransactionPin threadId={threadPin} payee={shownName} />{shownName}</span>
+            <span className="font-medium">
+              <ScheduleIcon t={t} />
+              <TransactionPin threadId={threadPin} payee={shownName} />
+              {shownName}
+            </span>
             <PreviousValue previous={highlight?.previous("name")} current={shownName} />
-            {(secondLine || t.schedule_id) && (
-              <span className="text-[13px] text-muted-foreground">
-                {secondLine}
-                {secondLine && t.schedule_id && " · "}
-                {t.schedule_id && (
-                  <Hint text="Expected from a scheduled transaction">
-                    <Link to="/schedules" className="text-primary hover:underline">
-                      scheduled
-                    </Link>
-                  </Hint>
-                )}
-              </span>
-            )}
+            {secondLine && <span className="text-[13px] text-muted-foreground">{secondLine}</span>}
             <PreviousValue previous={highlight?.previous("description")} current={secondLine} />
             {tags.length > 0 && <span className="mt-0.5 flex flex-wrap gap-1">{tags}</span>}
           </div>
@@ -1123,18 +1117,41 @@ export function RegisterRow({
           <div className="flex min-w-0 flex-col items-start gap-1.5">
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
               {category}
-              {provenance && <ExplainedTag className="px-2 text-[11px]" {...provenance} />}
             </div>
             <PreviousValue previous={highlight?.previous("category")} current={fields.category} />
 
-            {candidate && (
+            {t.split_card && splitSource && (
+              <RecommendedChip
+                label="Recommended split"
+                words={splitWords(t.split_card.lines, splitSource, pathName, currency)}
+                expanded={panel === "split-card"}
+                onClick={() => (panel === "split-card" ? close() : open("split-card"))}
+                card={
+                  <RecommendedSplitBody
+                    lines={t.split_card.lines}
+                    accountPath={t.account_path}
+                    source={splitSource}
+                    currency={currency}
+                    pathName={pathName}
+                    hint="Click to accept, edit or say no."
+                  />
+                }
+              />
+            )}
+
+            {candidate && transferSide && (
               <div className="flex flex-col items-start gap-1">
-                <Hint
-                  focusable
-                  text={`A ${formatMoney(candidate.amount, { currency })} row on another account, ${candidate.date_gap_days} day(s) apart${otherAccount && otherDescription ? `: ${otherDescription}` : ""}`}
-                >
-                  <span className="text-xs text-muted-foreground">{looksLike}</span>
-                </Hint>
+                <RecommendedChip
+                  label="Recommended transfer"
+                  words={transferWords(transferSide, currency)}
+                  card={
+                    <RecommendedTransferBody
+                      side={transferSide}
+                      currency={currency}
+                      hint="Link transfer… links the two rows as one transfer."
+                    />
+                  }
+                />
                 <span className="flex flex-wrap gap-1.5">
                   <DecisionButton primary disabled={confirmTransfer.isPending} onClick={() => open("link")}>
                     Link transfer…
@@ -1150,10 +1167,19 @@ export function RegisterRow({
 
             {match && (
               <div className="flex flex-col items-start gap-1">
-                <span className="text-xs text-muted-foreground">
-                  Matches the expected {match.expected_payee ?? match.expected_description ?? "row"},{" "}
-                  {formatMoney(match.expected_amount, { currency })} on {formatDate(match.expected_date)}
-                </span>
+                <RecommendedChip
+                  label="Recommended match"
+                  words={matchWords(match, pathName, currency)}
+                  card={
+                    <RecommendedMatchBody
+                      match={match}
+                      accountPath={t.account_path}
+                      currency={currency}
+                      pathName={pathName}
+                      hint="Match settles it; Not this one leaves the row as it is."
+                    />
+                  }
+                />
                 <span className="flex flex-wrap gap-1.5">
                   <DecisionButton primary disabled={confirmMatch.isPending} onClick={() => confirmMatch.mutate()}>
                     Match
@@ -1173,7 +1199,7 @@ export function RegisterRow({
                   </Hint>
                 )}
                 {offerSendToAi && (
-                  <Hint text="Send this transaction to the AI model you set up to choose its category. Its payee, description and amount are sent to it.">
+                  <Hint text="Send this transaction to the AI model you set up to choose its category. Its payee, bank text and amount are sent to it.">
                     <DecisionButton
                       aria-label={`Send ${name} to AI for categorization`}
                       disabled={askModel.isPending}
@@ -1392,7 +1418,7 @@ export function RegisterRow({
       )}
       {panel === "posted-edit" && (
         <PanelRow columns={columns}>
-          <EditPosted t={t} accountPath={accountPath} initialCategory={editCategory} onReload={() => { close(); refresh(); }} onDone={(receipt) => { onEditApplied?.(receipt); close(); refresh(); }} onCancel={close} />
+          <EditPosted t={t} accountPath={accountPath} initialCategory={editCategory} onReload={() => { close(); refresh(); }} onDone={(receipt) => { onEditApplied?.(receipt); close(); refresh(); }} onMemoSaved={() => { close(); refresh(); }} onCancel={close} />
         </PanelRow>
       )}
       {panel === "edit" && (
@@ -1431,19 +1457,34 @@ export function RegisterRow({
           />
         </PanelRow>
       )}
-      {panel === "link" && candidate && (
+      {panel === "link" && linkPair && (
         <PanelRow columns={columns}>
           <LinkRuleOptions
-            ids={[candidate.outgoing_id, candidate.incoming_id]}
+            ids={[linkPair.outgoing_id, linkPair.incoming_id]}
             label="Link transfer"
             busy={confirmTransfer.isPending}
             onLink={(flags) =>
               confirmTransfer.mutateAsync({
-                outgoing_id: candidate.outgoing_id,
-                incoming_id: candidate.incoming_id,
+                outgoing_id: linkPair.outgoing_id,
+                incoming_id: linkPair.incoming_id,
                 ...flags,
               })
             }
+            onCancel={close}
+          />
+        </PanelRow>
+      )}
+      {panel === "row-transfers" && (
+        <PanelRow columns={columns}>
+          <RowTransferFinder
+            rowId={t.id}
+            currency={currency}
+            busy={notATransfer.isPending}
+            onLink={(pair) => {
+              setFoundPair(pair);
+              open("link");
+            }}
+            onReject={(pair) => notATransfer.mutate(pair)}
             onCancel={close}
           />
         </PanelRow>
@@ -1547,7 +1588,7 @@ function TransferPartners({
                 onChange={() => setPicked(row.id)}
               />
               <span>
-                {formatDate(row.date)} · {row.payee || row.description || "no description"} ·{" "}
+                {formatDate(row.date)} · {row.payee || row.description || "no bank text"} ·{" "}
                 {formatMoney(row.amount, { currency })} · {days(row.days_apart)} apart
               </span>
             </label>
@@ -1588,7 +1629,7 @@ function PanelRow({ children, columns }: { children: ReactNode; columns: number 
 
 /** Edit a manual transaction before the bank's row arrives (#824), or a manual
  * transfer no bank row backs while it is expected or pending (#1186): its
- * date, payee, description and amount, in place (DESIGN §4). Only what
+ * date, payee, memo and amount, in place (DESIGN §4). Only what
  * changed is sent; an amount names this account, the side a transfer's
  * amount is, and both legs of a transfer move. The server refuses an amount
  * whose sign would reverse a transfer, and its words are shown. The
@@ -1607,7 +1648,7 @@ function EditHandEntry({
   const [draft, setDraft] = useState({
     date: t.date,
     payee: t.payee ?? "",
-    description: t.description ?? "",
+    memo: t.memo ?? "",
     amount: t.amount != null ? moneyEditText(t.amount) : "",
   });
   const [error, setError] = useState<string | null>(null);
@@ -1617,7 +1658,7 @@ function EditHandEntry({
       const body: components["schemas"]["TransactionUpdate"] = {};
       if (draft.date && draft.date !== t.date) body.date = draft.date;
       if (draft.payee.trim() !== (t.payee ?? "")) body.payee = draft.payee.trim();
-      if (draft.description.trim() !== (t.description ?? "")) body.description = draft.description.trim();
+      if (draft.memo.trim() !== (t.memo ?? "")) body.memo = draft.memo.trim();
       const amount = draft.amount.trim();
       if (t.amount == null || moneyEditText(t.amount) !== amount) {
         body.amount = amount;
@@ -1651,11 +1692,12 @@ function EditHandEntry({
         <Input className="h-8 w-48" value={draft.payee} onChange={(e) => setDraft({ ...draft, payee: e.target.value })} />
       </label>
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
-        Description
+        Memo
         <Input
           className="h-8 w-56"
-          value={draft.description}
-          onChange={(e) => setDraft({ ...draft, description: e.target.value })}
+          maxLength={500}
+          value={draft.memo}
+          onChange={(e) => setDraft({ ...draft, memo: e.target.value })}
         />
       </label>
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">

@@ -82,24 +82,32 @@ EXPECTED_TOOLS = {
     "dispose_asset",
     # tools_holdings (#390)
     "list_holdings",
+    "investment_performance",
+    "asset_mix",
     "record_position",
     "record_price",
     "set_symbol_settings",
+    "set_target_mix",
     "record_sale",
     "record_buy",
     "record_split",
+    "record_position_events",
     "reverse_position_event",
     "reopen_position",
     # tools_lots (#393)
     "list_lots",
     "list_awards",
     "realized_gains",
+    "tax_summary",
+    "sell_estimate",
     "upsert_lots",
     "upsert_awards",
     "record_vest",
     "record_transfer_out",
     "void_lot",
+    "void_closed_lot",
     "correct_lot_basis",
+    "update_award",
     "update_award_vest",
     # tools_review
     "review_batch",
@@ -141,6 +149,8 @@ EXPECTED_TOOLS = {
     "unmerge",
     "keep_split_entries",
     "void_transaction",
+    "set_memo",
+    "mark_cleared",
     "reconcile_account",
     "set_starting_balance",
     "update_account",
@@ -559,6 +569,7 @@ class TestMcpServer:
             "id": account["id"],
             "path": "assets.checking",
             "name": "Everyday Checking",
+            "type": "checking",
             "hidden": True,
             "min_balance": None,
         }
@@ -607,6 +618,37 @@ class TestMcpServer:
         paths = {a["path"]: a["name"] for a in client.get("/accounts").json()}
         assert paths["assets.checking"] == "Checking" and "assets.moved" not in paths
         assert client.get("/audit", params={"action": "account.update"}).json()["items"] == []
+
+    def test_update_account_changes_the_type_among_the_cash_types(
+        self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
+    ) -> None:
+        """#1489, decision 415: type moves a checking account to savings (and
+        back); any other type, or an account of another type, is refused
+        naming the three, and nothing is written by a refusal."""
+        client.post(
+            "/accounts", json={"name": "Card", "type": "credit_card", "path": "liabilities.card"}
+        )
+        changed, back, to_card, from_card = _mcp_call(
+            live_server.url,
+            seeded_tokens["operator"],
+            [
+                ("update_account", {"account": "assets.checking", "type": "Savings"}),
+                ("update_account", {"account": "assets.checking", "type": "checking"}),
+                ("update_account", {"account": "assets.checking", "type": "credit_card"}),
+                ("update_account", {"account": "liabilities.card", "type": "checking"}),
+            ],
+        )
+        assert changed["type"] == "savings" and back["type"] == "checking"
+        for refused in (to_card, from_card):
+            assert "cash, checking, savings" in refused.get("error", ""), refused
+        types = {a["path"]: a["type"] for a in client.get("/accounts").json()}
+        assert types["assets.checking"] == "checking"
+        assert types["liabilities.card"] == "credit_card"
+        audits = client.get("/audit", params={"action": "account.update"}).json()["items"]
+        assert sorted(
+            (a["before_after"]["before"]["type"], a["before_after"]["after"]["type"])
+            for a in audits
+        ) == [("checking", "savings"), ("savings", "checking")]
 
     def test_update_account_requires_write_scope(
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
@@ -789,7 +831,7 @@ class TestMcpServer:
             ],
         )
         assert "error" in refused, refused
-        assert "Only Checking has a bank feed" in refused["error"]
+        assert "Only Checking's bank sends a row" in refused["error"]
         assert "Record it as pending" in refused["error"]  # decision 223
         assert client.get(f"/transactions/{resp.json()['id']}").json()["is_transfer"] is False
 
@@ -1512,7 +1554,7 @@ class TestMcpServer:
             [
                 (
                     "update_transaction",
-                    {"transaction_id": second["transaction_id"], "description": "My gym"},
+                    {"transaction_id": second["transaction_id"], "memo": "My gym"},
                 ),
                 (
                     "override_instance",
@@ -1525,8 +1567,8 @@ class TestMcpServer:
         )
         assert "error" not in labelled
         assert overridden["pinned"] is True
-        # Every live instance, the pinned one included; the hand-labelled one
-        # keeps its description and only its payee (still the old name) moves.
+        # Every live instance, the pinned one included; the one with a memo
+        # (decision 413) keeps it while its label and payee follow the rule.
         assert renamed["relabeled"] == len(instances)
         live = {
             i["transaction_id"]: i
@@ -1534,7 +1576,11 @@ class TestMcpServer:
         }
         assert live[second["transaction_id"]]["pinned"] is False
         kept = client.get(f"/transactions/{second['transaction_id']}").json()
-        assert (kept["description"], kept["payee"]) == ("My gym", "Fitness club")
+        assert (kept["description"], kept["payee"], kept["memo"]) == (
+            "Fitness club",
+            "Fitness club",
+            "My gym",
+        )
 
         (denied,) = _mcp_call(
             live_server.url,

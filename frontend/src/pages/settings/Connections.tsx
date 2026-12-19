@@ -6,7 +6,6 @@ import { useIsAdmin } from "../../lib/useIsAdmin";
 import { configQuery } from "../../lib/config";
 import { formatMoney } from "../../lib/money";
 import { formatDate } from "../../lib/dates";
-import { useFormatTimestamp } from "../../lib/clock";
 import { formatTimeOfDay, parseTimeOfDay } from "../../lib/timeOfDay";
 import { QueryState } from "../../components/QueryState";
 import { Hint } from "../../components/Tooltip";
@@ -15,6 +14,7 @@ import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th 
 import type { components } from "../../api/schema";
 import { GapRepairNote, RefetchCard, inventoryQuery } from "./FeedStatus";
 import { MapFeedAccountForm, mapFeedAccount } from "../wizard/MapFeedAccountForm";
+import { Field, Fields, LastSynced } from "../../components/AccountFields";
 import { AccountIcon } from "../../components/AccountIcon";
 import { useAccounts } from "../../components/AccountsTable";
 import { pathLeafLabel } from "../../lib/labels";
@@ -365,7 +365,6 @@ function ConnectionCard({
   const isAdmin = useIsAdmin();
   // Plaid is not released (#1030): no Plaid control unless the server has it on.
   const plaidEnabled = useQuery({ ...configQuery, enabled: isAdmin }).data?.plaid_enabled === true;
-  const formatTimestamp = useFormatTimestamp();
   // A removed connection (decision 207) offers nothing: no accounts to map,
   // no sync, no discovery read.
   const removed = connection.status === "disabled";
@@ -403,13 +402,17 @@ function ConnectionCard({
         <CardTitle as="h3" className="mb-0">Connection</CardTitle>
         <SyncNowButton sync={sync} connections={[connection]} hint={connectionScope(connection)} />
       </div>
-      <p className="text-sm text-muted-foreground">
-        {connection.last_fetch_at
-          ? `Last sync ${formatTimestamp(connection.last_fetch_at)}`
-          : "Not synced yet"}
+      {/* The account page's two sync fields, in the same words (#1489). */}
+      <Fields>
+        <Field label="Synced through">{providerName(connection.provider)}</Field>
+        <Field label="Last synced">
+          <LastSynced at={connection.last_fetch_at} />
+        </Field>
         {/* The 24 a day is the budget date-range fetches share (SimpleFIN Bridge's). */}
-        {connection.supports_refetch !== false && ` · ${connection.fetches_today} of 24 fetches used today`}
-      </p>
+        {connection.supports_refetch !== false && (
+          <Field label="Fetches today">{connection.fetches_today} of 24</Field>
+        )}
+      </Fields>
       {(groups.length > 0 || refused) && (
         <ul className="mt-3 flex flex-wrap gap-2 text-sm" aria-label="Connection summary">
           {refused && (

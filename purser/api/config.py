@@ -29,6 +29,8 @@ from purser.appsettings import SyncSchedule
 from purser.config import Settings, get_settings
 from purser.core import matching as core_matching
 from purser.db import DbSession
+from purser.investments.allocation import CLASSES
+from purser.live.topics import CLOCK, SETTINGS, live, not_live
 from purser.logging import get_logger
 
 log = get_logger(__name__)
@@ -85,6 +87,7 @@ class ConfigValues(BaseModel):
     grafana_url: str | None
     session_ttl_days: int
     session_idle_hours: int
+    grant_ttl_days: int
     audit_retention_days: int
     oidc_issuer: str | None
     oidc_client_id: str | None
@@ -97,6 +100,12 @@ class ConfigValues(BaseModel):
     # Crypto prices (#1211): none (default) | coinbase. No key.
     price_crypto_provider: str = "none"
     price_stale_days: int
+    # Performance benchmarks (#1344): the symbols the price job fetches for
+    # comparison, the first the default line.
+    price_benchmarks: list[str] = []
+    # The blended benchmark's class ETFs (#1347, decision 374): one symbol
+    # per asset class; a class left out has none.
+    price_class_benchmarks: dict[str, str] = {}
     # Feed freshness (#480): days a bank balance may age before feed.stale.
     feed_stale_days: int
     # The household time zone (#471, decision 105): an IANA name whose
@@ -264,6 +273,13 @@ class ConfigUpdate(BaseModel):
     grafana_url: str | None = None
     session_ttl_days: int | None = Field(None, ge=1, le=365)
     session_idle_hours: int | None = Field(None, ge=1, le=720)
+    grant_ttl_days: int | None = Field(
+        None,
+        ge=1,
+        le=3650,
+        description="How long a signed-in app (a native client) stays signed in without "
+        "being used, in days: each token refresh starts the count again.",
+    )
     audit_retention_days: int | None = Field(None, ge=7, le=3650)
     oidc_issuer: str | None = None
     oidc_client_id: str | None = None
@@ -282,6 +298,36 @@ class ConfigUpdate(BaseModel):
     # Write-only: stored Fernet-encrypted, never returned (only its presence).
     price_api_key: str | None = None
     price_stale_days: int | None = Field(None, ge=1, le=365)
+    price_benchmarks: list[str] | None = Field(
+        None,
+        description="Up to five symbols to compare investment performance with, the first "
+        "the default (an ETF such as SPY gives total return; an index such as GSPC.INDX is price "
+        "only). The daily price job fetches them; an empty list compares with nothing.",
+    )
+
+    @field_validator("price_benchmarks")
+    @classmethod
+    def _benchmarks(cls, v: list[str] | None) -> list[str] | None:
+        from purser.core.holdings import parse_benchmarks
+
+        return None if v is None else list(parse_benchmarks(v))
+
+    price_class_benchmarks: dict[str, str] | None = Field(
+        None,
+        description='The ETF each asset class is measured by in the benchmark "Your target '
+        'mix" (us_stocks, international_stocks, bonds, cash, real_estate, commodities, crypto, '
+        "other): the whole map, so a class left out or given an empty symbol has none. The "
+        "daily price job fetches the ETFs of the classes a stored target weights. "
+        "DELETE /config/price_class_benchmarks restores the defaults.",
+    )
+
+    @field_validator("price_class_benchmarks")
+    @classmethod
+    def _class_benchmarks(cls, v: dict[str, str] | None) -> dict[str, str] | None:
+        from purser.core.holdings import parse_class_benchmarks
+
+        return None if v is None else parse_class_benchmarks(v, CLASSES)
+
     feed_stale_days: int | None = Field(None, ge=1, le=90)
     timezone: str | None = Field(
         None, description="IANA time zone name (e.g. America/New_York); the ledger day follows it"
@@ -394,6 +440,7 @@ def _config_out(session: Session) -> ConfigOut:
             grafana_url=eff.grafana_url,
             session_ttl_days=eff.session_ttl_days,
             session_idle_hours=eff.session_idle_hours,
+            grant_ttl_days=eff.grant_ttl_days,
             audit_retention_days=eff.audit_retention_days,
             oidc_issuer=eff.oidc_issuer,
             oidc_client_id=eff.oidc_client_id,
@@ -403,6 +450,12 @@ def _config_out(session: Session) -> ConfigOut:
             price_fallback_provider=eff.price_fallback_provider,
             price_crypto_provider=eff.price_crypto_provider,
             price_stale_days=eff.price_stale_days,
+            price_benchmarks=list(eff.price_benchmarks),
+            price_class_benchmarks={
+                cls: eff.price_class_benchmarks[cls]
+                for cls in CLASSES
+                if cls in eff.price_class_benchmarks
+            },
             feed_stale_days=eff.feed_stale_days,
             timezone=eff.timezone,
             ask_before=appsettings.ask_before(),
@@ -436,6 +489,7 @@ def _config_out(session: Session) -> ConfigOut:
 
 
 @router.get("")
+@live(SETTINGS)
 def get_config(_: AdminToken, session: DbSession) -> ConfigOut:
     return _config_out(session)
 
@@ -526,6 +580,7 @@ class NetworkOut(BaseModel):
 
 
 @router.get("/network")
+@not_live("depends on the request")
 def get_network(_: AdminToken, request: Request) -> NetworkOut:
     """How Purser is reached, the address agents connect to, whether the
     address this request used is one agents can use (#632), and what this
@@ -917,6 +972,7 @@ class ClockOut(BaseModel):
 
 
 @clock_router.get("/clock")
+@live(SETTINGS, CLOCK)
 def get_clock(token: ReadToken) -> ClockOut:
     """The ledger day and the household time zone it follows (#471, decision
     105). Read scope: a client that dates a write (a share count, a position)

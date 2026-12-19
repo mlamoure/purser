@@ -1,12 +1,13 @@
 """Selling or disposing of a hand-valued asset; money put in vs gain (#569)."""
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
 from fastapi.testclient import TestClient
 
+from purser import clock
 from tests.conftest import today
 
 
@@ -120,6 +121,25 @@ class TestDispose:
         assert all(
             c["path"] != "expenses.adjustments" for c in admin_client.get("/categories").json()
         )
+
+    def test_a_sale_recorded_later_closes_on_its_as_of_day(self, admin_client: TestClient) -> None:
+        """#1221: the account's closed_at is the as_of day, not the day of the call."""
+        house = _house_with_history(admin_client)
+        done = admin_client.post(
+            f"/accounts/{house['id']}/dispose", json={"as_of": _day(20), "note": "Sold"}
+        )
+        assert done.status_code == 200, done.text
+        closed_at = _get(admin_client, house["id"])["closed_at"]
+        assert clock.ledger_date(datetime.fromisoformat(closed_at)).isoformat() == _day(20)
+
+        def worth(as_of: str) -> Decimal:
+            resp = admin_client.get("/networth", params={"as_of": as_of})
+            return Decimal(resp.json()["net_worth"])
+
+        # The asset counts up to the day before the sale and is zero from it on.
+        assert worth(_day(21)) == Decimal("600000.00")
+        assert worth(_day(20)) == Decimal("0")
+        assert worth(_day(0)) == Decimal("0")
 
     def test_a_write_off_takes_the_whole_value(self, admin_client: TestClient) -> None:
         car = _account(admin_client, "property", "Car")

@@ -12,12 +12,14 @@ from sqlalchemy.orm import Session
 
 from purser import assets, balances, clock, ledger, networth, reconciliation, starting_balance
 from purser.admin import security
-from purser.admin.auth import ReadToken, WriteToken
+from purser.admin.auth import ReadToken, WriteToken, require_admin
 from purser.api.disclosure import NOTHING, Emits, disclose
+from purser.api.positions import LotMethod
 from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
 from purser.feed.snapshot import BankSnapshot, account_snapshot
+from purser.live.topics import FEEDS, FINANCE, LEDGER, SCHEDULES, live
 from purser.models import Account, ApiToken, Connection
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
@@ -25,6 +27,29 @@ categories_router = APIRouter(prefix="/categories", tags=["categories"])
 
 
 DriftBasis = Literal["pending_inclusive", "posted_only"]
+
+
+FeedCostBasis = Literal["total", "per_share", "ignore"]  # importer.CostBasisIs
+
+
+def _feed_cost_basis(value: str) -> FeedCostBasis:
+    """The stored setting as the response Literal (the DB CHECK admits only
+    these three)."""
+    if value == "per_share":
+        return "per_share"
+    if value == "ignore":
+        return "ignore"
+    return "total"
+
+
+def _lot_method(value: str) -> LotMethod:
+    """The stored default lot method as the response Literal (the DB CHECK
+    admits only these three)."""
+    if value == "lifo":
+        return "lifo"
+    if value == "hifo":
+        return "hifo"
+    return "fifo"
 
 
 def _drift_basis(value: str | None) -> DriftBasis | None:
@@ -36,6 +61,44 @@ def _drift_basis(value: str | None) -> DriftBasis | None:
         return "posted_only"
     return None
 
+
+InvestmentKind = Literal[
+    "brokerage",
+    "stock_plan",
+    "traditional_ira",
+    "roth_ira",
+    "401k",
+    "roth_401k",
+    "hsa",
+    "529",
+    "other",
+]
+InvestmentGroup = Literal["brokerage", "retirement", "other"]
+TaxTreatment = Literal["taxable", "tax_deferred", "tax_free"]
+
+_INVESTMENT_KIND_HELP = (
+    "A brokerage (investment) account only (422 otherwise): what kind of account it is. "
+    "`401k` covers a 403(b) too. Setting it fills `investment_group` and `tax_treatment` "
+    "with the kind's own (brokerage and stock_plan: brokerage, taxable; traditional_ira and "
+    "401k: retirement, tax_deferred; roth_ira and roth_401k: retirement, tax_free; hsa and "
+    "529: other, tax_free; other: other, taxable) unless the same request sets them."
+)
+_INVESTMENT_GROUP_HELP = (
+    "A brokerage account only: the group it is shown under (Brokerage, Retirement, Other). "
+    "The kind fills it; set another for an account outside the US, or an HSA kept as "
+    "retirement money. Display and scoping only: no balance, value or net worth reads it."
+)
+_TAX_TREATMENT_HELP = (
+    "A brokerage account only: taxable, tax_deferred or tax_free. The kind fills it; set "
+    "another where the kind's own does not apply. Display and scoping only."
+)
+
+_LOT_METHOD_HELP = (
+    "A brokerage account only (422 otherwise): the lots a sale recorded in Purser draws on "
+    "when it names neither `lot_method` nor `lots` and every share is in a lot that day: "
+    "`fifo` (first in, the default), `lifo` (last in) or `hifo` (highest cost per share). A "
+    "sale with shares outside every lot, and a transfer out, still name their lots."
+)
 
 AssetKind = Literal["house", "land", "car", "boat", "rv", "jewelry", "art", "equipment", "other"]
 
@@ -101,6 +164,21 @@ class AccountOut(BaseModel):
     # feed's snapshots, or positions tracked by hand. Admin-set feed
     # configuration; always "feed" off brokerage.
     holdings_source: Literal["feed", "manual"] = "feed"
+    # What kind of investment account it is, its group and its tax type
+    # (#1343, decision 336): set on every brokerage account, null elsewhere.
+    investment_kind: InvestmentKind | None = Field(
+        default=None, description="A brokerage account's kind; null on other accounts."
+    )
+    investment_group: InvestmentGroup | None = Field(
+        default=None,
+        description="A brokerage account's group (brokerage, retirement, other); null on "
+        "other accounts.",
+    )
+    tax_treatment: TaxTreatment | None = Field(
+        default=None,
+        description="A brokerage account's tax type (taxable, tax_deferred, tax_free); null "
+        "on other accounts.",
+    )
     # A manually tracked brokerage account whose feed balance is its cash
     # (§7.3, decision 103): admin opt-in that puts it in the drift check.
     feed_balance_is_cash: bool = False
@@ -111,6 +189,17 @@ class AccountOut(BaseModel):
         description="Brokerage accounts whose holdings come from the feed: after each sync, "
         "post a labelled balance adjustment so cash plus holdings equal the broker's balance. "
         "Always false on other accounts.",
+    )
+    lot_method: LotMethod = Field(
+        default="fifo",
+        description=_LOT_METHOD_HELP + " Always `fifo` off brokerage.",
+    )
+    feed_cost_basis: FeedCostBasis = Field(
+        default="total",
+        description="What the feed's cost basis is when it is neither shares x purchase price "
+        "nor the purchase price itself (decision 339): `total` (the holding's whole basis, "
+        "SimpleFIN's convention), `per_share` (Purser multiplies it by the shares) or `ignore` "
+        "(the basis is unknown). Always `total` off brokerage. Admin-set feed configuration.",
     )
     balance: PlainDecimal | None = None
     # Holdings overlay (DESIGN §8, decision 50): open brokerage accounts
@@ -182,8 +271,13 @@ class AccountOut(BaseModel):
             feed_invert=a.feed_invert,
             drift_basis_override=_drift_basis(a.drift_basis_override),
             holdings_source="manual" if a.holdings_source == "manual" else "feed",
+            investment_kind=a.investment_kind,
+            investment_group=a.investment_group,
+            tax_treatment=a.tax_treatment,
+            lot_method=_lot_method(a.lot_method),
             feed_balance_is_cash=a.feed_balance_is_cash,
             balance_true_up=a.balance_true_up,
+            feed_cost_basis=_feed_cost_basis(a.feed_cost_basis),
             balance=balance,
             balance_method=balance_method,
             balance_as_of=balance_as_of,
@@ -240,6 +334,20 @@ class AccountCreate(BaseModel):
         description="A hand-valued asset only: how many days its value may go without an "
         "update before Purser calls it stale (`asset.stale`, `whats_new`).",
     )
+    investment_kind: InvestmentKind | None = Field(
+        default=None, description=_INVESTMENT_KIND_HELP + " Omitted: `brokerage`."
+    )
+    investment_group: InvestmentGroup | None = Field(
+        default=None, description=_INVESTMENT_GROUP_HELP
+    )
+    tax_treatment: TaxTreatment | None = Field(default=None, description=_TAX_TREATMENT_HELP)
+    holdings_source: Literal["feed", "manual"] | None = Field(
+        default=None,
+        description="A brokerage account only: `manual` creates it as an account whose "
+        "positions are entered in Purser, priced daily (the same as creating it and then "
+        "setting `holdings_source` with PATCH, in one step and one audit row). Omitted or "
+        "`feed`: its holdings come from the feed once one is mapped onto it.",
+    )
 
 
 class CategoryUpdate(BaseModel):
@@ -261,11 +369,20 @@ class AccountUpdate(BaseModel):
     too; a plain bool, so absent/None simply leaves it unchanged.
     ``drift_basis_override`` (§7.3, decision 83) is admin-only as well, with
     ``feed_start``'s explicit-null-clears rule. ``holdings_source`` (§8,
-    decision 88) and ``feed_balance_is_cash`` (§7.3, decision 103) are
-    admin-only too; absent/None leaves them unchanged. ``min_balance`` (§3.4,
+    decision 88), ``feed_balance_is_cash`` (§7.3, decision 103) and
+    ``feed_cost_basis`` (§8, decision 339) are admin-only too; absent/None
+    leaves them unchanged. ``min_balance`` (§3.4,
     #466) and ``credit_limit`` are write scope, with the explicit-null-clears rule."""
 
     name: str | None = Field(default=None, min_length=1)
+    type: Literal["checking", "savings", "cash"] | None = Field(
+        default=None,
+        description="Change the account's type among `checking`, `savings` and `cash`, which "
+        "behave alike: it changes the account's icon and nothing in its register, balances or "
+        "forecast. Only a checking, savings or cash account takes it (422 otherwise): a "
+        "credit card, loan, property or brokerage account keeps the type it was created with. "
+        "Absent leaves it unchanged. Write scope.",
+    )
     description: str | None = None
     hidden: bool | None = None
     feed_start: date | None = None
@@ -335,6 +452,17 @@ class AccountUpdate(BaseModel):
         "leave the account overstated. On by default; false stops future adjustments (past "
         "ones stay). Absent leaves it unchanged. Write scope.",
     )
+    feed_cost_basis: FeedCostBasis | None = Field(
+        default=None,
+        description="A brokerage account only (422 otherwise): how its feed sends a holding's "
+        "cost basis. A cost basis within cent-rounding of shares x purchase price is the "
+        "total, and one equal to the purchase price is per share. Otherwise this says what the "
+        "feed's cost basis is: `total` (the default, SimpleFIN's convention), `per_share` "
+        "(multiplied by the shares) or `ignore` (stored as unknown, so no gain is shown). "
+        "With no cost basis, shares x purchase price is used, except under `ignore`. It "
+        "applies from the next sync; `purser admin rederive-feed-basis` re-reads the stored "
+        "history. Absent leaves it unchanged. Admin scope.",
+    )
     asset_kind: AssetKind | None = Field(
         default=None,
         description="A hand-valued asset (type property) only: what it is, a label and an "
@@ -358,6 +486,21 @@ class AccountUpdate(BaseModel):
         description="A hand-valued asset only: how many days its value may go without an "
         "update before Purser calls it stale (`asset.stale`, `whats_new`). An explicit null "
         "turns the reminder off; absent leaves it unchanged.",
+    )
+    investment_kind: InvestmentKind | None = Field(
+        default=None,
+        description=_INVESTMENT_KIND_HELP + " Absent leaves it unchanged. Write scope.",
+    )
+    investment_group: InvestmentGroup | None = Field(
+        default=None,
+        description=_INVESTMENT_GROUP_HELP + " Absent leaves it unchanged. Write scope.",
+    )
+    tax_treatment: TaxTreatment | None = Field(
+        default=None, description=_TAX_TREATMENT_HELP + " Absent leaves it unchanged. Write scope."
+    )
+    lot_method: LotMethod | None = Field(
+        default=None,
+        description=_LOT_METHOD_HELP + " Absent leaves it unchanged. Write scope.",
     )
     secured_by_id: uuid.UUID | None = Field(
         default=None,
@@ -526,6 +669,7 @@ def _account_out(session: Session, account: Account, token: ApiToken) -> Account
 
 
 @router.get("", dependencies=[disclose(Emits(amount=("[].credit_limit",)))])
+@live(*FINANCE, FEEDS)
 def list_accounts(
     token: ReadToken,
     session: DbSession,
@@ -579,6 +723,7 @@ class AccountDetailOut(AccountOut):
 
 
 @router.get("/{account_id}", dependencies=[disclose(Emits(amount=("credit_limit",)))])
+@live(*FINANCE, FEEDS)
 def get_account(account_id: uuid.UUID, token: ReadToken, session: DbSession) -> AccountDetailOut:
     today = clock.ledger_today()
     consistent_read(session)
@@ -629,6 +774,7 @@ class StatementCycleOut(BaseModel):
     # an amount the caller can ask to leave out.
     dependencies=[disclose(Emits(amount=("statements[].owed",)))],
 )
+@live(LEDGER, SCHEDULES)
 def statement_cycle(
     account_id: uuid.UUID, token: ReadToken, session: DbSession
 ) -> StatementCycleOut:
@@ -660,6 +806,7 @@ class BalanceAsOf(BaseModel):
 
 
 @router.get("/{account_id}/balance", dependencies=[disclose(NOTHING)])
+@live(*FINANCE)
 def balance_as_of(
     account_id: uuid.UUID,
     token: ReadToken,
@@ -732,6 +879,7 @@ _SERIES_MAX_POINTS = 5000
     # A collapsed (withhold=amount) point has no delta or transaction id.
     response_model_exclude_none=True,
 )
+@live(*FINANCE)
 def balance_series(
     request: Request,
     account_id: uuid.UUID,
@@ -840,6 +988,7 @@ class BalanceHistoryOut(BaseModel):
 
 
 @router.get("/{account_id}/balance/history", dependencies=[disclose(NOTHING)])
+@live(*FINANCE)
 def balance_history(
     account_id: uuid.UUID,
     token: ReadToken,
@@ -866,40 +1015,22 @@ def balance_history(
         raise _handle(exc) from exc
     if account.is_virtual:
         raise HTTPException(422, f"{account.path} is a category; balances apply to real accounts")
-    window_end = end or clock.ledger_today()
-    first = networth.account_first_activity(session, account)
-    ranges = networth.offered_ranges(first, window_end)
-    label: str | None = None
-    if start is not None:
-        window_start = start
-    else:
-        # A window the history does not cover draws the same as all, and
-        # answers as all (#1208).
-        label = range_ if range_ in ranges else "all"
-        window_start = networth.chart_window_start(label, window_end, first)
-    if window_end < window_start:
-        raise HTTPException(422, "end must be >= start")
-
-    history = networth.account_balance_history(
-        session, account, start=window_start, end=window_end, max_points=max_points
-    )
+    try:
+        chart = networth.account_chart_history(
+            session, account, range_=range_, start=start, end=end, max_points=max_points
+        )
+    except ledger.LedgerError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    history = chart.history
 
     def point(p: tuple[date, Decimal] | None) -> HistoryPoint | None:
         return HistoryPoint(date=p[0], balance=p[1]) if p is not None else None
-
-    # A forecast replaces today's sampled value. If it was the minimum,
-    # a coarser sampling interval could otherwise hide the earlier low.
-    low_before_end = None
-    if history.interval_days > 1 and history.low is not None and history.low[0] == history.end:
-        low_before_end, _ = networth.account_window_extremes(
-            session, account, start=history.start, end=history.end - timedelta(days=1)
-        )
 
     return BalanceHistoryOut(
         account_id=account.id,
         path=account.path,
         currency=account.currency.strip(),
-        range=label,
+        range=chart.label,
         start=history.start,
         end=history.end,
         method=history.method,
@@ -909,10 +1040,10 @@ def balance_history(
         change=history.change,
         change_pct=history.change_pct,
         low=point(history.low),
-        low_before_end=point(low_before_end),
+        low_before_end=point(chart.low_before_end),
         high=point(history.high),
         first_activity=history.first_activity,
-        ranges=ranges,
+        ranges=chart.ranges,
     )
 
 
@@ -940,6 +1071,10 @@ def create_account(body: AccountCreate, token: WriteToken, session: DbSession) -
             external_id=body.external_id,
             min_balance=body.min_balance,
             description=body.description,
+            investment_kind=body.investment_kind,
+            investment_group=body.investment_group,
+            tax_treatment=body.tax_treatment,
+            holdings_source=body.holdings_source,
             actor_token_id=token.id,
         )
         if account.type in assets.ASSET_TYPES and asset_fields:
@@ -987,14 +1122,15 @@ def update_account(
     session: DbSession,
     background_tasks: BackgroundTasks,
 ) -> AccountOut:
-    """Rename / re-describe / hide / move a real account, or change its thresholds.
+    """Rename / re-describe / hide / move a real account, change its thresholds, or change
+    its type among checking, savings and cash.
 
     ``min_balance`` sets (or, with null, clears) the floor the nightly
     forecast scan checks. ``credit_limit`` sets or clears a card's limit. A new ``path`` moves the
     account and every account beneath it, keeping their relative paths; the
     move is audited (`account.move`) and emits `account.moved`. Balances and
     history are unaffected: transactions point at accounts by id."""
-    # feed_start/feed_invert/drift_basis_override/holdings_source are feed
+    # feed_start/feed_invert/drift_basis_override/holdings_source/feed_cost_basis are feed
     # configuration — admin, like connect/discovered/map (§7.1); rename/
     # describe/hide stay write-scope. Field-conditional check because they
     # ride the existing account-update surface (#154). holdings_source changes
@@ -1005,10 +1141,16 @@ def update_account(
     holdings_source_set = "holdings_source" in body.model_fields_set
     min_balance_set = "min_balance" in body.model_fields_set
     cash_flag_set = "feed_balance_is_cash" in body.model_fields_set
+    cost_basis_set = "feed_cost_basis" in body.model_fields_set
     if (
-        feed_start_set or feed_invert_set or drift_basis_set or holdings_source_set or cash_flag_set
-    ) and not security.is_admin(token.scopes):
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "requires scope: admin")
+        feed_start_set
+        or feed_invert_set
+        or drift_basis_set
+        or holdings_source_set
+        or cash_flag_set
+        or cost_basis_set
+    ):
+        require_admin(token, session)
     try:
         account = ledger.update_account(
             session,
@@ -1028,9 +1170,15 @@ def update_account(
             credit_limit_set="credit_limit" in body.model_fields_set,
             feed_balance_is_cash=body.feed_balance_is_cash,
             balance_true_up=body.balance_true_up,
+            feed_cost_basis=body.feed_cost_basis,
             path=body.path,
             statement_close_day=body.statement_close_day,
             statement_close_day_set="statement_close_day" in body.model_fields_set,
+            investment_kind=body.investment_kind,
+            investment_group=body.investment_group,
+            tax_treatment=body.tax_treatment,
+            lot_method=body.lot_method,
+            account_type=body.type,
             actor_token_id=token.id,
         )
         asset_set = {
@@ -1171,6 +1319,10 @@ class ReconcileResult(BaseModel):
     last_reconciled_on: date = Field(
         description="The account's last reconciled date once this commits (information only)."
     )
+    rows_cleared: int = Field(
+        description="Posted rows dated on or before as_of that no bank row backs, which the "
+        "reconcile marks cleared (or, with dry_run, would mark)."
+    )
     dry_run: bool
 
 
@@ -1194,7 +1346,9 @@ def reconcile_account(
     split or accepted (``POST /transactions/{id}/accept-adjustment``), so a
     person sees it. When the register already matches, nothing is posted and
     the reconcile is still recorded. Either way an ``account.reconciled``
-    event is emitted.
+    event is emitted. Every posted row on the account dated on or before
+    ``as_of`` that no bank row backs is marked cleared (``rows_cleared``);
+    unmark one with ``PUT /transactions/{tx_id}/cleared``.
 
     Any date, any number of times: the same date again posts whatever
     difference remains, so a retry of the same figure posts nothing. An
@@ -1232,6 +1386,7 @@ def reconcile_account(
         category=outcome.category_path,
         balance_today=outcome.balance_today,
         last_reconciled_on=outcome.last_reconciled_on,
+        rows_cleared=len(outcome.cleared),
         dry_run=outcome.dry_run,
     )
 
@@ -1285,7 +1440,7 @@ _STARTING_BALANCE_REFUSED = {
     "description": "The bank's balance cannot be used. `detail.code` names why: "
     "`account_type` (not a checking, savings, cash or credit-card account), `not_connected`, "
     "`connection_disabled`, `account_closed`, `no_snapshot`, `account_missing`, "
-    "`ambiguous_account`, `no_bank_balance`, `currency_unknown`, `currency_mismatch`, "
+    "`ambiguous_account`, `no_bank_balance`, `currency_mismatch`, "
     "`stale_balance` (sync the connection first)."
 }
 
@@ -1359,6 +1514,7 @@ def remove_starting_balance(
 
 
 @categories_router.get("", dependencies=[disclose(NOTHING)])
+@live(LEDGER)
 def list_categories(token: ReadToken, session: DbSession) -> list[AccountOut]:
     # Categories only: a system virtual account (equity.securities, the other
     # side of a trade's cash, decision 103) is not one anyone picks.
@@ -1423,6 +1579,7 @@ def delete_category(category_id: uuid.UUID, token: WriteToken, session: DbSessio
 
 
 @categories_router.get("/{subtree}/rollup", dependencies=[disclose(NOTHING)])
+@live(LEDGER, SCHEDULES)
 def category_rollup(
     subtree: str,
     token: ReadToken,

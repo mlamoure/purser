@@ -41,12 +41,14 @@ import { formatDate } from "../lib/dates";
 import type { components } from "../api/schema";
 import { Badge, Button, ErrorText, Input, Label, Table, Td, Th } from "./ui";
 import SplitEditor from "./SplitEditor";
-import { Explainer, Hint } from "./Tooltip";
+import { DetailCard, Explainer, Hint } from "./Tooltip";
+import { RecommendedMatchBody, RecommendedSplitBody, RecommendedTransferBody } from "./Recommended";
 import PaidPicker from "./PaidPicker";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
 import CategorySelect from "./CategorySelect";
 import { LinkRuleOptions } from "./LinkRule";
-import { useAccountNames, usePathNames } from "../lib/names";
+import { accountNamesQuery, useAccountNames, usePathNames } from "../lib/names";
+import MatchEvidence from "./MatchEvidence";
 
 export type SuggestionOut = components["schemas"]["SuggestionOut"];
 type Decision = components["schemas"]["DecisionRequest"];
@@ -464,7 +466,7 @@ type SplitDraft = {
   lines: { target: string; amount: string; memo: string | null; backing_ids: string[] }[];
 };
 
-/** A split suggestion (#590): "split like last time?" for a new bank row
+/** A recommended split (#590, named so since #1486) for a new bank row
  * from a payee you (or your agent) split before for a close amount. The lines
  * are that split's, with the difference in amount on its largest category line;
  * an account line names the one bank row that backs it exactly, when there
@@ -572,13 +574,25 @@ function SplitCard({
       <div className="mt-3 flex flex-wrap gap-2">
         {!rejecting && !editing && (
           <>
-            <Button
-              size="sm"
-              disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+            <DetailCard
+              card={
+                <RecommendedSplitBody
+                  lines={draft.lines}
+                  accountPath={draft.account}
+                  source={{ amount: draft.template_amount, payee: draft.payee, schedule: draft.schedule }}
+                  pathName={pathName}
+                  hint="Splits the row into these lines."
+                />
+              }
             >
-              Split like this
-            </Button>
+              <Button
+                size="sm"
+                disabled={decide.isPending}
+                onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}
+              >
+                Split like this
+              </Button>
+            </DetailCard>
             <Button size="sm" variant="outline" onClick={() => setEditing(true)}>
               Edit…
             </Button>
@@ -639,6 +653,8 @@ function TransferPairCard({
   const qc = useQueryClient();
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as TransferPairDraft;
+  const accounts = useQuery(accountNamesQuery);
+  const currency = accounts.data?.find((account) => account.path === draft.from_account)?.currency;
   const [rejecting, setRejecting] = useState(false);
   const [linking, setLinking] = useState(false);
   const { decide, error } = useDecide(suggestion.id, () => {
@@ -655,37 +671,15 @@ function TransferPairCard({
 
   return (
     <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
-      <Table className="mt-2 text-xs">
-        <thead>
-          <tr>
-            <Th />
-            <Th>Account</Th>
-            <Th>Date</Th>
-            <Th>Bank text</Th>
-            <Th className="text-right">Amount</Th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <Td>Leaves</Td>
-            <Td>{accountName(draft.from_account)}</Td>
-            <Td>{formatDate(draft.outgoing_date)}</Td>
-            <Td className="max-w-56 truncate">{draft.outgoing_description ?? ""}</Td>
-            <Td className="text-right">{formatMoney(negateMoney(draft.amount))}</Td>
-          </tr>
-          <tr>
-            <Td>Arrives</Td>
-            <Td>{accountName(draft.to_account)}</Td>
-            <Td>{formatDate(draft.incoming_date)}</Td>
-            <Td className="max-w-56 truncate">{draft.incoming_description ?? ""}</Td>
-            <Td className="text-right">{formatMoney(draft.amount)}</Td>
-          </tr>
-        </tbody>
-      </Table>
-      <p className="mt-1 text-xs text-muted-foreground">
-        {gap} · exactly opposite amounts, but no transfer signal links them on its own
-      </p>
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h4 className="font-semibold">Possible transfer</h4>
+        <Badge>Equal and opposite amounts</Badge>
+      </div>
+      <p className="mt-1 text-xs text-muted-foreground">{gap}</p>
+      <MatchEvidence rows={[
+        { source: "Leaves", date: draft.outgoing_date, description: <><strong>{accountName(draft.from_account)}</strong><br />{draft.outgoing_description}</>, amount: formatMoney(negateMoney(draft.amount), { currency }) },
+        { source: "Arrives", date: draft.incoming_date, description: <><strong>{accountName(draft.to_account)}</strong><br />{draft.incoming_description}</>, amount: formatMoney(draft.amount) },
+      ]} />
       <Link
         className="mt-2 inline-block text-xs underline"
         to={`/selection?id=${draft.outgoing_id}&id=${draft.incoming_id}`}
@@ -693,7 +687,7 @@ function TransferPairCard({
         Inspect both transactions
       </Link>
       <p className="mt-2 text-xs text-muted-foreground">
-        Equal amounts and nearby dates do not prove a transfer. Check both bank descriptions;
+        Equal amounts and nearby dates do not prove a transfer. Check both rows' bank text;
         purchases, refunds and investment allocations can coincide.
       </p>
       <p className="mt-1 text-xs text-muted-foreground">
@@ -717,9 +711,25 @@ function TransferPairCard({
       <div className="mt-3 flex flex-wrap gap-2">
         {!rejecting && !linking && (
           <>
-            <Button size="sm" disabled={decide.isPending} onClick={() => setLinking(true)}>
-              Link as transfer…
-            </Button>
+            <DetailCard
+              card={
+                <RecommendedTransferBody
+                  side={{
+                    direction: "to",
+                    account: accountName(draft.to_account),
+                    date: draft.incoming_date,
+                    text: draft.incoming_description,
+                    amount: draft.amount,
+                  }}
+                  currency={currency}
+                  hint="Links the two rows as one transfer."
+                />
+              }
+            >
+              <Button size="sm" disabled={decide.isPending} onClick={() => setLinking(true)}>
+                Link as transfer…
+              </Button>
+            </DetailCard>
             <Button
               size="sm"
               variant="ghost"
@@ -756,10 +766,11 @@ function TransferPairCard({
   );
 }
 
-type MatchDraft = {
+export type MatchDraft = {
   expected_id: string;
   posted_id: string;
   account: string;
+  account_name?: string | null;
   label: string;
   expected_date: string;
   expected_amount: string;
@@ -787,7 +798,7 @@ function daysBetween(from: string, to: string): number {
  * (#705): "$587.13 less (55%) · 1 day early". `large` is a difference of a
  * quarter of the scheduled amount or more — the server's variance threshold —
  * which the card colours and the bulk confirm leaves to the person. */
-export function matchDifference(draft: MatchDraft): { text: string; large: boolean } {
+export function matchDifference(draft: MatchDraft, currency?: string): { text: string; large: boolean } {
   const more = sumMoney([absMoney(draft.posted_amount), negateMoney(absMoney(draft.expected_amount))]);
   const sign = moneySign(more);
   const percent = percentOf(more, draft.expected_amount);
@@ -795,7 +806,7 @@ export function matchDifference(draft: MatchDraft): { text: string; large: boole
   const amount =
     sign === 0
       ? "Same amount"
-      : `${formatMoney(absMoney(more))} ${sign > 0 ? "more" : "less"}` +
+      : `${formatMoney(absMoney(more), { currency })} ${sign > 0 ? "more" : "less"}` +
         (percent !== null && percent >= 10 ? ` (${percent}%)` : "");
   const days = daysBetween(draft.expected_date, draft.posted_date);
   const when =
@@ -807,9 +818,24 @@ export function matchDifference(draft: MatchDraft): { text: string; large: boole
  * what to check (#705): an estimate or a difference speaks for itself. */
 const REASON_TEXT: Record<string, string> = {
   ambiguous: "Another bank transaction looks just as likely.",
-  payee: "The bank's description doesn't match the payee.",
+  payee: "The bank's text doesn't name it the same way.",
   price_changed: "The amount changed: the bank posted a different amount than expected.",
 };
+
+/** The bank's text a payee rule can remember (decision 397): the first
+ * run of consecutive words without a digit, since bank text leads with the
+ * merchant ("CHIPOTLE 2419 DENVER CO" is "CHIPOTLE"). Words with digits
+ * change from one payment to the next (reference numbers, dates, store
+ * numbers), and a run of the row's own words is one the row passes as a
+ * "contains" rule, which joining the words around a number is not. */
+export function rememberedBankText(text: string): string {
+  const run: string[] = [];
+  for (const word of text.split(/\s+/).filter(Boolean)) {
+    if (!/\d/.test(word)) run.push(word);
+    else if (run.length > 0) break;
+  }
+  return run.join(" ");
+}
 
 /** A certain match the household option holds for approval (#1047): said so,
  * and still confirmable in bulk, since nothing argues against it. */
@@ -1062,6 +1088,8 @@ function MatchCard({
   const qc = useQueryClient();
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as MatchDraft;
+  const accounts = useQuery(accountNamesQuery);
+  const currency = accounts.data?.find((account) => account.path === draft.account)?.currency;
   const [outcome, setOutcome] = useState<MatchOutcome | "picked" | null>(decidedOutside ?? null);
   const [offer, setOffer] = useState<AmountMatchOffer | null>(null);
   const [priceOffer, setPriceOffer] = useState<PriceChangeOffer | null>(null);
@@ -1128,61 +1156,64 @@ function MatchCard({
     },
     onError: (e: Error) => setError(e.message),
   });
-  const difference = matchDifference(draft);
+  const difference = matchDifference(draft, currency);
   const reason =
     draft.reason === "recommend"
       ? RECOMMEND_TEXT
-      : draft.reason
-        ? REASON_TEXT[draft.reason]
-        : undefined;
+      : draft.reason === "payee"
+        ? `Purser isn't sure this is ${draft.label}. ${REASON_TEXT.payee}`
+        : draft.reason
+          ? REASON_TEXT[draft.reason]
+          : undefined;
+  // A card asking about the payee can remember the bank's text as the
+  // schedule's rule, in its editor beside the preview (decision 397).
+  const bankText =
+    draft.reason === "payee" && draft.schedule_id
+      ? rememberedBankText(draft.posted_description ?? "")
+      : "";
   const busy = decide.isPending || undo.isPending || pick.isPending;
 
   return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-        <span className="font-medium">{draft.label}</span>
-        <span className="text-xs text-muted-foreground">{accountName(draft.account)}</span>
-      </div>
-      <Table className="mt-2 text-xs">
-        <thead className="sr-only">
-          <tr>
-            <Th>Row</Th>
-            <Th>Date</Th>
-            <Th>Description</Th>
-            <Th>Amount</Th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr>
-            <Td className="w-20 text-muted-foreground">Scheduled</Td>
-            <Td className="w-28 whitespace-nowrap">{formatDate(draft.expected_date)}</Td>
-            <Td className="text-muted-foreground">{draft.note ?? ""}</Td>
-            <Td className="text-right">
-              {draft.amount_estimated ? (
-                <EstimatedAmount value={draft.expected_amount} />
-              ) : (
-                formatMoney(draft.expected_amount)
-              )}
-            </Td>
-          </tr>
-          <tr>
-            <Td className="w-20 text-muted-foreground">Bank</Td>
-            <Td className="w-28 whitespace-nowrap">{formatDate(draft.posted_date)}</Td>
-            <Td className="text-muted-foreground">{draft.posted_description ?? ""}</Td>
-            <Td className="text-right">{formatMoney(draft.posted_amount)}</Td>
-          </tr>
-        </tbody>
-      </Table>
-      <p className={`mt-1 text-xs ${difference.large ? "text-warning" : "text-muted-foreground"}`}>
-        {difference.text}
-      </p>
-      {reason && <p className="mt-1 text-xs text-warning">{reason}</p>}
+    <article className="min-w-0 break-words rounded-lg border border-border bg-card p-3 text-sm sm:p-4">
+      <header>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h4 className="font-semibold">{draft.label}</h4>
+          <Badge variant={difference.large || REASON_TEXT[draft.reason ?? ""] ? "amber" : "default"}>
+            {draft.reason === "ambiguous" ? "Competing match"
+              : draft.reason === "payee" ? "Check bank text"
+              : draft.reason === "price_changed" ? "Price changed"
+              : draft.reason === "recommend" && draft.variance && moneySign(draft.variance) === 0 ? "Amount and payee match"
+              : draft.variance && moneySign(draft.variance) === 0 ? "Same amount" : "Amount differs"}
+          </Badge>
+        </div>
+        <p className="mt-1 text-xs text-muted-foreground">
+          <span>{draft.account_name ?? accountName(draft.account)}</span> ·{" "}
+          <span className={difference.large ? "text-warning" : undefined}>{difference.text}</span>
+        </p>
+      </header>
+      <MatchEvidence rows={[
+        {
+          source: "Scheduled",
+          date: draft.expected_date,
+          description: draft.note ?? draft.label,
+          amount: draft.amount_estimated ? <EstimatedAmount value={draft.expected_amount} currency={currency} /> : formatMoney(draft.expected_amount, { currency }),
+        },
+        {
+          source: "Bank",
+          date: draft.posted_date,
+          description: draft.posted_description,
+          amount: formatMoney(draft.posted_amount, { currency }),
+        },
+      ]} />
+      {reason && <p className="mt-2 text-xs text-warning">{reason}</p>}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {outcome === null && (
           <>
-            <Button size="sm" disabled={busy} onClick={() => decide.mutate("accept")}>
-              Confirm
-            </Button>
+            <DetailCard card={<MatchPreview draft={draft} currency={currency} />}>
+              <Button size="sm" disabled={busy} onClick={() => decide.mutate("accept")}>
+                Confirm match
+              </Button>
+            </DetailCard>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => decide.mutate("reject")}>
               Not this one
             </Button>
@@ -1210,6 +1241,14 @@ function MatchCard({
           </>
         )}
         {outcome === "picked" && <span role="status">Matched to the transaction you picked.</span>}
+        {bankText && (
+          <Link
+            className="text-xs underline"
+            to={`/schedules?edit=${draft.schedule_id}&payee_text=${encodeURIComponent(bankText)}`}
+          >
+            Remember this bank text
+          </Link>
+        )}
         <Link
           className="ml-auto text-xs underline"
           to={`/selection?id=${draft.expected_id}&id=${draft.posted_id}`}
@@ -1232,7 +1271,37 @@ function MatchCard({
         </div>
       )}
       {error && <ErrorText>{error}</ErrorText>}
-    </div>
+    </article>
+  );
+}
+
+/** What confirming a match card makes of the bank row (#1486): the same
+ * preview as the register's Recommended match. Its category or lines come
+ * from the proposal's read, asked for only when the preview opens. */
+function MatchPreview({ draft, currency }: { draft: MatchDraft; currency?: string }) {
+  const pathName = usePathNames();
+  const proposed = useQuery({
+    queryKey: ["proposed-matches"],
+    queryFn: async () => (await api.GET("/matching/proposed")).data ?? [],
+  });
+  const live = proposed.data?.find((m) => m.expected_id === draft.expected_id && m.posted_id === draft.posted_id);
+  return (
+    <RecommendedMatchBody
+      match={{
+        schedule_name: live?.schedule_name ?? null,
+        expected_payee: draft.label,
+        expected_description: null,
+        expected_date: draft.expected_date,
+        expected_amount: draft.expected_amount,
+        variance: draft.variance,
+        expected_category: live?.expected_category ?? null,
+        expected_lines: live?.expected_lines ?? [],
+      }}
+      accountPath={draft.account}
+      currency={currency}
+      pathName={pathName}
+      hint="Confirm settles it."
+    />
   );
 }
 
@@ -1430,8 +1499,8 @@ type TradeRuleDraft = {
 
 const MATCH_FIELD_LABEL: Record<TradeRuleDraft["match_field"], string> = {
   payee: "payee",
-  description: "description",
-  payee_or_description: "payee or description",
+  description: "bank text",
+  payee_or_description: "payee or bank text",
 };
 const MATCH_MODE_LABEL: Record<TradeRuleDraft["match_mode"], string> = {
   equals: "is",
@@ -1568,9 +1637,9 @@ function TradeRuleCard({
                 setEdits({ ...edits, match_field: e.target.value as TradeRuleDraft["match_field"] })
               }
             >
-              <option value="payee_or_description">payee or description</option>
+              <option value="payee_or_description">payee or bank text</option>
               <option value="payee">payee</option>
-              <option value="description">description</option>
+              <option value="description">bank text</option>
             </select>
           </div>
           <div>

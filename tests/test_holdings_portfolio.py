@@ -104,3 +104,31 @@ def test_read_scope_is_enough(admin_client: TestClient) -> None:
     minted = admin_client.post("/tokens", json={"name": "reader", "scopes": ["read"]}).json()
     headers = {"Authorization": f"Bearer {minted['token']}"}
     assert admin_client.get("/holdings/portfolio", headers=headers).status_code == 200
+
+
+def test_a_description_line_reads_with_a_period(admin_client: TestClient) -> None:
+    """A feed that sends a description in place of a ticker (#1344): the
+    read with a period still answers, and that line has no performance."""
+    ticker = _sym("V")
+    description = f"College Portfolio 20{uuid.uuid4().hex[:2]} (Index)"
+    with db.get_sessionmaker()() as session:
+        plan = _feed_account(session)
+        _row(session, plan.id, _ago(30), ticker, "10", "500")
+        _row(session, plan.id, _ago(30), description, "3", "300")
+        _row(session, plan.id, _ago(1), ticker, "10", "550")
+        _row(session, plan.id, _ago(1), description, "3", "330")
+        session.commit()
+        plan_id = str(plan.id)
+
+    for group_by in ("account", "holding", "tax_treatment"):
+        resp = admin_client.get(
+            "/holdings/portfolio",
+            params={"period": "1y", "benchmark": "none", "group_by": group_by},
+        )
+        assert resp.status_code == 200, (group_by, resp.text)
+
+    body = admin_client.get(
+        "/holdings/portfolio", params={"period": "1y", "benchmark": "none"}
+    ).json()
+    lines = _lines(body, plan_id)
+    assert lines[description]["performance"] is None

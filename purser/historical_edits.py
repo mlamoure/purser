@@ -71,7 +71,7 @@ class HistoricalEditIn(BaseModel):
     amount: Decimal | None = Field(default=None, decimal_places=4, max_digits=20)
     date: date_type | None = None
     payee: str | None = None
-    description: str | None = None
+    # No description: it is the bank's text, not edited by hand (decision 413).
     category: str | None = None
     lines: list[EditLine] | None = Field(default=None, min_length=2, max_length=splits.MAX_LINES)
     source_ids: list[UID] = Field(default_factory=list, max_length=splits.MAX_LINES)
@@ -253,7 +253,6 @@ def _inspect(session: Session, anchor: UID, edit: HistoricalEditIn) -> Impact:
             edit.amount,
             edit.date,
             edit.payee,
-            edit.description,
             edit.category,
             edit.lines,
         )
@@ -469,7 +468,11 @@ def _correct(
     specs: list[core.PostingSpec],
     split: UID | None,
     edit: HistoricalEditIn | None = None,
+    *,
+    description: str | None = None,
 ) -> Transaction:
+    """``description``: bank text the ledger itself rewrites (an import's
+    override); no person's edit carries one (decision 413)."""
     children = _children(session, row)
     head = ledger.reverse_and_replace_with_specs(
         session,
@@ -478,7 +481,7 @@ def _correct(
         replacement_specs=specs,
         split_account_id=split,
         date=edit.date if edit else None,
-        description=edit.description if edit else None,
+        description=description,
         payee_name=edit.payee if edit else None,
         origin=core.Origin(row.origin)
         if edit and not (edit.lines or edit.category or edit.amount is not None)

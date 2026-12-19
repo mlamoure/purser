@@ -12,7 +12,10 @@ encrypted at rest and write-only through the API.
 
 Overrides are cached per-process for CACHE_TTL_SECONDS (session auth reads
 them on every request). Writers must commit and then call ``invalidate()``;
-the /config API layer does both.
+the /config API layer does both. Every other serve process drops its copy
+when the commit's live notice reaches it (``live.hub``, #1435, decision
+376), so a write is seen everywhere within the notice's delivery; the TTL
+bounds what a process without a listener (``purser worker``) can miss.
 """
 
 import json
@@ -71,6 +74,8 @@ OVERLAY_KEYS = (
     "grafana_url",
     "session_ttl_days",
     "session_idle_hours",
+    # A signed-in device's sliding lifetime (#1330).
+    "grant_ttl_days",
     "audit_retention_days",
     # OIDC is runtime-editable (issue #105): OidcClient is built per request
     # and password login is independent, so a bad value can't lock anyone out.
@@ -92,6 +97,10 @@ OVERLAY_KEYS = (
     # The crypto price provider (#1211, decision 239): none | coinbase.
     "price_crypto_provider",
     "price_stale_days",
+    # Performance benchmarks (#1344, decision 345): up to five symbols.
+    "price_benchmarks",
+    # The blended benchmark's class ETFs (#1347, decision 374): the whole map.
+    "price_class_benchmarks",
     "feed_stale_days",
     # The household time zone (#471, decision 105): the ledger day follows it.
     "timezone",
@@ -162,6 +171,9 @@ _MASK_UNSET = "unset"
 
 _lock = threading.Lock()
 _cache: tuple[float, dict[str, Any]] | None = None
+# Moved by every invalidate(): a read that began before one never caches
+# what it read, which may predate the write being announced (#1435).
+_generation = 0
 
 
 class SyncSchedule(BaseModel):
@@ -220,9 +232,10 @@ DEFAULT_SYNC_SCHEDULE = SyncSchedule()
 
 def invalidate() -> None:
     """Drop the cached overrides (call after committing a write)."""
-    global _cache
+    global _cache, _generation
     with _lock:
         _cache = None
+        _generation += 1
 
 
 def _decode(row: AppSetting) -> Any:
@@ -237,13 +250,15 @@ def overrides() -> dict[str, Any]:
     with _lock:
         if _cache is not None and time.monotonic() - _cache[0] < CACHE_TTL_SECONDS:
             return _cache[1]
+        generation = _generation
     from purser.db import get_sessionmaker
 
     with get_sessionmaker()() as session:
         rows = session.execute(select(AppSetting)).scalars().all()
         decoded = {row.key: _decode(row) for row in rows if row.key in ALL_KEYS}
     with _lock:
-        _cache = (time.monotonic(), decoded)
+        if generation == _generation:
+            _cache = (time.monotonic(), decoded)
     return decoded
 
 

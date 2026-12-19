@@ -84,8 +84,9 @@ CONVENTIONS = """\
   two rows or two entries fit, it waits as an ambiguous card. Unmatch
   preserves evidence; reset returns to the rule while retaining the original
   and history.
-- A brokerage account takes its holdings from the feed or, once an admin
-  sets its holdings_source to manual, from positions entered in Purser:
+- A brokerage account takes its holdings from the feed or, once its
+  holdings_source is manual (set at creation, or by an admin later), from
+  positions entered in Purser:
   record_position(account, symbol, quantity, as_of) is "I hold N shares as
   of D" (backdating re-values history from D), record_price(symbol, date,
   close) supplies a close, and a daily provider fetch may supply the rest.
@@ -115,6 +116,10 @@ CONVENTIONS = """\
   every share becomes that many, each lot keeping its basis and term;
   cash_in_lieu is what the broker paid for the fractional share. Reversing
   the split restores everything, its cash in lieu included.
+  record_position_events(account, symbol, events) records up to 500 events
+  of one holding all or nothing (each what POST /positions/{id}/events
+  takes; a vest of an award adds award), checked as a whole: dry run first,
+  then dry_run=false with expect_hash=plan_hash.
 - On a brokerage account whose holdings come from the feed, a buy or sell
   row is a securities trade: update_transaction(securities_trade=true) marks
   it (never category=equity.securities) and proposes a trade_rule card; a
@@ -126,8 +131,9 @@ CONVENTIONS = """\
   answers Purser's plan for them (name, type, path, and why that type) and
   writes nothing; show it to the person, then
   map_feed_accounts(accounts=[{"ref": ...}, ...]) applies the lines they
-  agreed to, overriding what they corrected. The type cannot be changed
-  afterwards, so never apply a plan the person has not seen.
+  agreed to, overriding what they corrected. The type can change afterwards
+  only among checking, savings and cash, so never apply a plan the person
+  has not seen.
 - A bank feed brings about three months of rows and no balance from before
   them. Mapping a new account therefore posts a "Starting balance" row
   against equity.opening_balances, and Purser lowers it by itself when older

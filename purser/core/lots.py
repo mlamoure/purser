@@ -35,7 +35,7 @@ Arithmetic runs in the 60-digit context of ``core.holdings``.
 """
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal, localcontext
@@ -132,11 +132,13 @@ class Disposal:
     """Shares of one lot (``lot_id``) or of the unallocated remainder
     (``lot_id`` None) leaving with one event."""
 
-    event_id: UUID
+    event_id: UUID | None  # None: a closed lot a capture recorded (decision 366)
     lot_id: UUID | None
     on: date
     quantity: Decimal
     cost_basis: Decimal | None = None
+    id: UUID | None = None  # the stored row's; liveness is keyed on it
+    voided: bool = False  # a closed lot voided (a capture's row only)
 
 
 @dataclass(frozen=True)
@@ -267,6 +269,17 @@ class Book:
                 out *= sp.ratio
         return out
 
+    def acquired_factor(self, lot: LotFact) -> Fraction:
+        """How many of the lot's own shares one share as traded on its
+        acquisition day became: the splits after ``acquired_on`` that took
+        effect by ``effective_on`` (a lot opened or captured after a split
+        holds post-split shares at a post-split cost, #1344)."""
+        out = Fraction(1)
+        for sp in self.splits:
+            if lot.acquired_on < sp.on <= lot.effective_on:
+                out *= sp.ratio
+        return out
+
     def per_share(self, lot: LotFact, day: date | None = None) -> Decimal | None:
         """The lot's basis per share in ``day``'s shares: as acquired,
         divided by the ratio of every split since (six places, half to
@@ -369,10 +382,13 @@ class Basis:
     unknown_quantity: Decimal
     unallocated: Decimal
     lots_quantity: Decimal
+    # Lots holding more than the count (#1324, decision 365): a feed whose
+    # count fell before the broker's closed lots are captured.
+    over_count: Decimal = Decimal(0)
 
     @property
     def basis(self) -> Decimal | None:
-        if self.unknown_quantity != 0 or self.unallocated != 0:
+        if self.unknown_quantity != 0 or self.unallocated != 0 or self.over_count != 0:
             return None
         return self.known
 
@@ -396,6 +412,7 @@ def position_basis(book: Book, day: date, quantity: Decimal) -> Basis:
         unknown_quantity=unknown,
         unallocated=max(quantity - in_lots, Decimal(0)),
         lots_quantity=in_lots,
+        over_count=max(in_lots - quantity, Decimal(0)),
     )
 
 
@@ -483,7 +500,11 @@ def live(
                 key=lambda lot: (lot.acquired_on, lot.ordinal, lot.effective_on, lot.id),
             )
         ),
-        disposals=tuple(d for d in disposals if d.event_id in ids),
+        # An event's disposition counts while its event is effective; a
+        # closed lot's while it is not voided (decision 366).
+        disposals=tuple(
+            d for d in disposals if (d.event_id in ids if d.event_id is not None else not d.voided)
+        ),
     )
 
 
@@ -492,7 +513,12 @@ def live(
 # --------------------------------------------------------------------------
 
 
-def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
+def check(
+    events: Sequence[core.Event],
+    book: Book,
+    own_count: Callable[[date], bool] | None = None,
+    also_days: Iterable[date] = (),
+) -> core.Timeline:
     """The position's timeline, after checking its lots against it. Raises
     ``core.NegativeQuantity`` / ``core.OutOfRange`` like the timeline, and
     ``LotError`` for:
@@ -506,6 +532,13 @@ def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
       dispositions that do not);
     - ``coverage``: a day on which the counted lots hold more than the
       position.
+
+    ``own_count`` (#1324, decision 365): the days whose count is the
+    position's events. ``coverage`` is checked on those days only (every day
+    when None): on a day the feed is the count, the feed is never refused,
+    and a capture is reconciled with it on its as-of day instead.
+    ``also_days`` are checked too (each such range's first day, where a
+    switch to hand-tracked holdings starts from what the events say).
     """
     effective = core.effective_events(events)
     timeline = core.Timeline(core.quantity_timeline(effective))
@@ -514,7 +547,8 @@ def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
     with localcontext() as ctx:
         ctx.prec = _PRECISION
         for d in book.disposals:
-            per_event[d.event_id] += d.quantity
+            if d.event_id is not None:
+                per_event[d.event_id] += d.quantity
             if d.lot_id is None:
                 continue
             lot = lots.get(d.lot_id)
@@ -577,8 +611,11 @@ def check(events: Sequence[core.Event], book: Book) -> core.Timeline:
             | {lot.effective_on for lot in book.lots}
             | {d.on for d in book.disposals}
             | {sp.on for sp in book.splits}
+            | set(also_days)
         )
         for day in sorted(days):
+            if own_count is not None and not own_count(day):
+                continue
             covered = book.covered(day)
             held = timeline.quantity_on(day)
             if covered > held:
@@ -1007,6 +1044,196 @@ class SymbolPlan:
     target_quantity: Decimal | None  # complete: the broker's share total
 
 
+@dataclass(frozen=True)
+class ClosedRow:
+    """One closed lot of a capture (decision 366): shares acquired on
+    ``acquired_on`` and sold (or gone with no sale: ``proceeds`` None) on
+    ``sold_on``. ``ref``/``plan`` are blind indexes naming the lot drawn on;
+    ``occurrence`` tells identical sales apart; ``term`` is the broker's
+    when given; ``wash`` its disallowed loss, shown and never applied."""
+
+    index: int
+    acquired_on: date
+    sold_on: date
+    quantity: Decimal
+    proceeds: Decimal | None
+    basis: LotBasisInput
+    ref: str | None = None
+    plan: str | None = None
+    ordinal: int | None = None
+    occurrence: int = 1
+    term: str | None = None
+    wash: Decimal | None = None
+
+    @property
+    def key(self) -> tuple[date, date, Decimal, int]:
+        return (self.acquired_on, self.sold_on, self.quantity, self.occurrence)
+
+
+@dataclass(frozen=True)
+class Recorded:
+    """A live disposition, as a closed row's identity reads it: its key and
+    (for a capture's own) its figures."""
+
+    key: tuple[date, date, Decimal, int]
+    from_capture: bool
+    proceeds: Decimal | None
+    cost_basis: Decimal | None
+    term: str | None
+    wash: Decimal | None
+
+
+def plan_closed(
+    rows: Sequence[ClosedRow],
+    known: Sequence[KnownLot],
+    book: Book,
+    recorded: Sequence[Recorded],
+) -> tuple[list[Change], list[Conflict], Book, int]:
+    """Closed rows against the book (decision 366), oldest sale first:
+    ``closed_lot`` draws on the lot Purser held at the sale (matched by
+    reference, else by acquisition day, plan and ordinal, and drawable that
+    day), ``closed_record`` stands with no lot (sold before Purser held its
+    lot). A row whose key a live disposition already has is recorded
+    (counted, unchanged), or ``closed_differs`` when its figures differ.
+    ``closed_exceeds_lot``: the lot had fewer shares at the sale;
+    ``basis_differs``: the row's basis is not the lot's pro rata. Returns
+    the changes, the conflicts, the book with the planned dispositions, and
+    how many rows were already recorded."""
+    changes: list[Change] = []
+    conflicts: list[Conflict] = []
+    by_key = {r.key: r for r in recorded}
+    already = 0
+    planned: list[Disposal] = []
+    for row in sorted(rows, key=lambda r: (r.sold_on, r.index)):
+        lot, many = _closed_lot(row, known, book)
+        if many:
+            conflicts.append(
+                Conflict(
+                    "ambiguous_identity",
+                    f"closed row {row.index}: {many} lots of its acquisition day and plan could "
+                    "have been sold that day; give the row the lot's ordinal or external_ref",
+                    row.index,
+                )
+            )
+            continue
+        acquired = lot.fact.acquired_on if lot is not None else row.acquired_on
+        found = by_key.get((acquired, row.sold_on, row.quantity, row.occurrence))
+        # The term runs from the lot's own acquisition when the row draws on one.
+        given_term = row.term or term(acquired, row.sold_on)
+        if found is not None:
+            differs = found.from_capture and (
+                found.proceeds != row.proceeds
+                or found.term != given_term
+                or found.wash != row.wash
+                or (
+                    row.basis.cost_basis is not None
+                    and found.cost_basis is not None
+                    and abs(found.cost_basis - row.basis.cost_basis) > basis_tolerance(row.quantity)
+                )
+            )
+            if differs:
+                conflicts.append(
+                    Conflict(
+                        "closed_differs",
+                        f"closed row {row.index}: a sale of these shares on "
+                        f"{row.sold_on.isoformat()} is recorded with other figures; void it "
+                        "(void_closed_lot) and capture again",
+                        row.index,
+                    )
+                )
+            else:
+                already += 1
+            continue
+        detail: dict[str, str] = {"term": given_term, "occurrence": str(row.occurrence)}
+        if lot is not None:
+            fact = lot.fact
+            if available(book, fact, row.sold_on) < row.quantity:
+                conflicts.append(
+                    Conflict(
+                        "closed_exceeds_lot",
+                        f"closed row {row.index}: lot {fact.id} held "
+                        f"{available(book, fact, row.sold_on):f} shares to draw on when "
+                        f"{row.quantity:f} were sold on {row.sold_on.isoformat()}",
+                        row.index,
+                        fact.id,
+                    )
+                )
+                continue
+            basis = disposal_basis(book, fact, row.quantity, row.sold_on)
+            if (
+                row.basis.cost_basis is not None
+                and basis is not None
+                and abs(basis - row.basis.cost_basis) > basis_tolerance(row.quantity)
+            ):
+                conflicts.append(
+                    Conflict(
+                        "basis_differs",
+                        f"closed row {row.index}: its cost {row.basis.cost_basis} is not lot "
+                        f"{fact.id}'s {basis} for those shares; correct the lot "
+                        "(correct_lot_basis) and capture again",
+                        row.index,
+                        fact.id,
+                    )
+                )
+                continue
+            if basis is None and row.basis.cost_basis is not None:
+                # A lot with no basis: the broker's cost for these shares.
+                basis = row.basis.cost_basis
+                detail["cost_from"] = "broker"
+            if basis is not None:
+                detail["cost_basis"] = str(basis)
+            changes.append(Change("closed_lot", row.index, fact.id, row.quantity, detail=detail))
+            placeholder = _placeholder(10_000 + row.index)
+            planned.append(Disposal(None, fact.id, row.sold_on, row.quantity, basis, placeholder))
+            book = Book(
+                lots=book.lots,
+                disposals=(*book.disposals, planned[-1]),
+                splits=book.splits,
+            )
+        else:
+            if row.basis.cost_basis is not None:
+                detail["cost_basis"] = str(row.basis.cost_basis)
+            changes.append(Change("closed_record", row.index, None, row.quantity, detail=detail))
+        by_key[(acquired, row.sold_on, row.quantity, row.occurrence)] = Recorded(
+            (acquired, row.sold_on, row.quantity, row.occurrence),
+            True,
+            row.proceeds,
+            row.basis.cost_basis,
+            given_term,
+            row.wash,
+        )
+    return changes, conflicts, book, already
+
+
+def _closed_lot(
+    row: ClosedRow, known: Sequence[KnownLot], book: Book
+) -> tuple[KnownLot | None, int]:
+    """The live lot a closed row draws on, and how many lots it could be
+    when that is more than one (``ambiguous_identity``): by reference, else
+    by its day, plan and ordinal, among the lots that could be drawn on the
+    sale day. None with 0: no such lot, a closed lot of its own."""
+    live = {lot.id for lot in book.lots}
+
+    def drawable(k: KnownLot) -> bool:
+        fact = book.lot(k.fact.id) or k.fact
+        return k.fact.id in live and fact.disposable_on(row.sold_on)
+
+    if row.ref is not None:
+        found = [k for k in known if k.ref == row.ref and drawable(k)]
+    else:
+        found = [
+            k
+            for k in known
+            if k.fact.acquired_on == row.acquired_on
+            and k.plan == row.plan
+            and (row.ordinal is None or k.fact.ordinal == row.ordinal)
+            and drawable(k)
+        ]
+    if len(found) > 1:
+        return None, len(found)
+    return (found[0] if found else None), 0
+
+
 def validate_rows(rows: Sequence[CaptureRow], as_of: date) -> list[CaptureRow]:
     """Refuse a payload whose rows cannot be told apart: a reference named
     twice, or reference-less rows of one (acquired_on, plan) without
@@ -1059,6 +1286,11 @@ def plan_capture(
     complete: bool,
     stale: bool,
     replace_basis: bool,
+    feed_held: Decimal | None = None,
+    own_count: Callable[[date], bool] | None = None,
+    also_days: Iterable[date] = (),
+    closed: Sequence["ClosedRow"] = (),
+    recorded: Sequence["Recorded"] = (),
 ) -> SymbolPlan:
     """Compare one symbol's captured lots with the position (pure). Nothing
     the broker leaves out is ever taken away, and nothing it reports that
@@ -1092,11 +1324,25 @@ def plan_capture(
       that row's lot (``possible_duplicate``).
     - ``stale`` (older than the newest capture applied): differences are
       conflicts, nothing is applied.
+    - ``feed_held`` (#1324, decision 365): the position's holdings come from
+      the feed, which holds this many shares on ``as_of``. The capture never
+      recounts; its lots must fit in that count on ``as_of``
+      (``insufficient_unallocated``), and shares beyond them are simply not
+      in a lot. ``own_count`` and ``also_days`` are ``check``'s, on any
+      account.
     """
     conflicts: list[Conflict] = []
     changes: list[Change] = []
     unchanged = 0
     skipped_zero = 0
+    if closed:
+        # The broker's closed lots first (decision 366): the open rows are
+        # compared with the lots as the sales left them.
+        closed_changes, closed_conflicts, book, unchanged = plan_closed(
+            closed, known, book, recorded
+        )
+        changes.extend(closed_changes)
+        conflicts.extend(closed_conflicts)
     by_ref = {k.ref: k for k in known if k.ref is not None}
     by_key: dict[tuple[date, str | None, int], KnownLot] = {
         (k.fact.acquired_on, k.plan, k.fact.ordinal): k for k in known
@@ -1402,6 +1648,15 @@ def plan_capture(
         )
 
     target = sum((r.quantity for r in rows), Decimal(0)) if complete else None
+    if feed_held is not None:
+        # The remedy differs where the feed is the count: no sale or transfer
+        # out is recorded as an event there (decision 328).
+        conflicts = [
+            replace(c, message=c.message + _FEED_REMEDY)
+            if c.code in ("quantity_decrease", "missing_from_capture")
+            else c
+            for c in conflicts
+        ]
     if stale:
         stale_conflicts = [
             Conflict(
@@ -1426,7 +1681,27 @@ def plan_capture(
         )
         return SymbolPlan((), tuple(stale_conflicts), unchanged, skipped_zero, 0, target)
 
-    if not conflicts:
+    if not conflicts and feed_held is not None:
+        trial = with_lots(book, new_facts)
+        covered = trial.covered(as_of)
+        if covered > feed_held:
+            conflicts.append(
+                Conflict(
+                    "insufficient_unallocated",
+                    f"on {as_of.isoformat()} the lots would hold {covered:f} shares and the "
+                    f"feed reports {feed_held:f}; the feed is the share count, so lots never "
+                    "hold more than it does. Capture as of a day the feed's set includes these "
+                    "shares, or leave out the lots it does not hold",
+                )
+            )
+        else:
+            try:
+                check(events, trial, own_count, also_days)
+            except LotError as exc:
+                conflicts.append(Conflict(exc.code, str(exc)))
+            except core.NegativeQuantity as exc:
+                conflicts.append(Conflict("coverage", str(exc)))
+    elif not conflicts:
         trial_events = list(events)
         timeline = core.Timeline(core.quantity_timeline(trial_events))
         held = timeline.quantity_on(as_of)
@@ -1454,7 +1729,7 @@ def plan_capture(
                 )
             )
         try:
-            check(trial_events, with_lots(book, new_facts))
+            check(trial_events, with_lots(book, new_facts), own_count, also_days)
         except LotError as exc:
             code = "insufficient_unallocated" if not complete else exc.code
             conflicts.append(
@@ -1476,6 +1751,11 @@ def plan_capture(
     return SymbolPlan(tuple(changes), (), unchanged, skipped_zero, not_in_capture, target)
 
 
+_FEED_REMEDY = (
+    ". On an account whose holdings come from the feed, the feed is the share count: Purser "
+    "never takes a sale from a count, and the broker's closed lots record it; void the lot if "
+    "it was recorded wrong"
+)
 _LAST = datetime.max.replace(tzinfo=UTC)  # a planned event goes after every recorded one
 
 

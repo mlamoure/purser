@@ -63,6 +63,76 @@ export function accountGroupOf(type: string): AccountGroupKey {
   return ACCOUNT_GROUPS.find((g) => (g.types as readonly string[]).includes(type))?.key ?? "other";
 }
 
+/** An investment account's kind, group and tax type (decision 336). */
+export const INVESTMENT_KIND_LABELS: Record<string, string> = {
+  brokerage: "Brokerage",
+  stock_plan: "Stock plan",
+  traditional_ira: "Traditional IRA",
+  roth_ira: "Roth IRA",
+  "401k": "401(k) or 403(b)",
+  roth_401k: "Roth 401(k)",
+  hsa: "HSA",
+  "529": "529 plan",
+  other: "Other",
+};
+
+/** The sidebar's sub-headings under Investments, in display order (#1343). */
+export const INVESTMENT_GROUP_LABELS = {
+  brokerage: "Brokerage",
+  retirement: "Retirement",
+  other: "Other",
+} as const;
+
+export type InvestmentGroup = keyof typeof INVESTMENT_GROUP_LABELS;
+
+export const INVESTMENT_GROUPS = Object.keys(INVESTMENT_GROUP_LABELS) as InvestmentGroup[];
+
+export const TAX_TREATMENT_LABELS = {
+  taxable: "Taxable",
+  tax_deferred: "Tax-deferred",
+  tax_free: "Tax-free",
+} as const;
+
+export type TaxTreatment = keyof typeof TAX_TREATMENT_LABELS;
+
+/** The lots a sale that names none draws on (decision 370), in the order the
+ * account options list them. */
+export const LOT_METHOD_LABELS = {
+  fifo: "First in",
+  lifo: "Last in",
+  hifo: "Highest cost",
+} as const;
+
+/** The asset classes (#1345, decision 348), in display order, and the
+ * reads' ninth key for a holding whose mix Purser does not know. */
+export const ASSET_CLASS_LABELS = {
+  us_stocks: "US stocks",
+  international_stocks: "International stocks",
+  bonds: "Bonds",
+  cash: "Cash",
+  real_estate: "Real estate",
+  commodities: "Commodities",
+  crypto: "Crypto",
+  other: "Other",
+  unclassified: "Unclassified",
+} as const;
+
+export type AssetClass = keyof typeof ASSET_CLASS_LABELS;
+
+/** The eight classes a mix is made of (the ninth, Unclassified, is never set). */
+export const MIX_CLASSES = (Object.keys(ASSET_CLASS_LABELS) as AssetClass[]).filter((c) => c !== "unclassified") as
+  Exclude<AssetClass, "unclassified">[];
+
+export const assetClassLabel = (assetClass: string | null | undefined) => labelFor(ASSET_CLASS_LABELS, assetClass);
+
+/** A class's colour, a CSS variable set for light and dark (index.css). */
+export const assetClassColor = (assetClass: string) => `var(--asset-${assetClass.replace(/_/g, "-")})`;
+
+export const investmentKindLabel =(kind: string | null | undefined) => labelFor(INVESTMENT_KIND_LABELS, kind);
+export const investmentGroupLabel = (group: string | null | undefined) =>
+  labelFor(INVESTMENT_GROUP_LABELS, group);
+export const taxTreatmentLabel = (tax: string | null | undefined) => labelFor(TAX_TREATMENT_LABELS, tax);
+
 /** Rule kinds (DESIGN §3.1 rules.type). */
 export const RULE_TYPE_LABELS: Record<string, string> = {
   categorize: "Categorize",

@@ -42,8 +42,8 @@ from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 
 from purser import import_mapping, networth, qif_import, quicken_import, quicken_investments
+from purser.admin import grants
 from purser.admin.auth import WriteToken, require_read
-from purser.admin.security import is_admin
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import (
     BALANCE_ONLY_DOC,
@@ -692,7 +692,10 @@ async def preview(
     body, path = await _receive(request, QuickenPreviewRequest)
     try:
         return QuickenPreviewResponse.model_validate(
-            await run_in_threadpool(_preview, session, path, body, is_admin(token.scopes))
+            # acts_as_admin may read the grant: off the event loop, like _preview.
+            await run_in_threadpool(
+                lambda: _preview(session, path, body, grants.acts_as_admin(session, token))
+            )
         )
     except quicken_mac.QuickenFileError as exc:
         raise _file_error(exc, path) from exc

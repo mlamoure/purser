@@ -716,6 +716,9 @@ def dispose(
             adjustment_category=None,
             token=token,
             on=as_of,
+            # closed_at is the sale day too, not the day it is recorded (#1221);
+            # the checks above already meet close_account's closed_on rules.
+            closed_on=as_of,
             note=note.strip() if note and note.strip() else "Sold or disposed of",
         )
         audit.record(

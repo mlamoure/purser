@@ -4,8 +4,11 @@ An import that knows what an account held on every day the count changed
 (a Quicken for Mac data file) records it through the manual-holdings model:
 ``set_quantity`` events ("I hold N as of D", what ``record_position``
 writes), and a ``split`` event where the source says the count changed
-because of one. Nothing here is a trade: no price, no cost basis, no cash, no
-lot.
+because of one. Shares the source says came or went with no cash (Quicken's
+Shares Added and Shares Removed) are their own event before the day's count
+(#1344): a ``buy`` with ``funded_from`` ``none`` or a ``transfer_out``, so
+performance counts them as money added or taken out (decision 343). Nothing
+here is a trade: no price, no cost basis, no cash, no lot.
 
 ``plan`` is read-only and decides, against the events the position already
 has, which steps still need an event; ``apply`` writes exactly those, so the
@@ -23,7 +26,7 @@ switched to the feed keeps, read-only history.
 
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -43,19 +46,24 @@ _LATER = datetime(9000, 1, 1, tzinfo=UTC)
 @dataclass(frozen=True)
 class Step:
     """What a position holds at the end of ``on``. ``split`` is a split that
-    took effect that day, as whole numbers (new shares, old shares)."""
+    took effect that day, as whole numbers (new shares, old shares);
+    ``in_kind`` the shares that arrived (+) or left (-) that day with no
+    cash, applied before the day's count."""
 
     on: date
     quantity: Decimal
     split: tuple[int, int] | None = None
+    in_kind: Decimal = Decimal(0)
 
 
 @dataclass(frozen=True)
 class Write:
     on: date
-    kind: str  # core.SET_QUANTITY | core.SPLIT
+    kind: str  # core.SET_QUANTITY | core.SPLIT | core.BUY | core.TRANSFER_OUT
     quantity: Decimal
     split: tuple[int, int] | None = None
+    # A reversal of a stored import event (its kind and quantity mirrored).
+    reverses: uuid.UUID | None = None
 
 
 @dataclass
@@ -77,6 +85,16 @@ class SymbolPlan:
     def splits(self) -> int:
         return sum(1 for w in self.writes if w.kind == core.SPLIT)
 
+    @property
+    def in_kind(self) -> int:
+        return sum(
+            1 for w in self.writes if w.kind in (core.BUY, core.TRANSFER_OUT) and w.reverses is None
+        )
+
+    @property
+    def reversed(self) -> int:
+        return sum(1 for w in self.writes if w.reverses is not None)
+
 
 def _timeline(facts: Sequence[core.Event]) -> core.Timeline:
     return core.Timeline(core.quantity_timeline(facts))
@@ -94,6 +112,10 @@ def plan(
     every step is a write. Read-only."""
     out = SymbolPlan(symbol=symbol, name=name, position=None)
     facts: list[core.Event] = []
+    # What an import already recorded and still stands, by day: its in-kind
+    # events and its counts.
+    moved: dict[date, list[core.Event]] = {}
+    counts: dict[date, list[core.Event]] = {}
     if account is not None:
         positions = list(
             session.execute(
@@ -110,9 +132,35 @@ def plan(
             out.position = live[0]
             rows = projection.position_events(session, [live[0].id]).get(live[0].id, [])
             facts = [projection.event_fact(r) for r in rows]
+            in_kind = {
+                r.id
+                for r in rows
+                if r.origin == "import" and (r.kind == core.TRANSFER_OUT or r.funded_from == "none")
+            }
+            recounts = {r.id for r in rows if r.origin == "import" and r.kind == core.SET_QUANTITY}
+            for e in core.effective_events(facts):
+                if e.id in in_kind:
+                    moved.setdefault(e.occurred_on, []).append(e)
+                elif e.id in recounts:
+                    counts.setdefault(e.occurred_on, []).append(e)
     made = 0
 
-    def simulate(step: Step, kind: str) -> None:
+    def reverse(event: core.Event) -> None:
+        """Take a stored import event out (its reversal), so what is written
+        in its place goes in the day's order."""
+        nonlocal made
+        made += 1
+        facts.append(
+            replace(
+                event,
+                id=uuid.uuid4(),
+                created_at=_LATER + timedelta(microseconds=made),
+                reverses_id=event.id,
+            )
+        )
+        out.writes.append(Write(event.occurred_on, event.kind, event.quantity, reverses=event.id))
+
+    def simulate(step: Step, kind: str, quantity: Decimal = Decimal(0)) -> None:
         nonlocal made
         made += 1
         facts.append(
@@ -121,7 +169,7 @@ def plan(
                 occurred_on=step.on,
                 created_at=_LATER + timedelta(microseconds=made),
                 kind=kind,
-                quantity=step.quantity if kind == core.SET_QUANTITY else Decimal(0),
+                quantity=step.quantity if kind == core.SET_QUANTITY else quantity,
                 split=step.split if kind == core.SPLIT else None,
             )
         )
@@ -141,8 +189,27 @@ def plan(
                         out.writes.append(Write(step.on, core.SPLIT, Decimal(0), step.split))
                     else:
                         out.folded_splits += 1
+            wrote = False
+            wanted = (
+                (core.BUY if step.in_kind > 0 else core.TRANSFER_OUT, abs(step.in_kind))
+                if step.in_kind
+                else None
+            )
+            standing = moved.pop(step.on, [])
+            # A stored in-kind event the file no longer gives goes.
+            for e in standing:
+                if (e.kind, e.quantity) != wanted:
+                    reverse(e)
+            if wanted is not None and not any((e.kind, e.quantity) == wanted for e in standing):
+                # A count an import stored that day goes first, so the
+                # in-kind event takes its place before the day's count.
+                for e in counts.pop(step.on, []):
+                    reverse(e)
+                simulate(step, *wanted)
+                out.writes.append(Write(step.on, *wanted))
+                wrote = True
             if _timeline(facts).quantity_on(step.on) == step.quantity:
-                out.already += 1
+                out.already += not wrote  # a step its in-kind event gives is no repeat
                 continue
             simulate(step, core.SET_QUANTITY)
             out.writes.append(Write(step.on, core.SET_QUANTITY, step.quantity))
@@ -199,22 +266,38 @@ def apply(
                 token=token,
             )
             item.position = position
-        session.add_all(
-            [
-                PositionEvent(
-                    position_id=position.id,
-                    occurred_on=write.on,
-                    kind=write.kind,
-                    quantity=write.quantity,
-                    origin="import",
-                    source_note=source_note,
-                    actor_token_id=token.id if token else None,
-                    split_numerator=write.split[0] if write.split is not None else None,
-                    split_denominator=write.split[1] if write.split is not None else None,
-                )
-                for write in item.writes
-            ]
-        )
+
+        # The in-kind events first, in a statement of their own: each takes
+        # its day's slot before the day's count (clock_timestamp() orders
+        # the rows of one transaction; one statement could stamp two alike).
+        # Reversals of stored import events go with them (a reversal takes
+        # its event out whatever its slot).
+        def leads(w: Write) -> bool:
+            return w.reverses is not None or w.kind in (core.BUY, core.TRANSFER_OUT)
+
+        for batch in (
+            [w for w in item.writes if leads(w)],
+            [w for w in item.writes if not leads(w)],
+        ):
+            session.add_all(
+                [
+                    PositionEvent(
+                        position_id=position.id,
+                        occurred_on=write.on,
+                        kind=write.kind,
+                        quantity=write.quantity,
+                        origin="import",
+                        source_note=source_note,
+                        actor_token_id=token.id if token else None,
+                        funded_from="none" if write.kind == core.BUY else None,
+                        reverses_id=write.reverses,
+                        split_numerator=write.split[0] if write.split is not None else None,
+                        split_denominator=write.split[1] if write.split is not None else None,
+                    )
+                    for write in batch
+                ]
+            )
+            session.flush()
         earliest = min(write.on for write in item.writes)
         latest = max(write.on for write in item.writes)
         if earliest < position.opened_on:
@@ -233,8 +316,12 @@ def apply(
                 "account_id": str(account.id),
                 "symbol": position.symbol,
                 "events": len(item.writes),
-                "quantities": sum(1 for w in item.writes if w.kind == core.SET_QUANTITY),
+                "quantities": sum(
+                    1 for w in item.writes if w.kind == core.SET_QUANTITY and w.reverses is None
+                ),
                 "splits": item.splits,
+                "in_kind": item.in_kind,
+                "reversed": item.reversed,
                 "first": earliest.isoformat(),
                 "last": latest.isoformat(),
                 "origin": "import",

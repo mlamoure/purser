@@ -16,7 +16,7 @@ export default function AgentsApi() {
   return (
     <div className="space-y-6">
       {isAdmin && <ReachSummary />}
-      <Tokens part="api" />
+      <Tokens />
     </div>
   );
 }

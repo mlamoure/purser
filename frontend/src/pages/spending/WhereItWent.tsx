@@ -9,14 +9,20 @@ import type { DayRange } from "./periods";
 import {
   EXPENSES,
   changeText,
+  changeWords,
   shareOf,
+  sharePercent,
   useFilteredSpendingSummary,
+  useSpendingChart,
   useSpendingTransactionsLink,
+  type SpendingChart,
   type SpendingGroup,
   type SpendingSummary,
 } from "./summary";
 
 export type WhereView = "categories" | "payees";
+
+type SpendingChartBar = SpendingChart["bars"][number];
 
 const VIEW_OPTIONS = [
   { value: "categories", label: "Categories" },
@@ -50,18 +56,17 @@ function GroupRow({
   name,
   toggle,
   total,
-  grandTotal,
+  share,
   change,
   link,
 }: {
   name: string;
   toggle?: { open: boolean; onToggle: () => void };
   total: string;
-  grandTotal: string;
+  share: { label: string; width: number } | null;
   change: string | null;
   link: string | null;
 }) {
-  const share = shareOf(total, grandTotal);
   const facts = [share?.label, change].filter(Boolean).join(" · ");
   return (
     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 py-3.5">
@@ -108,7 +113,9 @@ function previousTotal(previous: SpendingSummary | undefined, key: string): stri
 
 /** A category's sub-categories, opened in place: the same call with the
  * category's path (#819). Rows with sub-categories of their own open too. */
-function SubCategories({ parent, range }: { parent: SpendingGroup; range: DayRange }) {
+type Parent = Pick<SpendingGroup, "key" | "name">;
+
+function SubCategories({ parent, range }: { parent: Parent; range: DayRange }) {
   const query = useFilteredSpendingSummary({
     group_by: "category",
     rollup: true,
@@ -137,7 +144,7 @@ function SubCategories({ parent, range }: { parent: SpendingGroup; range: DayRan
   );
 }
 
-function SubCategoryRow({ group, parent, range }: { group: SpendingGroup; parent: SpendingGroup; range: DayRange }) {
+function SubCategoryRow({ group, parent, range }: { group: SpendingGroup; parent: Parent; range: DayRange }) {
   const [open, setOpen] = useState(false);
   const transactionsLink = useSpendingTransactionsLink();
   // Rows posted to the parent itself come back under the parent's own path;
@@ -183,32 +190,27 @@ function SubCategoryRow({ group, parent, range }: { group: SpendingGroup; parent
 }
 
 function CategoryRow({
-  group,
-  grandTotal,
-  previous,
+  bar,
   previousName,
   range,
 }: {
-  group: SpendingGroup;
-  grandTotal: string;
-  previous: SpendingSummary | undefined;
+  bar: SpendingChartBar;
   previousName: string;
   range: DayRange;
 }) {
   const [open, setOpen] = useState(false);
   const transactionsLink = useSpendingTransactionsLink();
-  const before = previousTotal(previous, group.key);
   return (
     <li className="border-t border-border">
       <GroupRow
-        name={group.name}
-        toggle={group.has_children ? { open, onToggle: () => setOpen(!open) } : undefined}
-        total={group.total}
-        grandTotal={grandTotal}
-        change={before === null ? null : changeText(group.total, before, previousName)}
-        link={transactionsLink({ category: group.key, start: range.start, end: range.end })}
+        name={bar.name}
+        toggle={bar.has_children ? { open, onToggle: () => setOpen(!open) } : undefined}
+        total={bar.total}
+        share={sharePercent(bar.share_pct, bar.total)}
+        change={bar.change == null ? null : changeWords(bar.change, previousName)}
+        link={transactionsLink({ category: bar.key, start: range.start, end: range.end })}
       />
-      {open && <SubCategories parent={group} range={range} />}
+      {open && <SubCategories parent={{ key: bar.key, name: bar.name }} range={range} />}
     </li>
   );
 }
@@ -229,43 +231,25 @@ function TotalRow({ total, range }: { total: string; range: DayRange }) {
 
 const noGroups = (d: SpendingSummary) => d.groups.length === 0;
 
+/** By category: the spending chart read (#1333), the same answer the tiles
+ * above read; each bar's share and change are the server's. */
 function Categories({ range, previous, previousName }: { range: DayRange; previous: DayRange; previousName: string }) {
-  const summary = useFilteredSpendingSummary({
-    group_by: "category",
-    rollup: true,
-    start: range.start,
-    end: range.end,
-    limit: CATEGORY_LIMIT,
-  });
-  const before = useFilteredSpendingSummary({
-    group_by: "category",
-    rollup: true,
-    start: previous.start,
-    end: previous.end,
-    limit: CATEGORY_LIMIT,
-  });
+  const chart = useSpendingChart(range, previous);
   return (
     <QueryState
-      query={summary}
+      query={chart}
       what="spending by category"
-      isEmpty={noGroups}
+      isEmpty={(d) => d.bars.length === 0}
       empty={<p className="border-t border-border pt-4 text-sm text-muted-foreground">No spending in this period.</p>}
     >
       {(data) => (
         <>
           <ul aria-label="Spending by category">
-            {data.groups.map((g) => (
-              <CategoryRow
-                key={g.key}
-                group={g}
-                grandTotal={data.grand_total}
-                previous={before.data}
-                previousName={previousName}
-                range={range}
-              />
+            {data.bars.map((bar) => (
+              <CategoryRow key={bar.key} bar={bar} previousName={previousName} range={range} />
             ))}
           </ul>
-          <TotalRow total={data.grand_total} range={range} />
+          <TotalRow total={data.total} range={range} />
         </>
       )}
     </QueryState>
@@ -304,7 +288,7 @@ function Payees({ range, previous, previousName }: { range: DayRange; previous: 
                     <GroupRow
                       name={name}
                       total={g.total}
-                      grandTotal={data.grand_total}
+                      share={shareOf(g.total, data.grand_total)}
                       change={earlier === null ? null : changeText(g.total, earlier, previousName)}
                       link={none ? null : transactionsLink({ payee: g.key, start: range.start, end: range.end })}
                     />

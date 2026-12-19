@@ -86,6 +86,25 @@ export type CreatedWords = {
  * day in the household zone. `created` is null when the server could not
  * trace the row back to its first one (more corrections than one history
  * follows, #1003): the block says so rather than guess a maker. */
+/** The row's text from where it came (decision 413): the register shows a
+ * person's memo, so the bank's words (or a file's, or what was typed into an
+ * older manual transaction) are read here. Null when there is none. */
+export function createdText(created: HistoryCreated | null): { label: string; text: string } | null {
+  const text = created?.bank_text?.trim();
+  if (!created || !text) return null;
+  switch (created.source) {
+    case "bank_feed":
+      return { label: "Bank text", text };
+    case "file_import":
+      return { label: "Imported text", text };
+    case "person":
+    case "api_token":
+      return { label: "Text entered", text };
+    default:
+      return null;
+  }
+}
+
 export function createdWords(created: HistoryCreated | null, day: (iso: string) => string): CreatedWords {
   if (!created) {
     return {

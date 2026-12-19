@@ -24,6 +24,7 @@ from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
+from purser.live.topics import BUDGETS, LEDGER, SCHEDULES, live
 from purser.models import Budget
 
 router = APIRouter(prefix="/budgets", tags=["budgets"])
@@ -552,6 +553,7 @@ class BudgetSuggestOut(BaseModel):
 
 
 @router.get("", dependencies=[disclose(LIST_EMITS)])
+@live(BUDGETS, LEDGER, SCHEDULES)
 def list_budgets(
     _: ReadToken, session: DbSession, include_archived: bool = False
 ) -> list[BudgetOut]:
@@ -585,6 +587,7 @@ def create_budget(body: BudgetCreate, token: WriteToken, session: DbSession) -> 
 
 
 @router.get("/suggest", dependencies=[disclose(service.SUGGESTIONS_EMITS)])
+@live(BUDGETS, LEDGER)
 def suggest_budget(
     _: ReadToken,
     session: DbSession,
@@ -604,6 +607,7 @@ def suggest_budget(
 
 
 @router.get("/{budget_id}", dependencies=[disclose(DETAIL_EMITS)])
+@live(BUDGETS, LEDGER, SCHEDULES)
 def get_budget(
     budget_id: Annotated[str, Path(description=_REF_DOC)],
     _: ReadToken,
@@ -667,6 +671,7 @@ def save_lines(
 
 
 @router.get("/{budget_id}/status", dependencies=[disclose(service.STATUS_EMITS)])
+@live(BUDGETS, LEDGER, SCHEDULES)
 def budget_status(
     budget_id: Annotated[str, Path(description=_REF_DOC)],
     _: ReadToken,
@@ -697,6 +702,7 @@ def budget_status(
 
 
 @router.get("/{budget_id}/history", dependencies=[disclose(service.HISTORY_EMITS)])
+@live(BUDGETS, LEDGER, SCHEDULES)
 def budget_history(
     budget_id: Annotated[str, Path(description=_REF_DOC)],
     _: ReadToken,

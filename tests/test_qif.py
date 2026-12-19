@@ -40,6 +40,24 @@ class TestParser:
         # A real export with a header and no rows is an empty file, not an error.
         assert core_qif.parse("!Type:Bank\n").transactions == {}
 
+    @pytest.mark.parametrize("amount", ["Infinity", "-Infinity", "NaN", "sNaN"])
+    def test_a_non_finite_amount_is_refused_naming_its_line(self, amount: str) -> None:
+        """#1401: refused while parsing, as the CSV imports refuse it, not a
+        non-finite Decimal that fails later as a 500. The row is named by the
+        line of its date, as a refused date names it (#1013)."""
+        good = "D01/02/2024\nT-5.00\nPA\n^\n"
+        with pytest.raises(
+            core_qif.QifParseError, match=rf"^line 6: invalid QIF amount: '{amount}'$"
+        ):
+            core_qif.parse(f"!Type:Bank\n{good}D01/03/2024\nT{amount}\nPB\n^\n")
+        # A U amount (the T line's unrounded twin) and a split line's $ amount.
+        with pytest.raises(core_qif.QifParseError, match=r"^line 2: invalid QIF amount"):
+            core_qif.parse(f"!Type:Bank\nD01/03/2024\nU{amount}\nPB\n^\n")
+        with pytest.raises(core_qif.QifParseError, match=r"^line 2: invalid QIF amount"):
+            core_qif.parse(
+                f"!Type:Bank\nD01/03/2024\nT-5.00\nPB\nSFood\n$-1.00\nSHome\n${amount}\n^\n"
+            )
+
     def test_multi_account_file(self) -> None:
         parsed = core_qif.parse(FIXTURE)
         assert dict(parsed.accounts) == {"Checking": "checking", "Savings": "checking"}
@@ -67,6 +85,16 @@ def seeded(admin_client: TestClient) -> None:
 
 ACCOUNT_MAP = {"Checking": "assets.checking", "Savings": "assets.savings"}
 
+# Every status a row can hold: with include_voided the list also shows void
+# rows, so a count here includes a voided row. Rows a correction or merge
+# superseded stay out of every list.
+EVERY_STATUS = ["pending", "posted", "expected", "void"]
+
+
+def _transaction_count(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return int(conn.execute(text("SELECT count(*) FROM transactions")).scalar_one())
+
 
 class TestImport:
     def test_multi_year_import_without_double_counted_transfers(
@@ -82,7 +110,8 @@ class TestImport:
 
         # Each transfer is ONE transaction with two real postings.
         page = client.get(
-            "/transactions", params={"q": "Transfer", "include_collapsed": True}
+            "/transactions",
+            params={"q": "Transfer", "status": EVERY_STATUS, "include_voided": True},
         ).json()
         transfers = [t for t in page["items"] if t["is_transfer"]]
         assert len(transfers) == 2
@@ -131,7 +160,9 @@ class TestImport:
         rollup = client.get("/categories/expenses.housing/rollup").json()
         assert Decimal(rollup["total"]) == Decimal("2400.00")
 
-    def test_preview_is_read_only(self, seeded: None, client: TestClient) -> None:
+    def test_preview_is_read_only(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
         resp = client.post("/import/qif/preview", json={"content": FIXTURE})
         preview = resp.json()
         assert {a["name"] for a in preview["accounts"]} == {"Checking", "Savings"}
@@ -139,8 +170,7 @@ class TestImport:
         assert preview["date_range"]["start"] == "2023-01-02"
         assert preview["date_range"]["end"] == "2024-06-15"
         # Nothing written.
-        page = client.get("/transactions", params={"include_collapsed": True}).json()
-        assert page["total"] == 0
+        assert _transaction_count(migrated_engine) == 0
 
     def test_import_archives_verbatim_raw_first(
         self, seeded: None, client: TestClient, migrated_engine: Engine
@@ -202,6 +232,20 @@ class TestImport:
         )
         assert resp.status_code == 422
         assert "Savings" in resp.text
+
+    @pytest.mark.parametrize("amount", ["Infinity", "-Infinity", "NaN", "sNaN"])
+    def test_a_non_finite_amount_is_422_naming_its_line(
+        self, seeded: None, client: TestClient, migrated_engine: Engine, amount: str
+    ) -> None:
+        """#1401: the upload answers 422 naming the line, not a 500."""
+        content = f"!Type:Bank\nD01/03/2024\nT{amount}\nPB\n^\n"
+        account_map = {"__default__": "assets.checking"}
+        before = _transaction_count(migrated_engine)
+        for path in ("/import/qif/preview", "/import/qif"):
+            resp = client.post(path, json={"content": content, "account_map": account_map})
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["detail"] == f"line 2: invalid QIF amount: '{amount}'"
+        assert _transaction_count(migrated_engine) == before
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +480,8 @@ class TestTransferCutoffs:
         assert stats["per_account"]["Checking"]["transfers"] == 1
         assert stats["per_account"]["Savings"]["transfers"] == 1
         page = client.get(
-            "/transactions", params={"q": "Transfer", "include_collapsed": True}
+            "/transactions",
+            params={"q": "Transfer", "status": EVERY_STATUS, "include_voided": True},
         ).json()
         assert sum(1 for t in page["items"] if t["is_transfer"]) == 1
 
@@ -841,8 +886,10 @@ class TestPreviewV2:
         )
         assert resp.status_code == 422
 
-    def test_preview_writes_nothing_with_options(self, seeded: None, client: TestClient) -> None:
-        before = client.get("/transactions", params={"include_collapsed": True}).json()["total"]
+    def test_preview_writes_nothing_with_options(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        before = _transaction_count(migrated_engine)
         client.post(
             "/import/qif/preview",
             json={
@@ -854,7 +901,7 @@ class TestPreviewV2:
                 },
             },
         )
-        after = client.get("/transactions", params={"include_collapsed": True}).json()["total"]
+        after = _transaction_count(migrated_engine)
         assert before == after == 0
         # No categories were auto-created by the preview either.
         cats = client.get("/categories").json()

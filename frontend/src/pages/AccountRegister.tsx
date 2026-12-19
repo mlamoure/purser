@@ -19,7 +19,13 @@ import PositionsPanel from "./Positions";
 import { AssetPanel } from "../components/AssetPanel";
 import { BalanceCard } from "../components/BalanceCard";
 import { EquityCard } from "../components/EquityCard";
-import { HoldingsCard } from "../components/HoldingsCard";
+import { AccountHoldings, useHoldingsView } from "../components/HoldingsTable";
+import { anchorColumns } from "../lib/holdingColumns";
+import { AllocationTab } from "./investments/Allocation";
+import { PerformanceTab } from "./investments/Performance";
+import { TaxTab } from "./investments/Tax";
+import { performanceFilters } from "../agent-ui/performanceAnchors";
+import type { PerformanceView } from "../lib/performance";
 import { EMPTY_WHAT_IF, LoanPayoffCard, useLoanWhatIf, type WhatIfInputs } from "../components/loans/LoanPayoffCard";
 import { AccountHeader } from "../components/register/AccountHeader";
 import { AddTransaction } from "../components/register/AddTransaction";
@@ -57,6 +63,8 @@ const VIEWS: readonly { value: View; label: string; hint: string }[] = [
   },
 ];
 
+type AccountTab = "holdings" | "performance" | "allocation" | "tax" | "register" | "positions";
+
 /** All activity's secondary filter. */
 const SHOWN = [
   { value: "all", label: "All" },
@@ -70,6 +78,13 @@ const SHOWN = [
  * says why (decision 141), and `?needs_review=true` (the Overview's links)
  * opens only those rows. */
 export default function AccountRegister() {
+  const { accountId } = useParams<{ accountId: string }>();
+  // One page per account: moving to another account starts its state afresh
+  // (its tab, filters and editors).
+  return <AccountPage key={accountId} />;
+}
+
+function AccountPage() {
   const { accountId } = useParams<{ accountId: string }>();
   const today = useLedgerToday();
   const [params, setParams] = useSearchParams();
@@ -90,8 +105,16 @@ export default function AccountRegister() {
   // bank rows that settle them.
   const [merging, setMerging] = useState(false);
   const [saved, setSaved] = useState<string | null>(null);
-  // A brokerage account whose holdings are entered in Purser (#390) adds a Positions tab.
-  const [tab, setTab] = useState<"register" | "positions">(() => params.get("tab") === "positions" ? "positions" : "register");
+  // A brokerage account opens on its Holdings tab (#1343), beside the
+  // Register; a link into the register (a transaction, a view, dates) opens
+  // the Register. A hand-tracked account edits its positions from Holdings.
+  const [tab, setTab] = useState<AccountTab>(() => {
+    const asked = params.get("tab");
+    if (asked === "positions" || asked === "register" || asked === "holdings" || asked === "performance"
+      || asked === "allocation" || asked === "tax") return asked;
+    return ["transaction", "status", "needs_review", "start", "end"].some((key) => params.has(key))
+      ? "register" : "holdings";
+  });
 
   const account = useQuery({
     queryKey: ["account", accountId],
@@ -104,6 +127,17 @@ export default function AccountRegister() {
     },
     enabled: !!accountId,
   });
+  // A brokerage account's period is the Investments page's, remembered in
+  // this browser; its custom dates, "as of" day and benchmarks last for the
+  // visit, shared by its Holdings and Performance tabs (#1344).
+  const [holdingsView, setHoldingsView] = useHoldingsView();
+  const [perf, setPerf] = useState<Omit<PerformanceView, "period">>({ start: "", end: "", custom: false, benchmarks: null });
+  const perfView: PerformanceView = { ...perf, period: holdingsView.period };
+  const changePerf = (change: Partial<PerformanceView>) => {
+    const { period, ...rest } = change;
+    if (period) setHoldingsView({ period });
+    setPerf((current) => ({ ...current, ...rest }));
+  };
   // The editor and what-if belong to this visit to a loan's page.
   const loanPage = { accountId, termsOpen: false, whatIf: EMPTY_WHAT_IF };
   const [loanUi, setLoanUi] = useState(loanPage);
@@ -142,7 +176,16 @@ export default function AccountRegister() {
     ...(start ? { start } : {}),
     ...(registerEnd ? { end: registerEnd } : {}),
   };
-  useAgentPageFilters({ ...agentFilters, ...(offset ? { offset } : {}), ...(tab === "positions" ? { tab } : {}) });
+  const brokerage = account.data?.type === "brokerage";
+  // The Tax tab is on a taxable account only (S8); its year is in the address.
+  const taxable = brokerage && account.data?.tax_treatment === "taxable";
+  const taxYear = Number(params.get("year")) || undefined;
+  const shownTab = brokerage ? (tab === "tax" && !taxable ? "holdings" : tab) : "register";
+  useAgentPageFilters(shownTab === "tax"
+    ? { tab: shownTab, ...(taxYear ? { year: String(taxYear) } : {}) }
+    : shownTab === "performance" || shownTab === "holdings" || shownTab === "allocation"
+    ? performanceFilters({ view: perfView, columns: shownTab === "holdings" ? anchorColumns(holdingsView.columns) : undefined, extra: { tab: shownTab } })
+    : { ...agentFilters, ...(offset ? { offset } : {}), ...(shownTab !== "register" ? { tab: shownTab } : {}) });
   const page = useQuery({
     queryKey: ["register", accountId, searchQ, status, start, registerEnd, offset, reviewOnly, showVoided],
     queryFn: async () => {
@@ -151,9 +194,12 @@ export default function AccountRegister() {
           query: {
             account: accountId!,
             status: STATUS_QUERY[status],
-            with_category_provenance: true,
             limit: PAGE_SIZE,
             offset,
+            // The rows come without the count, which on a long history costs
+            // more than the page itself (#1434); `registerTotal` reads it
+            // beside them.
+            include_total: false,
             ...(reviewOnly ? { needs_review: true } : {}),
             ...(showVoided ? { include_voided: true } : {}),
             ...(searchQ ? { q: searchQ } : {}),
@@ -164,6 +210,30 @@ export default function AccountRegister() {
       });
       if (error) throw new Error(errorDetail(error));
       return data;
+    },
+    enabled: !!accountId,
+  });
+  // The page's "of N": the same filters, counted, read beside the rows so
+  // they never wait for it (#1434).
+  const registerTotal = useQuery({
+    queryKey: ["register", accountId, "total", searchQ, status, start, registerEnd, reviewOnly, showVoided],
+    queryFn: async () => {
+      const { data, error } = await api.GET("/transactions", {
+        params: {
+          query: {
+            account: accountId!,
+            status: STATUS_QUERY[status],
+            limit: 1,
+            ...(reviewOnly ? { needs_review: true } : {}),
+            ...(showVoided ? { include_voided: true } : {}),
+            ...(searchQ ? { q: searchQ } : {}),
+            ...(start ? { start } : {}),
+            ...(registerEnd ? { end: registerEnd } : {}),
+          },
+        },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data?.total ?? 0;
     },
     enabled: !!accountId,
   });
@@ -214,10 +284,14 @@ export default function AccountRegister() {
   const figures = snapshot?.comparison ?? snapshot?.register_balance;
   const manualBalance = account.data?.today_balance;
   const showBalanceSummary = figures != null || manualBalance != null;
-  const total = page.data?.total ?? 0;
+  const total = registerTotal.data;
   const shown = page.data?.items.length ?? 0;
   const manualHoldings = account.data?.type === "brokerage" && account.data?.holdings_source === "manual";
-  const positionsOpen = manualHoldings && tab === "positions";
+  const positionsOpen = manualHoldings && shownTab === "positions";
+  const holdingsOpen = brokerage && (shownTab === "holdings" || (shownTab === "positions" && !manualHoldings));
+  const performanceOpen = brokerage && shownTab === "performance";
+  const allocationOpen = brokerage && shownTab === "allocation";
+  const taxOpen = taxable && shownTab === "tax";
   const canAdd = !!account.data && !account.data.closed_at && !account.data.is_virtual;
   const reviews = reviewCount.data ?? 0;
   // Merge… is offered while a split entry waits for this account's bank row
@@ -227,6 +301,20 @@ export default function AccountRegister() {
     merging ||
     !!waitingHere.data?.length ||
     !!page.data?.items.some((t) => t.split_entry === "waiting");
+  // A tab the person chooses is written to the address, so a reload or a
+  // shared link opens it.
+  const chooseTab = (next: AccountTab) => {
+    setTab(next);
+    setParams(
+      (current) => {
+        const address = new URLSearchParams(current);
+        address.set("tab", next);
+        if (next !== "tax") address.delete("year");
+        return address;
+      },
+      { replace: true },
+    );
+  };
   const filterChanged = () => {
     setOffset(0);
     setSaved(null);
@@ -295,13 +383,14 @@ export default function AccountRegister() {
           creditLimit={account.data?.credit_limit}
           manualBalance={manualBalance}
           accountId={accountId}
-          selected={view === "unmatched" && !positionsOpen}
+          selected={view === "unmatched" && shownTab === "register"}
           href={`?${summaryLocation.toString()}`}
           onNavigate={openFromSummary}
         />
       )}
       {isLoan && <QueryState query={loanTerms} what="loan terms" />}
-      {account.data && !account.data.is_virtual && !hasLoanTerms && (!isLoan || loanTerms.data === null || loanTerms.isError) && (
+      {/* The Performance tab draws its own value chart (#1344). */}
+      {account.data && !account.data.is_virtual && !hasLoanTerms && !performanceOpen && (!isLoan || loanTerms.data === null || loanTerms.isError) && (
         <BalanceCard
           account={account.data}
           // Both ranges live in the address (#1144), absent at the type's default.
@@ -341,40 +430,76 @@ export default function AccountRegister() {
         </QueryState>
       )}
       {account.data?.type === "property" && <EquityCard key={account.data.id} account={account.data} />}
-      {account.data?.type === "brokerage" && (
-        <HoldingsCard
-          accountId={account.data.id}
-          currency={account.data.currency}
-          onEditPositions={manualHoldings ? () => setTab("positions") : undefined}
-        />
-      )}
-
-      {manualHoldings && (
-        <div className="flex gap-1 border-b border-border" role="tablist">
+      {brokerage && (
+        <div className="flex gap-1 border-b border-border" role="tablist" aria-label="Account">
           {(
             [
+              ["holdings", "Holdings"],
+              ["performance", "Performance"],
+              ["allocation", "Allocation"],
+              ["tax", "Tax"],
               ["register", "Register"],
-              ["positions", "Positions"],
             ] as const
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              role="tab"
-              aria-selected={tab === key}
-              className={cn(
-                "-mb-px border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground hover:text-foreground",
-                tab === key && "border-primary text-foreground",
-              )}
-              onClick={() => setTab(key)}
-            >
-              {label}
-            </button>
-          ))}
+          ).filter(([key]) => key !== "tax" || taxable).map(([key, label]) => {
+            const selected = key === "holdings"
+              ? shownTab === "holdings" || shownTab === "positions"
+              : shownTab === key;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                id={`account-${key}-tab`}
+                aria-controls="account-tab-panel"
+                aria-selected={selected}
+                className={cn(
+                  "-mb-px border-b-2 border-transparent px-3 py-2 text-sm font-medium text-muted-foreground hover:text-foreground",
+                  selected && "border-primary text-foreground",
+                )}
+                onClick={() => chooseTab(key)}
+              >
+                {label}
+              </button>
+            );
+          })}
         </div>
       )}
 
-      {positionsOpen ? (
-        <PositionsPanel accountId={accountId} currency={account.data?.currency} />
+      <div
+        className="space-y-6"
+        {...(brokerage
+          ? { role: "tabpanel", id: "account-tab-panel", "aria-labelledby": `account-${shownTab === "positions" ? "holdings" : shownTab}-tab` }
+          : {})}
+      >
+      {performanceOpen && account.data ? (
+        <PerformanceTab scope={{ account: account.data.id }} view={perfView} onChange={changePerf}
+          currency={account.data.currency} breakdowns={["holding", "asset_class"]}
+          scopeName={account.data.name} onAllocation={() => chooseTab("allocation")} />
+      ) : taxOpen && account.data ? (
+        <TaxTab scope={{ account: account.data.id }} year={taxYear} currency={account.data.currency}
+          onYear={(year) => setParams((current) => {
+            const address = new URLSearchParams(current);
+            address.set("year", String(year));
+            return address;
+          }, { replace: true })} />
+      ) : allocationOpen && account.data ? (
+        <AllocationTab scope={{ account: account.data.id }} view={perfView} onChange={changePerf}
+          currency={account.data.currency} accountName={account.data.name} closed={!!account.data.closed_at} />
+      ) : holdingsOpen && account.data ? (
+        <AccountHoldings
+          accountId={account.data.id}
+          view={perfView}
+          onChange={changePerf}
+          onEditPositions={manualHoldings ? () => chooseTab("positions") : undefined}
+          closed={!!account.data.closed_at}
+        />
+      ) : positionsOpen ? (
+        <div className="space-y-3">
+          <Button type="button" size="sm" variant="outline" onClick={() => chooseTab("holdings")}>
+            Back to holdings
+          </Button>
+          <PositionsPanel accountId={accountId} currency={account.data?.currency} />
+        </div>
       ) : (
         <Card role="region" aria-label="Transactions" className="p-0 sm:p-0">
           <div className="flex gap-1 border-b border-border px-2 sm:px-4" role="tablist" aria-label="View">
@@ -412,7 +537,7 @@ export default function AccountRegister() {
                 <Input
                   type="search"
                   aria-label="Search transactions"
-                  placeholder="Search payee, description, memo…"
+                  placeholder="Search payee, bank text, memo…"
                   className="bg-background pl-8"
                   value={q}
                   onChange={(e) => {
@@ -628,9 +753,11 @@ export default function AccountRegister() {
           )}
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-border px-4 py-3 text-[13px] text-muted-foreground sm:px-6">
             <span>
-              {total === 0
+              {shown === 0 && offset === 0
                 ? (linkedRow ? "0 transactions match the filters" : "0 transactions")
-                : `Showing ${offset + 1} to ${offset + shown} of ${total} transaction${total === 1 ? "" : "s"}`}
+                : `Showing ${offset + 1} to ${offset + shown}${
+                    total === undefined ? "" : ` of ${total} transaction${total === 1 ? "" : "s"}`
+                  }`}
             </span>
             <span className="flex gap-2">
               <Button
@@ -644,7 +771,7 @@ export default function AccountRegister() {
               <Button
                 size="sm"
                 variant="outline"
-                disabled={offset + PAGE_SIZE >= total}
+                disabled={!page.data?.has_more}
                 onClick={() => setOffset(offset + PAGE_SIZE)}
               >
                 Next
@@ -653,6 +780,7 @@ export default function AccountRegister() {
           </div>
         </Card>
       )}
+      </div>
     </div>
   );
 }

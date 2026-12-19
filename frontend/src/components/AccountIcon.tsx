@@ -1,4 +1,6 @@
 import type { LucideIcon } from "lucide-react";
+import { accountTypeLabel } from "../lib/labels";
+import { Hint } from "./Tooltip";
 import {
   Banknote,
   Car,
@@ -74,8 +76,8 @@ export function accountIconFor(type: string, kind?: string | null): LucideIcon {
   return TYPE_ICONS[type] ?? Wallet;
 }
 
-/** An account's icon: decorative, always beside its name or type in text, so
- * screen readers skip it. It takes the surrounding text colour, which keeps
+/** An account's icon: decorative, beside its name or type in text, so
+ * screen readers skip it (where it stands for the type, `TypeIcon`). It takes the surrounding text colour, which keeps
  * it readable in both themes. */
 export function AccountIcon({
   type,
@@ -88,4 +90,35 @@ export function AccountIcon({
 }) {
   const Icon = accountIconFor(type, kind);
   return <Icon aria-hidden="true" focusable="false" className={`shrink-0 ${className}`} />;
+}
+
+/** What an account is, in words: "Checking account", "Credit card", "Home"
+ * (a hand-valued asset's kind). The type icon's tooltip and accessible
+ * name (#1489). */
+export function accountTypeName(type: string, kind?: string | null): string {
+  if (type === "property") return assetKindLabel(kind);
+  const label = accountTypeLabel(type);
+  return ["checking", "savings", "cash", "brokerage"].includes(type) ? `${label} account` : label;
+}
+
+/** An account's icon where it stands for the account's type, whose name is
+ * not written beside it (#1489, decision 415): it names the type on hover
+ * and on keyboard focus, and to a screen reader. */
+export function TypeIcon({
+  type,
+  kind,
+  className = "h-4 w-4",
+}: {
+  type: string;
+  kind?: string | null;
+  className?: string;
+}) {
+  const name = accountTypeName(type, kind);
+  return (
+    <Hint text={name} announced focusable>
+      <span role="img" aria-label={name} className="inline-flex shrink-0 rounded-sm">
+        <AccountIcon type={type} kind={kind} className={className} />
+      </span>
+    </Hint>
+  );
 }

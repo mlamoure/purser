@@ -263,6 +263,52 @@ class TestServiceBands:
         assert D(body["pessimistic_low"]["balance"]) <= min(D(d["balance"]) for d in body["days"])
         assert body["optimistic_low"] is not None
 
+    def test_withholding_amounts_withholds_the_band_on_both_reads(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """#1446: a band's edges are the schedule's past amounts, so
+        withhold=amount drops them from GET /forecast and the balance chart
+        read, as the purser://forecast resource does."""
+        sid = client.post(
+            "/schedules",
+            json={
+                "name": "Utilities",
+                "account": "assets.checking",
+                "category": "expenses.housing",
+                "rrule": "FREQ=WEEKLY",
+                "amount_type": "estimated",
+                "amount": "-100.00",
+                "estimate_basis": "rolling_avg_3",
+            },
+        ).json()["id"]
+        _settle_history(
+            migrated_engine,
+            sid,
+            [("-100.00", _past(1)), ("-130.00", _past(2)), ("-90.00", _past(3))],
+        )
+        checking = next(
+            a["id"] for a in client.get("/accounts").json() if a["path"] == "assets.checking"
+        )
+        reads = {
+            "/forecast": ({"account": "assets.checking", "days": 30}, "days"),
+            f"/accounts/{checking}/charts/balance": (
+                {"history": "off", "forecast": 30},
+                "points",
+            ),
+        }
+        for url, (params, days) in reads.items():
+            shown = client.get(url, params=params)
+            assert shown.status_code == 200, shown.text
+            events = [e for d in shown.json()[days] for e in d["events"] or []]
+            assert any(e["range"] == {"low": "-130.0000", "high": "-90.0000"} for e in events)
+
+            hidden = client.get(url, params={**params, "withhold": "amount"})
+            assert hidden.status_code == 200, hidden.text
+            events = [e for d in hidden.json()[days] for e in d.get("events") or []]
+            assert events, url
+            assert all(e.get("range") is None for e in events), url
+            assert "-130.0000" not in hidden.text and "-90.0000" not in hidden.text, url
+
     def test_known_amounts_get_no_band(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:

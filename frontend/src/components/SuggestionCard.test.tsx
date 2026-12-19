@@ -14,7 +14,13 @@ import {
 import { shownText, spokenText } from "../test/a11y";
 import { renderWithProviders } from "../test/render";
 import { closeTip, focusTip } from "../test/tooltip";
-import { confirmableInBulk, matchDifference, SuggestionCard, type SuggestionOut } from "./SuggestionCard";
+import {
+  confirmableInBulk,
+  matchDifference,
+  rememberedBankText,
+  SuggestionCard,
+  type SuggestionOut,
+} from "./SuggestionCard";
 
 const DECIDE = "POST /suggestions/{suggestion_id}/decide";
 const SET_STATE = "POST /rules/{rule_id}/state";
@@ -308,15 +314,16 @@ describe("SuggestionCard — match (#246, #705)", () => {
       amount_match_offer: offer,
     });
 
-  it("shows the scheduled row against the bank row, the difference in words, and no badges", async () => {
+  it("shows the scheduled row against the bank row, the difference in words and a reason badge", async () => {
     renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    expect(screen.getByText("City Utilities")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "City Utilities" })).toBeInTheDocument();
     expect(await screen.findByText("Checking")).toBeInTheDocument();
     expect(screen.getByText("Scheduled")).toBeInTheDocument();
+    expect(screen.getByText("Amount differs")).toBeInTheDocument();
     expect(screen.getByText("Bank")).toBeInTheDocument();
     expect(screen.getByText("CITY UTIL AUTOPAY")).toBeInTheDocument();
     // An estimate reads "≈ −$180.00", heard as "estimated".
-    expect(screen.getByText((_, el) => el?.tagName === "SPAN" && shownText(el) === "\u2248 \u2212$180.00")).toBeInTheDocument();
+    expect(shownText(screen.getByText("Scheduled").closest("li")!)).toContain("≈ −$180.00");
     // −95.00 against −180.00 is $85.00 less, 47% of the scheduled amount: a large one.
     const difference = screen.getByText("$85.00 less (47%) · 3 days late");
     expect(difference).toHaveClass("text-warning");
@@ -339,7 +346,31 @@ describe("SuggestionCard — match (#246, #705)", () => {
     expect(screen.getByText("Another bank transaction looks just as likely.")).toBeInTheDocument();
     unmount();
     renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    expect(screen.queryByText(/looks just as likely|doesn't match the payee/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/looks just as likely|its own way/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Remember this bank text" })).not.toBeInTheDocument();
+  });
+
+  it("asks about the payee and links to remembering the bank's text (decision 397)", () => {
+    renderWithProviders(
+      <SuggestionCard
+        suggestion={matchSuggestion({
+          draft: {
+            ...matchSuggestion().draft,
+            reason: "payee",
+            posted_description: "CITY UTIL WEB PMT 0612 REF#99812",
+          },
+        })}
+      />,
+    );
+    expect(
+      screen.getByText("Purser isn't sure this is City Utilities. The bank's text doesn't name it the same way."),
+    ).toBeInTheDocument();
+    // The difference still shows: the payee is not all that can differ.
+    expect(screen.getByText("$85.00 less (47%) · 3 days late")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Remember this bank text" })).toHaveAttribute(
+      "href",
+      "/schedules?edit=sch-1&payee_text=CITY%20UTIL%20WEB%20PMT",
+    );
   });
 
   it("confirms, offers the schedule's rule, and sets it", async () => {
@@ -351,7 +382,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
     const { user } = renderWithProviders(
       <SuggestionCard suggestion={matchSuggestion()} onDecided={onDecided} />,
     );
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-3" } },
       body: { decision: "accept", reject_scope: "exact" },
@@ -372,13 +403,13 @@ describe("SuggestionCard — match (#246, #705)", () => {
   it("undoes a confirm back to the question", async () => {
     mockApi({ [DECIDE]: decided("accepted"), [UNDO]: ok(matchSuggestion()) });
     const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
     expect(screen.queryByText(/automatically from now on/)).not.toBeInTheDocument();
     await user.click(await screen.findByRole("button", { name: "Undo" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/undo", {
       params: { path: { suggestion_id: "s-3" } },
     });
-    expect(await screen.findByRole("button", { name: "Confirm" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Confirm match" })).toBeInTheDocument();
   });
 
   it("rejects in one click, then the right row can be picked", async () => {
@@ -420,7 +451,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
       ),
     });
     const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
     expect(await screen.findByText(/no longer proposed/)).toBeInTheDocument();
   });
 });
@@ -442,7 +473,7 @@ describe("SuggestionCard — the amount changed (decision 197)", () => {
     expect(
       screen.getByText("The amount changed: the bank posted a different amount than expected."),
     ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Confirm" }));
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
     expect(
       await screen.findByText("Change City Utilities from -$180.00 to -$95.00?"),
     ).toBeInTheDocument();
@@ -527,6 +558,26 @@ describe("SuggestionCard — sign change (#638)", () => {
   });
 });
 
+describe("rememberedBankText (decision 397)", () => {
+  it("drops every word that carries a digit", () => {
+    expect(rememberedBankText("ACME JANITORIAL SVC 0612 REF 99812")).toBe("ACME JANITORIAL SVC");
+    expect(rememberedBankText("CITY UTIL WEB PMT 0612 REF#99812")).toBe("CITY UTIL WEB PMT");
+    expect(rememberedBankText("  XSTRM  MEDIA  #A1B2 ")).toBe("XSTRM MEDIA");
+    // The first run: bank text leads with the merchant.
+    expect(rememberedBankText("CHIPOTLE 2419 DENVER CO")).toBe("CHIPOTLE");
+    expect(rememberedBankText("ACH DEBIT 0042 XSTRM MEDIA")).toBe("ACH DEBIT");
+    expect(rememberedBankText("0612 EXAMPLE SHOP 42 MAIN ST")).toBe("EXAMPLE SHOP");
+    expect(rememberedBankText("0042 1234")).toBe("");
+  });
+
+  it("is always a run of the row's own words, so the row passes it as contains", () => {
+    for (const text of ["ACME JANITORIAL SVC 0612 REF 99812", "POS 0612 EXAMPLE SHOP 42 MAIN ST", "ONLINE PMT"]) {
+      const remembered = rememberedBankText(text);
+      expect(` ${text.split(/\s+/).join(" ")} `).toContain(` ${remembered} `);
+    }
+  });
+});
+
 describe("matchDifference and confirmableInBulk (#705)", () => {
   const draft = (over: Record<string, unknown> = {}) => ({ ...matchSuggestion().draft, ...over });
 
@@ -597,12 +648,12 @@ describe("SuggestionCard — transfer pair (#386)", () => {
 
   it("shows where the money left and arrived, with no edit and no confidence", async () => {
     renderWithProviders(<SuggestionCard suggestion={transferPairSuggestion()} />);
-    expect(screen.getByText(/Link 250\.00 from Checking/)).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Possible transfer" })).toBeInTheDocument();
     expect(screen.getByText("Leaves")).toBeInTheDocument();
     expect(screen.getByText("Arrives")).toBeInTheDocument();
     // Each side's account by name (#552), never by path.
     expect(await screen.findByText("Example Card")).toBeInTheDocument();
-    expect(within(screen.getByText("Leaves").closest("tr")!).getByText("Checking")).toBeInTheDocument();
+    expect(within(screen.getByText("Leaves").closest("li")!).getByText("Checking")).toBeInTheDocument();
     expect(screen.queryByText("liabilities.card")).not.toBeInTheDocument();
     expect(screen.getByText("EXAMPLE BANK WEB DEBIT")).toBeInTheDocument();
     expect(screen.getByText("THANK YOU FOR YOUR REMITTANCE")).toBeInTheDocument();
@@ -809,7 +860,7 @@ describe("SuggestionCard — trade_rule (#591)", () => {
     renderWithProviders(<SuggestionCard suggestion={tradeRuleSuggestion()} />);
     expect(screen.getByText("your mark")).toBeInTheDocument();
     expect(await screen.findByText(/^On Example Brokerage:/)).toBeInTheDocument();
-    expect(screen.getByText(/payee or description starts with/)).toBeInTheDocument();
+    expect(screen.getByText(/payee or bank text starts with/)).toBeInTheDocument();
     expect(screen.getByText(/money out \(buys\) → Securities trade/)).toBeInTheDocument();
   });
 

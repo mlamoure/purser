@@ -223,7 +223,7 @@ def test_unlink_after_label_correction_releases_the_match(
     grouped, _, _ = _group(client, migrated_engine)
     entry = _manual(client)
     assert _run()["auto_matched"] == 1
-    edit = {"description": "Corrected bank memo"}
+    edit = {"payee": "Corrected bank payee"}
     corrected = apply(client, grouped, edit, preview(client, grouped, edit))
     assert corrected.status_code == 200, corrected.text
     response = client.post(f"/transactions/{grouped}/unlink-transfer")
@@ -395,7 +395,7 @@ def test_manual_rejection_follows_a_group_description_correction(
     (match,) = client.get("/matching/proposed").json()
     rejected = client.post(f"/matching/{match['id']}/reject")
     assert rejected.status_code == 200, rejected.text
-    edit = {"description": "Corrected example bank memo"}
+    edit = {"payee": "Corrected example payee"}
     corrected = apply(client, group, edit, preview(client, group, edit))
     assert corrected.status_code == 200, corrected.text
     assert client.put("/config", json={"auto_match": "when_certain"}).status_code == 200

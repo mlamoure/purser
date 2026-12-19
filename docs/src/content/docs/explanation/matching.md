@@ -103,14 +103,31 @@ record. Focus or hover over a mark for its date. Each account shows its own
 side of a transfer. Historical balances, adjustments, voids and future rows
 have a blank cell. Accounts without a balance comparison feed have no column.
 
+Some posted rows will never have a bank record: a transaction rebuilt from a
+statement after a gap in the feed, or a refund restored by hand. Click the
+empty ring of such a posted row to mark it cleared, as in Quicken. It shows a
+check dated the day you marked it, leaves **Not cleared**, and the balance
+summary counts it as part of the bank's balance. Click the check again to take
+the mark away. The bank's own check and the half ring are not buttons, and a
+bank record that arrives later still sets the mark. A pending row or a manual
+transaction still waiting for its bank row cannot be marked: it clears when its
+bank row matches it, or you void it if none will come. Reconciling an account
+to a statement marks the posted rows through the statement date
+([Reconcile an account](../../how-to/reconcile-an-account/#what-purser-records)).
+Over the API it is `PUT /transactions/{tx_id}/cleared` with `cleared` and an
+optional `account` (the side of a transfer), and the agent tool `mark_cleared`;
+`clearing_marked` says the check is a person's or an agent's mark.
+
 **Mark paid** asks which bank row paid the expected transaction. On an account
 with no bank feed (cash, say) there is no bank row to pick, so it asks you to
 confirm the actual amount and date. **Paid** posts the confirmed transaction.
 
-The register's header says where the account's transactions come from:
-"Transactions: SimpleFIN" (the provider that fills it, with when it last
-synced) or "Manual account" when no feed does. A brokerage account names its
-holdings separately: "Holdings: SimpleFIN", or "Holdings: entered in Purser".
+The register's header says where the account's transactions come from in two
+fields, **Synced through** (the provider that fills it, SimpleFIN say) and
+**Last synced** (when, and how long ago), or one field, Entered by hand,
+when no feed does. A brokerage account names its holdings separately:
+**Holdings from** SimpleFIN, or entered in Purser. The Accounts list and
+Settings -> Connections use the same two fields.
 
 A transfer to an account with no bank feed (cash you withdrew, say) is
 unmatched only in the register of the account with the feed, because no bank
@@ -238,11 +255,11 @@ The score sorts each expectation into one of three outcomes:
   other bill's own payment arrives and Purser offers it as a card.
 - **unmatched** — a low score leaves both rows standing.
 
-A schedule's **amount match** (`amount_match`) makes a proposal-tier pair
-certain too, an estimated occurrence's included, when the amount differs by no
-more than it allows (`exact`, the default; `within` an amount or a percent;
-`any` amount) and the dates are within its days. It never makes a pair certain
-when another candidate is as likely or when the payee doesn't agree.
+A schedule's **amount match** (`amount_match`) can turn a proposed match
+into a certain one. Fixed amounts default to `exact` and estimates to
+`any`. Choose `within` to allow a difference up to a set amount or
+percentage. The dates must fall within the schedule's window, the payee
+must agree and no other candidate can be equally likely.
 
 Banks often word a charge in a way that looks nothing like the payee you gave
 the schedule. A schedule can name the bank's text instead (under **Advanced**

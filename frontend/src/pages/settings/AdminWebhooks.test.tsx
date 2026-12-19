@@ -4,6 +4,13 @@ import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
 import AdminWebhooks, { filtersOf, originOf, parseTerms } from "./AdminWebhooks";
 
+/** Choose `item` from the ⋯ menu of the row named `name` (#1498). */
+async function choose(user: ReturnType<typeof renderWithProviders>["user"], name: string, item: string) {
+  await user.click(await screen.findByRole("button", { name: `More actions for ${name}` }));
+  await user.click(await screen.findByRole("menuitem", { name: item }));
+}
+
+
 const GENERIC = {
   id: "3f1e2d4c-5b6a-4978-8a9b-0c1d2e3f4a5b",
   kind: "generic",
@@ -57,7 +64,7 @@ function routes(extra: Record<string, unknown> = {}) {
 describe("Settings, events: webhooks (#1014)", () => {
   it("lists webhooks with what they send, never a secret", async () => {
     routes();
-    renderWithProviders(<AdminWebhooks />);
+    const view = renderWithProviders(<AdminWebhooks />);
 
     expect(await screen.findByText("https://receiver.example.com/hook")).toBeInTheDocument();
     expect(screen.getByText("Only: account assets.checking · at least 1000 · money in")).toBeInTheDocument();
@@ -66,7 +73,14 @@ describe("Settings, events: webhooks (#1014)", () => {
     ).toBeInTheDocument();
     expect(screen.getByText("OpenClaw")).toBeInTheDocument();
     expect(screen.getByText("off")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Turn on https://openclaw.example.com/hooks/agent" })).toBeInTheDocument();
+    const { user } = view;
+    await user.click(screen.getByRole("button", { name: "More actions for https://openclaw.example.com/hooks/agent" }));
+    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "Edit…",
+      "Send test",
+      "Show deliveries",
+      "Turn on",
+    ]);
   });
 
   it("adds a webhook with filters, a secret and a header", async () => {
@@ -157,7 +171,7 @@ describe("Settings, events: webhooks (#1014)", () => {
     routes({ "PATCH /webhooks/{subscription_id}": update });
     const { user } = renderWithProviders(<AdminWebhooks />);
 
-    await user.click(await screen.findByRole("button", { name: "Edit https://receiver.example.com/hook" }));
+    await choose(user, "https://receiver.example.com/hook", "Edit…");
     const form = screen.getByRole("form", { name: "Edit webhook" });
     expect(within(form).getByLabelText("Signing secret (optional)")).toHaveValue("");
     expect(within(form).getByLabelText("Header value (optional)")).toHaveValue("");
@@ -186,7 +200,7 @@ describe("Settings, events: webhooks (#1014)", () => {
     routes({ "PATCH /webhooks/{subscription_id}": update });
     const { user } = renderWithProviders(<AdminWebhooks />);
 
-    await user.click(await screen.findByRole("button", { name: `Edit ${OPENCLAW.url}` }));
+    await choose(user, OPENCLAW.url, "Edit…");
     const form = screen.getByRole("form", { name: "Edit webhook" });
     expect(within(form).getByLabelText("Hook token")).toHaveValue("");
     await user.click(within(form).getByRole("button", { name: "Save" }));
@@ -206,7 +220,7 @@ describe("Settings, events: webhooks (#1014)", () => {
     routes({ "PATCH /webhooks/{subscription_id}": update });
     const { user } = renderWithProviders(<AdminWebhooks />);
 
-    await user.click(await screen.findByRole("button", { name: `Edit ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Edit…");
     const form = screen.getByRole("form", { name: "Edit webhook" });
     // Another path on the same host: nothing to enter again.
     await user.clear(within(form).getByLabelText("Address"));
@@ -229,7 +243,7 @@ describe("Settings, events: webhooks (#1014)", () => {
   it("asks for the hook token again when an OpenClaw gateway moves", async () => {
     routes({ "PATCH /webhooks/{subscription_id}": ok(OPENCLAW) });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Edit ${OPENCLAW.url}` }));
+    await choose(user, OPENCLAW.url, "Edit…");
     const form = screen.getByRole("form", { name: "Edit webhook" });
     await user.clear(within(form).getByLabelText("Gateway address"));
     await user.type(within(form).getByLabelText("Gateway address"), "https://gateway.example.net");
@@ -243,7 +257,7 @@ describe("Settings, events: webhooks (#1014)", () => {
     const update = vi.fn(() => ok(GENERIC));
     routes({ "PATCH /webhooks/{subscription_id}": update });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Edit ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Edit…");
     const form = screen.getByRole("form", { name: "Edit webhook" });
     await user.clear(within(form).getByLabelText("Header name (optional)"));
     await user.type(within(form).getByLabelText("Header name (optional)"), "X-Api-Key");
@@ -261,7 +275,7 @@ describe("Settings, events: webhooks (#1014)", () => {
       "PATCH /webhooks/{subscription_id}": update,
     });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Edit ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Edit…");
     const form = screen.getByRole("form", { name: "Edit webhook" });
     expect(within(form).getByRole("button", { name: "Save" })).toBeDisabled();
     await user.type(within(form).getByLabelText("Account", { exact: true }), "assets.checking");
@@ -296,7 +310,7 @@ describe("Settings, events: webhooks (#1014)", () => {
       }),
     });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Send a test to ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Send test");
     expect(await screen.findByText("Test sent: the receiver answered 204.")).toBeInTheDocument();
     expect(apiMock.POST).toHaveBeenCalledWith("/webhooks/{subscription_id}/test", {
       params: { path: { subscription_id: GENERIC.id } },
@@ -312,7 +326,7 @@ describe("Settings, events: webhooks (#1014)", () => {
       }),
     });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Send a test to ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Send test");
     expect(await screen.findByText("Test not delivered: timeout.")).toBeInTheDocument();
   });
 
@@ -344,7 +358,7 @@ describe("Settings, events: webhooks (#1014)", () => {
       ]),
     });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Deliveries to ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Show deliveries");
     const table = await screen.findByRole("table", { name: `Recent deliveries to ${GENERIC.url}` });
     expect(within(table).getByText("delivered")).toBeInTheDocument();
     expect(within(table).getByText("retrying")).toBeInTheDocument();
@@ -359,9 +373,9 @@ describe("Settings, events: webhooks (#1014)", () => {
       "PATCH /webhooks/{subscription_id}": on,
     });
     const { user } = renderWithProviders(<AdminWebhooks />);
-    await user.click(await screen.findByRole("button", { name: `Turn off ${GENERIC.url}` }));
+    await choose(user, GENERIC.url, "Turn off");
     await waitFor(() => expect(off).toHaveBeenCalled());
-    await user.click(screen.getByRole("button", { name: `Turn on ${OPENCLAW.url}` }));
+    await choose(user, OPENCLAW.url, "Turn on");
     await waitFor(() =>
       expect(apiMock.PATCH).toHaveBeenCalledWith("/webhooks/{subscription_id}", {
         params: { path: { subscription_id: OPENCLAW.id } },

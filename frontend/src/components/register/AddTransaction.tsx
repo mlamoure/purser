@@ -17,7 +17,7 @@
  *
  * A saved row answers its transfer candidates (#1229, decision 242): they go
  * straight into the register's list of possible transfers, so the new row
- * shows "Looks like a transfer from <account> on <date>" with Link at once,
+ * shows "Recommended transfer" (its preview names the other side) with Link at once,
  * before the list is read again. */
 
 import { useState } from "react";
@@ -28,13 +28,14 @@ import { useLedgerToday } from "../../lib/clock";
 import { moneySign } from "../../lib/money";
 import CategorySelect from "../CategorySelect";
 import { Segmented } from "../Segmented";
+import { addSavedTransferPairs } from "../../lib/savedTransferPairs";
 import { Button, ErrorText, Input } from "../ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type TransferCandidateOut = components["schemas"]["TransferCandidateOut"];
 type SavedTransactionDetail = components["schemas"]["SavedTransactionDetail"];
 
-/** The register's list entries (GET /matching/transfer-candidates) for the
+/** The register's recommendations (the candidate list's shape) for the
  * candidates a save answered: the saved row on `account`, the other side as
  * the answer names it. */
 export function savedCandidates(
@@ -72,7 +73,14 @@ const DIRECTIONS = [
   { value: "in", label: "Money in" },
 ] as const;
 
-type Fed = Pick<AccountOut, "connection_id">;
+type Fed = Pick<AccountOut, "connection_id" | "type">;
+
+/** Whether a transfer's side on `account` waits for that account's own bank
+ * row: a feed, and not a loan or property, which follows the balance its
+ * feed reports (decision 406; the server's `hand_entries.sends_own_rows`). */
+export function sendsOwnRows(account: Fed): boolean {
+  return !!account.connection_id && account.type !== "loan" && account.type !== "property";
+}
 
 /** How an entry on `account` is saved: `waits` for the bank's row
  * (`expected`), `posts` now, or, for a transfer with a bank feed on only one
@@ -87,9 +95,11 @@ const SAVED_AS: Record<EntryMode, "expected" | "posted" | "pending"> = {
 };
 
 export function entryMode(account: Fed, other?: Fed | null): EntryMode {
-  const here = !!account.connection_id;
-  if (other === undefined || other === null) return here ? "waits" : "posts";
-  const there = !!other.connection_id;
+  // An entry on one account waits whenever that account has a feed; a
+  // transfer asks which side's bank sends a row for it (decision 406).
+  if (other === undefined || other === null) return account.connection_id ? "waits" : "posts";
+  const here = sendsOwnRows(account);
+  const there = sendsOwnRows(other);
   if (here && there) return "waits";
   if (!here && !there) return "posts";
   return "one-side";
@@ -113,7 +123,7 @@ export function AddTransaction({
   const [pickedDate, setDate] = useState<string | null>(null);
   const date = pickedDate ?? today;
   const [payee, setPayee] = useState("");
-  const [description, setDescription] = useState("");
+  const [memo, setMemo] = useState("");
   const [category, setCategory] = useState("");
   const [amount, setAmount] = useState("");
   const [direction, setDirection] = useState<Direction>("out");
@@ -140,14 +150,14 @@ export function AddTransaction({
   // A transfer's mode is unknown until its other account has loaded.
   const valid = !!date && category !== "" && AMOUNT.test(trimmed) && moneySign(trimmed) !== 0 && mode !== null;
   // The account of a one-feed transfer that has the feed.
-  const fedName = account.connection_id ? account.name : other?.name;
+  const fedName = sendsOwnRows(account) ? account.name : other?.name;
 
   const save = useMutation({
     mutationFn: async () => {
       const status = transferTo ? SAVED_AS[mode ?? "posts"] : date > today ? "expected" : "pending";
       const text = {
         ...(payee.trim() ? { payee: payee.trim() } : {}),
-        ...(description.trim() ? { description: description.trim() } : {}),
+        ...(memo.trim() ? { memo: memo.trim() } : {}),
       };
       if (transferTo) {
         const [from_account, to_account] =
@@ -173,13 +183,9 @@ export function AddTransaction({
     },
     onSuccess: (saved) => {
       setError(null);
-      const found = saved ? savedCandidates(saved, account) : [];
-      if (found.length > 0) {
-        qc.setQueryData<TransferCandidateOut[]>(["transfer-candidates"], (old) => [
-          ...(old ?? []).filter((c) => !found.some((f) => f.outgoing_id === c.outgoing_id && f.incoming_id === c.incoming_id)),
-          ...found,
-        ]);
-      }
+      // The saved row shows its transfer recommendation at once (decision
+      // 242), in every register that lists it, until its card exists.
+      addSavedTransferPairs(qc, saved ? savedCandidates(saved, account) : []);
       // Everything a new row can move (the forecast, budgets, net worth,
       // proposed matches, the sidebar's attention count...), as a row action does.
       qc.invalidateQueries();
@@ -207,8 +213,8 @@ export function AddTransaction({
           <Input className="h-9" autoFocus value={payee} onChange={(e) => setPayee(e.target.value)} />
         </label>
         <label className="flex min-w-40 grow flex-col gap-1 text-xs text-muted-foreground sm:max-w-64">
-          Description (optional)
-          <Input className="h-9" value={description} onChange={(e) => setDescription(e.target.value)} />
+          Memo (optional)
+          <Input className="h-9" maxLength={500} value={memo} onChange={(e) => setMemo(e.target.value)} />
         </label>
       </div>
       <div className="flex flex-wrap items-end gap-3">
@@ -251,10 +257,10 @@ export function AddTransaction({
             ? "Both accounts have a bank feed, so the transfer waits for both bank rows before it counts."
             : "The manual transaction counts from its date. When the bank’s row matches, it takes the entry’s place.")}
         {mode === "one-side" &&
-          `Only ${fedName} has a bank feed, so the transfer counts on both accounts now; ${fedName}'s bank row joins it when it arrives.`}
+          `Only ${fedName}'s bank sends a row for this transfer, so it counts on both accounts now; ${fedName}'s bank row joins it when it arrives.`}
         {mode === "posts" &&
           (transferTo
-            ? "Neither account has a bank feed, so the transfer is posted and counts in both balances now."
+            ? "Neither account's bank sends a row for this transfer, so it is posted and counts in both balances now."
             : "The manual transaction counts from its date.")}
         {trimmed !== "" && !AMOUNT.test(trimmed) && " Enter an amount such as 25.00, without a sign."}
       </p>

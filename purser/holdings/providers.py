@@ -26,6 +26,7 @@ import time
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
+from itertools import pairwise
 from typing import Protocol
 from urllib.parse import quote
 
@@ -58,14 +59,57 @@ class PriceFetchError(Exception):
         self.reason = reason
 
 
+# ``security_prices.total_return_factor`` is NUMERIC(30,20) (#1344, decision
+# 345): ten integer digits, twenty places.
+FACTOR_QUANT = Decimal("1e-20")
+MAX_FACTOR = Decimal("1e10")
+
+
 class Closes(list[tuple[date, Decimal]]):
     """A provider's closes for one window. ``dropped`` counts the rows it left
     out because their close does not fit a price (NUMERIC(24,10)): one absurd
-    row costs that row, never the window (decision 89)."""
+    row costs that row, never the window (decision 89).
+
+    ``factors`` (#1344, decision 345): per date, the day's total return as
+    the provider states it, its adjusted close over its adjusted close on the
+    previous row of the SAME answer. Two adjusted closes of one answer share
+    one base, so the ratio stays right after the provider recomputes its
+    adjusted series for a later dividend or split; an adjusted close stored
+    on its own would not. The first row of an answer has none."""
 
     def __init__(self, rows: list[tuple[date, Decimal]] | None = None, dropped: int = 0) -> None:
         super().__init__(rows or [])
         self.dropped = dropped
+        self.factors: dict[date, Decimal] = {}
+        # The dates of the rows ``dropped`` counts, so a caller keeping part
+        # of an answer counts only its own (#1344).
+        self.dropped_days: list[date] = []
+        # Factors of an answer's rows outside the window it was asked for
+        # (the overlap, #1344), set on closes already stored.
+        self.outside_factors: dict[date, Decimal] = {}
+
+
+def factor(before: Decimal, after: Decimal) -> Decimal | None:
+    """``after / before`` as a stored factor, or None when either is not
+    positive or the ratio does not fit the column."""
+    if before <= 0 or after <= 0:
+        return None
+    with localcontext() as ctx:
+        ctx.prec = 60
+        value = (after / before).quantize(FACTOR_QUANT)
+    return value if value < MAX_FACTOR else None
+
+
+def chain_factors(levels: list[tuple[date, Decimal]]) -> dict[date, Decimal]:
+    """Per date after the first, the ratio of its level to the previous
+    date's (the levels sorted by date)."""
+    out: dict[date, Decimal] = {}
+    ordered = sorted(levels)
+    for (_d0, a), (d1, b) in pairwise(ordered):
+        ratio = factor(a, b)
+        if ratio is not None:
+            out[d1] = ratio
+    return out
 
 
 class PriceProvider(Protocol):
@@ -100,11 +144,14 @@ def _close(raw: Decimal | int) -> Decimal | None:
     return value if abs(value) < core.MAX_PRICE else None
 
 
-def _rows(symbol: str, status: int, text: str, start: date, end: date) -> Closes:
+def _rows(symbol: str, status: int, text: str, start: date, end: date, *, adjusted: str) -> Closes:
     """A JSON array of ``{date, close, ...}`` rows as closes in [start, end]:
     floats never touch a price (``parse_float=Decimal``, guardrail 1); a row
     whose close does not fit a price is dropped and counted; a non-positive
-    or malformed row is skipped."""
+    or malformed row is skipped. The provider's split- and
+    dividend-adjusted close (field ``adjusted``) gives each kept row after
+    the first its ``factors`` entry (``chain_factors``); the close stored is
+    always the unadjusted one."""
     try:
         body = json.loads(text, parse_float=Decimal)
     except ValueError:
@@ -112,6 +159,7 @@ def _rows(symbol: str, status: int, text: str, start: date, end: date) -> Closes
     if not isinstance(body, list):
         raise PriceFetchError(symbol, status, "unexpected response")
     out = Closes()
+    levels: list[tuple[date, Decimal]] = []
     for row in body:
         if not isinstance(row, dict):
             continue
@@ -129,20 +177,27 @@ def _rows(symbol: str, status: int, text: str, start: date, end: date) -> Closes
         close = _close(raw_close)
         if close is None:
             out.dropped += 1  # out of range: this row only
+            out.dropped_days.append(day)
             continue
         if close <= 0:
             continue
         out.append((day, close))
+        raw_adjusted = row.get(adjusted)
+        if not isinstance(raw_adjusted, bool) and isinstance(raw_adjusted, Decimal | int):
+            levels.append((day, Decimal(raw_adjusted)))
+    out.factors = chain_factors(levels)
     return out
 
 
 class TiingoProvider:
     """Tiingo end-of-day prices: ``GET /tiingo/daily/{ticker}/prices``.
 
-    Reads the UNADJUSTED ``close``: a quantity recorded before a split times
+    Stores the UNADJUSTED ``close``: a quantity recorded before a split times
     the close of that day is that day's value, which an adjusted series would
-    misstate. Parses the body with ``json.loads(..., parse_float=Decimal)`` —
-    a float never touches a price (guardrail 1)."""
+    misstate. ``adjClose`` (split and dividend adjusted, CRSP method) gives
+    each day's total-return factor (#1344). Parses the body with
+    ``json.loads(..., parse_float=Decimal)``: a float never touches a price
+    (guardrail 1)."""
 
     name = TIINGO
     probe_symbol = "SPY"
@@ -185,15 +240,16 @@ class TiingoProvider:
             raise PriceFetchError(symbol, 404, "not found")
         if resp.status_code != 200:
             raise PriceFetchError(symbol, resp.status_code, "refused")
-        return _rows(symbol, resp.status_code, resp.text, start, end)
+        return _rows(symbol, resp.status_code, resp.text, start, end, adjusted="adjClose")
 
 
 class EodhdProvider:
     """EODHD end-of-day prices (#686, decision 139):
     ``GET /api/eod/{TICKER}.{EXCHANGE}?from&to&fmt=json``.
 
-    Reads the UNADJUSTED ``close`` ("as traded"; ``adjusted_close`` is
-    separate), for the reason ``TiingoProvider`` does. The key travels only
+    Stores the UNADJUSTED ``close`` ("as traded"), for the reason
+    ``TiingoProvider`` does; ``adjusted_close`` (splits and dividends) gives
+    each day's total-return factor (#1344). The key travels only
     in the Authorization header (EODHD accepts ``Bearer``). Covers non-US
     listings and US mutual funds; the free plan allows 20 calls a day, so a
     402 (the daily limit) is reported as such and the window retried on the
@@ -251,7 +307,7 @@ class EodhdProvider:
             raise PriceFetchError(symbol, 429, "rate limited")
         if resp.status_code != 200:
             raise PriceFetchError(symbol, resp.status_code, "refused")
-        return _rows(symbol, resp.status_code, resp.text, start, end)
+        return _rows(symbol, resp.status_code, resp.text, start, end, adjusted="adjusted_close")
 
 
 def coinbase_pair(symbol: str, alias: str | None = None) -> str:
@@ -304,6 +360,7 @@ def _candle_rows(symbol: str, status: int, text: str, start: date, end: date) ->
         close = _close(raw_close)
         if close is None:
             out.dropped += 1
+            out.dropped_days.append(day)
             continue
         if close <= 0:
             continue
@@ -394,5 +451,6 @@ class CoinbaseProvider:
             page = _candle_rows(symbol, resp.status_code, resp.text, page_start, page_end)
             out.extend(page)
             out.dropped += page.dropped
+            out.dropped_days += page.dropped_days
             page_start = page_end + timedelta(days=1)
         return out

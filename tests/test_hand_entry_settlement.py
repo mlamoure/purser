@@ -286,8 +286,9 @@ def _bank_payee(path: str) -> str:
 
 class TestOneSidedTransferRefused:
     REFUSAL = (
-        "Only Checking has a bank feed, so this can't wait for the bank. Record it as pending: "
-        "it counts on both accounts now, and the bank's row on Checking joins it when it arrives."
+        "Only Checking's bank sends a row for this transfer, so this can't wait for the bank. "
+        "Record it as pending: it counts on both accounts now, and the bank's row on Checking "
+        "joins it when it arrives."
     )
 
     def _transfer(
@@ -330,7 +331,7 @@ class TestOneSidedTransferRefused:
             },
         )
         assert resp.status_code == 422, resp.text
-        assert resp.json()["detail"].startswith("Only Savings has a bank feed")
+        assert resp.json()["detail"].startswith("Only Savings's bank sends a row")
         assert "Record it as pending" in resp.json()["detail"]
         assert "the bank's row on Savings joins it" in resp.json()["detail"]
 
@@ -539,14 +540,12 @@ class TestTheBankRowTakesTheEntrysCategory:
         _settle(client, "auto", entry, bank)
         assert _detail(client, bank)["category_path"] == DINING
 
-    def test_a_description_edit_is_no_choice_of_category(
-        self, seeded: None, client: TestClient
-    ) -> None:
-        """A person's correction that changed only the description leaves
-        the category the automation set: it is replaced."""
+    def test_a_memo_is_no_choice_of_category(self, seeded: None, client: TestClient) -> None:
+        """A person's memo on the bank row (decision 413) leaves the category
+        the automation set: it is replaced."""
         entry = _entry(client)
         bank = _feed()
-        resp = client.patch(f"/transactions/{bank}", json={"description": "power bill"})
+        resp = client.patch(f"/transactions/{bank}", json={"memo": "power bill"})
         assert resp.status_code == 200, resp.text
         edited = resp.json()["id"]
         _settle(client, "manual", entry, edited)

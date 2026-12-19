@@ -275,6 +275,10 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
     if not doomed:
         return counts
     targets = _targets(doomed)
+    # Memos are kept by identity (decision 413): read before the rows go.
+    identities = list(
+        session.scalars(select(Transaction.stable_id).where(id_in(Transaction.id, doomed)))
+    )
     counts["matches_deleted"] = _rowcount(
         session.execute(delete(Match).where(targets["matches_deleted"][1]))
     )
@@ -315,6 +319,11 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
     finally:
         _set_triggers(session, enabled=True)
         session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
+    from purser import memos
+
+    # A memo no surviving row carries goes with the rows (a replay makes new
+    # identities, so a purge and replay loses memos).
+    memos.forget(session, identities)
     return counts
 
 

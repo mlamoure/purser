@@ -78,6 +78,70 @@ def normalize_symbol(raw: str) -> str:
     return symbol
 
 
+MAX_BENCHMARKS = 5
+
+
+def parse_benchmarks(value: str | list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Benchmark symbols (#1344): comma-separated or a list, each spelled as
+    a symbol is stored (stripped, upper case), duplicates dropped, at most
+    ``MAX_BENCHMARKS``. Empty means no benchmark."""
+    items = value.split(",") if isinstance(value, str) else list(value)
+    out: list[str] = []
+    for item in items:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        symbol = normalize_symbol(raw)
+        if symbol not in out:
+            out.append(symbol)
+    if len(out) > MAX_BENCHMARKS:
+        raise ValueError(f"at most {MAX_BENCHMARKS} benchmark symbols")
+    return tuple(out)
+
+
+# The ETF each asset class is measured by in the blended benchmark (#1347,
+# decision 374). Commodities, crypto and other have none by default.
+DEFAULT_CLASS_BENCHMARKS = {
+    "us_stocks": "VTI",
+    "international_stocks": "VXUS",
+    "bonds": "BND",
+    "cash": "BIL",
+    "real_estate": "VNQ",
+}
+
+
+def parse_class_benchmarks(
+    value: str | Mapping[str, str], classes: Sequence[str]
+) -> dict[str, str]:
+    """The class ETFs (decision 374): ``class=SYMBOL`` pairs, comma-separated,
+    or a map; the whole map, so a class left out, or given an empty symbol,
+    has none, and an empty value means none at all. Each symbol is spelled
+    as stored; a class not in ``classes``, or named twice, is refused by
+    name. In ``classes`` order."""
+    if isinstance(value, str):
+        pairs: list[tuple[str, str]] = []
+        for item in value.split(","):
+            if not item.strip():
+                continue
+            cls, sep, symbol = item.partition("=")
+            if not sep:
+                raise ValueError(f"{item.strip()!r} is not class=SYMBOL")
+            pairs.append((cls.strip(), symbol))
+    else:
+        pairs = [(str(cls), str(symbol)) for cls, symbol in value.items()]
+    found: dict[str, str] = {}
+    named: set[str] = set()
+    for cls, symbol in pairs:
+        if cls not in classes:
+            raise ValueError(f"{cls!r} is not an asset class: one of {', '.join(classes)}")
+        if cls in named:
+            raise ValueError(f"{cls!r} is named twice")
+        named.add(cls)
+        if symbol.strip():
+            found[cls] = normalize_symbol(symbol)
+    return {cls: found[cls] for cls in classes if cls in found}
+
+
 def _fits(value: Decimal, quant: Decimal, limit: Decimal, field: str) -> Decimal:
     try:
         if not value.is_finite() or abs(value) >= limit:
@@ -648,7 +712,10 @@ def projection_rows(
       listed only the position that changed would drop the others);
     - the day a position is sold out gets a zero row (a tombstone): without
       it the previous set would stay newest and bring the shares back, both
-      in net worth and in Grafana's per-symbol latest view;
+      in net worth and in Grafana's per-symbol latest view; so does a day
+      its trades took its share count above zero and back to none (bought
+      and sold out the same day), so a reader of
+      that day's trades finds the position in that day's set;
     - the set at ``lower`` also carries a zero row for every symbol whose
       history began before it and holds nothing then, so it always replaces
       whatever set came before;
@@ -693,6 +760,16 @@ def projection_rows(
     begin = lower if start is None or start <= lower else start
     ordered = sorted(positions, key=lambda p: p.id)
     timelines = {p.id: Timeline(quantity_timeline(p.events)) for p in ordered}
+    # The days a position held shares after one of its trades and none at
+    # the end of the day: bought and sold out again the same day.
+    round_trips = {
+        p.id: {
+            point.on
+            for point in timelines[p.id].points
+            if point.quantity > 0 and timelines[p.id].quantity_on(point.on) == 0
+        }
+        for p in ordered
+    }
     splits = {p.id: split_points(p.events) for p in ordered}
     transits: dict[UUID, list[InTransit]] = {}
     for position in ordered:
@@ -785,7 +862,11 @@ def projection_rows(
                             price_as_of=close.price_date if close is not None else None,
                         )
                     )
-                elif held_before[position.id] or (day == lower and state is not None):
+                elif (
+                    held_before[position.id]
+                    or (day == lower and state is not None)
+                    or day in round_trips[position.id]
+                ):
                     zero.append((held_before[position.id], position))
             shown: set[UUID] = set()
             if held:

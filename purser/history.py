@@ -46,7 +46,8 @@ from sqlalchemy import Text, and_, cast, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
 from purser import appsettings, audit, crypto, lineage, privacy, transaction_identity
-from purser.admin import security
+from purser import rules as rules_service
+from purser.admin import grants
 from purser.admin.service import may_manage_token
 from purser.ledger.tx_read import get_transaction
 from purser.models import (
@@ -64,6 +65,7 @@ from purser.models import (
     Posting,
     RawFetch,
     Transaction,
+    TransactionVoid,
     User,
 )
 
@@ -167,6 +169,12 @@ class HistoryCreated(BaseModel):
     feed: HistoryFeed | None = Field(description="bank_feed only")
     file: HistoryFile | None = Field(description="file_import only")
     purser: HistoryPurser | None = Field(description="purser only: what made the row")
+    bank_text: str | None = Field(
+        default=None,
+        description="the original row's description (decision 413): the bank's text for a "
+        "bank_feed row, the file's text for a file_import, the text entered for a person's or a "
+        "token's row; null when it had none or the call withholds descriptions",
+    )
 
 
 class HistoryChange(BaseModel):
@@ -224,7 +232,13 @@ class TransactionHistory(BaseModel):
 _NAMES = tuple(
     f"{at}actor.{who}.name" for at in ("created.", "changes[].") for who in ("user", "token")
 )
-HISTORY_EMITS = privacy.Emits(payee=True, narrative=True, skip=_NAMES)
+HISTORY_EMITS = privacy.Emits(
+    payee=True,
+    narrative=True,
+    rule_text=True,
+    skip=_NAMES,
+    description=("created.bank_text",),
+)
 
 
 class BadCursor(ValueError):
@@ -279,7 +293,7 @@ def transaction_history(
         or chain.cut
         or chain.original is None
         or chain.original.created_at < datetime.now(UTC) - timedelta(days=retention),
-        can_open_audit_log=security.is_admin(caller.scopes),
+        can_open_audit_log=grants.acts_as_admin(session, caller),
     )
 
 
@@ -464,7 +478,7 @@ class _Context:
                 token=None,
             )
         shown = None
-        if may_manage_token(self.caller, token):
+        if may_manage_token(self.session, self.caller, token):
             shown = HistoryToken(id=token.id, name=token.name, revoked_at=_revoked_at(token))
         return HistoryActor(
             kind="api_token", is_you=token.id == self.caller.id, user=user, token=shown
@@ -596,7 +610,30 @@ def _created(ctx: _Context, chain: _Chain, original: Transaction) -> HistoryCrea
         if create_row is not None
         else None
     )
-    base: dict[str, Any] = {"at": original.created_at, "feed": None, "file": None, "purser": None}
+    base: dict[str, Any] = {
+        "at": original.created_at,
+        "feed": None,
+        "file": None,
+        "purser": None,
+    }
+    # The row no longer shows its description (decision 413): History reads
+    # the head's, the bank's latest text. Rows Purser made (merged transfers,
+    # occurrences, adjustments) have none to show.
+    head = session.get(Transaction, chain.head)
+    if head is not None:
+        # A posted void's zero row stands for the row it took out of the books.
+        voided = session.scalar(
+            select(TransactionVoid.original_id).where(
+                TransactionVoid.head_id == head.id, TransactionVoid.restored_at.is_(None)
+            )
+        )
+        if voided is not None:
+            head = session.get(Transaction, voided) or head
+    text_of = (head if head is not None else original).description
+    if text_of and original.origin in ("import", "human", "agent"):
+        base["bank_text"] = ctx.narrative(text_of, "") or None
+    else:
+        base["bank_text"] = None
     if original.origin == "import":
         raw = session.get(RawFetch, original.source_fetch_id) if original.source_fetch_id else None
         if raw is not None and (raw.connection_id is not None or raw.source in _FEED_PROVIDERS):
@@ -670,18 +707,17 @@ def _created(ctx: _Context, chain: _Chain, original: Transaction) -> HistoryCrea
             channel=created_channel,
         )
     return HistoryCreated(
-        **{**base, "purser": _purser_kind(session, original, chain.ids)},
+        **{**base, "purser": _purser_kind(ctx, original, chain.ids)},
         source="purser",
         actor=ctx.actor(creator.id) if creator is not None else None,
         channel=created_channel,
     )
 
 
-def _purser_kind(
-    session: Session, original: Transaction, ids: frozenset[uuid.UUID]
-) -> HistoryPurser:
+def _purser_kind(ctx: _Context, original: Transaction, ids: frozenset[uuid.UUID]) -> HistoryPurser:
     """What made a row Purser wrote (origin system or rule), from the tables
     that record each kind: durable, unlike the audit rows."""
+    session = ctx.session
     probes: list[tuple[Any, PurserKind, str]] = [
         (
             select(AccountReconciliation.id).where(AccountReconciliation.adjustment_tx_id.in_(ids)),
@@ -724,7 +760,37 @@ def _purser_kind(
         ).first()
         is not None
     ):
-        return HistoryPurser(kind="transfer_link", label="Transfer linked from two bank rows")
+        if original.origin != "system":
+            return HistoryPurser(kind="transfer_link", label="Transfer linked from two bank rows")
+        # Purser linked the two bank rows (#1484): the rule that did it, while
+        # the link's audit row is kept.
+        linked = session.execute(
+            select(AuditLog.id)
+            .where(
+                AuditLog.entity_type == "transaction",
+                AuditLog.entity_id == original.id,
+                AuditLog.kind == audit.KIND_CHANGE,
+                AuditLog.action == "transfer.auto_link",
+            )
+            .limit(1)
+        ).scalar_one_or_none()
+        how = None
+        if linked is not None:
+            entry = session.get(AuditLog, linked)
+            after = ((entry.before_after or {}) if entry is not None else {}).get("after") or {}
+            ids_named = _rule_ids(after)
+            look = _Lookups(
+                accounts={},
+                by_path={},
+                rows={},
+                matches={},
+                calls={},
+                quote=ctx.quoted,
+                rules=rules_service.rule_names(session, ids_named) if ids_named else {},
+            )
+            how = _how(ctx, look, after, "rule", rule_type=None)
+        label = "Linked as a transfer automatically"
+        return HistoryPurser(kind="transfer_link", label=f"{label}, {how}" if how else label)
     return HistoryPurser(kind="other", label="Made by Purser")
 
 
@@ -924,8 +990,10 @@ _FIXED: dict[str, tuple[HistoryAction, str]] = {
     "transaction.import_override": ("edited", "Changed by an import's override"),
     # Remind me tomorrow on a late row (#1188): the alert only.
     "transaction.remind": ("other", "Reminder set for the next day"),
+    # A person's or an agent's cleared mark (#1455): the clearing mark only.
+    "transaction.mark_cleared": ("other", "Marked cleared"),
+    "transaction.unmark_cleared": ("other", "Cleared mark removed"),
     "transfer.confirm": ("transfer_linked", "Linked as a transfer"),
-    "transfer.auto_link": ("transfer_linked", "Linked as a transfer automatically"),
     "transfer.absorb": ("transfer_linked", "Took in the other account's bank row"),
     "transfer.unlink": ("transfer_unlinked", "Transfer unlinked"),
     "match.unmatch": ("match_undone", "Match undone"),
@@ -994,6 +1062,8 @@ class _Lookups:
     calls: dict[uuid.UUID, str]
     # ``_Context.quoted``: a name loses the amounts a call withholds.
     quote: Callable[[str], str]
+    # The rules the page's changes name: {id: (type, short name)} (#1484).
+    rules: dict[uuid.UUID, tuple[str, str]] = field(default_factory=dict)
 
     def name(self, account_id: uuid.UUID) -> str:
         account = self.accounts.get(account_id)
@@ -1095,6 +1165,7 @@ def _render(ctx: _Context, chain: _Chain, page: list[_Entry]) -> list[HistoryCha
                 if shape is not None:
                     ctx.amounts |= {amount for _, amount in shape.postings}
         ctx.known = privacy.KnownAmounts(ctx.amounts)
+    rule_ids = {r for payload in payloads.values() for r in _rule_ids(payload.get("after"))}
     look = _Lookups(
         accounts=accounts,
         by_path=by_path,
@@ -1102,6 +1173,7 @@ def _render(ctx: _Context, chain: _Chain, page: list[_Entry]) -> list[HistoryCha
         matches=matches,
         calls=_channels(session, (e.request_id for e in page)),
         quote=ctx.quoted,
+        rules=rules_service.rule_names(session, rule_ids) if rule_ids else {},
     )
     out = []
     for e in page:
@@ -1150,18 +1222,32 @@ def _describe(
     action = row.action
 
     if action == "transaction.categorize":
-        return _categorized(ctx, look, row, before, after, source)
+        kind, label, detail, source = _categorized(ctx, look, row, before, after, source)
+        how = _how(ctx, look, after, source, rule_type=rules_service.TYPE_CATEGORIZE)
+        if how is not None and label in _SAYS_HOW:
+            detail = f"{detail} {how}" if detail else how
+        return kind, label, detail, source
+    if action == "transaction.memo":
+        return _memo_change(ctx, before, after)
     if action in ("transaction.correct", "transaction.update", "transfer.convert"):
         old, new = _sides(look, row, before, after)
         if old is None or new is None:
             return "edited", "Edited", None, None
         return _edit(ctx, look, old, new, converting=action == "transfer.convert")
     if action == "transaction.rename":
-        name = after.get("payee")
-        detail = (
-            ctx.text("payee", f"Payee: {ctx.quoted(str(name))}", "Payee renamed") if name else None
-        )
-        return "edited", "Payee renamed by a rule", detail, None
+        # "Payee renamed from <bank text> to Whole Foods, by the rule “…”"
+        # (#1484); rows renamed before the bank text was recorded say "to".
+        name, bank = after.get("payee"), after.get("renamed_from")
+        parts = []
+        if name:
+            moved = f"to {ctx.quoted(str(name))}"
+            if bank:
+                moved = f"from {ctx.quoted(str(bank))} {moved}"
+            parts.append(ctx.text(privacy.PAYEE, moved, ""))
+        how = _how(ctx, look, after, "rule", rule_type=rules_service.TYPE_RENAME)
+        if how is not None:
+            parts.append(how)
+        return "edited", "Payee renamed", ", ".join(p for p in parts if p) or None, None
     if action == "transaction.void":
         reason = after.get("reason")
         if reason == "pending_posted":
@@ -1235,10 +1321,99 @@ def _describe(
         return "adjustment_accepted", "Adjustment accepted", detail, None
     if action.startswith("transaction.") and action.rsplit(".", 1)[-1] in ("pending", "expected"):
         return "edited", f"Marked {action.rsplit('.', 1)[-1]}", None, None
+    if action == "transfer.auto_link":
+        # "Linked as a transfer automatically, by the rule “…”" (#1484).
+        how = _how(ctx, look, after, "rule", rule_type=None)
+        detail = f"automatically, {how}" if how else "automatically"
+        return "transfer_linked", "Linked as a transfer", detail, None
     if action in _FIXED:
         kind, label = _FIXED[action]
         return kind, label, None, source
     return "other", _readable(action), None, source
+
+
+def _memo_change(
+    ctx: _Context, before: dict[str, Any], after: dict[str, Any]
+) -> tuple[HistoryAction, str, str | None, str | None]:
+    """A memo set, changed or removed (decision 413): an annotation, no
+    correction. A memo a match or a transfer link carried over from the
+    other row, and one its undo gave back, say so."""
+    old, new = before.get("memo"), after.get("memo")
+    if after.get("source") == "schedule":
+        label = "Memo from its schedule"
+    elif after.get("given_back"):
+        label = "Carried memo given back"
+    elif after.get("carried_from"):
+        label = "Memo carried over"
+    elif old is None:
+        label = "Memo added"
+    elif new is None:
+        label = "Memo removed"
+    else:
+        label = "Memo changed"
+    shown = new if new is not None else old
+    detail = ctx.narrative(str(shown), "memo withheld") if shown else None
+    return "edited", label, detail, None
+
+
+# The labels of a categorization that say how the category was chosen.
+_SAYS_HOW = frozenset({"Category set", "Category changed", "Converted to a transfer"})
+# Why Purser chose a category on its own (the audit's ``basis``, recorded
+# from #1484 on; an older row says "automatically" alone).
+_AUTOMATIC_BASIS = {
+    "payee_history": "from this payee's earlier rows",
+    "loan_payment": "as a payment on a loan",
+}
+
+
+def _rule_ids(after: Any) -> list[uuid.UUID]:
+    """The rules a change's payload names: ``rule_id``, an import's older
+    ``rule_ids``, or a transfer link's ``signal`` (``rule:<id>``,
+    ``categorize_rule:<id>``)."""
+    if not isinstance(after, dict):
+        return []
+    raw: list[Any] = [after.get("rule_id"), *(after.get("rule_ids") or [])]
+    signal = after.get("signal")
+    if isinstance(signal, str) and ":" in signal:
+        raw.append(signal.split(":", 1)[1])
+    out = []
+    for value in raw:
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            out.append(uuid.UUID(str(value)))
+    return out
+
+
+def _how(
+    ctx: _Context,
+    look: _Lookups,
+    after: dict[str, Any],
+    source: str | None,
+    *,
+    rule_type: str | None,
+) -> str | None:
+    """How a category (or a payee, or a transfer link) was chosen, in words
+    (#1484): "by the rule “Whole Foods → Groceries”", "automatically, from
+    this payee's earlier rows", "by AI (82% sure)". None for a person's or an
+    agent's choice: the change's actor says who."""
+    if source == "rule":
+        named = [look.rules[r] for r in _rule_ids(after) if r in look.rules]
+        # An older import row lists every rule it applied: the one of this
+        # change's kind names it (any kind for a transfer link: a transfer
+        # rule or a categorize rule to an account).
+        name = next((n for kind, n in named if rule_type in (None, kind)), None)
+        if name is None:
+            return "by a rule" if after.get("source") == "rule" else None
+        return ctx.text(privacy.DESCRIPTION, f"by the rule “{ctx.quoted(name)}”", "by a rule")
+    if source == "deterministic":
+        reason = _AUTOMATIC_BASIS.get(str(after.get("basis")))
+        return f"automatically, {reason}" if reason else "automatically"
+    if source == "ai":
+        confidence = after.get("confidence")
+        if isinstance(confidence, int | float) and not isinstance(confidence, bool):
+            sure = (Decimal(str(confidence)) * 100).quantize(Decimal(1))
+            return f"by AI ({sure}% sure)"
+        return "by AI"
+    return None
 
 
 def _sides(
@@ -1301,8 +1476,8 @@ def _edit(
     if (old.description or None) != (new.description or None):
         parts.append(
             ctx.narrative(
-                f"Description: {old.description or 'none'} → {new.description or 'none'}",
-                "Description changed",
+                f"Bank text: {old.description or 'none'} → {new.description or 'none'}",
+                "Bank text changed",
             )
         )
     if category_changed and len(parts) == 1:

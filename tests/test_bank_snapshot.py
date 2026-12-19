@@ -296,7 +296,6 @@ def test_available_is_independent(
         ({"balance": None}, "balance_missing", "no_bank_balance"),
         ({"balance": "Infinity"}, "balance_invalid", "no_bank_balance"),
         ({"currency": "EUR"}, "ok", "currency_mismatch"),
-        ({"currency": None}, "ok", "currency_unknown"),
     ],
 )
 def test_unknown_values_never_become_zero(
@@ -453,9 +452,10 @@ def test_money_outside_ledger_precision_is_unknown(raw: str) -> None:
     "account_type,cash,comparable",
     [
         ("credit_card", False, True),
-        ("brokerage", False, False),
+        ("brokerage", False, True),
         ("brokerage", True, True),
-        ("loan", False, False),
+        ("loan", False, True),
+        ("property", False, False),
     ],
 )
 def test_account_type_does_not_hide_reported_balances(
@@ -471,6 +471,10 @@ def test_account_type_does_not_hide_reported_balances(
         account = session.get(Account, account_id)
         assert account is not None
         account.type = account_type
+        if account_type == "brokerage":
+            # Every brokerage account has a kind (decision 336).
+            account.investment_kind = account.investment_group = "brokerage"
+            account.tax_treatment = "taxable"
         if cash:
             account.holdings_source = "manual"
             account.balance_true_up = False  # feed holdings only (decision 119)
@@ -725,7 +729,7 @@ def test_file_history_only_contributes_when_its_edited_split_waits(
         history = admin_client.get(f"/transactions/{row['id']}/history").json()
         assert history["created"]["source"] == "file_import"
         corrected = admin_client.patch(
-            f"/transactions/{row['id']}", json={"description": f"Edited {row['description']}"}
+            f"/transactions/{row['id']}", json={"payee": f"Edited {row['description']}"}
         )
         assert corrected.status_code == 200, corrected.text
         assert live_revision_id(row["id"]) != row["id"]
@@ -821,7 +825,7 @@ def test_bank_import_clears_through_a_correction(
     fed_id = _feed_transaction("-15", core.Status.POSTED, raw_id)
     assert admin_client.get(f"/transactions/{fed_id}").json()["clearing_status"] == "cleared"
     update = admin_client.patch(
-        f"/transactions/{fed_id}", json={"description": "Corrected register description"}
+        f"/transactions/{fed_id}", json={"payee": "Corrected register description"}
     )
     assert update.status_code == 200, update.text
     updated = update.json()
@@ -854,7 +858,7 @@ def test_transfer_sides_keep_their_bank_dates_and_states_after_unlink(
         card_account.drift_basis_override = "posted_only"
     raw = _archive(connection_id, [_bank(), _bank(id=other_id, balance="0")])
     fed = _feed_transaction("-50", core.Status.POSTED, raw)
-    corrected = admin_client.patch(f"/transactions/{fed}", json={"description": "Corrected debit"})
+    corrected = admin_client.patch(f"/transactions/{fed}", json={"payee": "Corrected debit"})
     assert corrected.status_code == 200, corrected.text
     outgoing = corrected.json()["id"]
     pending_day = today() - timedelta(days=1)
@@ -929,16 +933,18 @@ def test_account_snapshot_stays_on_one_committed_version(
     account_id, connection_id = connected
     raw_id = _archive(connection_id, [_bank()])
     _feed_transaction("100", core.Status.POSTED, raw_id)
-    original = snapshot.bank_report
+    original = snapshot._report
 
-    def report_then_sync(session: Any, account: Account, day: date) -> snapshot.BankSnapshot:
+    def report_then_sync(
+        session: Any, account: Account, day: date
+    ) -> tuple[snapshot.BankSnapshot, list[Any]]:
         report = original(session, account, day)
-        monkeypatch.setattr(snapshot, "bank_report", original)
+        monkeypatch.setattr(snapshot, "_report", original)
         next_id = _archive(connection_id, [_bank(balance="90")])
         _feed_transaction("-10", core.Status.POSTED, next_id)
         return report
 
-    monkeypatch.setattr(snapshot, "bank_report", report_then_sync)
+    monkeypatch.setattr(snapshot, "_report", report_then_sync)
     for expected in ("100", "90"):
         report = admin_client.get(f"/accounts/{account_id}").json()["bank_snapshot"]
         assert Decimal(report["balance"]) == Decimal(expected)
@@ -964,9 +970,7 @@ def test_register_search_keeps_its_text_when_another_read_refreshes_the_cache(
     refreshed = ThreadEvent()
 
     def writer() -> None:
-        updated = admin_client.patch(
-            f"/transactions/{tx_id}", json={"description": "New ledger words"}
-        )
+        updated = admin_client.patch(f"/transactions/{tx_id}", json={"payee": "New ledger words"})
         assert updated.status_code == 200, updated.text
         posted = admin_client.post(f"/transactions/{tx_id}/post")
         assert posted.status_code == 200, posted.text

@@ -284,7 +284,7 @@ def seed() -> None:
                 "amount": "-11.99",
                 "date": date,
                 "payee": SUBSCRIPTION_PAYEE,
-                "description": "SPOTIFY USA",
+                "memo": "SPOTIFY USA",
                 "status": "posted",
             },
         )
@@ -465,7 +465,7 @@ def seed_mortgage(session: Client, mortgage: str, started: Day, today: Day) -> N
                     "amount": str(-charge),
                     "date": due.isoformat(),
                     "payee": "Example Home Loans",
-                    "description": "Interest",
+                    "memo": "Interest",
                     "status": "posted",
                 },
             )
@@ -730,12 +730,10 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     save("spending.png", tall=True)
 
     # An account page (#594, #595): the balance chart, drawn in, above the
-    # holdings table, without the register below.
+    # Holdings tab it opens on (#1343).
     broker = next(a["id"] for a in accounts if a["path"] == "assets.brokerage")
     settle(page, f"/accounts/{broker}")
-    expect(
-        page.get_by_role("region", name="Holdings").get_by_text("Unrealized gain")
-    ).to_be_visible()
+    expect(page.get_by_role("region", name="Holdings").get_by_text("Total gain")).to_be_visible()
     page.wait_for_timeout(2600)
     bottom = page.get_by_role("region", name="Holdings").bounding_box()
     assert bottom is not None
@@ -960,7 +958,7 @@ def shoot_attention(page: Page, out: Path, quantized: bool) -> Path:
     expect(
         page.get_by_role("region", name="Confirmed automatically").get_by_text("Exxon")
     ).to_be_visible()
-    expect(page.get_by_role("button", name="Confirm", exact=True).first).to_be_visible()
+    expect(page.get_by_role("button", name="Confirm match", exact=True).first).to_be_visible()
     path = out / "needs-attention.png"
     capture(page, path)
     if quantized:
@@ -1218,6 +1216,7 @@ def check(page: Page) -> list[str]:
         (f"/accounts/{checking}", None),
         ("/transactions", None),
         ("/spending", None),
+        ("/investments", None),
         (f"/accounts/{broker}", None),
         (f"/accounts/{by_path['liabilities.mortgage']}", None),
         (f"/accounts/{by_path['assets.home']}", None),

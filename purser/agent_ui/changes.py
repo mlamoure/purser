@@ -11,7 +11,7 @@ from sqlalchemy import LargeBinary, and_, func, or_, select, type_coerce
 from sqlalchemy.orm import Session, aliased
 
 from purser import audit, privacy, transaction_identity
-from purser.admin.security import is_admin
+from purser.admin import grants
 from purser.agent_ui import requests
 from purser.agent_ui.schemas import (
     Change,
@@ -93,6 +93,8 @@ _VISIBLE_FIELDS = frozenset(
         "field",
         "holdings_source",
         "id",
+        "investment_group",
+        "investment_kind",
         "kind",
         "lot_id",
         "market_value",
@@ -121,6 +123,7 @@ _VISIBLE_FIELDS = frozenset(
         "status",
         "symbol",
         "target",
+        "tax_treatment",
         "transaction_id",
         "type",
     ]
@@ -215,10 +218,8 @@ def _transaction_edit(
         return None
     args: dict[str, Any] = {"transaction_id": str(transaction_id)}
     if before.get("description") != after.get("description"):
-        description = before.get("description")
-        if privacy.DESCRIPTION in withheld or not isinstance(description, str):
-            return None
-        args["description"] = description
+        # Bank text is not edited by hand (decision 413): nothing to undo with.
+        return None
     old_category: str | None
     new_category: str | None
     if "postings" in before or "postings" in after:
@@ -312,6 +313,13 @@ def _undo(
         return None
     if action in {"transaction.categorize", "transaction.update", "transaction.correct"}:
         return _transaction_edit(session, entity_id, before, after, withheld)
+    if action == "transaction.memo" and privacy.DESCRIPTION not in withheld:
+        # The memo it replaced; set_memo with none removes an added one (decision 413).
+        previous = before.get("memo")
+        return Undo(
+            tool="set_memo",
+            arguments={**args, **({"memo": previous} if isinstance(previous, str) else {})},
+        )
     return None
 
 
@@ -391,7 +399,9 @@ def _record(
         )
         .order_by(*audit.oldest_first())
     )
-    if not is_admin(token.scopes):
+    if not grants.acts_as_admin(session, token):
+        # Access and configuration rows are the audit log's, which only an
+        # administrator in the browser opens (decision 378).
         query = query.where(AuditLog.entity_type.in_(_PUBLIC_ENTITIES))
     rows = session.execute(query).all()
     public_ids = transaction_identity.references(

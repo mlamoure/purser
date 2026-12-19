@@ -3,8 +3,7 @@ import { Link, Route, Routes } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import { payoff, scenario, terms } from "../components/loans/loanTestFixtures";
 import { apiMock, fail, mockApi, ok, type Reply } from "../test/api";
-import { accountOut, balanceHistoryOut } from "../test/fixtures";
-import { forecastOut } from "../test/overview";
+import { accountOut, balanceChartRoute } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import AccountRegister from "./AccountRegister";
 
@@ -17,8 +16,7 @@ function routes(loanTerms: typeof terms | null = terms, projection = payoff, oth
     "GET /accounts/{account_id}/loan-terms": ok(loanTerms),
     "GET /accounts/{account_id}/payoff": ok(projection),
     "GET /accounts/{account_id}/equity": ok({ has_linked_loans: false, loans: [] }),
-    "GET /accounts/{account_id}/balance/history": (init) => ok(balanceHistoryOut({ range: String(init.params?.query?.range) })),
-    "GET /forecast": ok(forecastOut(loan.id, "1000", [["2026-12-12", "1000"], ["2026-12-13", "1000"]])),
+    "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
     "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
     "GET /matching/transfer-candidates": ok([]),
     "GET /matching/proposed": ok([]),
@@ -63,7 +61,7 @@ describe("Loan account register (#1290)", () => {
     expect(screen.getByLabelText("Kind")).toHaveFocus();
     expect(await screen.findByText(/From the balance on Dec 12, 2026 \(\$421,744\.72\)/)).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Range" })).not.toBeInTheDocument();
-    expect(apiMock.GET.mock.calls.some(([path]) => path === "/accounts/{account_id}/balance/history")).toBe(false);
+    expect(apiMock.GET.mock.calls.some(([path]) => path === "/accounts/{account_id}/charts/balance")).toBe(false);
   });
 
   it("opens the selected historical month in the register", async () => {
@@ -91,7 +89,21 @@ describe("Loan account register (#1290)", () => {
     const values = () => [...card.querySelectorAll("tbody tr")].map((row) =>
       [...row.querySelectorAll("th, td")].map((cell) => cell.textContent));
     fireEvent.keyDown(chart, { key: "Home" });
-    expect(values()).toEqual([["Recorded", "$425,000.00", "$97,968.54"]]);
+    // A past date compares what was recorded with what the original schedule
+    // would have been (decision 350).
+    expect(values()).toEqual([
+      ["Recorded", "$425,000.00", "$97,968.54"],
+      ["Original schedule", "$431,000.00", "$84,500.00"],
+    ]);
+    expect(region.getByTestId("chart-header")).toHaveTextContent(
+      "Recorded, balance $425,000.00, interest $97,968.54. Original schedule, balance $431,000.00, interest $84,500.00.",
+    );
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(values()).toEqual([
+      ["Recorded", "$421,744.72", "$102,470.76"],
+      ["Original schedule", "$430,000.00", "$86,800.00"],
+    ]);
     // Touch at the plot's right edge reads the final date.
     fireEvent.pointerDown(chart, { pointerType: "touch", clientX: 708 });
     fireEvent.pointerUp(chart, { pointerType: "touch", clientX: 708 });
@@ -100,7 +112,7 @@ describe("Loan account register (#1290)", () => {
     expect(values()).toEqual([
       ["Your schedule", "$0.00", "$429,440.75"],
       ["Required payments", "$0.00", "$528,416.95"],
-      ["Original schedule", "$0.00", ""],
+      ["Original schedule", "$0.00", "$560,672.48"],
     ]);
     fireEvent.change(region.getByLabelText("Extra each payment"), { target: { value: "125.00" } });
     await region.findByTestId("chart-line-what_if-interest");
@@ -108,11 +120,32 @@ describe("Loan account register (#1290)", () => {
       ["Your schedule", "$0.00", "$429,440.75"],
       ["Required payments", "$0.00", "$528,416.95"],
       ["What-if", "$0.00", "$405,093.21"],
-      ["Original schedule", "$0.00", ""],
+      ["Original schedule", "$0.00", "$560,672.48"],
     ]);
     expect(region.getByTestId("chart-header")).toHaveTextContent("What-if, balance $0.00, interest $405,093.21.");
     fireEvent.pointerLeave(chart, { pointerType: "mouse" });
     expect(card).toHaveClass("hidden");
+  });
+
+  it("draws the Original schedule's interest and labels value steps on the y axis", async () => {
+    routes();
+    renderAccount();
+    const region = within(await screen.findByRole("region", { name: "Payoff" }));
+    const balance = region.getByTestId("chart-line-original");
+    const interest = region.getByTestId("chart-line-original-interest");
+    expect(interest).toHaveAttribute("stroke-dasharray", balance.getAttribute("stroke-dasharray")!);
+    expect(interest.getAttribute("stroke")).toContain("--payoff-original-lightness");
+    expect(interest.getAttribute("stroke")).toContain("--color-loan-scenario");
+    expect(region.queryByTestId("chart-end-original-interest")).not.toBeInTheDocument();
+    const interestLegend = within(region.getByRole("list", { name: "Interest lines" }));
+    expect(interestLegend.getByText("Original schedule")).toBeInTheDocument();
+    // The high ($560,672.48) and low ($0) keep their labels; the round steps
+    // between them are labelled the same way.
+    const steps = region.getAllByTestId("chart-value-step").map((step) => step.textContent);
+    expect(steps).toEqual(["$200k", "$400k"]);
+    const chart = region.getByRole("img");
+    expect(chart).toHaveTextContent("$560.7k");
+    expect(chart).toHaveTextContent("$0");
   });
 
   it("keeps the old page for loans without terms and opens the add panel from either entry point", async () => {
@@ -126,7 +159,7 @@ describe("Loan account register (#1290)", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Loan terms…" }));
     expect(await screen.findByRole("heading", { name: "Loan terms" })).toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Payoff" })).not.toBeInTheDocument();
-    expect(apiMock.GET.mock.calls.some(([path]) => path === "/accounts/{account_id}/balance/history")).toBe(true);
+    expect(apiMock.GET.mock.calls.some(([path]) => path === "/accounts/{account_id}/charts/balance")).toBe(true);
   });
 
   it.each(["checking", "property", "credit_card"])("keeps the loan UI off a %s account", async (type) => {
@@ -318,7 +351,8 @@ describe("Loan account register (#1290)", () => {
     const rate = await screen.findByLabelText("Rate from next change (%)");
     const ids = ["chart-line", "chart-line-required", "chart-line-scheduled", "chart-line-original"];
     const paths = ids.map((id) => screen.getByTestId(id));
-    const chart = screen.getByRole("img");
+    // The chart, not the header's type icon (#1489).
+    const chart = paths[0].closest<HTMLElement>('[role="img"]')!;
     const initialReveal = chart.querySelector(".chart-reveal");
     fireEvent.change(rate, { target: { value: "15.0000" } });
     const whatIf = await screen.findByTestId("chart-line-what_if");

@@ -118,7 +118,7 @@ agent memory
 # The Needs attention groups became types (#750, decision 154): "Scheduled
 # transactions not seen" is Late bills, "Suggested scheduled transactions" is
 # Recommended scheduled transactions, and the trade-rule cards sit under
-# Category rules. "Confirm scheduled transactions" is Payment variations; only
+# Category rules. "Confirm scheduled transactions" is Confirm matches; only
 # its use as a title (bold or quoted) is retired, since "confirm scheduled
 # transactions" is still ordinary prose for what a schedule's rule does. Not
 # retired, because they still name something: "Possible transfers" and
@@ -385,3 +385,13 @@ unmatched (tab|view)
 # AI account answers are retired by decision 302.
 transfer\.deferred
 BRACKET_MIN_CONFIDENCE
+
+# The browser socket replaced by /live in #1331.
+/ui/live
+
+# The register's "Split like last time?" tag — a split card is a "Recommended
+# split" in the Category cell, with a preview (#1486, decision 412).
+split like last time\?
+
+# The decision is the same with or without a difference (#1510).
+payment variations

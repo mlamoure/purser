@@ -26,6 +26,7 @@ from purser import db, matching, voids
 from purser.core import matching as core_matching
 from purser.ledger import LedgerError
 from purser.models import ApiToken, Match, Transaction, TransactionVoid
+from tests import bank_text
 from tests.conftest import today
 from tests.revision_rows import live_revision_id
 
@@ -43,7 +44,8 @@ def _setup(client: TestClient) -> None:
 
 
 def _tx(client: TestClient, amount: str, status: str, description: str) -> uuid.UUID:
-    resp = client.post(
+    resp = bank_text.post(
+        client,
         "/transactions",
         json={
             "account": "assets.checking",

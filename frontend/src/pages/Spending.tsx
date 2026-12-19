@@ -6,7 +6,7 @@ import { QueryState } from "../components/QueryState";
 import { StatTile } from "../components/StatTile";
 import { Card, CardTitle, ErrorText, Input, Label } from "../components/ui";
 import { useSettledToday } from "../lib/clock";
-import { formatMoney, moneySign, negateMoney, percentOf } from "../lib/money";
+import { formatMoney, moneySign } from "../lib/money";
 import { readPostingAccounts, writePostingAccounts } from "../lib/postingAccounts";
 import { MonthChart } from "./spending/MonthChart";
 import {
@@ -16,11 +16,10 @@ import {
   paramsForMonth,
   previousName,
   resolvePeriod,
-  type DayRange,
   type Period,
   type PeriodKey,
 } from "./spending/periods";
-import { changeText, moneyDifference, useFilteredSpendingSummary, useSpendingSummary } from "./spending/summary";
+import { changeWords, useSpendingChart, useSpendingSummary } from "./spending/summary";
 import { WhereItWent, type WhereView } from "./spending/WhereItWent";
 
 /* The address carries the page's state (#828), so a link or a reload opens
@@ -121,41 +120,23 @@ function PeriodPicker({ period, onChange }: { period: Period; onChange: (next: U
 const TILE = "[&>span:first-child]:text-sm [&>span:nth-child(2)]:text-2xl [&>span:nth-child(2)]:tracking-tight [&>span:last-child]:text-sm";
 
 /** Income, Spending and Left over for the period, each with the change from
- * the period before (#828). Income comes back negative (money received) and
- * is negated for display. */
+ * the period before (#828): the spending chart read's tiles (#1333). */
 function Tiles({ period, before }: { period: Period; before: string }) {
-  const totals = (range: DayRange, category?: string) => ({
-    group_by: "category" as const,
-    rollup: true,
-    start: range.start,
-    end: range.end,
-    ...(category ? { category, limit: 1 } : { limit: 200 }),
-  });
-  const spending = useFilteredSpendingSummary(totals(period));
-  const spendingBefore = useFilteredSpendingSummary(totals(period.previous));
-  const income = useFilteredSpendingSummary(totals(period, "income"));
-  const incomeBefore = useFilteredSpendingSummary(totals(period.previous, "income"));
-  const all = [spending, spendingBefore, income, incomeBefore];
-  const failed = all.find((q) => q.error);
-  if (failed) return <QueryState query={failed} what="income and spending" />;
-  if (!spending.data || !income.data || !spendingBefore.data || !incomeBefore.data) {
+  const chart = useSpendingChart(period, period.previous);
+  if (chart.error) return <QueryState query={chart} what="income and spending" />;
+  if (!chart.data) {
     return (
       <p role="status" className="text-sm text-muted-foreground">
         Loading income and spending…
       </p>
     );
   }
-  const spent = spending.data.grand_total;
-  const spentBefore = spendingBefore.data.grand_total;
-  const received = negateMoney(income.data.grand_total);
-  const receivedBefore = negateMoney(incomeBefore.data.grand_total);
-  const left = moneyDifference(received, spent);
-  const leftBefore = moneyDifference(receivedBefore, spentBefore);
-  const leftShare = moneySign(received) > 0 && moneySign(left) >= 0 ? percentOf(left, received) : null;
+  const { spending: spent, income: received, left_over: left, left_over_pct: leftShare, previous } = chart.data.tiles;
   const leftSign = moneySign(left);
+  const change = (diff: string | undefined) => (diff != null ? changeWords(diff, before) : null);
   // Balance adjustments (decision 182) correct a balance: never spending, so
   // the server leaves them out of every total and names them on their own.
-  const adjustments = spending.data.balance_adjustments;
+  const adjustments = chart.data.balance_adjustments;
   return (
     <div className="space-y-2">
       <div className="grid gap-5 sm:grid-cols-3">
@@ -165,7 +146,7 @@ function Tiles({ period, before }: { period: Period; before: string }) {
               className={TILE}
               label="Income"
               value={formatMoney(received)}
-              hint={changeText(received, receivedBefore, before)}
+              hint={change(previous?.income_change) ?? undefined}
             />
           </section>
         </Card>
@@ -175,7 +156,7 @@ function Tiles({ period, before }: { period: Period; before: string }) {
               className={TILE}
               label="Spending"
               value={formatMoney(spent)}
-              hint={changeText(spent, spentBefore, before)}
+              hint={change(previous?.spending_change) ?? undefined}
             />
           </section>
         </Card>
@@ -186,7 +167,7 @@ function Tiles({ period, before }: { period: Period; before: string }) {
               label="Left over"
               value={formatMoney(left, { signDisplay: "always" })}
               tone={leftSign > 0 ? "positive" : leftSign < 0 ? "negative" : "default"}
-              hint={[leftShare !== null ? `${leftShare}% of income` : null, changeText(left, leftBefore, before)]
+              hint={[leftShare != null ? `${leftShare}% of income` : null, change(previous?.left_over_change)]
                 .filter(Boolean)
                 .join(" · ")}
             />
@@ -205,8 +186,8 @@ function Tiles({ period, before }: { period: Period; before: string }) {
 
 /** Spending (#828): income against spending, month by month, and where the
  * money went by category or payee, for a period kept in the address. Every
- * figure comes from GET /spending/summary; the page computes only shares and
- * the differences between two of its totals. */
+ * figure comes from the server: the spending chart read (#1333) for the
+ * tiles and Where it went by category, GET /spending/summary for the rest. */
 export default function Spending() {
   const [params, setParams] = useSearchParams();
   // The periods are ledger days: wait for GET /clock rather than ask for the

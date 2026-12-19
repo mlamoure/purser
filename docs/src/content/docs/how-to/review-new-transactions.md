@@ -32,7 +32,7 @@ categorizer, you, or your agent. A split clears when none of its lines is
 uncategorized.
 
 The flag follows the bank line, not the row id. If you edit a posted bank row
-(its description, say) without giving it a category, the corrected row still
+(its payee, say) without giving it a category, the corrected row still
 needs review; once the bank posts a pending row, the pending row drops out and
 the posted row is the one that counts. A linked posted row keeps the
 category or split applied to the pending row. When Purser has no link
@@ -133,7 +133,9 @@ A future-dated transaction stays under **Upcoming** until its date. See
 [Register views](../../explanation/matching/#register-views) and
 [Manual transactions](../../explanation/matching/#manual-transactions).
 
-The clearing mark describes what the bank has sent. Rules, AI
+The clearing mark describes what the bank has sent, or that you marked a
+posted row cleared because no bank record will come
+([Register views](../../explanation/matching/#register-views)). Rules, AI
 categorization and your own category edits keep the mark on the row.
 
 To see where a row came from, use the **History** button beside its **More
@@ -142,9 +144,24 @@ a touch screen). Resting the pointer on it previews the history; clicking it
 keeps it open until you close it. It says who created the row, how and when:
 a person signed in to Purser, an API token by its name (or, for a token you
 may not manage, whose token it is), the bank feed and its connection, a file
-import, or Purser itself. Under that come the changes since, newest first, as
+import, or Purser itself, and the row's text from where it came: **Bank text**
+from the bank feed, **Imported text** from a file, **Text entered** on an older
+manual transaction. Under that come the changes since (a memo added, changed
+or removed among them), newest first, as
 far back as the audit log keeps them; an admin can open each change in the
 **Audit log**. Over REST it is `GET /transactions/{transaction_id}/history`.
+
+The register shows no tag for how a row got its category: the history says
+it. A rule's change names the rule ("Category set Groceries by the rule
+“Example Grocer → Groceries”", "Payee renamed from EXMPL GROCER 10234 to
+Example Grocer, by the rule “EXMPL GROCER → Example Grocer”"), an archived
+rule included. A category Purser chose on its own says **automatically** and,
+on newer rows, why: from the payee's earlier rows or as a
+payment on a loan. The AI's choice says how sure it was ("by AI (82% sure)"),
+and a transfer Purser linked from two bank rows says "Linked as a transfer
+automatically", with the rule when one declared the pair. Agents still read
+the source as `category_source` on a transaction (every row with
+`with_category_provenance=true`; a pending bank row always).
 
 Over the REST API:
 

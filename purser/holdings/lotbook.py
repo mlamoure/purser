@@ -50,6 +50,15 @@ def normalize_plan(raw: str) -> str:
     return out
 
 
+def person_plan(raw: str | None) -> str | None:
+    """A name the person sets for an award or a lot (decision 337): stored as
+    given, trimmed; None or blank clears it. Checked like any plan label."""
+    if raw is None or not raw.strip():
+        return None
+    normalize_plan(raw)
+    return raw.strip()
+
+
 def ref_index(ref: str, namespace: str = REF_NAMESPACE) -> str:
     """The blind index of a reference: HMAC under the blind-index DEK with a
     namespace, so a lot reference and a grant id never collide and neither
@@ -79,6 +88,8 @@ def disposal_fact(row: LotDisposition) -> core_lots.Disposal:
     return core_lots.Disposal(
         event_id=row.event_id,
         lot_id=row.lot_id,
+        id=row.id,
+        voided=row.voided_at is not None,
         on=row.disposed_on,
         quantity=Decimal(row.quantity),
         cost_basis=Decimal(row.cost_basis) if row.cost_basis is not None else None,

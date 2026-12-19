@@ -329,8 +329,17 @@ def feed_adjustment_balance(
     Pending bank receipts and their unlink clones keep their import origin
     and fetch. Local pending edits happen in place, so exclusion and summing
     must use the same snapshot.
+
+    On a loan or property account (``assets.VALUE_CHANGE_TYPES``) the
+    lender's figure is compared with the register itself, as decision 190
+    says: a split entry or an entered transfer leg still waiting for its row
+    counts like any entry (decision 390). Their rows settle them inside the
+    import, before the comparison, so nothing needs holding back; a lender
+    that never sends such a row would otherwise leave the register off by
+    the leg for good. Only the open entries the matcher settles after the
+    sync stay out, as on every account.
     """
-    from purser import lineage, merges, transfers
+    from purser import assets, lineage, merges, transfers
     from purser.models import Account
 
     waiting = and_(
@@ -355,6 +364,8 @@ def feed_adjustment_balance(
         or 0
     )
     account = session.get_one(Account, account_id)
+    if account.type in assets.VALUE_CHANGE_TYPES:
+        return postings, Decimal(0), 0
     held, count = merges.held_for_waiting(session, account, through)
     _, offset = transfers.entered_bank_offsets(session, account_id, through=through)
     return postings + offset - held, held, count

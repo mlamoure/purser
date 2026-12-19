@@ -6,9 +6,19 @@ services:
     environment:
       # API-only process: jobs run in the worker below.
       PURSER_DISABLE_SCHEDULER: "1"
+      # How many serve processes answer requests in this container (1 to 32;
+      # set it in .env). More than one lets requests run in parallel; each
+      # process needs its own memory: see "Serve with several processes" in
+      # https://mlamoure.github.io/purser/how-to/docker-compose/
+      PURSER_SERVE_PROCESSES: ${PURSER_SERVE_PROCESSES:-1}
+  postgres:
+    # Each serve process can open up to 51 connections under load and the
+    # worker about 10; Postgres allows 100 by default. 250 covers four serve
+    # processes and the worker.
+    command: ["postgres", "-c", "max_connections=250"]
   worker:
     # The same image as the api service in docker-compose.yml.
-    image: ghcr.io/mlamoure/purser:v2026.12.5
+    image: ghcr.io/mlamoure/purser:v2026.12.6
     build: .
     restart: unless-stopped
     cap_drop: [ALL]

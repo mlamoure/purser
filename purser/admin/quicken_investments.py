@@ -98,6 +98,8 @@ def _print_plans(accounts: list[dict[str, Any]]) -> None:
                 f"({count['file_on']}) is followed by Purser's {count['purser_quantity']} from "
                 f"{count['purser_on']}"
             )
+        for note in plan.get("cutoff_notes") or []:
+            typer.echo(f"    at the cutoff: {note['detail']}")
         closing = plan.get("closing")
         if closing:
             if closing["closes"]:

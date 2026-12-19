@@ -178,12 +178,12 @@ function PayeeMatchPreview({ account, mode, text }: { account: string; mode: Pay
   const rows = preview.data?.rows ?? [];
   const verdict = rows.some((r) => r.matches !== null);
   return (
-    <section aria-label="Recent bank descriptions on this account" className="rounded-md border border-border p-2 text-xs">
-      <p className="font-medium text-muted-foreground">Recent bank descriptions on this account</p>
-      {preview.error && <ErrorText>{`Could not load the bank descriptions: ${preview.error.message}`}</ErrorText>}
+    <section aria-label="Recent bank text on this account" className="rounded-md border border-border p-2 text-xs">
+      <p className="font-medium text-muted-foreground">Recent bank text on this account</p>
+      {preview.error && <ErrorText>{`Could not load the bank text: ${preview.error.message}`}</ErrorText>}
       {preview.isPending && (
         <p role="status" className="mt-1 text-muted-foreground">
-          Loading the bank descriptions…
+          Loading the bank text…
         </p>
       )}
       {preview.data && rows.length === 0 && (
@@ -226,6 +226,7 @@ export default function ScheduleForm({
   accounts,
   existing,
   defaultAccount,
+  bankPayeeText,
   onDone,
   onCancel,
 }: {
@@ -233,6 +234,11 @@ export default function ScheduleForm({
   existing?: ScheduleOut;
   /** New only: the account the form starts on (the forecast's account). */
   defaultAccount?: string;
+  /** A bank text to remember (a payee card's "Remember this bank text",
+   * decision 397): the form opens at Bank payee contains with it, under
+   * Advanced, where the preview shows what it takes. Nothing is saved
+   * until the person saves. */
+  bankPayeeText?: string;
   onDone: () => void;
   onCancel: () => void;
 }) {
@@ -241,7 +247,10 @@ export default function ScheduleForm({
     const accountPath = existing
       ? accounts.find((a) => a.id === existing.account_id)?.path
       : defaultAccount || undefined;
-    return initialForm(accounts, existing, accountPath);
+    const initial = initialForm(accounts, existing, accountPath);
+    return bankPayeeText
+      ? { ...initial, payee_match: "contains", payee_match_text: bankPayeeText }
+      : initial;
   });
   const [error, setError] = useState<string | null>(null);
   // Split lines (#1079): kept beside the form's fields, sent with them.
@@ -807,7 +816,7 @@ export default function ScheduleForm({
               </div>
               <p className="text-xs text-muted-foreground">
                 Automatic compares the bank row&apos;s payee with the schedule&apos;s. When a rule is set, only
-                bank rows whose payee or description pass it can match this schedule; case, accents and
+                bank rows whose payee or bank text pass it can match this schedule; case, accents and
                 punctuation are ignored. &quot;Contains&quot; looks for the text as whole words.
               </p>
               <PayeeMatchPreview

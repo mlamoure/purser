@@ -268,6 +268,9 @@ class FilePosition:
     def holdings(self) -> list[Holding]:
         return holdings_over_time(self.changes)
 
+    def in_kind(self) -> dict[date_type, Decimal]:
+        return in_kind_by_day(self.changes)
+
     def lots_agree(self) -> bool | None:
         """Whether the derived share count equals the file's own lots: the
         reader's check on itself. None when the file has no lot table."""
@@ -452,6 +455,22 @@ def holdings_over_time(changes: Sequence[ShareChange]) -> list[Holding]:
             out.append(Holding(day, quantity, split))
         previous = quantity
     return out
+
+
+def in_kind_by_day(changes: Sequence[ShareChange]) -> dict[date_type, Decimal]:
+    """Each day's net change in shares that came or went with no cash
+    (Shares Added, Shares Removed: ``ADD_SHARES``, ``REMOVE_SHARES``), to ten
+    places; a day whose such rows cancel out is left out (#1344). The rest of
+    a day's change (buys, sells, reinvestments) moved cash."""
+    out: dict[date_type, Decimal] = {}
+    for change in changes:
+        if change.action in (ADD_SHARES, REMOVE_SHARES):
+            out[change.on] = out.get(change.on, ZERO) + change.units
+    return {
+        day: units.quantize(SHARES, rounding=ROUND_HALF_EVEN)
+        for day, units in sorted(out.items())
+        if units.quantize(SHARES, rounding=ROUND_HALF_EVEN) != 0
+    }
 
 
 def quantity_on(series: Sequence[Holding], day: date_type) -> Decimal:

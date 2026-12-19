@@ -142,13 +142,14 @@ class TestCorrectionsPerSubscription:
         _cycle(ledger)
         assert hook.entity_ids() == [first["id"]]
 
-    def test_a_text_filter_hears_a_description_that_changes_to_match(
+    def test_a_text_filter_hears_a_payee_that_changes_to_match(
         self, ledger: TestClient, hook: Hook
     ) -> None:
         _subscribe(ledger, filters={"text": ["refund"]})
         tx = _row(ledger, "12.00", category="income.salary", description="EXAMPLE SHOP 2222")
         _cycle(ledger)
-        resp = ledger.patch(f"/transactions/{tx}", json={"description": "EXAMPLE SHOP REFUND"})
+        # Bank text is not edited by hand (decision 413); a payee is.
+        resp = ledger.patch(f"/transactions/{tx}", json={"payee": "Example Shop Refund"})
         assert resp.status_code == 200, resp.text
         _cycle(ledger)
         assert hook.entity_ids() == [resp.json()["id"]]

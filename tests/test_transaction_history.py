@@ -733,10 +733,10 @@ class TestReleaseFixes1003:
 
             monkeypatch.setattr(uuid, "uuid4", forced)
         raw = world["tokens"]["my-agent"]
-        tx = _create(admin_client, amount="-1200.00", description="Rent 1200 June")
+        tx = _create(admin_client, amount="-1200.00", memo="Rent 1200 June")
         resp = admin_client.patch(
             f"/transactions/{tx}",
-            json={"description": "Rent 1200 paid, also $1,200 and 1200.00"},
+            json={"memo": "Rent 1200 paid, also $1,200 and 1200.00"},
             headers=_bearer(raw),
         )
         assert resp.status_code == 200, resp.text
@@ -751,12 +751,14 @@ class TestReleaseFixes1003:
         body = _history(admin_client, head, raw, withhold="amount")
         for answer in (_without_ids(detail.text), _without_ids(body["changes"])):
             assert "1200" not in answer and "1,200" not in answer, answer
-        voided, edited = body["changes"]
+        voided, edited, added = body["changes"]
         assert voided["detail"] == "Other: dup of the [withheld] rent"
-        assert edited["detail"] == (
-            "Description: Rent [withheld] June → Rent [withheld] paid, also $[withheld] "
-            "and [withheld]"
+        # A memo (decision 413) is the person's text: amounts in it are withheld.
+        assert (edited["label"], edited["detail"]) == (
+            "Memo changed",
+            "Rent [withheld] paid, also $[withheld] and [withheld]",
         )
+        assert (added["label"], added["detail"]) == ("Memo added", "Rent [withheld] June")
         assert body["withheld"] == ["amount"]
         call = next(
             i
@@ -787,7 +789,7 @@ class TestReleaseFixes1003:
         tx = _create(admin_client, amount="-1200.00")
         resp = admin_client.patch(
             f"/transactions/{tx}",
-            json={"description": "rent 1000 and parking 200"},
+            json={"memo": "rent 1000 and parking 200"},
             headers=_bearer(raw),
         )
         assert resp.status_code == 200, resp.text
@@ -822,7 +824,7 @@ class TestReleaseFixes1003:
         assert resp.status_code == 200, resp.text
         resp = admin_client.patch(
             f"/transactions/{bank}",
-            json={"description": "the 1250 bill, 1200 after a credit"},
+            json={"memo": "the 1250 bill, 1200 after a credit"},
             headers=_bearer(raw),
         )
         assert resp.status_code == 200, resp.text
@@ -863,18 +865,21 @@ class TestReleaseFixes1003:
                 db_session, tx_id=uuid.UUID(head), caller=caller, withheld=withheld
             )
             by_label = {c.label: c.detail for c in answer.changes}
-            return by_label["Payee renamed by a rule"], by_label["Edited"]
+            return by_label["Payee renamed"], by_label["Edited"]
 
         renamed, edited = details({"payee"})
-        assert renamed == "Payee renamed"
+        assert renamed is None
         assert edited is not None and edited.startswith("Payee: py_") and " → py_" in edited
         for name in ("Example Store", "Example Bakery", "Example Merged Away Co"):
             assert name not in f"{renamed} {edited}", name
         assert details(set()) == (
-            "Payee: Example Merged Away Co",
+            "to Example Merged Away Co",
             "Payee: Example Store → Example Bakery",
         )
 
+    # Its own time limit (#1444): about 1.5 minutes on a loaded developer
+    # box, and CI runs about three times slower.
+    @pytest.mark.timeout(600)
     def test_a_row_corrected_more_times_than_the_walks_follow(
         self, world: dict[str, Any], admin_client: TestClient
     ) -> None:

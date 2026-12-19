@@ -205,6 +205,28 @@ def test_a_count_below_zero_is_read_as_the_file_has_it(tmp_path: Path) -> None:
     assert [h.quantity for h in position.holdings()] == [D("-5.000000"), D("0.000000")]
 
 
+def test_shares_added_and_removed_each_day(tmp_path: Path) -> None:
+    """Each day's net change from Shares Added and Shares Removed (#1344),
+    apart from the day's buys and sells; a day where they cancel is left
+    out."""
+    file = _file(tmp_path)
+    account = file.add_account("Brokerage One")
+    fund = file.add_security("EXAMPLE FUND A", "EXA")
+    file.add_action(account, fund, DAY, store.BUY, units="10", amount="-100")
+    file.add_action(account, fund, DAY + timedelta(days=1), store.ADD_SHARES, units="4.25")
+    file.add_action(account, fund, DAY + timedelta(days=1), store.BUY, units="2", amount="-20")
+    file.add_action(account, fund, DAY + timedelta(days=1), store.REMOVE_SHARES, units="-1")
+    file.add_action(account, fund, DAY + timedelta(days=2), store.REMOVE_SHARES, units="-3")
+    file.add_action(account, fund, DAY + timedelta(days=3), store.ADD_SHARES, units="2")
+    file.add_action(account, fund, DAY + timedelta(days=3), store.REMOVE_SHARES, units="-2")
+    source = quicken.read(file.close())
+    position = source.positions[("Brokerage One", "EXAMPLE FUND A")]
+    assert position.in_kind() == {
+        DAY + timedelta(days=1): D("3.25"),
+        DAY + timedelta(days=2): D("-3"),
+    }
+
+
 def test_accounts_securities_quotes_and_cash(tmp_path: Path) -> None:
     file = _file(tmp_path)
     open_account = file.add_account("Brokerage One", "BROKERAGENORMAL")

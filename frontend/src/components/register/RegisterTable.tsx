@@ -3,11 +3,13 @@ import { useTransactionPins } from "../../agent-ui/TransactionPins";
 /* The register's table (#824), shared by the account register and the
  * Transactions page (#825): six columns — Date, Payee, Category, Amount,
  * Balance (or Account, in a list across every account) and the row menu —
- * and the state every row's decisions read: the transfer candidates, the
+ * and the state every row's decisions read: the transfer pairs a save just
+ * answered (each row carries its own open transfer card, decision 417), the
  * proposed matches, whether AI categorization is set up, and what this
  * session corrected or asked the AI about. */
 
 import { useState } from "react";
+import { useSavedTransferPairs } from "../../lib/savedTransferPairs";
 import { Link } from "react-router-dom";
 import { Check } from "lucide-react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -78,10 +80,10 @@ export function RegisterTable({
   // Sending rows to the AI for categorization is offered only when a
   // provider is configured (#776, #1046).
   const aiStatus = useQuery(categorizeStatusQuery);
-  const candidates = useQuery({
-    queryKey: ["transfer-candidates"],
-    queryFn: async () => (await api.GET("/matching/transfer-candidates")).data ?? [],
-  });
+  // A row shows its own open transfer card (`transfer_card`, #1491); the
+  // pairs a save answered show on the saved row at once (decision 242)
+  // until its card exists. Nothing reads the whole candidate list here.
+  const saved = useSavedTransferPairs();
   const proposed = useQuery({
     queryKey: ["proposed-matches"],
     queryFn: async () => (await api.GET("/matching/proposed")).data ?? [],
@@ -143,7 +145,7 @@ export function RegisterTable({
               noFeed={acrossAccounts ? !!account && !account.connection_id : noFeed}
               startEditing={editing === t.id}
               currency={acrossAccounts ? (account?.currency ?? currency) : currency}
-              candidates={candidates.data ?? []}
+              savedPairs={saved}
               proposed={proposed.data ?? []}
               aiConfigured={aiStatus.data?.configured ?? false}
               onEditApplied={(receipt) => { undo.reset(); setLastEdit(receipt); }}

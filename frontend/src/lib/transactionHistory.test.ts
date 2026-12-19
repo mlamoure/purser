@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   actorName,
   changeBy,
+  createdText,
   createdWords,
   type HistoryActor,
   type HistoryCreated,
@@ -158,5 +159,24 @@ describe("createdWords (#981)", () => {
       day,
     );
     expect([words.icon, words.who, words.how]).toEqual(["purser", "Purser", "Reconciliation adjustment"]);
+  });
+});
+
+describe("createdText (decision 413)", () => {
+  it("names the row's text by where it came from", () => {
+    expect(createdText(created({ source: "bank_feed", bank_text: "FUEL STOP 1234" }))).toEqual({
+      label: "Bank text",
+      text: "FUEL STOP 1234",
+    });
+    expect(createdText(created({ source: "file_import", bank_text: "Corner Grocer / snacks" }))?.label).toBe(
+      "Imported text",
+    );
+    expect(createdText(created({ source: "person", bank_text: "Old note" }))?.label).toBe("Text entered");
+  });
+
+  it("shows nothing for a row with no text or one Purser made", () => {
+    expect(createdText(created({ source: "bank_feed", bank_text: null }))).toBeNull();
+    expect(createdText(created({ source: "purser", bank_text: "Transfer" }))).toBeNull();
+    expect(createdText(null)).toBeNull();
   });
 });

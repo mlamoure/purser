@@ -4,13 +4,16 @@
 import { describe, expect, it } from "vitest";
 import {
   areaPath,
+  axisSteps,
   chartGeometry,
   dayNumber,
   isLiabilityType,
   monotonePath,
   monthTicks,
   nearestIndex,
-  shownValue,
+  scheduledStep,
+  snapIndex,
+  SNAP_PX,
   stepBandPath,
   stepPath,
 } from "./balanceChart";
@@ -90,6 +93,31 @@ describe("helpers", () => {
     expect(nearestIndex([], 5)).toBe(-1);
   });
 
+  it("snapIndex reads a scheduled day within 12 px, else the nearest point (#1442)", () => {
+    // Points every 20 px; day 2 (x 40) is scheduled.
+    const xy: [number, number][] = [0, 20, 40, 60, 80].map((x) => [x, 0]);
+    expect(SNAP_PX).toBe(12);
+    expect(snapIndex(xy, 52, [2])).toBe(2); // nearest is day 3 (x 60): 12 px snaps
+    expect(snapIndex(xy, 53, [2])).toBe(3); // 13 px: no snap
+    expect(snapIndex(xy, 28, [2])).toBe(2);
+    expect(snapIndex(xy, 9, [])).toBe(0);
+    // Two scheduled days equally near: the later, as nearestIndex reads.
+    expect(snapIndex(xy, 50, [2, 3])).toBe(3);
+    expect(snapIndex(xy, 47, [2, 3])).toBe(2);
+  });
+
+  it("scheduledStep moves to the previous or next scheduled day (#1442)", () => {
+    const days = [9, 3, 6];
+    expect(scheduledStep(days, -1, 1)).toBe(3);
+    expect(scheduledStep(days, -1, -1)).toBe(9);
+    expect(scheduledStep(days, 3, 1)).toBe(6);
+    expect(scheduledStep(days, 4, 1)).toBe(6);
+    expect(scheduledStep(days, 4, -1)).toBe(3);
+    expect(scheduledStep(days, 9, 1)).toBe(9);
+    expect(scheduledStep(days, 3, -1)).toBe(3);
+    expect(scheduledStep([], 2, 1)).toBe(-1);
+  });
+
   it("dayNumber counts whole days", () => {
     expect(dayNumber("2026-03-01") - dayNumber("2026-02-01")).toBe(28);
   });
@@ -98,8 +126,6 @@ describe("helpers", () => {
     expect(isLiabilityType("loan")).toBe(true);
     expect(isLiabilityType("credit_card")).toBe(true);
     expect(isLiabilityType("checking")).toBe(false);
-    expect(shownValue("-380.0000", true)).toBe("380.0000");
-    expect(shownValue("-380.0000", false)).toBe("-380.0000");
   });
 });
 
@@ -171,5 +197,34 @@ describe("two points on one day (#1144)", () => {
     const top: [number, number][] = [[0, 10], [10, 4], [20, 4]];
     const bottom: [number, number][] = [[0, 10], [10, 8], [20, 6]];
     expect(stepBandPath(top, bottom)).toBe("M0,10H10V4H20L20,6V8H10V10H0Z");
+  });
+});
+
+describe("axisSteps (#1369)", () => {
+  it("picks the round step (1, 2 or 5 times a power of ten) nearest one per 55 px", () => {
+    // 0 to 560,672.48 over 208 px: 100k would be 37 px apart, 200k is 74.
+    expect(axisSteps("0", "560672.48", 208)).toEqual(["200000", "400000"]);
+    // The same span over 600 px: 50k is 53 px apart.
+    expect(axisSteps("0", "560672.48", 600)).toEqual(
+      ["50000", "100000", "150000", "200000", "250000", "300000", "350000", "400000", "450000", "500000"],
+    );
+    expect(axisSteps("1000", "2000", 200)).toEqual(["1200", "1400", "1600", "1800"]);
+  });
+
+  it("drops a step whose label would crowd the high's or the low's", () => {
+    // 100 per 55 px: 1,000 sits 5.5 px above the low, 1,400 about 11 px under the high.
+    expect(axisSteps("990", "1420", 236.5)).toEqual(["1100", "1200", "1300"]);
+  });
+
+  it("keeps exact strings for large values and handles a range below zero", () => {
+    expect(axisSteps("0", "3000000000", 200)).toEqual(["1000000000", "2000000000"]);
+    expect(axisSteps("-500", "500", 200)).toEqual(["-400", "-200", "0", "200", "400"]);
+  });
+
+  it("steps in whole units only, and has none for a flat range or no height", () => {
+    expect(axisSteps("0", "2", 200)).toEqual(["1"]);
+    expect(axisSteps("0", "0.5", 200)).toEqual([]);
+    expect(axisSteps("5", "5", 200)).toEqual([]);
+    expect(axisSteps("0", "100", 0)).toEqual([]);
   });
 });

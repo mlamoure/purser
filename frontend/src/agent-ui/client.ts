@@ -44,6 +44,11 @@ export const agentUiClient: AgentUiClient = {
     const { error } = await api.POST("/agent-requests/clear");
     if (error) throw new Error(errorDetail(error));
   },
+  async getQuestions(signal) {
+    const { data, error } = await api.GET("/agent-requests/questions", { signal });
+    if (!data) throw new Error(errorDetail(error));
+    return data;
+  },
   async save(changes) {
     const { error } = await api.PUT("/config", {
       body: {

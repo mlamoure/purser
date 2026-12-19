@@ -24,6 +24,7 @@ from sqlalchemy import Engine, text
 import purser.db
 from purser import events, webhook_data, webhooks
 from purser.ledger import LedgerError
+from tests import bank_text
 from tests.conftest import ADMIN_SETUP, TEST_ENCRYPTION_KEY, reset_db, today
 
 RECEIVER = "https://receiver.example.com/hook"
@@ -110,7 +111,8 @@ def _row(
     if payee is not None:
         body["payee"] = payee
     if description is not None:
-        body["description"] = description
+        # Bank text is the bank's (decision 413): the row is written as an import.
+        return bank_text.create(**body, description=description)
     resp = client.post("/transactions", json=body)
     assert resp.status_code == 201, resp.text
     return str(resp.json()["id"])

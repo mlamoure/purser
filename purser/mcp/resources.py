@@ -18,13 +18,14 @@ here via the usual ``_require``.
 
 import json
 from datetime import date, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 from sqlalchemy.orm import Session
 
-from purser import budgets, clock
+from purser import budgets, clock, networth
 from purser.admin import security
 from purser.config import get_settings
 from purser.mcp._registry import (
@@ -175,6 +176,7 @@ async def forecast_daily(account: str, horizon: str) -> str:
             "low": {"date": low.date.isoformat(), "balance": str(low.balance)},
             "min_balance": str(fc.min_balance) if fc.min_balance is not None else None,
             "first_shortfall": fc.first_shortfall.isoformat() if fc.first_shortfall else None,
+            "opening_shortfall": fc.opening_shortfall,
             "days": [
                 {
                     "date": d.date.isoformat(),
@@ -611,12 +613,228 @@ async def budget_suggestions_category_series(lookback: str, category: str) -> st
     return await _budget_suggestions_body(lookback, category)
 
 
+# --------------------------------------------------------------------------
+# Investment performance (#1344): the full daily series behind the
+# investment_performance tool's answer.
+
+
+def _rate_text(value: Any) -> str | None:
+    return None if value is None else str(value.quantize(Decimal("0.000001")))
+
+
+def _performance_scope(raw: str) -> dict[str, str | None]:
+    """``all`` | ``group:<group>`` | ``tax:<tax type>`` | ``account:<id or
+    path>`` | ``holding:<id, path or all>:<symbol>`` | ``holding:group:<group>:
+    <symbol>`` | ``holding:tax:<tax type>:<symbol>`` as the scope's parts
+    (an account path holds no colon)."""
+    if raw == "all":
+        return {}
+    kind, _sep, rest = raw.partition(":")
+    if kind == "group" and rest:
+        return {"group": rest}
+    if kind == "tax" and rest:
+        return {"tax_treatment": rest}
+    if kind == "account" and rest:
+        return {"account": rest}
+    if kind == "holding" and ":" in rest:
+        within, _sep, symbol = rest.rpartition(":")
+        narrow, _sep, value = within.partition(":")
+        if narrow == "group" and value:
+            return {"group": value, "symbol": symbol}
+        if narrow == "tax" and value:
+            return {"tax_treatment": value, "symbol": symbol}
+        return {"account": None if within == "all" else within, "symbol": symbol}
+    raise ValueError(
+        "scope must be all, group:<group>, tax:<tax type>, account:<account> or "
+        "holding:<account or all>:<symbol>, holding:group:<group>:<symbol> or "
+        f"holding:tax:<tax type>:<symbol>, got {raw!r}"
+    )
+
+
+@mcp.resource(
+    "purser://investment-performance/{scope}/{period}",
+    name="investment-performance",
+    description=(
+        "Full daily investment performance series (JSON) behind the "
+        "investment_performance tool: per day the value, money added, joined "
+        "(accounts that joined or left tracking), income, fees, the dashed "
+        "line put_in (starting value plus money added), the time-weighted "
+        "growth, and the first configured benchmark's value with the same "
+        "deposits and its own growth. scope is all, group:<group>, "
+        "tax:<tax type>, account:<account>, holding:<account or all>:<symbol>, "
+        "holding:group:<group>:<symbol> or holding:tax:<tax type>:<symbol>; "
+        "period is 1m | 3m | 6m | ytd | "
+        "1y | 3y | 5y | all, or a START_END window of ISO dates such as "
+        "2026-01-01_2026-03-31 (what the tool hands out); at most the last "
+        "ten years of a longer window."
+    ),
+    mime_type="application/json",
+)
+@audited_resource
+async def investment_performance_series(scope: str, period: str) -> str:
+    parts = _performance_scope(scope)
+    account_ref, symbol = parts.get("account"), parts.get("symbol")
+    group, tax_treatment = parts.get("group"), parts.get("tax_treatment")
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import ledger
+        from purser.core import performance as perf
+        from purser.investments import performance as service
+
+        _require(security.can_read, "read")
+        account_id = ledger.resolve_account(session, account_ref).id if account_ref else None
+        start: date | None = None
+        end: date | None = None
+        named: str | None = period
+        if "_" in period:
+            first, _sep, last = period.partition("_")
+            start, end, named = date.fromisoformat(first), date.fromisoformat(last), None
+        result = service.compute(
+            session,
+            account_id=account_id,
+            group=group,
+            tax_treatment=tax_treatment,
+            symbol=symbol,
+            period=named,
+            start=start,
+            end=end,
+        )
+        if (result.end - result.opening).days > networth.SERIES_CAP_DAYS:
+            # At most ten years a series, as purser://net-worth/daily serves.
+            result = service.compute(
+                session,
+                account_id=account_id,
+                group=group,
+                tax_treatment=tax_treatment,
+                symbol=symbol,
+                start=result.end - timedelta(days=networth.SERIES_CAP_DAYS - 1),
+                end=result.end,
+            )
+        assert result.daily is not None and result.figures is not None
+        put_in = dict(perf.put_in(result.daily))
+        growth = dict(result.figures.investment_return.growth)
+        bench = result.benchmarks[0] if result.benchmarks else None
+        values = dict(bench.figures.values) if bench and bench.figures else {}
+        bench_growth = dict(bench.figures.growth) if bench and bench.figures else {}
+        return {
+            "scope": scope,
+            "start": result.start.isoformat(),
+            "end": result.end.isoformat(),
+            "opening_date": result.opening.isoformat(),
+            "benchmark": bench.symbol if bench else None,
+            "days": [
+                {
+                    "date": d.on.isoformat(),
+                    "value": str(d.value.quantize(service.MONEY)),
+                    "added": str(d.added.quantize(service.MONEY)),
+                    "joined": str(d.joined.quantize(service.MONEY)),
+                    "income": str(d.income.quantize(service.MONEY)),
+                    "fees": str(d.fees.quantize(service.MONEY)),
+                    "put_in": str(put_in[d.on].quantize(service.MONEY)),
+                    "growth": _rate_text(growth.get(d.on)),
+                    "benchmark_value": str(values[d.on]) if d.on in values else None,
+                    "benchmark_growth": _rate_text(bench_growth.get(d.on)),
+                }
+                for d in result.daily.days
+            ],
+        }
+
+    return json.dumps(await _run(op))
+
+
+# --------------------------------------------------------------------------
+# The asset mix over time (#1345, decision 349): every day of it, behind the
+# asset_mix tool's series_uri.
+
+
+@mcp.resource(
+    "purser://asset-mix/{scope}/{period}",
+    name="asset-mix",
+    description=(
+        "Full daily asset mix series (JSON) behind the asset_mix tool: per day "
+        "the scope's value (the investment_performance value that day) and "
+        "each asset class's value and share of it, from the holdings held "
+        "that day in the accounts tracked that day, with today's mixes "
+        "applied to past holdings. scope is all, group:<group>, tax:<tax "
+        "type> or account:<account>; period is 1m | 3m | 6m | ytd | 1y | 3y | "
+        "5y | all, or a START_END window of ISO dates such as "
+        "2026-01-01_2026-03-31 (what the tool hands out); at most the last "
+        "ten years of a longer window."
+    ),
+    mime_type="application/json",
+)
+@audited_resource
+async def asset_mix_series(scope: str, period: str) -> str:
+    parts = _performance_scope(scope)
+    if "symbol" in parts:
+        raise ValueError("scope must be all, group:<group>, tax:<tax type> or account:<account>")
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import ledger
+        from purser.investments import allocation
+
+        _require(security.can_read, "read")
+        account_ref = parts.get("account")
+        account_id = ledger.resolve_account(session, account_ref).id if account_ref else None
+        start: date | None = None
+        end: date | None = None
+        named: str | None = period
+        if "_" in period:
+            first, _sep, last = period.partition("_")
+            start, end, named = date.fromisoformat(first), date.fromisoformat(last), None
+
+        # At most ten years a series, as purser://net-worth/daily serves:
+        # the window is clamped before it is read. All from more than ten
+        # years back is the last ten, and is no clamp of what was asked.
+        capped = (end or clock.ledger_today()) - timedelta(days=networth.SERIES_CAP_DAYS - 1)
+        whole = named == "all"
+        if whole:
+            named, start = None, capped
+        elif start is not None and start < capped:
+            start = capped
+        found = allocation.history(
+            session,
+            account_id=account_id,
+            group=parts.get("group"),
+            tax_treatment=parts.get("tax_treatment"),
+            period=named,
+            start=start,
+            end=end,
+            daily=True,
+        )
+        clamped_from = None if whole else found.clamped_from
+        return {
+            "scope": scope,
+            "mixes": allocation.TODAYS_MIXES,
+            "start": found.start.isoformat(),
+            "end": found.end.isoformat(),
+            "opening_date": found.opening.isoformat(),
+            "clamped_from": clamped_from.isoformat() if clamped_from else None,
+            "days": [
+                {
+                    "date": p.on.isoformat(),
+                    "total": str(p.total),
+                    "classes": {
+                        c.asset_class: {
+                            "value": str(c.value),
+                            "share": str(c.share) if c.share is not None else None,
+                        }
+                        for c in p.classes
+                    },
+                }
+                for p in found.points
+            ],
+        }
+
+    return json.dumps(await _run(op))
+
+
 @audited_tool(kind="read", entity="series", scope="read", emits=Emits(passthrough=True))
 async def read_series(uri: str) -> CallToolResult:
     """Read a purser:// series URI another tool handed out —
-    forecast_balance's daily_uri, balance_history's and net_worth's
-    series_uri, budget_status's status_uri and history_uri, suggest_budget's
-    table_uri — for clients and gateways that forward tools but not
+    forecast_balance's daily_uri, balance_history's, net_worth's,
+    investment_performance's and asset_mix's series_uri, budget_status's status_uri and
+    history_uri, suggest_budget's table_uri — for clients and gateways that forward tools but not
     resources. Returns the resource body byte for byte (JSON text, no
     structuredContent): exactly what resources/read serves. Exempt from the
     response budget like the resources themselves, so call it only when

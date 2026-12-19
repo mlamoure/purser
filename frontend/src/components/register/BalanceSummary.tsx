@@ -66,6 +66,10 @@ export function BalanceSummary({
   const uncleared = figures && displayAmount(figures.uncleared_total);
   const pending = figures && displayAmount(figures.pending_at_bank_total);
   const comparison = snapshot.comparison;
+  // An investment account: its cash plus its holdings at the fetch's own values (#1456).
+  const holdings = comparison?.holdings_value != null && comparison.cash_balance != null
+    ? { cash: displayAmount(comparison.cash_balance), value: displayAmount(comparison.holdings_value) }
+    : null;
   const stale = snapshot.freshness === "stale";
   const report = comparison && snapshot.balance != null ? displayAmount(snapshot.balance) : null;
   const zone = clock.data?.timezone;
@@ -125,11 +129,18 @@ export function BalanceSummary({
 
   const ledgerFigure = (
     <span {...ledgerBalance.props} {...highlight?.props} className="flex w-fit flex-col gap-0.5 rounded-sm">
-      <span className="text-xs text-muted-foreground">Purser balance</span>
+      <span className="text-xs text-muted-foreground">
+        {holdings ? "Purser balance at the bank's values" : "Purser balance"}
+      </span>
       <span className={figureClass}>{purser}</span>
       <PreviousValue previous={highlight?.previous("purser")} current={purser} />
       {highlight?.agent && <AgentLiveTag />}
       <span className="text-xs text-muted-foreground">today</span>
+      {holdings && (
+        <span className="text-xs text-muted-foreground">
+          cash {holdings.cash} + holdings {holdings.value}
+        </span>
+      )}
       {remaining != null && creditLimit != null && (
         <span className={cn("text-xs", overLimit ? "font-medium text-destructive" : "text-muted-foreground")}>
           {overLimit
@@ -166,6 +177,12 @@ export function BalanceSummary({
             {figures.pending_at_bank_count > 0 && line("Pending at the bank", pending)}
             {line(`Not cleared · ${figures.uncleared_count}`, uncleared)}
             {line("Purser balance", purser, "border-t border-border pt-1.5")}
+            {holdings && (
+              <>
+                {line("Cash", holdings.cash, "pt-1.5")}
+                {line("Holdings at the bank's values", holdings.value)}
+              </>
+            )}
             <p className="pt-1 text-muted-foreground">Transactions dated after today are not counted.</p>
           </div>
         }>

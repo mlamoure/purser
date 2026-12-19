@@ -20,7 +20,8 @@ Each key is one of:
   never private text, never a decimal.
 - ``kept_decimals``: a decimal kept on purpose, with the reason written down:
   an aggregate (a balance, a total over rows), or a figure that is not money
-  (shares, a score, a period label).
+  (shares, a score, a period label, a security symbol: fund numbers and
+  numeric tickers are digits only, #1222).
 
 Paths are the payload's own: ``lines[].amount`` is the ``amount`` of each item
 of the list ``lines``, ``rows[]`` the items of a list of plain values, and
@@ -45,6 +46,7 @@ DECIMAL = re.compile(r"^-?\d+(\.\d+)?$")
 BALANCE = "a balance, an aggregate (DESIGN §9)"
 SHARES = "a number of shares, not money"
 NOT_MONEY = "not money"
+SYMBOL = "a security symbol, not money; fund numbers and numeric tickers are digits only"
 
 
 class UnregisteredEvent(ValueError):
@@ -82,22 +84,31 @@ class EventType:
         """What ``payload`` carries that this declaration does not allow: an
         undeclared path, or a decimal string under a path declared neither an
         amount nor a kept decimal (private text may be anything)."""
+        undeclared, misdeclared = self.check(payload)
+        return [*undeclared, *misdeclared]
+
+    def check(self, payload: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+        """``problems``, in two lists: the paths this declaration does not
+        name (``declared_only`` leaves them out for tokens without admin
+        scope), and the decimals under a path declared plainly kept (served as
+        declared: the declaration is what is wrong)."""
         declared = self.paths()
         decimal_ok = {*self.amounts, *self.kept_decimals, *self.payees, *self.text}
-        out = []
+        undeclared: list[str] = []
+        misdeclared: list[str] = []
         for path, value in _leaves(payload, "") if payload else ():
             match = _match(path, declared)
             if match is None:
                 empty = value is None or value == [] or value == {}
                 if empty and any(d.startswith((f"{path}.", f"{path}[")) for d in declared):
                     continue  # an empty container or a null whose keys are declared
-                out.append(f"{self.name}: undeclared payload key {path!r}")
+                undeclared.append(f"{self.name}: undeclared payload key {path!r}")
             elif isinstance(value, str) and DECIMAL.match(value) and match not in decimal_ok:
-                out.append(
+                misdeclared.append(
                     f"{self.name}: {path!r} holds a decimal but is declared kept; declare it an "
                     "amount, or a kept decimal with its reason"
                 )
-        return out
+        return undeclared, misdeclared
 
 
 def _leaves(value: Any, path: str) -> Iterator[tuple[str, Any]]:
@@ -235,29 +246,30 @@ TYPES: tuple[EventType, ...] = (
     # -- holdings and prices ------------------------------------------------------
     _t(
         "holdings.captured",
-        "account kind as_of completeness changes.* repeat symbols[] skipped_symbols[]",
+        "account kind as_of completeness changes.* repeat",
+        decimals={"symbols[]": SYMBOL, "skipped_symbols[]": SYMBOL},
     ),
     _t(
         "award.updated",
-        "award_id symbol change vest_date account linked",
-        decimals={"net_quantity": SHARES},
+        "award_id change vest_date account linked",
+        decimals={"net_quantity": SHARES, "symbol": SYMBOL},
     ),
     _t(
         "position.updated",
-        "account position_id symbol change lot_id events first last kind occurred_on "
+        "account position_id change lot_id events first last kind occurred_on "
         "cash_transaction_id linked_lot_id",
         text="name",
-        decimals={"quantity_held": SHARES},
+        decimals={"quantity_held": SHARES, "symbol": SYMBOL},
     ),
-    _t("price.fetch_failed", "provider symbol status reason"),
-    _t("price.stale", "symbol price_as_of stale_days"),
+    _t("price.fetch_failed", "provider status reason", decimals={"symbol": SYMBOL}),
+    _t("price.stale", "price_as_of stale_days", decimals={"symbol": SYMBOL}),
     _t("holding.period_open", "account since stale_days"),
     _t(
         "holding.unpriced",
-        "account symbol as_of unpriceable",
+        "account as_of unpriceable",
         # Shares with no price beside them: the position's size, not money
         # (#979; the positions routes keep shares and withhold prices too).
-        decimals={"quantity": SHARES},
+        decimals={"quantity": SHARES, "symbol": SYMBOL},
     ),
     # -- the ledger -------------------------------------------------------------
     _t("transaction.posted", "date", text="description"),

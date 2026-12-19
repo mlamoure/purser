@@ -36,7 +36,8 @@ function sameOrigin(a: string, b: string): boolean {
 }
 
 /** The page is open over HTTPS at an address Purser was not given as its
- * own. Purser serves plain HTTP only, so a proxy in front terminated TLS:
+ * own. Purser serves browsers plain HTTP only (its HTTPS port is for the
+ * native apps, #1332), so a proxy in front terminated TLS:
  * the proxy works and Purser has yet to be told (#771). */
 function proxyUntold(net: Network, origin: string): boolean {
   return (

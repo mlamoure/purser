@@ -34,9 +34,9 @@ describe("rules as sentences (#541)", () => {
         'description prefix "ACH" AND amount >= 10.0000 AND amount <= -2.5000 AND debit AND on or after 2026-01-01',
         name,
       ),
-    ).toBe('Description starts with "ACH", amount is at least $10.00, amount is at most -$2.50, money out, from Jan 1, 2026');
+    ).toBe('Bank text starts with "ACH", amount is at least $10.00, amount is at most -$2.50, money out, from Jan 1, 2026');
     expect(predicateWords('payee_or_description equals "x" AND amount = 60.0000 AND credit', name)).toBe(
-      'Payee or description is "x", amount is $60.00, money in',
+      'Payee or bank text is "x", amount is $60.00, money in',
     );
     expect(predicateWords("every row", name)).toBe("Every transaction");
   });

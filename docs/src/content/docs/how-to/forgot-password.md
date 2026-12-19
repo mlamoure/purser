@@ -13,7 +13,7 @@ Nobody who helps you sees that password.
 ### From an administrator
 
 If someone else on your Purser is an administrator, ask them. In
-**Settings, Users** they choose **Reset password** next to your email. Purser
+**Settings, Users** they choose **Reset password…** in the **⋯** menu on your row. Purser
 shows them the code once, with the address of the reset page. The code works
 once, for 24 hours.
 
@@ -153,7 +153,7 @@ yourself.
 
 ## Change a password you know
 
-Signed in, open **Settings, Agents & API, Sign-ins** and use **Change
+Signed in, open **Settings, Agents & API, Signed-in devices** and use **Change
 password**. You need the current password. Your other browsers are signed
 out, the one you are using stays signed in with a fresh session, and API
 tokens keep working.

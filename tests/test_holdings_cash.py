@@ -22,6 +22,7 @@ from purser.holdings import cash as trade_cash
 from purser.holdings import service
 from purser.ledger import LedgerError
 from purser.models import Account, AuditLog, Posting, Transaction
+from tests import bank_text
 from tests.conftest import now, today
 
 
@@ -1254,7 +1255,8 @@ class TestTradeCashStaysWithItsTrade:
             (trade["original"], "300.00", trade["linked_date"]),
             (trade["linked"], "300.00", trade["linked_date"]),
         ):
-            expected = admin_client.post(
+            expected = bank_text.post(
+                admin_client,
                 "/transactions",
                 json={
                     "account": "assets.plan",

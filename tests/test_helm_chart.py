@@ -172,6 +172,14 @@ def test_api_defaults() -> None:
     assert {"name": "tmp", "mountPath": "/tmp"} in c["volumeMounts"]
     (svc,) = [d for d in docs if d["kind"] == "Service"]
     assert svc["spec"]["type"] == "ClusterIP"
+    # HTTPS for native clients beside HTTP (#1332), and the published port
+    # the "Connect a device" link names.
+    assert {p["name"]: p["containerPort"] for p in c["ports"]} == {"http": 8000, "https": 8443}
+    assert [(p["name"], p["port"], p["targetPort"]) for p in svc["spec"]["ports"]] == [
+        ("http", 8000, "http"),
+        ("https", 8443, "https"),
+    ]
+    assert {"name": "PURSER_HTTPS_HOST_PORT", "value": "8443"} in c["env"]
 
 
 @needs_helm

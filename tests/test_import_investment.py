@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import Engine, text
 
 from purser.core import qif as core_qif
 
@@ -199,10 +200,12 @@ class TestImportInvestmentSections:
         assert again["transfers_created"] == 0
         assert len(_rows(client, "assets.brokerage")) == 3
 
-    def test_preview_writes_nothing(self, seeded: None, client: TestClient) -> None:
+    def test_preview_writes_nothing(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
         client.post(
             "/import/qif/preview",
             json={"content": FIXTURE, "account_map": {"Checking": "assets.checking"}},
         )
-        page = client.get("/transactions", params={"include_collapsed": True}).json()
-        assert page["total"] == 0
+        with migrated_engine.connect() as conn:
+            assert conn.execute(text("SELECT count(*) FROM transactions")).scalar_one() == 0

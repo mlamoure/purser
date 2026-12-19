@@ -28,6 +28,7 @@ from hypothesis import strategies as st
 from sqlalchemy import Engine, text
 
 import purser.db
+from tests import bank_text
 from tests.revision_rows import live_revision_id
 from tests.test_auto_match import _recommend
 from tests.test_hand_entry_settlement import _connect
@@ -87,7 +88,8 @@ def _hand(
     description: str = "from checking",
 ) -> dict[str, Any]:
     """A row typed by hand (origin human); the save's answer."""
-    resp = client.post(
+    resp = bank_text.post(
+        client,
         "/transactions",
         json={
             "account": account,
@@ -790,7 +792,7 @@ class TestTheSaveAnswer:
         hand = _hand(client, WALLET, "50.00", 2)["id"]
         bank = _bank(client, migrated_engine, CHECKING, "-50.00", 3)
 
-        resp = client.patch(f"/transactions/{hand}", json={"description": "cash from checking"})
+        resp = client.patch(f"/transactions/{hand}", json={"payee": "cash from checking"})
 
         assert resp.status_code == 200, resp.text
         current = resp.json()["id"]

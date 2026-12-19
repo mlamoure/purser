@@ -294,6 +294,12 @@ class ExpectedItem:
     # The schedule the occurrence belongs to (an instance's or a projected
     # slot's), None for a one-off expected row; budgets read it (#706).
     schedule_id: UUID | None = None
+    # The rule slot the occurrence fills (an instance's occurrence_date, a
+    # projected slot's date), None for a one-off expected row; with
+    # schedule_id it names the occurrence as Bills does (#1442).
+    occurrence_date: date_type | None = None
+    # The payee's name, None when there is none (a transfer) (#1442).
+    payee: str | None = None
 
 
 @dataclass(frozen=True)
@@ -308,6 +314,12 @@ class ForecastEvent:
     overdue: bool = False
     basis: str | None = None
     range: tuple[Decimal, Decimal] | None = None
+    # Which occurrence it is, as Bills and Needs attention name it (#1442,
+    # decision 379): transaction_id for an instance, schedule_id and
+    # occurrence_date for a schedule's slot; and the payee's name.
+    schedule_id: UUID | None = None
+    occurrence_date: date_type | None = None
+    payee: str | None = None
 
 
 @dataclass(frozen=True)
@@ -337,6 +349,17 @@ class Forecast:
     # no event in the horizon is ranged. Shortfall stays on the point series.
     pessimistic_low: ForecastPoint | None = None
     optimistic_low: ForecastPoint | None = None
+    # Today's opening balance (start_balance) is already below the floor
+    # (#1333): first_shortfall reads day 0 onward, after what is due today,
+    # so an account overdrawn now with a deposit due today has none.
+    opening_shortfall: bool = False
+
+
+def opening_below(start_balance: Decimal, threshold: Decimal) -> bool:
+    """Whether the opening balance (today's live balance, before what is
+    due today) is already below ``threshold``: the floor for
+    ``opening_shortfall``, and every line the chart read alerts on."""
+    return start_balance < threshold
 
 
 def _band(item: ExpectedItem) -> tuple[Decimal, Decimal]:
@@ -344,6 +367,13 @@ def _band(item: ExpectedItem) -> tuple[Decimal, Decimal]:
     if item.range is None:
         return item.amount, item.amount
     return min(item.range[0], item.amount), max(item.range[1], item.amount)
+
+
+def first_below(days: Sequence[ForecastDay], threshold: Decimal) -> date_type | None:
+    """The first day the point balance is below ``threshold`` (the rule
+    ``first_shortfall`` applies to the floor), or None. A card's limit is
+    ``threshold = -limit``: owing more than the limit."""
+    return next((d.date for d in days if d.balance < threshold), None)
 
 
 def forecast_balance(
@@ -374,7 +404,6 @@ def forecast_balance(
 
     balance = low = high = start_balance
     days: list[ForecastDay] = []
-    first_shortfall: date_type | None = None
     for offset in range(horizon_days + 1):
         day = start + timedelta(days=offset)
         todays = by_day.get(day, [])
@@ -396,6 +425,9 @@ def forecast_balance(
                         certainty=i.certainty,
                         basis=i.basis,
                         range=i.range,
+                        schedule_id=i.schedule_id,
+                        occurrence_date=i.occurrence_date,
+                        payee=i.payee,
                     )
                     for i in todays
                 ),
@@ -403,8 +435,8 @@ def forecast_balance(
                 high=high if banded else None,
             )
         )
-        if check_floor and first_shortfall is None and balance < floor:
-            first_shortfall = day
+    first_shortfall = first_below(days, floor) if check_floor else None
+    opening_shortfall = check_floor and opening_below(start_balance, floor)
     pessimistic_low = optimistic_low = None
     if banded:
         worst = min(days, key=lambda d: d.low if d.low is not None else d.balance)
@@ -419,4 +451,5 @@ def forecast_balance(
         first_shortfall=first_shortfall,
         pessimistic_low=pessimistic_low,
         optimistic_low=optimistic_low,
+        opening_shortfall=opening_shortfall,
     )

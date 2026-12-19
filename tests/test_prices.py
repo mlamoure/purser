@@ -25,6 +25,8 @@ from purser.holdings.providers import PriceFetchError, TiingoProvider
 from purser.models import AuditLog, Event, HoldingsSnapshot, Position, SecurityPrice
 from tests.conftest import today
 
+pytestmark = pytest.mark.usefixtures("no_benchmarks")
+
 FAKE_KEY = "test-key-not-real-0123456789abcdef"
 
 
@@ -267,7 +269,7 @@ class TestFetch:
         def die(*_args: object, **_kwargs: object) -> list[uuid.UUID]:
             raise RuntimeError("worker killed after the closes committed")
 
-        monkeypatch.setattr(projection, "manual_accounts_with_positions", die)
+        monkeypatch.setattr(projection, "accounts_with_positions", die)
         with pytest.raises(RuntimeError):
             prices.run_fetch(today=today(), client=_client(handler))
         assert [s for _d, _c, s in _stored(symbol)] == ["tiingo"]
@@ -546,7 +548,9 @@ class TestBackfill:
 
         _hold(broker, symbol, "2", days_ago=20)  # backdated: the history grows earlier
         prices.run_fetch(today=today(), client=_client(_windows(windows)))
-        assert windows[1:] == [(_day(27), _day(12))]  # the head gap, once
+        assert windows[1:] == [
+            (_day(27), (today() - timedelta(days=12) + prices.OVERLAP).isoformat())
+        ]  # the head gap, once
         assert _unpriced(symbol) == []
         prices.run_fetch(today=today(), client=_client(_windows(windows)))
         assert len(windows) == 2
@@ -567,7 +571,9 @@ class TestBackfill:
         assert resp.status_code == 200, resp.text
         _hold(other, symbol, "3", days_ago=30)
         prices.run_fetch(today=today(), client=_client(_windows(windows)))
-        assert windows[1:] == [(_day(37), _day(12))]
+        assert windows[1:] == [
+            (_day(37), (today() - timedelta(days=12) + prices.OVERLAP).isoformat())
+        ]
         assert _unpriced(symbol) == []
 
     def test_a_position_closed_before_the_first_fetch_is_priced(
@@ -610,7 +616,9 @@ class TestBackfill:
         # A backdate still asks for the dates before the earlier answer.
         _hold(broker, symbol, "2", days_ago=9)
         prices.run_fetch(today=today(), client=_client(_windows(windows, listed=listed)))
-        assert windows[1:] == [(_day(16), _day(14))]
+        assert windows[1:] == [
+            (_day(16), (today() - timedelta(days=14) + prices.OVERLAP).isoformat())
+        ]
 
 
 class TestWindows:
@@ -637,7 +645,9 @@ class TestWindows:
 
         tomorrow = today() + timedelta(days=1)
         result = prices.run_fetch(today=tomorrow, client=_client(refuse_the_head))
-        assert asked[0] == (tomorrow.isoformat(), tomorrow.isoformat())  # the tail first
+        # The tail first, from a week earlier: it continues stored closes, so
+        # the call overlaps them to give its close a total-return factor (#1344).
+        assert asked[0] == ((tomorrow - prices.OVERLAP).isoformat(), tomorrow.isoformat())
         assert len(asked) == 2  # and the head after it
         assert max(d for d, _c, _s in _stored(symbol)) == tomorrow  # the tail is stored
         assert result.failed == [{"symbol": symbol, "status": 500, "reason": "refused"}]  # once
@@ -844,7 +854,8 @@ class TestCoverage:
         assert resp.status_code == 200, resp.text
         recovery: list[tuple[str, str]] = []
         prices.run_fetch(today=today(), client=_client(_windows(recovery)))
-        assert recovery == [(_day(19), _day(0))]
+        # It continues the closes stored before: asked with a week's overlap (#1344).
+        assert recovery == [((today() - timedelta(days=19) - prices.OVERLAP).isoformat(), _day(0))]
 
 
 def _row_on(symbol: str, day: date) -> HoldingsSnapshot:
@@ -900,16 +911,18 @@ class TestAnsweredRanges:
         exchange.run(today())
         assert exchange.requests(symbol)[-1] == (
             today() - timedelta(days=107),
-            today() - timedelta(days=18),
+            # A week into the stored closes, so their first gets its factor (#1344).
+            today() - timedelta(days=18) + prices.OVERLAP,
         )
         row = _row_on(symbol, today() - timedelta(days=100))
         assert row.price_as_of is not None
         assert (today() - timedelta(days=100) - row.price_as_of).days <= 4  # not the island's
         asked = len(exchange.requests(symbol))
         exchange.run(today())
-        # Answered for good: only the unsettled last days are asked again.
+        # Answered for good: only the unsettled last days are asked again
+        # (with the week's overlap a continuing window takes, #1344).
         assert all(
-            start >= today() - timedelta(days=3)
+            start >= today() - timedelta(days=3) - prices.OVERLAP
             for start, _end in exchange.requests(symbol)[asked:]
         )
 
@@ -962,7 +975,8 @@ class TestAnsweredRanges:
         exchange.run(today())
         assert exchange.requests(symbol)[-1] == (
             today() - timedelta(days=107),
-            today() - timedelta(days=18),
+            # A week into the stored closes, so their first gets its factor (#1344).
+            today() - timedelta(days=18) + prices.OVERLAP,
         )
         row = _row_on(symbol, today() - timedelta(days=100))
         assert row.price_as_of is not None

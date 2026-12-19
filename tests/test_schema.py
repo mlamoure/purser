@@ -44,10 +44,12 @@ EXPECTED_TABLES = {
     "security_prices",  # daily closes, manual and provider (#390, decision 89)
     "price_answered",  # the date ranges each provider answered for good (#390)
     "security_settings",  # per-symbol aliases and price-by-hand (#686, decision 139)
+    "security_mixes",  # a security's asset mix (#1345, decision 348)
     "ledger_clock",  # the env time zone the readmodel's ledger day reads (#471)
     "budgets",  # tracking budgets (#706, decision 143)
     "budget_lines",  # their effective-dated targets per category (#706)
     "ai_category_asks",  # one row per AI provider answer (#776, decision 161)
+    "oauth_grants",  # signed-in devices (#1330)
 }
 
 

@@ -26,7 +26,8 @@ from purser import crypto
 from purser.admin.auth import require_admin, require_admin_session, require_read
 from purser.api.disclosure import EMITS_ATTR
 from purser.core.ledger import normalize_payee
-from tests import plaid_fake
+from purser.investments import tax
+from tests import bank_text, plaid_fake
 from tests.conftest import now, today
 from tests.plaid_fake import plaid_enabled  # noqa: F401 (fixture)
 from tests.test_privacy import (  # noqa: F401 (fixture re-export)
@@ -60,15 +61,25 @@ from tests.test_suggestions import _month_day
 ALL = "payee,description,amount"
 LOAN_RATE_NOTE = "CANARY-LOAN-RATE-NOTE"
 LOAN_RATE_PAYMENT = "269.3791"
+# A credit limit under what the seeded card owes, so its chart is over it.
+CARD_LIMIT = "13.5791"
 # Admin, sign-in and instance routes: not ledger data an integration reads.
-EXEMPT_PREFIXES = ("/auth", "/users", "/tokens", "/audit", "/config", "/clock")
-EXEMPT_PATHS = {"/llms.txt", "/source", "/healthz", "/mcp"}
+EXEMPT_PREFIXES = ("/auth", "/users", "/tokens", "/audit", "/config", "/clock", "/oauth")
+EXEMPT_PATHS = {
+    "/llms.txt",
+    "/source",
+    "/healthz",
+    "/mcp",
+    "/.well-known/oauth-authorization-server",
+}
 READ_POSTS = {
     "/import/qif/preview",
     "/import/csv/preview",
     "/import/quicken/investments/preview",
     "/import/quicken/preview",
     "/transactions/present",
+    # What if I sell (#1347): a read with a body, the lots named.
+    "/positions/{position_id}/sell-estimate",
 }
 
 
@@ -220,11 +231,13 @@ EVIDENCE_AMOUNTS = ("-74.13", "-76.58", "-79.02", "-81.47")
 # variance between them): two, so the forecast's net of pending matches (an
 # aggregate) is no one bill's amount.
 MATCH_PAIRS = (
-    ("Halcyon Waterworks", "Halcyon Waterworks Pmt", "-188.41", "-97.36", "91.05"),
-    ("Brindlewood Gas", "Brindlewood Gas Pmt", "-143.27", "-66.52", "76.75"),
+    # Both schedules can claim both rows. Exercise the other card's disclosure
+    # as well as the list, including either assignment the matcher might pick.
+    ("Halcyon Utilities", "Halcyon Utilities Water", "-188.41", "-97.36", "91.05"),
+    ("Halcyon Utilities", "Halcyon Utilities Gas", "-143.27", "-66.52", "76.75"),
 )
 MATCH_PAYEES = tuple(name for pair in MATCH_PAIRS for name in pair[:2])
-MATCH_AMOUNTS = tuple(amount for pair in MATCH_PAIRS for amount in pair[2:])
+MATCH_AMOUNTS = (*tuple(amount for pair in MATCH_PAIRS for amount in pair[2:]), "121.89", "45.91")
 MATCH_BANK_TEXT = "CANARY-EVID-BANKTEXT"
 # A schedule whose auto-confirm rule settles its bank row (#705): what
 # "Confirmed automatically" lists — the scheduled and posted amounts, the
@@ -313,7 +326,7 @@ def evidence_cards(
                 "account": "assets.checking",
                 "category": "expenses.groceries",
                 "once": True,
-                "dtstart": (today() - timedelta(days=i)).isoformat(),
+                "dtstart": today().isoformat(),
                 "amount": expected,
                 "payee": bill_payee,
             },
@@ -323,7 +336,7 @@ def evidence_cards(
             migrated_engine,
             payee=bank_payee,
             amount=posted,
-            on=today() - timedelta(days=i) + timedelta(days=3),
+            on=today() + timedelta(days=3),
             description=f"{MATCH_BANK_TEXT}-{i}",
         )
     r = admin_client.post(
@@ -435,15 +448,17 @@ def sign_change(seeded: dict[str, Any], migrated_engine: Engine) -> str:
 VOID_PAYEE = "Thistledown Courier"
 VOID_DESCRIPTION = "CANARY-VOID-DESC"
 VOID_NOTE = "CANARY-VOID-NOTE the courier billed this twice"
+VOID_MEMO = "CANARY-VOID-MEMO"
 VOID_AMOUNT = "-29.83"
-VOID_TEXTS = (VOID_PAYEE, VOID_DESCRIPTION, VOID_NOTE)
+VOID_TEXTS = (VOID_PAYEE, VOID_DESCRIPTION, VOID_NOTE, VOID_MEMO)
 
 
 @pytest.fixture
 def voided(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
     """A posted row on checking, voided by the signed-in person with reason
     ``other`` and a note: ``{"original": id, "zero": the VOID row's id}``."""
-    resp = admin_client.post(
+    resp = bank_text.post(
+        admin_client,
         "/transactions",
         json={
             "account": "assets.checking",
@@ -457,10 +472,16 @@ def voided(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
     )
     assert resp.status_code in (200, 201), resp.text
     original = resp.json()["id"]
+    # The person's memo (decision 413) is withheld with descriptions too.
+    memo = admin_client.put(f"/transactions/{original}/memo", json={"memo": VOID_MEMO})
+    assert memo.status_code == 200, memo.text
     resp = admin_client.post(
-        f"/transactions/{original}/void", json={"reason": "other", "note": VOID_NOTE}
+        f"/transactions/{original}/void",
+        params={"withhold": "description"},
+        json={"reason": "other", "note": VOID_NOTE},
     )
     assert resp.status_code == 200, resp.text
+    assert VOID_MEMO not in resp.text and VOID_DESCRIPTION not in resp.text, resp.text
     return {"original": original, "zero": resp.json()["voided_id"]}
 
 
@@ -483,6 +504,159 @@ HOLDING_AMOUNTS = (
     *(VEST["fmv"], "156.57"),
     CASH_IN_LIEU,
 )
+
+
+# The broker's closed lots (decision 366), on their own account so no other
+# route's totals equal them: one drawn from a captured lot (a lot's
+# disposition row), one of its own (the lots page's `closed`), each with its
+# proceeds, basis, gain and wash-sale adjustment.
+CLOSED_SYMBOL = "CNRK"
+CLOSED_LOT_PER_SHARE = "13.37"  # 10 shares: 133.70
+CLOSED_DRAWN = {"quantity": "4", "proceeds": "71.19", "wash_sale_adjustment": "3.41"}
+CLOSED_OWN = {
+    "quantity": "2",
+    "proceeds": "29.83",
+    "cost_basis": "33.57",
+    "wash_sale_adjustment": "1.97",
+}
+CLOSED_AMOUNTS = (
+    *(CLOSED_DRAWN["proceeds"], CLOSED_DRAWN["wash_sale_adjustment"], "53.48", "17.71"),
+    *(CLOSED_OWN["proceeds"], CLOSED_OWN["cost_basis"], CLOSED_OWN["wash_sale_adjustment"], "3.74"),
+)
+
+
+def _capture_lots(c: TestClient, account: str, body: dict[str, Any]) -> None:
+    preview = c.post(f"/accounts/{account}/lot-captures", json=body)
+    assert preview.status_code == 200 and not preview.json()["conflicts"], preview.text
+    done = c.post(
+        f"/accounts/{account}/lot-captures",
+        json={**body, "dry_run": False, "expect_hash": preview.json()["plan_hash"]},
+    )
+    assert done.status_code == 200 and done.json()["applied"], done.text
+
+
+@pytest.fixture
+def closed_lots(admin_client: TestClient) -> dict[str, str]:
+    """A feed position with a captured lot, a closed lot drawn from it and a
+    closed lot of its own: the position and the lot."""
+    import purser.db
+    from tests.test_lots_feed import _account as feed_account
+    from tests.test_lots_feed import _feed
+
+    c = admin_client
+    # Closed lots come from the broker's report on a feed account; the feed
+    # is the count (10 shares, then 6 after the 4 drawn are sold).
+    with purser.db.get_sessionmaker()() as session:
+        made = feed_account(session)
+        _feed(session, made, today() - timedelta(days=60), {CLOSED_SYMBOL: "10"})
+        _feed(session, made, today() - timedelta(days=35), {CLOSED_SYMBOL: "6"})
+        session.commit()
+        account = str(made.id)
+    acquired = (today() - timedelta(days=400)).isoformat()
+    lot = {"acquired_on": acquired, "quantity": "10", "basis_per_share": CLOSED_LOT_PER_SHARE}
+    _capture_lots(
+        c,
+        account,
+        {
+            "as_of": (today() - timedelta(days=50)).isoformat(),
+            "captured_at": (now() - timedelta(minutes=5)).isoformat(),
+            "completeness": "complete",
+            "positions": [{"symbol": CLOSED_SYMBOL, "lots": [lot]}],
+        },
+    )
+    sold = (today() - timedelta(days=40)).isoformat()
+    _capture_lots(
+        c,
+        account,
+        {
+            "as_of": (today() - timedelta(days=5)).isoformat(),
+            "captured_at": now().isoformat(),
+            "completeness": "partial",
+            "positions": [
+                {
+                    "symbol": CLOSED_SYMBOL,
+                    "closed": [
+                        {"acquired_on": acquired, "sold_on": sold, **CLOSED_DRAWN},
+                        {
+                            "acquired_on": (today() - timedelta(days=700)).isoformat(),
+                            "sold_on": (today() - timedelta(days=45)).isoformat(),
+                            **CLOSED_OWN,
+                        },
+                    ],
+                }
+            ],
+        },
+    )
+    [held] = c.get(f"/accounts/{account}/positions", params={"symbol": CLOSED_SYMBOL}).json()
+    position = held["id"]
+    page = c.get(f"/positions/{position}/lots", params={"show_closed": True}).json()
+    [own] = page["closed"]
+    assert own["proceeds"] is not None and own["wash_sale_adjustment"] is not None, own
+    [drawn_from] = page["lots"]
+    rows = c.get(f"/lots/{drawn_from['id']}").json()["disposition_rows"]
+    assert [row["wash_sale_adjustment"] for row in rows] == ["3.4100"], rows
+    return {"position": position, "lot": drawn_from["id"]}
+
+
+# A lot turning long-term within 90 days (#1346 A3): its figures, which
+# the Tax tab's turning_long rows carry and withhold.
+TURNING_PER_SHARE = "17.83"  # 3 shares: 53.49
+TURNING_CLOSE = "21.37"  # 3 shares: 64.11, a gain of 10.62
+# The value is the account's balance too (an aggregate other routes keep),
+# so the scan looks for the lot's basis and gain.
+TURNING_AMOUNTS = ("53.49", "10.62")
+
+
+@pytest.fixture
+def turning_lot(admin_client: TestClient) -> None:
+    """A taxable account whose holdings are entered in Purser, holding one
+    lot long from 30 days after the test's today."""
+    import purser.db
+    from purser import ledger
+    from purser.holdings import captures, prices
+
+    long_from = today() + timedelta(days=30)
+    anniversary = long_from - timedelta(days=1)
+    acquired = anniversary.replace(year=anniversary.year - 1)
+    with purser.db.get_sessionmaker()() as session:
+        account = ledger.create_account(
+            session,
+            name="Turning",
+            type_="brokerage",
+            path="assets.turning",
+            actor_token_id=None,
+        )
+        ledger.update_account(
+            session, account_id=account.id, holdings_source="manual", actor_token_id=None
+        )
+        prices.record_price(
+            session,
+            symbol="CNRL",
+            price_date=today() - timedelta(days=2),
+            close=Decimal(TURNING_CLOSE),
+            token=None,
+        )
+        capture = captures.LotCaptureIn(
+            account=str(account.id),
+            as_of=today() - timedelta(days=1),
+            captured_at=now(),
+            completeness="complete",
+            positions=(
+                captures.SymbolIn(
+                    symbol="CNRL",
+                    lots=(
+                        captures.LotIn(
+                            acquired_on=acquired,
+                            quantity=Decimal(3),
+                            basis_per_share=Decimal(TURNING_PER_SHARE),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        planned = captures.preview(session, capture)
+        captures.commit(session, capture, expect_hash=planned.plan_hash, token=None)
+        session.commit()
 
 
 @pytest.fixture
@@ -634,6 +808,20 @@ class TestDeclarations:
         for route in _read_routes(admin_client):
             emits = _declared(route)
             method = "get" if "GET" in route.methods else "post"
+            responses = spec["paths"][route.path][method]["responses"]
+            ok = next(body for code, body in sorted(responses.items()) if code.startswith("2"))
+            json_answer = "application/json" in ok.get("content", {"application/json": {}})
+            if route.path in NON_JSON or (not json_answer and emits.withholdable()):
+                # A file's declared amounts name its columns (#1346); a file
+                # that declares nothing (an icon) has nothing to check.
+                assert not json_answer and route.path in NON_JSON, route.path
+                columns = NON_JSON[route.path]
+                phantom += [
+                    (route.path, path)
+                    for path in (*emits.description, *emits.amount, *emits.balance)
+                    if path not in columns
+                ]
+                continue
             schema = _response_schema(spec, route.path, method)
             for path in (*emits.description, *emits.amount, *emits.balance, *emits.external_ids):
                 if not _schema_has(spec, schema, _steps(path)):
@@ -744,6 +932,10 @@ def _urls(
             f"/schedules/{schedule}/occurrences/{instance['date']}/certainty"
         ),
         "/forecast": "/forecast?account=assets.checking&days=30",
+        # The account's chart read (#1333): the forecast's events.
+        "/accounts/{account_id}/charts/balance": (
+            f"/accounts/{checking}/charts/balance?history=3m&forecast=30"
+        ),
         "/suggestions": "/suggestions",
         "/suggestions/{suggestion_id}": f"/suggestions/{seeded['suggestion']}",
         "/rules": "/rules",
@@ -758,18 +950,49 @@ def _urls(
         "/positions/{position_id}/lots": f"/positions/{position}/lots?status=all",
         "/positions/{position_id}/events": f"/positions/{position}/events",
         "/lots/{lot_id}": f"/lots/{holdings['lot']}",
+        # A lot's own figures are the route's withholdable amounts (#1344).
+        "/investments/performance": f"/investments/performance?lot={holdings['lot']}&period=1y",
         "/awards/{award_id}": f"/awards/{holdings['award']}",
         # The seeded active budget (#706): its name and notes, and its lines'
         # own targets, as the MCP budget tools withhold them.
         "/budgets": "/budgets",
         "/budgets/{budget_id}": "/budgets/active?history=true",
         "/budgets/{budget_id}/status": "/budgets/active/status",
+        "/budgets/{budget_id}/charts/actual": "/budgets/active/charts/actual",
         "/budgets/{budget_id}/history": "/budgets/active/history",
         "/budgets/suggest": "/budgets/suggest",
         # Payee groups (#819): names are withheld by value; group totals are
         # aggregates (AGGREGATE_KEYS below).
         "/spending/summary": "/spending/summary?group_by=payee",
+        # The year's sales across the taxable accounts (#1346): the closed
+        # lots' drawn and own sales and the cash-in-lieu sale, and the same
+        # year as a CSV, which refuses withholding (NON_JSON below).
+        "/investments/tax/sales": f"/investments/tax/sales?year={_sales_year()}",
+        "/investments/tax/sales.csv": f"/investments/tax/sales.csv?year={_sales_year()}",
+        # The lots not sold yet (#1346 A2): the seeded lots entered in Purser and
+        # the feed position's lot the closed lots drew on.
+        "/investments/tax/unsold": "/investments/tax/unsold?view=lot",
+        # The tiles and the lot turning long-term (#1346 A3, turning_lot).
+        "/investments/tax": "/investments/tax",
+        # What if I sell (#1347): the seeded position's lots, by POST_BODIES.
+        "/positions/{position_id}/sell-estimate": f"/positions/{position}/sell-estimate",
     }
+
+
+def _sales_year() -> int:
+    """The year of the closed lots' sales (``closed_lots``)."""
+    return (today() - timedelta(days=40)).year
+
+
+# Reads with a body (READ_POSTS) the walk posts: what if one seeded share is
+# sold by first in (#1347), so a lot piece carries its basis and plan.
+POST_BODIES = {"/positions/{position_id}/sell-estimate": {"quantity": "1", "method": "fifo"}}
+
+
+# Reads whose answer is not JSON (#1346): DisclosureMiddleware scrubs JSON
+# only, so such a route answers 422 when asked to withhold what it declares,
+# and its declared amounts name its own columns rather than schema fields.
+NON_JSON = {"/investments/tax/sales.csv": tax.CSV_HEADER}
 
 
 # Aggregates a route keeps under withhold=amount by decision (DESIGN §3.8,
@@ -786,11 +1009,27 @@ AGGREGATE_KEYS = {
 }
 
 
+# Top-level aggregates a route keeps under withhold=amount (decision 369):
+# the totals by term of a year's sales, which are one sale's figures when a
+# term has one sale.
+AGGREGATE_FIELDS = {
+    "/investments/tax/sales": ("totals",),
+    "/investments/tax/unsold": ("totals",),
+    "/investments/tax": ("sold", "not_sold", "income", "losses"),
+    # A sale estimate's totals (#1347): one lot piece's figures when it draws one.
+    "/positions/{position_id}/sell-estimate": ("proceeds", "cost_basis", "gain", "terms"),
+}
+
+
 def _without_aggregates(path: str, body: str) -> str:
     keys = AGGREGATE_KEYS.get(path)
-    if not keys:
+    fields = AGGREGATE_FIELDS.get(path)
+    if not keys and not fields:
         return body
     data = json.loads(body)
+    for key in fields or ():
+        data.pop(key, None)
+    keys = keys or ()
     for row in data.get("rows", []) + data.get("groups", []):
         for key in keys:
             row.pop(key, None)
@@ -823,6 +1062,8 @@ class TestCanary:
         budget_over: None,
         history_row: str,
         transfer_partner: str,
+        closed_lots: dict[str, str],
+        turning_lot: None,
         admin_client: TestClient,
     ) -> None:
         withholdable = {r.path for r in _read_routes(admin_client) if _declared(r).withholdable()}
@@ -837,6 +1078,13 @@ class TestCanary:
         urls["/merges"] = "/merges"
         urls["/merges/{merge_id}"] = f"/merges/{merge_id}"
         urls["/matching/transfer-partners"] = transfer_partner
+        competitor = f"/matching/competing-proposal/{evidence_cards['match']}"
+        assert (
+            admin_client.get(competitor)
+            .json()["draft"]["posted_description"]
+            .startswith(MATCH_BANK_TEXT)
+        )
+        urls["/matching/competing-proposal/{suggestion_id}"] = competitor
         assert withholdable <= set(urls), withholdable - set(urls)
         extra = {
             "extra_texts": (
@@ -853,6 +1101,8 @@ class TestCanary:
                 + MATCH_AMOUNTS
                 + RULE_AMOUNTS
                 + HOLDING_AMOUNTS
+                + CLOSED_AMOUNTS
+                + TURNING_AMOUNTS
                 + BACKING_AMOUNTS
                 + (
                     holdings["in_lieu_price"],
@@ -870,10 +1120,29 @@ class TestCanary:
         for path in sorted(withholdable):
             url = urls[path]
             sep = "&" if "?" in url else "?"
-            r = admin_client.get(f"{url}{sep}withhold={ALL}", headers=_bearer(seeded))
+            if path in POST_BODIES:
+                r = admin_client.post(
+                    f"{url}{sep}withhold={ALL}", json=POST_BODIES[path], headers=_bearer(seeded)
+                )
+                assert r.status_code == 200 and r.json()["lots"], (path, r.text)
+            else:
+                r = admin_client.get(f"{url}{sep}withhold={ALL}", headers=_bearer(seeded))
+            if path in NON_JSON:
+                # Nothing can be dropped from a file: it is refused, whole.
+                assert r.status_code == 422, (path, r.text)
+                leaks += _leaks(path, r.text, **extra)
+                continue
             assert r.status_code == 200, (path, r.text)
             if r.json() in ([], {}):
                 empty.append(path)
+            if path == "/investments/tax/sales":
+                # The closed lots and the cash-in-lieu sale are rows, or the
+                # walk proves nothing about a sale's amounts (#1346).
+                assert len(r.json()["rows"]) >= 2, r.text
+            if path == "/investments/tax/unsold":
+                assert len(r.json()["lots"]) >= 2, r.text
+            if path == "/investments/tax":
+                assert r.json()["turning_long"], r.text
             if path == "/events":
                 # The walk must see the sign change, or it proves nothing
                 # about its pairs (#638), and an attach, a detach and a held
@@ -892,12 +1161,40 @@ class TestCanary:
                     if event["type"] == "account.starting_balance_set":
                         assert not {"amount", "previous_amount"} & set(event["payload"]), event
             leaks += _leaks(path, _without_aggregates(path, r.text), **extra)
+        # The closed lots (decision 366): the lots page's own, and a lot's
+        # disposition row drawn by a capture.
+        for path in (
+            f"/positions/{closed_lots['position']}/lots?show_closed=true",
+            f"/lots/{closed_lots['lot']}",
+        ):
+            sep = "&" if "?" in path else "?"
+            r = admin_client.get(f"{path}{sep}withhold={ALL}", headers=_bearer(seeded))
+            assert r.status_code == 200, (path, r.text)
+            leaks += _leaks(path, r.text, **extra)
         # Each evidence-bearing card through the detail route, too.
         for kind, card in sorted(evidence_cards.items()):
             r = admin_client.get(f"/suggestions/{card}?withhold={ALL}", headers=_bearer(seeded))
             assert r.status_code == 200, r.text
             assert r.json()["evidence"]["occurrences"], kind
             leaks += _leaks(f"/suggestions/{{id}} ({kind})", r.text, **extra)
+        # A card's chart read (#1333): its limit goes with amounts, as on
+        # every account read, and so does how far over it the most owed is.
+        card = next(a for a in admin_client.get("/accounts").json() if a["type"] == "credit_card")
+        patched = admin_client.patch(f"/accounts/{card['id']}", json={"credit_limit": CARD_LIMIT})
+        assert patched.status_code == 200, patched.text
+        url = f"/accounts/{card['id']}/charts/balance?history=3m&forecast=30"
+        full = admin_client.get(url, headers=_bearer(seeded)).json()
+        assert (
+            full["credit_limit"] is not None and full["tiles"]["lowest"]["over_limit"] is not None
+        )
+        r = admin_client.get(f"{url}&withhold={ALL}", headers=_bearer(seeded))
+        assert r.status_code == 200, r.text
+        assert "credit_limit" not in r.json() and "over_limit" not in r.json()["tiles"]["lowest"]
+        assert any(a["kind"] == "over_limit" for a in full["alerts"]), full["alerts"]
+        assert not any(a["kind"] == "over_limit" for a in r.json()["alerts"]), r.text
+        leaks += _leaks(
+            "/accounts/{account_id}/charts/balance (card)", r.text, extra_amounts=(CARD_LIMIT,)
+        )
         assert not leaks, leaks
         # The seeded history's details (#1003), withholding everything and
         # amounts alone: a whole-number amount in its free text is withheld.
@@ -941,6 +1238,9 @@ class TestCanary:
                 f"?start={(today() - timedelta(days=30)).isoformat()}&end={today().isoformat()}"
             ),
             "/prices": "?symbol=AAAX",
+            "/charts/spending": (
+                f"?start={(today() - timedelta(days=365)).isoformat()}&end={today().isoformat()}"
+            ),
             "/transactions/selection": f"?id={plaid_history['marked_buy']}",
         }
         for path in paths:
@@ -1081,7 +1381,9 @@ class TestCanary:
         descriptions gets the change without it, named in ``withheld`` and in
         the call row's privacy record."""
         url = f"/transactions/{voided['zero']}/history"
-        [void] = admin_client.get(url).json()["changes"]
+        # The void, then the memo the fixture set before it (decision 413).
+        void, memo = admin_client.get(url).json()["changes"]
+        assert memo["label"] == "Memo added"
         assert void["action"] == "voided" and void["detail"] == f"Other: {VOID_NOTE}"
         r = admin_client.get(f"{url}?withhold=description", headers=_bearer(seeded))
         assert r.status_code == 200, r.text
@@ -1345,9 +1647,7 @@ class TestReferences:
             "status": "posted",
         }
         refused = admin_client.post(
-            "/transactions",
-            json={**base, "description": f"lunch at {ref}"},
-            headers=_bearer(seeded),
+            "/transactions", json={**base, "memo": f"lunch at {ref}"}, headers=_bearer(seeded)
         )
         assert refused.status_code == 422 and "cannot contain a payee reference" in refused.text
         unknown = admin_client.post(

@@ -1,16 +1,16 @@
 ---
 title: Purser
-description: The privately hosted finance back-end, designed for use by your personal AI Agent.
+description: Track spending, bills and investments on your own server. Connect your AI agent to Purser on the web or try the Linux app.
 template: splash
 hero:
-  title: Ask your agent about your money. Get exact answers.
-  tagline: Purser is the privately hosted finance back-end, designed for use by your personal AI agent. It syncs your banks, tracks bills, forecasts cash flow, keeps budgets and values investments, all on your own hardware.
+  title: See where your money goes. Ask your own agent.
+  tagline: Purser tracks your spending, bills and investments on your own server. Ask whether checking will cover next month's bills and get an answer based on your balances and upcoming payments.
   actions:
     - text: Get started
       link: '#get-started'
       variant: primary
-    - text: Quickstart
-      link: ./tutorials/quickstart/
+    - text: Choose a client
+      link: '#choose-a-client'
       variant: secondary
     - text: Source on GitHub
       link: https://github.com/mlamoure/purser
@@ -24,13 +24,52 @@ import Shot from '../../components/landing/Shot.astro';
 import Feature from '../../components/landing/Feature.astro';
 import AuditRows from '../../components/landing/AuditRows.astro';
 
-<Section kind="statement">
+<Section kind="clients">
 
-## Purser does the arithmetic. Your agent does the talking.
+## Choose a client
 
-Purser is not an AI and needs no AI subscription. Your agent reaches it over
-MCP or REST and uses whichever model you choose. An optional integration can
-call a model you configure to categorize transactions; it is off by default.
+Start in your browser. Once your server is running, you can connect a desktop
+app to the same accounts.
+
+<Block kind="clients">
+
+<Block kind="web">
+
+### Web
+
+**Included**
+
+Set up Purser, import your records and manage access from your browser.
+
+[Set up the server](./tutorials/quickstart/)
+
+</Block>
+
+<Block kind="linux">
+
+### Linux
+
+**Early preview**
+
+Explore your accounts and ask your agent about a transaction in the native desktop app.
+
+[Get Purser for Linux](./how-to/clients/)
+
+</Block>
+
+<Block kind="mac">
+
+### Mac
+
+**Coming soon**
+
+Use the web app on your Mac while you wait for the native client.
+
+[Run the server on a Mac](./how-to/macos-uvx/)
+
+</Block>
+
+</Block>
 
 </Section>
 
@@ -38,14 +77,14 @@ call a model you configure to categorize transactions; it is off by default.
 
 <Block kind="eyebrow">
 
-In the Purser UI
+In the web app
 
 </Block>
 
-## Ask your agent right where you are looking
+## Ask about a charge
 
-Your own agent works inside Purser's web UI too. Point at what you see, ask,
-and read the answer beside it.
+Select a charge and ask, “Have I paid this before?” Your agent can find
+earlier payments and offer to track a subscription.
 
 <Shot src="screenshots/agent-ui.png" ratio="1600 / 1000" eager alt="The agent panel open beside a credit card register searched for Spotify. The person asked about the newest charge, and the agent, connected with an example token, answers that it is a monthly subscription of four 11.99 charges, links the earlier charges and offers to track it as a monthly bill." />
 
@@ -54,7 +93,7 @@ and read the answer beside it.
 - **Point at it.** A transaction, account, budget line, bill or chart, or the whole page.
 - **Ask, or request a change.** The answer opens in the panel, with links to the rows it cites.
 - **Review what changed.** Changed rows glow with their old values, and **Show what changed** lists every write.
-- **Nothing new to trust.** Your own agent, over MCP or REST, with the token it already has. Requests wait while it is away.
+- **Keep working.** If your agent is offline, Purser queues your request until it reconnects.
 
 </Block>
 
@@ -159,9 +198,9 @@ and read the answer beside it.
 
 ## The Purser UI
 
-Day-to-day work happens through your agent. The web UI is for setup, access
-and looking at your records, in a light or dark appearance. These screenshots
-use synthetic demonstration data.
+Open the web app to see your net worth, review transactions or ask your
+agent about a bill. These examples use demo data. Switch between light and
+dark mode to see both versions of the overview.
 
 <Shot src="screenshots/dashboard.png" dark="screenshots/dashboard-dark.png" ratio="16 / 9" alt="The Overview beside the sidebar with every account and its balance. The page shows net worth with its chart over the past year, assets and liabilities, and the Needs attention card with one problem">
 
@@ -203,8 +242,10 @@ use synthetic demonstration data.
 
 ## How it fits together
 
-Purser and your records stay on your own machine. Your agent talks to Purser
-with a scoped token. Purser fetches bank data itself, over HTTPS.
+Purser calculates your balances and forecasts on your server. Your agent
+uses MCP or REST to request the numbers and explain them. You choose the
+agent and model. Purser itself needs no AI subscription. You can also
+configure a model to categorize transactions. That option is off by default.
 
 <Shot src="architecture.svg" ratio="960 / 500" alt="How Purser fits together. You ask your AI agent a question. The agent asks Purser, which runs on your own computer or server. Purser returns exact figures, worked out from your financial records, which are stored on the same machine and encrypted, with no cloud account. The agent answers you. Separately, Purser can sync transactions from your banks through SimpleFIN Bridge." />
 
@@ -217,7 +258,7 @@ with a scoped token. Purser fetches bank data itself, over HTTPS.
 
 </Block>
 
-More: [Security model](./explanation/security/) and [Encryption at rest](./explanation/encryption-at-rest/).
+Read about the [security model](./explanation/security/) and [encryption at rest](./explanation/encryption-at-rest/).
 
 </Section>
 
@@ -227,14 +268,13 @@ More: [Security model](./explanation/security/) and [Encryption at rest](./expla
 
 <Block kind="split-text">
 
-## Privacy: your agent asks only for what it needs
+## Choose what your agent sees
 
 What your agent reads may reach its model provider. So on any call, it can ask
 Purser to leave out the payee names, descriptions or individual amounts the
 question doesn't need. Totals and balances stay exact.
 
-It is a privacy aid, not an access control: token scopes decide what an agent
-can read. The audit log marks every call **Privacy used** or **Identifiable**.
+Set permissions on the agent's token to limit what it can read. The audit log marks every call **Privacy used** or **Identifiable**.
 
 [How privacy works, with examples](./explanation/privacy-and-agents/)
 
@@ -254,24 +294,23 @@ can read. The audit log marks every call **Privacy used** or **Identifiable**.
 
 <Block kind="yes">
 
-### A good fit if you
+### What you can bring
 
-- already use an AI agent and want answers from real records, not a pasted export;
-- want your financial data on your own hardware, with no cloud account;
-- can run Docker or Kubernetes, or have an agent that can;
-- are coming from Quicken or a spreadsheet and want to bring your history along.
+- Your own AI agent, with permissions you choose.
+- A computer or server running Docker or Kubernetes.
+- Your history from Quicken for Mac, a QIF file or a CSV export.
 
 </Block>
 
 <Block kind="no">
 
-### Probably not if you
+### Before you install
 
-- want a budgeting app you click through every day;
-- want a mobile app.
+- Purser is designed for working with your agent.
+- There is no mobile app.
 
 Bank sync is optional and uses [SimpleFIN Bridge](https://bridge.simplefin.org/),
-a separate paid service; check that it covers your banks. Without it you can
+a separate paid service. Check that it covers your banks. Without it you can
 import files or enter transactions.
 
 </Block>
@@ -284,15 +323,17 @@ import files or enter transactions.
 
 ## Get started
 
-Give your agent this instruction and it installs Purser for you:
+To set up the server with your agent, send it this instruction.
 
 ```text wrap
 Set up Purser for me by following https://mlamoure.github.io/purser/tutorials/ai-setup/
 ```
 
-You stay in charge of the parts that matter: you create the admin account,
-store your encryption key, connect your bank and create the agent's access
-token. Purser runs with Docker on Linux (amd64 or arm64) and on Macs with
+Create your admin account and save your encryption key. You decide whether
+to connect a bank and which permissions to give your agent. After setup, [choose a client](./how-to/clients/). If you use Linux,
+try the desktop preview.
+
+The server runs with Docker on Linux (amd64 or arm64) and on Macs with
 Apple Silicon, or on Kubernetes.
 
 <Block kind="links">
@@ -305,6 +346,6 @@ Apple Silicon, or on Kubernetes.
 </Block>
 
 Questions, bugs and ideas are welcome in [GitHub Issues](https://github.com/mlamoure/purser/issues).
-Purser uses the PolyForm Noncommercial License 1.0.0: individuals can self-host it for household finances.
+The PolyForm Noncommercial License 1.0.0 lets you self-host Purser for household finances.
 
 </Section>

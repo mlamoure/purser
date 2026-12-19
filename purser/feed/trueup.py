@@ -23,7 +23,7 @@ It never fires on data it cannot trust (each skip is recorded with its
 reason on the sync's audit row): no balance or no balance date; a balance
 date after the holdings' date or older than ``feed_stale_days`` before it;
 holdings missing from the payload, partial or unpriced, or a stored set for
-the fetch's date that does not say what the fetch reports (decision 88 keeps
+the fetch's ledger day that does not say what the fetch reports (decision 88 keeps
 the day's first set; a later fetch adjusts while its holdings still match
 it, decision 130); a closed account, hand-tracked holdings or
 the switch off; another currency than ``equity.securities``'; or a fetch
@@ -165,7 +165,7 @@ def run_after_sync(
     return results
 
 
-def _same(stored: Decimal | None, reported: Decimal | None, places: Decimal) -> bool:
+def same(stored: Decimal | None, reported: Decimal | None, places: Decimal) -> bool:
     """A stored figure equals the fetch's at the column's scale: Postgres
     rounded the reported one (half away from zero) when it was stored."""
     if stored is None or reported is None:
@@ -179,7 +179,7 @@ def _held_value(
     session: Session, account: Account, sf_account: dict[str, Any], raw_fetch: RawFetch
 ) -> Decimal | str:
     """The holdings value this fetch reported for ``account``, read from the
-    snapshot set stored for the fetch's date — or why it cannot be trusted.
+    snapshot set stored for the fetch's ledger day — or why it cannot be trusted.
 
     The importer keeps one set per date (decision 88): a later fetch the same
     day adds only the symbols the day's set lacks, so the set may hold an
@@ -188,7 +188,7 @@ def _held_value(
     from (decision 130): every row a feed row, the same symbols as this
     fetch, each with this fetch's quantity and value. Then valuing it is
     valuing this fetch's holdings, as every reader values them."""
-    from purser.feed.importer import FeedHolding, feed_holding
+    from purser.feed.importer import FeedHolding, feed_holding, holdings_day
     from purser.networth import holdings_set_on
 
     reported = sf_account.get("holdings")
@@ -196,19 +196,19 @@ def _held_value(
         return "no_holdings"
     fetched: dict[str, FeedHolding] = {}
     for holding in reported:
-        parsed = feed_holding(holding)
+        parsed = feed_holding(holding, cost_basis_is=account.feed_cost_basis)
         if parsed.symbol in fetched:
             return "partial_holdings"  # a symbol the payload repeats is stored once
         fetched[parsed.symbol] = parsed
-    as_of = raw_fetch.fetched_at.date()  # the importer's snapshot date
+    as_of = holdings_day(raw_fetch)  # the importer's snapshot date
     rows = holdings_set_on(session, account.id, as_of)
     if (
         len(rows) != len(fetched)
         or any(r.as_of != as_of or r.source != "feed" for r in rows)
         or {r.symbol for r in rows} != fetched.keys()
         or not all(
-            _same(r.quantity, fetched[r.symbol].quantity, QUANTITY_PLACES)
-            and _same(r.market_value, fetched[r.symbol].market_value, VALUE_PLACES)
+            same(r.quantity, fetched[r.symbol].quantity, QUANTITY_PLACES)
+            and same(r.market_value, fetched[r.symbol].market_value, VALUE_PLACES)
             for r in rows
         )
     ):
@@ -252,10 +252,12 @@ def target_cash(
     reported = drift._parse_reported(sf_account)
     if reported is None:
         return Outcome(account, "no_balance")
-    balance_date = drift.parse_balance_date(sf_account.get("balance-date"))
+    from purser.feed.importer import holdings_day
+
+    balance_date = drift.balance_day(sf_account.get("balance-date"))
     if balance_date is None:
         return Outcome(account, "no_balance_date")
-    holdings_date: date = raw_fetch.fetched_at.date()
+    holdings_date = holdings_day(raw_fetch)
     if balance_date > holdings_date:
         return Outcome(account, "balance_date_mismatch")
     if (holdings_date - balance_date).days > stale_days:

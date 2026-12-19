@@ -5,6 +5,7 @@ import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { meQuery } from "../../lib/me";
 import { accountOut, configOut, plaidStatusOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
+import { fields } from "../../test/fields";
 import { hoverTip } from "../../test/tooltip";
 import Connections from "./Connections";
 
@@ -556,8 +557,8 @@ describe("A Plaid connection (#688)", () => {
   it("names Plaid, leaves out SimpleFIN's fetch budget and repairs the link", async () => {
     const { user } = setupPlaid("repair");
     const card = await screen.findByRole("region", { name: "Plaid connection" });
-    expect(within(card).getByText(/^Last sync/)).toBeInTheDocument();
-    expect(within(card).queryByText(/fetches used today/)).not.toBeInTheDocument();
+    expect(Object.keys(fields(card))).toEqual(["Synced through", "Last synced"]);
+    expect(fields(card)["Synced through"]).toBe("Plaid");
     expect(within(card).getByText("Plaid reported with the latest sync:")).toBeInTheDocument();
     expect(within(card).queryByText(/SimpleFIN/)).not.toBeInTheDocument();
     expect(
@@ -627,12 +628,18 @@ describe("A Plaid connection (#688)", () => {
 
   it("keeps the fetch budget on a SimpleFIN connection", async () => {
     setup([]);
-    expect(await screen.findByText(/1 of 24 fetches used today/)).toBeInTheDocument();
+    const card = await screen.findByRole("region", { name: "SimpleFIN connection" });
+    // The account page's two sync fields, then the day's budget (#1489).
+    await waitFor(() =>
+      expect(Object.keys(fields(card))).toEqual(["Synced through", "Last synced", "Fetches today"]),
+    );
+    expect(fields(card)["Synced through"]).toBe("SimpleFIN");
+    expect(fields(card)["Fetches today"]).toBe("1 of 24");
   });
 
   it("says what Sync now covers, and switches it off with when the next request is available (#1203)", async () => {
     setup([], { ...CONNECTION, fetches_today: 24, next_fetch_at: "2099-01-02T15:30:00Z" });
-    expect(await screen.findByText(/24 of 24 fetches used today/)).toBeInTheDocument();
+    expect(await screen.findByText("24 of 24")).toBeInTheDocument();
     const button = screen.getByRole("button", { name: "Sync now" });
     expect(button).toHaveAttribute("aria-disabled", "true");
     expect((await hoverTip(button)).textContent).toBe(

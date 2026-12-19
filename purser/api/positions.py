@@ -25,10 +25,12 @@ from purser.core import holdings as holdings_core
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
 from purser.holdings import awards as award_service
+from purser.holdings import batch as event_batch
 from purser.holdings import cash as trade_cash
 from purser.holdings import prices as price_service
 from purser.holdings import service
 from purser.holdings.summary import percent
+from purser.live.topics import CLOCK, HOLDINGS, LEDGER, SETTINGS, live
 from purser.models import Position, PositionEvent, SecurityPrice, SecuritySetting
 
 router = APIRouter(tags=["positions"])
@@ -123,6 +125,16 @@ class PositionOut(BaseModel):
     # outside every lot), never an average.
     tracks_lots: bool = False
     open_lots: int = 0
+    count_source: Literal["events", "feed"] = Field(
+        default="events",
+        description="Where `quantity` comes from: the position's events, or the feed's set "
+        "on an account whose holdings come from the feed (decision 364).",
+    )
+    cost_source: str | None = Field(
+        default=None,
+        description="Where `cost_basis` comes from (decision 365): `lots`, `feed` or "
+        "`average`; null when unknown.",
+    )
     unallocated_quantity: PlainDecimal | None = None  # shares outside every lot
     basis_unknown_quantity: PlainDecimal | None = None  # shares in lots with no basis
     # The symbol's type (#1211, decision 239): a crypto holding is priced
@@ -154,6 +166,8 @@ class PositionOut(BaseModel):
             events=state.events,
             tracks_lots=state.lots is not None,
             open_lots=state.open_lots,
+            count_source="feed" if state.count_source == "feed" else "events",
+            cost_source=state.cost_source,
             unallocated_quantity=state.lots.unallocated if state.lots is not None else None,
             basis_unknown_quantity=(
                 state.lots.unknown_quantity if state.lots is not None else None
@@ -388,7 +402,8 @@ class PositionEventCreate(BaseModel):
         description="`sell`/`transfer_out` on a position that tracks lots: draw on its lots "
         "first in, first out (`fifo`, by acquisition date), last in (`lifo`) or highest "
         "basis per share first (`hifo`; refused while a candidate lot has no basis). A method "
-        "never takes unallocated shares. Give this or `lots`.",
+        "never takes unallocated shares. Give this or `lots`. A `sell` with neither, whose "
+        "shares are all in lots that day, uses the account's `lot_method`.",
     )
     lots: list[LotAllocationIn] | None = Field(
         default=None,
@@ -587,6 +602,12 @@ class HoldingsSummaryLineOut(BaseModel):
     # crypto provider; its quantity is in coins.
     kind: Kind = "security"
     open_lots: int | None = None
+    cost_source: str | None = Field(
+        default=None,
+        description="Where `cost_basis` comes from (decision 365): `lots` (the lots hold "
+        "every share), `feed` (the bank's figure), `average` (the running cost of holdings "
+        "entered in Purser); null when unknown.",
+    )
 
 
 class HoldingsSummaryOut(BaseModel):
@@ -610,6 +631,7 @@ class HoldingsSummaryOut(BaseModel):
 
 
 @router.get("/accounts/{account_id}/holdings/summary", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS, LEDGER)
 def holdings_summary(
     account_id: uuid.UUID, token: ReadToken, session: DbSession
 ) -> HoldingsSummaryOut:
@@ -640,6 +662,7 @@ def holdings_summary(
 
 
 @router.get("/accounts/{account_id}/positions", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS, LEDGER)
 def list_positions(
     account_id: uuid.UUID,
     token: ReadToken,
@@ -649,13 +672,20 @@ def list_positions(
 ) -> list[PositionOut]:
     """The account's positions, each valued as of today. A feed-sourced
     account lists the positions entered while its holdings were entered in Purser, if
-    any; they are read-only until it is switched back to manual."""
+    any; they are read-only until it is switched back to manual. A `symbol`
+    that is no ticker (a feed holding named by a description) lists none:
+    no position can have it."""
     try:
         account = ledger.get_account(session, account_id)
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     if account.is_virtual:
         raise HTTPException(422, f"{account.path} is a category; positions belong to accounts")
+    if symbol is not None:
+        try:
+            holdings_core.normalize_symbol(symbol)
+        except ValueError:
+            return []
     try:
         states = service.position_states(
             session, account, include_closed=include_closed, stale_days=_stale_days(), symbol=symbol
@@ -762,6 +792,7 @@ def update_position(
         )
     ],
 )
+@live(HOLDINGS, LEDGER)
 def list_position_events(
     position_id: uuid.UUID, token: ReadToken, session: DbSession
 ) -> list[PositionEventOut]:
@@ -800,7 +831,9 @@ def record_position_event(
 
     On a position that tracks lots, a `sell` or `transfer_out` names the
     lots it draws on (`lot_method` or `lots`; 422 `allocation_required`
-    otherwise), a `buy` opens a lot unless `unallocated` or it links the lot
+    otherwise), except a `sell` whose shares are all in lots that day, which
+    draws by the account's `lot_method` (`fifo` unless changed,
+    `PATCH /accounts/{id}`); a `buy` opens a lot unless `unallocated` or it links the lot
     a capture already holds (`link_lot`: a purchase a statement snapshot
     already lists is linked: unlinked, it is refused (422 `coverage`) when a
     complete capture dated later already counts its shares, and otherwise
@@ -972,6 +1005,239 @@ def reverse_position_event(
     return out
 
 
+class PositionEventBatchItem(PositionEventCreate):
+    """One event of a batch: the body of `POST /positions/{id}/events`, or a
+    vest of an award (`kind` `vest` with `award`)."""
+
+    award: str | None = Field(
+        default=None,
+        max_length=200,
+        description="`vest` only: the award it vests (its id or grant reference), recorded as "
+        "`POST /awards/{id}/vests` records it: `gross_quantity`, `withheld_quantity`, `price` "
+        "as the fair market value, `quantity` as the net shares when given (a check), "
+        "`link_lot` to link a lot the position already holds, `lot.external_ref` and "
+        "`lot.plan` for the lot it opens.",
+    )
+    ordinal: int | None = Field(
+        default=None,
+        ge=1,
+        description="With `award`: which of the award's vests on that date (default 1).",
+    )
+
+    def item(self) -> event_batch.BatchItem:
+        return event_batch.BatchItem(
+            kind=self.kind,
+            occurred_on=self.occurred_on,
+            quantity=self.quantity,
+            price=self.price,
+            fees=self.fees,
+            cost_basis=self.cost_basis,
+            note=self.note,
+            source_note=self.source_note,
+            replaces=self.replaces,
+            proceeds_to=self.proceeds_to,
+            funded_from=self.funded_from,
+            settle_on=self.settle_on,
+            transaction_id=self.transaction_id,
+            force_cash=bool(self.force_cash),
+            lot_method=self.lot_method,
+            lots=tuple(a.item() for a in self.lots or ()),
+            lot=self.lot.spec() if self.lot is not None else None,
+            unallocated=bool(self.unallocated),
+            gross_quantity=self.gross_quantity,
+            withheld_quantity=self.withheld_quantity,
+            link_lot=self.link_lot,
+            split_numerator=self.split_numerator,
+            split_denominator=self.split_denominator,
+            cash_in_lieu=self.cash_in_lieu,
+            award=self.award,
+            ordinal=self.ordinal,
+        )
+
+
+class PositionEventBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    events: list[PositionEventBatchItem] = Field(
+        min_length=1,
+        max_length=event_batch.MAX_ITEMS,
+        description="Applied in date order; events of one day keep the order given.",
+    )
+    note: str | None = Field(
+        default=None,
+        max_length=500,
+        description="About the batch (its audit row and capture). Part of the request: the "
+        "same events with another note are another batch.",
+    )
+    dry_run: bool = Field(default=True, description="Preview only (the default).")
+    expect_hash: str | None = Field(
+        default=None, description="Commit: the `plan_hash` of the dry run being committed."
+    )
+    detail_offset: int | None = Field(
+        default=None,
+        ge=0,
+        description="Return the per-item detail from this item (50 a page); omitted, none.",
+    )
+
+
+class BatchRefusalOut(BaseModel):
+    item: int | None = Field(
+        description="The item refused (its index in `events`), or the first item dated on "
+        "the day a rule over the whole history breaks; null when none is dated then."
+    )
+    code: str
+    message: str
+    day: date_type | None
+
+
+class BatchItemOut(BaseModel):
+    item: int
+    kind: str
+    occurred_on: date_type
+    quantity: PlainDecimal | None
+    cash: Literal["posted", "linked"] | None
+    transaction_id: uuid.UUID | None  # the row a trade linked
+    lot: Literal["opened", "linked"] | None
+    dispositions: int
+    vest: Literal["recorded", "already_recorded"] | None
+    event_id: uuid.UUID | None  # null on a dry run: nothing stays
+
+
+class PositionEventBatchOut(BaseModel):
+    dry_run: bool
+    applied: bool
+    retry: bool = Field(description="The exact request was committed before: its answer.")
+    plan_hash: str | None
+    position_id: uuid.UUID | None
+    capture_id: uuid.UUID | None
+    items: int
+    counts: dict[str, int]
+    first_date: date_type | None
+    last_date: date_type | None
+    cash_posted: int
+    cash_linked: int
+    lots_opened: int
+    lots_linked: int
+    dispositions: int
+    vests: int
+    quantity_held: PlainDecimal | None
+    refused: BatchRefusalOut | None
+    detail: list[BatchItemOut] = []
+    detail_offset: int | None = None
+    next_detail_offset: int | None = None
+
+    @classmethod
+    def from_outcome(
+        cls, outcome: event_batch.Outcome, detail_offset: int | None
+    ) -> "PositionEventBatchOut":
+        chunk, following = event_batch.page(outcome, detail_offset)
+        refusal = outcome.refusal
+        return cls(
+            dry_run=outcome.dry_run,
+            applied=outcome.applied,
+            retry=outcome.retry,
+            plan_hash=outcome.plan_hash,
+            position_id=outcome.position_id,
+            capture_id=outcome.capture_id,
+            **outcome.summary,
+            quantity_held=outcome.quantity_held,
+            refused=None
+            if refusal is None
+            else BatchRefusalOut(
+                item=refusal.item, code=refusal.code, message=refusal.message, day=refusal.day
+            ),
+            detail=[BatchItemOut(**r.__dict__) for r in chunk],
+            detail_offset=detail_offset,
+            next_detail_offset=following,
+        )
+
+
+def _batch_error(exc: ledger.LedgerError) -> HTTPException:
+    if isinstance(exc, event_batch.BatchStale):
+        return HTTPException(
+            status.HTTP_409_CONFLICT,
+            detail={"code": "preview_stale", "message": str(exc), "plan_hash": exc.plan_hash},
+        )
+    if isinstance(exc, event_batch.BatchRefused):
+        refusal = exc.refusal
+        inner = (
+            HTTPException(status.HTTP_409_CONFLICT, str(refusal.error))
+            if isinstance(refusal.error, award_service.VestConflict)  # as POST /awards/{id}/vests
+            else _handle(refusal.error)
+        )
+        extra: dict[str, Any] = inner.detail if isinstance(inner.detail, dict) else {}
+        return HTTPException(
+            inner.status_code,
+            detail={
+                **extra,
+                "code": refusal.code,
+                "message": str(exc),
+                "item": refusal.item,
+                "day": refusal.day.isoformat() if refusal.day else None,
+            },
+        )
+    return _handle(exc)
+
+
+@router.post(
+    "/positions/{position_id}/events/batch",
+    responses={
+        409: {
+            "description": "`preview_stale` (the position changed since the dry run; "
+            "`detail.plan_hash` is the new one), or an item's 409 (`cash_already_recorded`, "
+            "a buy link's code) with `detail.item`."
+        },
+        422: {"description": "An item or the whole history refused: `detail.item` names it."},
+    },
+)
+def record_position_event_batch(
+    position_id: uuid.UUID,
+    body: PositionEventBatch,
+    token: WriteToken,
+    session: DbSession,
+    background_tasks: BackgroundTasks,
+) -> PositionEventBatchOut:
+    """Record up to 500 events of one position all or nothing (#909, decision
+    368), on an account whose holdings are entered in Purser.
+
+    Items are applied in date order (events of one day in the order given),
+    each as `POST /positions/{id}/events` records it, its cash and the
+    double-count check included, and the rules over the whole history (never
+    below zero, the lots, buy links, positions never overlapping) are checked
+    once, after the last item, so history can be loaded behind a lot capture
+    (#908). An item with `award` records a vest of that award.
+
+    A dry run (the default) writes nothing: it answers the counts, the first
+    refusal (`refused`, naming the item) and `plan_hash`. Commit with
+    `dry_run: false` and `expect_hash`: a position changed since is 409
+    `preview_stale`, and any refusal writes nothing (422 or 409 with
+    `detail.item`). The exact request again (the same events and `note`) is a
+    no-op answered with the first commit (`retry`), even after its events
+    were reversed; send another `note` to record them again. Per-item detail
+    comes with `detail_offset`, 50 a page."""
+    try:
+        outcome = event_batch.record(
+            session,
+            event_batch.BatchIn(
+                items=tuple(item.item() for item in body.events),
+                position_id=position_id,
+                note=body.note,
+            ),
+            dry_run=body.dry_run,
+            expect_hash=body.expect_hash,
+            token=token,
+        )
+        out = PositionEventBatchOut.from_outcome(outcome, body.detail_offset)
+    except ledger.LedgerError as exc:
+        raise _batch_error(exc) from exc
+    if outcome.applied:
+        session.commit()
+        background_tasks.add_task(networth.consume_watermark)
+    else:
+        session.rollback()
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Prices
 # ---------------------------------------------------------------------------
@@ -1032,6 +1298,27 @@ class FetchFailureOut(BaseModel):
     reason: str | None = None
 
 
+class BenchmarkPriceOut(BaseModel):
+    symbol: str
+    price_as_of: date_type | None
+    price_only: bool
+
+
+class ClassBenchmarkPriceOut(BaseModel):
+    """One class ETF of the blended benchmark (#1347, decision 374): its
+    newest provider close (null until fetched), whether it is a price-only
+    index, and whether a stored target weights its class (``in_use``: the
+    price job fetches it then)."""
+
+    asset_class: str = Field(alias="class")
+    symbol: str
+    price_as_of: date_type | None
+    price_only: bool
+    in_use: bool
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
 class PriceStatusOut(BaseModel):
     provider: str
     fallback_provider: str = "none"  # asked for what the provider cannot answer (#686)
@@ -1045,6 +1332,12 @@ class PriceStatusOut(BaseModel):
     # Every symbol an open manual position holds, and every symbol a feed
     # row is valued from a stored close (decision 92).
     symbols: list[SymbolPriceOut]
+    # The configured benchmarks (#1344): each one's newest provider close
+    # (null until the price job fetched it) and whether it is a price-only
+    # index.
+    benchmarks: list[BenchmarkPriceOut] = []
+    # The blended benchmark's class ETFs (#1347), in class order.
+    class_benchmarks: list[ClassBenchmarkPriceOut] = []
     last_failure: FetchFailureOut | None
 
 
@@ -1082,6 +1375,7 @@ class FetchOut(BaseModel):
 
 
 @prices_router.get("", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS)
 def list_prices(
     token: ReadToken,
     session: DbSession,
@@ -1129,6 +1423,7 @@ def record_price(
 
 
 @prices_router.get("/status", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS, SETTINGS, CLOCK)
 def price_status(token: ReadToken, session: DbSession) -> PriceStatusOut:
     """The configured provider, the newest provider fetch, each open
     position's close in effect today, and the last fetch failure."""
@@ -1153,6 +1448,8 @@ def price_status(token: ReadToken, session: DbSession) -> PriceStatusOut:
             )
             for s in report["symbols"]
         ],
+        benchmarks=[BenchmarkPriceOut(**b) for b in report["benchmarks"]],
+        class_benchmarks=[ClassBenchmarkPriceOut(**b) for b in report["class_benchmarks"]],
         last_failure=FetchFailureOut(**failure) if failure is not None else None,
     )
 
@@ -1225,6 +1522,7 @@ class SymbolSettingOut(BaseModel):
 
 
 @prices_router.get("/symbols", dependencies=[disclose(NOTHING)])
+@live(HOLDINGS)
 def list_symbol_settings(token: ReadToken, session: DbSession) -> list[SymbolSettingOut]:
     """Every symbol with price settings: aliases, and whether the providers are skipped (#686)."""
     rows = price_service.symbol_settings(session)
@@ -1339,8 +1637,8 @@ def drop_provider_closes(
 @prices_router.post("/fetch")
 def fetch_prices(token: AdminToken, background_tasks: BackgroundTasks) -> FetchOut:
     """Fetch now: the daily price job's body, on demand (admin). Fetches new
-    closes from the configured provider, re-projects every manual account,
-    and reports staleness."""
+    closes from the configured provider, re-projects every account with
+    positions, and reports staleness."""
     result = price_service.run_fetch(actor_token_id=token.id)
     background_tasks.add_task(networth.consume_watermark)
     return FetchOut(

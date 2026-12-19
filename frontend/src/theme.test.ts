@@ -71,6 +71,21 @@ describe("theme tokens", () => {
     expect(Object.keys(dark).sort()).toEqual(colors);
   });
 
+  it("gives each asset class a colour in light and in dark (#1345)", () => {
+    const vars = (start: string) => {
+      const from = css.indexOf(start);
+      return [...css.slice(from, css.indexOf("}", from)).matchAll(/--asset-([\w-]+):\s*oklch\(([^)]+)\)/g)]
+        .map((m) => [m[1], m[2]]);
+    };
+    const keys = ["us-stocks", "international-stocks", "bonds", "cash", "real-estate", "commodities", "crypto", "other", "unclassified"];
+    const lightAsset = vars(":root {");
+    const darkAsset = vars(':root[data-theme="dark"] {');
+    expect(lightAsset.map(([k]) => k)).toEqual(keys);
+    expect(darkAsset.map(([k]) => k)).toEqual(keys);
+    // Each is redrawn for the dark surface, not left at its light value.
+    lightAsset.forEach(([k, v], i) => expect(darkAsset[i][1], k).not.toBe(v));
+  });
+
   it("lets native controls follow the scheme", () => {
     expect(css).toMatch(/color-scheme:\s*light dark/);
   });

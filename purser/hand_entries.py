@@ -196,11 +196,23 @@ def late_clause(today: date_type) -> ColumnElement[bool]:
 # ---------------------------------------------------------------------------
 
 
+def sends_own_rows(account: Account) -> bool:
+    """Whether something on ``account`` waits for that account's own bank
+    row: it has a feed and is not a loan or property, whose register follows
+    the balance its feed reports (decisions 190 and 406). A transfer's side
+    there never waits, as on an account with no feed (#1299): the other
+    account's bank row is the whole transfer. A split entry there never
+    waits either. A lender's row of exactly that amount still joins."""
+    from purser import assets
+
+    return account.connection_id is not None and account.type not in assets.VALUE_CHANGE_TYPES
+
+
 def feed_on_one_side(first: Account, second: Account) -> bool:
-    """Whether exactly one of a transfer's two accounts has a bank feed: the
-    shape whose ``expected`` entry would lose a side, because only one
-    bank's row can ever arrive for it."""
-    return (first.connection_id is not None) != (second.connection_id is not None)
+    """Whether exactly one of a transfer's two accounts sends its own bank
+    rows (``sends_own_rows``): the shape whose ``expected`` entry would lose
+    a side, because only one bank's row can ever arrive for it."""
+    return sends_own_rows(first) != sends_own_rows(second)
 
 
 def one_sided_transfer_refusal(
@@ -215,11 +227,11 @@ def one_sided_transfer_refusal(
         return None
     if not feed_on_one_side(from_account, to_account):
         return None
-    fed = from_account if from_account.connection_id is not None else to_account
+    fed = from_account if sends_own_rows(from_account) else to_account
     return (
-        f"Only {fed.name} has a bank feed, so this can't wait for the bank. Record it as "
-        f"pending: it counts on both accounts now, and the bank's row on {fed.name} joins it "
-        "when it arrives."
+        f"Only {fed.name}'s bank sends a row for this transfer, so this can't wait for the "
+        f"bank. Record it as pending: it counts on both accounts now, and the bank's row on "
+        f"{fed.name} joins it when it arrives."
     )
 
 

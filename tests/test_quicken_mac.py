@@ -36,6 +36,46 @@ def rows_of(source: quicken_mac.QuickenFile, account: str) -> list[quicken_mac.Q
     return source.transactions.get(account, [])
 
 
+def _account(name: str, quicken_type: str = "CHECKING") -> quicken_mac.QuickenAccount:
+    return quicken_mac.QuickenAccount(
+        name=name,
+        quicken_type=quicken_type,
+        suggested_type="checking",
+        investment=False,
+        closed=False,
+        closed_on=None,
+        currency="USD",
+    )
+
+
+class TestAccountByName:
+    """``QuickenFile.account`` (#930 item 2): a lookup by name, not a scan."""
+
+    def test_the_first_account_with_a_repeated_name_wins(self) -> None:
+        first, second = _account("Synthetic Checking"), _account("Synthetic Checking", "SAVINGS")
+        source = quicken_mac.QuickenFile(accounts=[first, _account("Other"), second])
+        assert source.account("Synthetic Checking") is first
+        assert source.account("Missing") is None
+
+    def test_accounts_added_or_replaced_after_a_lookup_are_found(self) -> None:
+        source = quicken_mac.QuickenFile(accounts=[_account("A")])
+        assert source.account("B") is None
+        later = _account("B")
+        source.accounts.append(later)
+        assert source.account("B") is later
+        source.accounts.insert(0, _account("B", "SAVINGS"))
+        assert source.account("B") is source.accounts[0]
+        source.accounts = [_account("C")]
+        assert source.account("B") is None
+        assert source.account("C") is source.accounts[0]
+
+    def test_a_file_read_from_disk_finds_each_account(self, tmp_path: Path) -> None:
+        source = quicken_mac.read(dataset.build_store(tmp_path / "data"))
+        assert source.accounts
+        for account in source.accounts:
+            assert source.account(account.name) is account
+
+
 class TestAccounts:
     def test_types_closed_state_and_currency(self, store: QuickenStore) -> None:
         for name, type_name in [

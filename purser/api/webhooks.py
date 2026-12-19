@@ -16,6 +16,7 @@ from purser.admin.auth import AdminToken, ReadToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.db import DbSession
 from purser.ledger import LedgerError, NotFoundError
+from purser.live.topics import CLOCK, SETTINGS, WRITES, live
 from purser.models import Event, WebhookDelivery, WebhookSubscription
 
 events_router = APIRouter(prefix="/events", tags=["events"])
@@ -246,6 +247,7 @@ def _handle(exc: LedgerError) -> HTTPException:
     "",
     dependencies=[disclose(EVENTS_EMITS)],
 )
+@live(*WRITES)
 def replay_events(
     token: ReadToken,
     session: DbSession,
@@ -328,6 +330,7 @@ def create_subscription(
 
 
 @router.get("", dependencies=[disclose(NOTHING)])
+@live(SETTINGS)
 def list_subscriptions(token: AdminToken, session: DbSession) -> list[SubscriptionOut]:
     rows = list(session.execute(select(WebhookSubscription)).scalars())
     health = service.receiver_health(session, [s.id for s in rows])
@@ -335,6 +338,7 @@ def list_subscriptions(token: AdminToken, session: DbSession) -> list[Subscripti
 
 
 @router.get("/event-types", dependencies=[disclose(NOTHING)])
+@live()
 def list_event_types(token: AdminToken, session: DbSession) -> list[WebhookEventTypeOut]:
     """Every event type Purser records and how often each fired in the last
     30 days (before filters): with OpenClaw, each delivered event starts an
@@ -399,6 +403,7 @@ def send_test(subscription_id: uuid.UUID, token: AdminToken, session: DbSession)
 
 
 @router.get("/{subscription_id}/deliveries", dependencies=[disclose(NOTHING)])
+@live(SETTINGS, CLOCK)
 def list_deliveries(
     subscription_id: uuid.UUID, token: AdminToken, session: DbSession
 ) -> list[DeliveryOut]:
@@ -433,7 +438,8 @@ class EventSubscriptionOut(BaseModel):
     token_name: str = Field(description="The API token that subscribed (its owner).")
     status: str = Field(description="active or ended")
     end_reason: str | None = Field(
-        description="unsubscribed, expired, revoked, removed, destination_not_allowed, "
+        description="unsubscribed, expired, revoked, token_rotated (a signed-in app "
+        "refreshed the access token it subscribed with), removed, destination_not_allowed, "
         "retired (the event type or its arguments are no longer served) or faulted "
         "(the stored subscription could not be read)"
     )
@@ -461,6 +467,7 @@ class EventSubscriptionOut(BaseModel):
 
 
 @events_router.get("/subscriptions", dependencies=[disclose(NOTHING)])
+@live(SETTINGS, CLOCK)
 def list_event_subscriptions(
     token: AdminToken,
     session: DbSession,
@@ -510,6 +517,7 @@ class CallbackApprovalOut(BaseModel):
 
 
 @events_router.get("/callback-requests", dependencies=[disclose(NOTHING)])
+@live(SETTINGS, CLOCK)
 def list_callback_requests(
     token: AdminToken,
     session: DbSession,

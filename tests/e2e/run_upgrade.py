@@ -2,7 +2,7 @@
 
 Run via:
   uv run --group e2e python tests/e2e/run_upgrade.py \
-      --old-image ghcr.io/mlamoure/purser:v2026.12.4 --new-image purser:dev
+      --old-image ghcr.io/mlamoure/purser:v2026.12.5 --new-image purser:dev
 
 For a pre-write-scope image, add --legacy-scopes to exercise conversion from
 the retired propose scope. Current-release upgrades preserve read/write scopes.
@@ -86,10 +86,13 @@ def _body(raw: bytes) -> Any:
         return raw.decode(errors="replace")
 
 
-def seed(url: str, code: str | None, *, legacy_scopes: bool = False) -> str:
+def seed(
+    url: str, code: str | None, *, legacy_scopes: bool = False, narrative_field: str = "description"
+) -> str:
     """First-run setup and writes; returns the agent token. ``code`` is the
     setup code the instance printed to its log at start (#657); a version
-    that predates the code printed none and takes none."""
+    that predates the code printed none and takes none. The upgrade seeds the
+    old API with description, while fresh Helm installs write memo."""
     admin = Client(url)
     admin.ok("POST", "/auth/setup", {**ADMIN, "setup_code": code} if code else ADMIN)
     for account in (
@@ -117,7 +120,7 @@ def seed(url: str, code: str | None, *, legacy_scopes: bool = False) -> str:
                 "date": "2026-07-15",
                 "status": status,
                 "payee": "Example Grocer",
-                "description": NARRATIVE,
+                narrative_field: NARRATIVE,
             },
         )
     admin.ok(
@@ -224,7 +227,7 @@ TOTALS = (
 )
 
 
-def observe(url: str) -> dict[str, Any]:
+def observe(url: str, *, narrative_field: str = "description") -> dict[str, Any]:
     """What a user sees: balances, rows (with decrypted narrative), schedules."""
     admin = Client(url)
     admin.ok("POST", "/auth/login", ADMIN)
@@ -234,7 +237,7 @@ def observe(url: str) -> dict[str, Any]:
     return {
         "balances": sorted((a["path"], a.get("balance")) for a in accounts),
         "rows": sorted(
-            (t["date"], t["amount"], t["status"], t["description"], t["payee"])
+            (t["date"], t["amount"], t["status"], t[narrative_field], t["payee"])
             for t in page["items"]
         ),
         "schedules": sorted((s["name"], s["status"]) for s in schedules),
@@ -417,10 +420,11 @@ def main() -> int:
                     "amount": "-3.21",
                     "date": "2026-07-16",
                     "status": "posted",
-                    "description": "post-upgrade agent write",
+                    "memo": "post-upgrade agent write",
                 },
             )
             assert written["status"] == "posted" and written["origin"] == "agent", written
+            assert written["memo"] == "post-upgrade agent write", written
             migrated = sql(
                 db, "SELECT count(*) FROM audit_log WHERE action = 'token.scopes_migrate'"
             )

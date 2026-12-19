@@ -3,11 +3,12 @@
 import uuid
 from collections.abc import Collection
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Any, Literal
 
-from sqlalchemy import ColumnElement, and_, or_, select
+from sqlalchemy import ColumnElement, and_, delete, func, or_, select, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased, load_only, selectinload
 
 from purser import hand_entries, lineage, voids
@@ -16,6 +17,7 @@ from purser.models import (
     Account,
     AccountReconciliation,
     BrokerageTrueUp,
+    ClearedMark,
     Event,
     Posting,
     RawFetch,
@@ -35,6 +37,7 @@ _POSTINGS = (
 )
 _LEDGER_FIELDS = load_only(
     Transaction.id,
+    Transaction.stable_id,
     Transaction.status,
     Transaction.date,
     Transaction.origin,
@@ -52,6 +55,8 @@ _LEDGER_FIELDS = load_only(
 class ClearingMark:
     status: ClearingStatus
     date: date
+    # A person's, an agent's or a reconcile's mark, not the bank's (#1455).
+    marked: bool = False
 
 
 @dataclass(frozen=True)
@@ -114,7 +119,7 @@ def _rows(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, Trans
     }
 
 
-def locally_posted_clause() -> ColumnElement[bool]:
+def locally_posted_clause(row: Any = Transaction) -> ColumnElement[bool]:
     """A local Post writes the posted event after the bank row's creation.
 
     Imported posted rows write it in their creation transaction. Events
@@ -124,23 +129,23 @@ def locally_posted_clause() -> ColumnElement[bool]:
         select(Event.id)
         .where(
             Event.entity_type == "transaction",
-            Event.entity_id == Transaction.id,
+            Event.entity_id == row.id,
             Event.type == "transaction.posted",
-            Event.at > Transaction.created_at,
+            Event.at > row.created_at,
         )
         .exists()
     )
 
 
-def _inherited_fetch() -> ColumnElement[bool]:
+def _inherited_fetch(row: Any = Transaction) -> ColumnElement[bool]:
     """Resurrection moves the identity and carries the same source fetch."""
     original = aliased(Transaction)
     return (
         select(original.id)
         .where(
-            original.superseded_by == Transaction.id,
+            original.superseded_by == row.id,
             original.status == "void",
-            original.source_fetch_id == Transaction.source_fetch_id,
+            original.source_fetch_id == row.source_fetch_id,
         )
         .exists()
     )
@@ -189,40 +194,53 @@ def _posted_sightings(
         if origin is not None and (connection_id := origin[0]) is not None:
             by_connection.setdefault(connection_id, {})[identity] = row
     for connection_id, wanted in by_connection.items():
-        earliest = min(
-            origins[row.source_fetch_id][1] for row in wanted.values() if row.source_fetch_id
-        )
-        fetches = session.scalars(
-            select(RawFetch)
-            .where(
-                RawFetch.connection_id == connection_id,
-                RawFetch.fetched_at >= earliest,
+        # A row shows in the fetches at or after the one that imported it.
+        # Once every row still wanted was imported after the fetch at hand,
+        # the fetches before the next of those can show none of them: the
+        # scan jumps there instead of decrypting every fetch in between
+        # (#1432). The rows found, and where, are the same.
+        def imported(row: Transaction) -> datetime:
+            assert row.source_fetch_id is not None
+            return origins[row.source_fetch_id][1]
+
+        while wanted:
+            fetches = session.scalars(
+                select(RawFetch)
+                .where(
+                    RawFetch.connection_id == connection_id,
+                    RawFetch.fetched_at >= min(imported(row) for row in wanted.values()),
+                )
+                .order_by(RawFetch.fetched_at, RawFetch.id)
+                .execution_options(yield_per=4)
             )
-            .order_by(RawFetch.fetched_at, RawFetch.id)
-            .execution_options(yield_per=4)
-        )
-        try:
-            for fetch in fetches:
-                provider = providers.of_fetch(fetch)
-                for account in envelope.load(fetch).get("accounts") or []:
-                    if not isinstance(account, dict) or not account.get("transactions"):
-                        continue
-                    for bank_row, identity in zip(
-                        account["transactions"], provider.row_identities(account), strict=True
-                    ):
-                        source_row = wanted.get(identity)
-                        if (
-                            source_row is not None
-                            and source_row.source_fetch_id is not None
-                            and fetch.fetched_at >= origins[source_row.source_fetch_id][1]
-                            and not bank_row.get("pending")
+            jump = False
+            try:
+                for fetch in fetches:
+                    if all(imported(row) > fetch.fetched_at for row in wanted.values()):
+                        jump = True
+                        break
+                    provider = providers.of_fetch(fetch)
+                    for account in envelope.load(fetch).get("accounts") or []:
+                        if not isinstance(account, dict) or not account.get("transactions"):
+                            continue
+                        for bank_row, identity in zip(
+                            account["transactions"], provider.row_identities(account), strict=True
                         ):
-                            posted[source_row.id] = envelope.row_time(bank_row).date()
-                            del wanted[identity]
-                if not wanted:
-                    break
-        finally:
-            fetches.close()
+                            source_row = wanted.get(identity)
+                            if (
+                                source_row is not None
+                                and source_row.source_fetch_id is not None
+                                and fetch.fetched_at >= imported(source_row)
+                                and not bank_row.get("pending")
+                            ):
+                                posted[source_row.id] = envelope.row_time(bank_row).date()
+                                del wanted[identity]
+                    if not wanted:
+                        break
+            finally:
+                fetches.close()
+            if not jump:
+                break
     return posted
 
 
@@ -393,6 +411,15 @@ def classify(
     from purser.ledger.accounts import BALANCE_ADJUSTMENTS_PATH, OPENING_PATH, is_securities_trade
 
     starts = dict(coverage) if coverage is not None else {}
+    # Each account's first feed row, for every synced account the rows touch,
+    # in one read rather than one per account (#1434).
+    unread = {
+        posting.account.id
+        for row in rows
+        for posting in row.postings
+        if posting.account.id not in starts and synced_account(posting.account)
+    }
+    first_rows = merges.first_feed_rows(session, unread)
     eligible: dict[SideKey, Decimal] = {}
     dated: dict[uuid.UUID, Transaction] = {}
     for row in rows:
@@ -407,7 +434,9 @@ def classify(
             if not synced_account(account):
                 continue
             if account.id not in starts:
-                starts[account.id] = merges.coverage(session, account).start
+                starts[account.id] = merges.coverage(
+                    session, account, first_feed_row=first_rows.get(account.id)
+                ).start
             start = starts[account.id]
             if start is not None and row.date < start:
                 continue
@@ -467,6 +496,33 @@ def classify(
             mark = unbacked.get(key[0])
         if mark is not None:
             sides[key] = Side(mark, amount)
+    return _with_stored_marks(session, sides, dated)
+
+
+def _with_stored_marks(
+    session: Session, sides: dict[SideKey, Side], rows: dict[uuid.UUID, Transaction]
+) -> dict[SideKey, Side]:
+    """A stored mark clears a posted side no bank row backs (decision 392).
+
+    Bank evidence, cleared or pending, wins; a pending or open row keeps
+    waiting for its bank row (decision 247), so its stored mark is not read.
+    """
+    # One head per (stable_id, account) in a read; should two heads share a
+    # stable id for a moment, the mark shows on one of them.
+    keys = {
+        (rows[row_id].stable_id, account_id): (row_id, account_id)
+        for (row_id, account_id), side in sides.items()
+        if side.mark.status == "not_cleared" and rows[row_id].status == "posted"
+    }
+    if not keys:
+        return sides
+    for stable_id, account_id, marked_on in session.execute(
+        select(ClearedMark.stable_id, ClearedMark.account_id, ClearedMark.marked_on).where(
+            tuple_(ClearedMark.stable_id, ClearedMark.account_id).in_(list(keys))
+        )
+    ):
+        key = keys[(stable_id, account_id)]
+        sides[key] = Side(ClearingMark("cleared", marked_on, marked=True), sides[key].amount)
     return sides
 
 
@@ -504,20 +560,79 @@ def balance_sides(
         .correlate(Transaction, Posting)
         .exists()
     )
+    own_side = or_(
+        Transaction.split_account_id.is_not_distinct_from(Posting.account_id),
+        ~other_real_account,
+    )
     known_posted_bank_side = and_(
         Transaction.status == "posted",
         Transaction.source_fetch_id.is_not(None),
-        or_(
-            Transaction.split_account_id.is_not_distinct_from(Posting.account_id),
-            ~other_real_account,
-        ),
+        own_side,
         ~locally_posted_clause(),
         ~_inherited_fetch(),
+    )
+    # The same for a bank row corrected once (the categorize pass corrects
+    # most posted rows that land uncategorized, #1432): the replacement
+    # carries no fetch, and ``classify`` reads its evidence from the row it
+    # corrected, which is that known posted bank side with its one real leg
+    # on this account. Rows corrected more than once are classified as before.
+    # Read through outer joins from each candidate row (one hop: replacement,
+    # reversal, original), not as a subquery the planner would build for
+    # every corrected row of the ledger.
+    reversal, original, original_leg = aliased(Transaction), aliased(Transaction), aliased(Posting)
+    original_real = (
+        select(func.count(original_leg.id))
+        .join(Account, Account.id == original_leg.account_id)
+        .where(original_leg.transaction_id == original.id, Account.is_virtual.is_(False))
+        .correlate(original)
+        .scalar_subquery()
+    )
+    corrected_posted_bank_side = and_(
+        Transaction.status == "posted",
+        Transaction.source_fetch_id.is_(None),
+        own_side,
+        original.id.is_not(None),
+        original.status == "posted",
+        original.source_fetch_id.is_not(None),
+        original.split_account_id.is_(None),
+        original_real == 1,
+        select(original_leg.id)
+        .where(
+            original_leg.transaction_id == original.id,
+            original_leg.account_id == Posting.account_id,
+        )
+        .correlate(original, Posting)
+        .exists(),
+        ~locally_posted_clause(original),
+        ~_inherited_fetch(original),
+    )
+    # A file import's own row (a QIF or CSV history, never corrected, no
+    # bank row carried on into it): ``classify`` finds no bank evidence for
+    # it and leaves its sides out as file history.
+    carried_from = aliased(Transaction)
+    file_history_row = and_(
+        Transaction.origin == "import",
+        Transaction.source_fetch_id.is_(None),
+        Transaction.reverses_id.is_(None),
+        ~select(carried_from.id)
+        .where(carried_from.superseded_by == Transaction.id)
+        .correlate(Transaction)
+        .exists(),
     )
     candidates = (
         select(Posting.transaction_id)
         .join(Transaction, Transaction.id == Posting.transaction_id)
-        .where(by_account, Transaction.date <= today, ~known_posted_bank_side)
+        .outerjoin(reversal, reversal.id == Transaction.reverses_id)
+        .outerjoin(
+            original, and_(original.id == reversal.reverses_id, original.reverses_id.is_(None))
+        )
+        .where(
+            by_account,
+            Transaction.date <= today,
+            ~known_posted_bank_side,
+            ~corrected_posted_bank_side,
+            ~file_history_row,
+        )
     )
     rows = list(
         session.scalars(
@@ -538,20 +653,159 @@ def balance_sides(
     }
 
 
+def shown_side(row: Transaction) -> uuid.UUID | None:
+    """The account whose side the flat register row shows across accounts."""
+    from purser import transfers
+
+    if row.split_account_id is not None:
+        return row.split_account_id
+    real = [p for p in row.postings if not p.account.is_virtual]
+    if len(real) == 1 or transfers.is_transfer(row):
+        return min(real, key=lambda p: p.amount).account_id
+    return None
+
+
 def from_perspective(
     row: Transaction, account_id: uuid.UUID | None, marks: dict[SideKey, Side]
 ) -> ClearingMark | None:
     """Use the same side as the flat register row, including in all-account reads."""
-    from purser import transfers
-
     if account_id is None:
-        if row.split_account_id is not None:
-            account_id = row.split_account_id
-        else:
-            real = [p for p in row.postings if not p.account.is_virtual]
-            if len(real) == 1 or transfers.is_transfer(row):
-                account_id = min(real, key=lambda p: p.amount).account_id
+        account_id = shown_side(row)
     if account_id is None:
         return None
     side = marks.get((row.id, account_id))
     return side.mark if side is not None else None
+
+
+def set_mark(
+    session: Session,
+    *,
+    tx_id: uuid.UUID,
+    account_id: uuid.UUID | None,
+    cleared: bool,
+    token_id: uuid.UUID | None,
+    today: date,
+) -> uuid.UUID:
+    """Mark one side of a posted row cleared, or take the mark away (decision 392).
+
+    ``tx_id`` is the exact head; ``account_id`` names the side, the one the
+    register row shows when it is None. Marking needs a posted row whose side
+    shows a clearing mark; unmarking is always allowed. A call that changes
+    nothing writes nothing. Returns the side's account.
+    """
+    from purser import audit
+    from purser.ledger.errors import LedgerError, NotFoundError
+
+    row = session.scalars(
+        select(Transaction).where(Transaction.id == tx_id).options(_LEDGER_FIELDS, _POSTINGS)
+    ).one_or_none()
+    if row is None:
+        raise NotFoundError(f"transaction {tx_id} not found")
+    real = _real_ids(row)
+    if account_id is None:
+        account_id = shown_side(row)
+        if account_id is None:
+            raise LedgerError("name the account whose side to mark: this row has several")
+    elif account_id not in real:
+        raise LedgerError("the account is not one of this transaction's accounts")
+    if cleared:
+        if row.status != "posted":
+            raise LedgerError(
+                f"only a posted transaction can be marked cleared; this one is {row.status}. "
+                "A pending or manual transaction clears when its bank row matches it; "
+                "if no bank row will come, void it"
+            )
+        if (row.id, account_id) not in classify(session, [row], today):
+            path = session.get(Account, account_id).path  # type: ignore[union-attr]
+            other = " Pass account to mark another side of this row." if len(real) > 1 else ""
+            raise LedgerError(
+                f"the side on {path} has no clearing mark to change: the account has no bank "
+                "feed or is closed, or the row is history before the feed, an adjustment, a "
+                f"void or dated after today.{other}"
+            )
+        if row.id in _waiting(session, account_id, today):
+            raise LedgerError(
+                "this row waits for its bank row on this account (Not cleared lists it); it "
+                "clears when that row arrives. A split's line can also be Kept under Account "
+                "reconciliation"
+            )
+        changed = session.execute(
+            pg_insert(ClearedMark)
+            .values(stable_id=row.stable_id, account_id=account_id, marked_on=today)
+            .on_conflict_do_nothing()
+            .returning(ClearedMark.stable_id)
+        ).first()
+    else:
+        changed = session.execute(
+            delete(ClearedMark)
+            .where(ClearedMark.stable_id == row.stable_id, ClearedMark.account_id == account_id)
+            .returning(ClearedMark.stable_id)
+        ).first()
+    # Stored state decides: a call that changed nothing writes no audit row.
+    if changed is not None:
+        audit.record(
+            session,
+            actor_token_id=token_id,
+            action="transaction.mark_cleared" if cleared else "transaction.unmark_cleared",
+            entity_type="transaction",
+            entity_id=row.id,
+            before={"account_id": str(account_id), "cleared": not cleared},
+            after={"account_id": str(account_id), "cleared": cleared},
+        )
+    return account_id
+
+
+def _waiting(session: Session, account_id: uuid.UUID, today: date) -> set[uuid.UUID]:
+    """Rows Not cleared lists on the account whatever their mark: a split's
+    line waiting for its bank row (settled by a merge or Keep, decision 306)
+    and the manual rows that wait for theirs (decision 247)."""
+    from purser.ledger.tx_read import register_waiting
+
+    account = session.get(Account, account_id)
+    assert account is not None
+    return register_waiting(session, today, account)[0]
+
+
+def to_clear(session: Session, account: Account, as_of: date, today: date) -> list[uuid.UUID]:
+    """The posted rows a reconcile to ``as_of`` clears on ``account`` (decision 393).
+
+    Every posted side the bank has not backed, dated on or before ``as_of``
+    (a posted row counts in either basis), by stable id.
+    """
+    if not synced_account(account):
+        return []
+    held = _waiting(session, account.id, today)
+    waiting = {
+        row_id
+        for (row_id, _), side in balance_sides(session, [account], today).items()
+        if side.mark.status == "not_cleared" and row_id not in held
+    }
+    if not waiting:
+        return []
+    return sorted(
+        session.scalars(
+            select(Transaction.stable_id).where(
+                id_in(Transaction.id, waiting),
+                Transaction.status == "posted",
+                Transaction.date <= as_of,
+            )
+        ),
+        key=str,
+    )
+
+
+def store_marks(
+    session: Session, account_id: uuid.UUID, stable_ids: list[uuid.UUID], today: date
+) -> None:
+    """Mark these rows' sides on the account cleared; a mark already there stays."""
+    if stable_ids:
+        session.execute(
+            pg_insert(ClearedMark)
+            .values(
+                [
+                    {"stable_id": stable_id, "account_id": account_id, "marked_on": today}
+                    for stable_id in stable_ids
+                ]
+            )
+            .on_conflict_do_nothing()
+        )

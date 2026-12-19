@@ -77,7 +77,7 @@ async def list_suggestions(
     score). kind='transfer_pair': two bank rows of exactly opposite amounts
     on two accounts, close in date, that nothing links automatically — is it
     one transfer? (draft = both rows, from_account/to_account, amount, the
-    dates and both bank texts). kind='split': "split like last time?" — a new
+    dates and both bank texts). kind='split': a recommended split — a new
     bank row from a payee with a split a person or agent made for a close
     amount (draft = the row, the template split, and the lines to apply: the
     template's, with the amount difference on its largest category line, and
@@ -125,9 +125,11 @@ async def list_suggestions(
             sort=sort,
         )
         names = service.AccountNames(session)
+        # `open` is the inbox's total: the sum of the kinds it lists (#1486).
+        by_kind = service.open_counts(session)
         return {
-            "open": service.open_count(session),
-            "open_by_kind": service.open_counts(session),
+            "open": sum(by_kind.values()),
+            "open_by_kind": by_kind,
             "returned": len(rows),
             "items": [service.serialize(session, r, names=names) for r in rows],
         }
@@ -306,7 +308,7 @@ async def detect_schedules(account: str | None = None) -> dict[str, Any]:
         return {
             "created": len(created),
             "refreshed": len(touched) - len(created),
-            "open": service.open_count(session),
+            "open": sum(service.open_counts(session).values()),
             "items": [service.serialize(session, r, names=names) for r in touched[:10]],
         }
 

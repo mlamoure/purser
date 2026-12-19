@@ -69,6 +69,41 @@ account, and a stale snapshot must not resurrect it.
 
 Net worth uses these same rules, so an account page and `net_worth` agree.
 
+### Investment account kind, group and tax type
+
+Every brokerage account also says what kind of investment account it is
+(`investment_kind`: `brokerage`, `stock_plan`, `traditional_ira`, `roth_ira`,
+`401k` for a 401(k) or 403(b), `roth_401k`, `hsa`, `529` or `other`), the group
+it is shown under (`investment_group`: `brokerage`, `retirement` or `other`)
+and its tax type (`tax_treatment`: `taxable`, `tax_deferred` or `tax_free`).
+Other accounts have none of the three.
+
+| Kind | Group | Tax type |
+| --- | --- | --- |
+| `brokerage`, `stock_plan` | `brokerage` | `taxable` |
+| `traditional_ira`, `401k` | `retirement` | `tax_deferred` |
+| `roth_ira`, `roth_401k` | `retirement` | `tax_free` |
+| `hsa`, `529` | `other` | `tax_free` |
+| `other` | `other` | `taxable` |
+
+Setting the kind fills the group and the tax type from this table unless the
+same request sets them; set either on its own when the table does not fit (an
+account outside the US, an HSA you keep as retirement money). A new brokerage
+account is `brokerage` unless you say otherwise, and so is every brokerage
+account that existed before these fields did. Set them with
+`PATCH /accounts/{id}` (write scope), from the account page's **Account
+options -> Kind and tax type**, or ask your agent (`update_account`);
+`GET /accounts` and `list_accounts` show them, and the account page shows the
+kind and tax type as badges under its name. The map form for a bank account
+proposes the kind from the same words of the bank's name that propose the type
+(see [Connect SimpleFIN](../../how-to/simplefin/#what-purser-proposes)).
+
+They describe the account and group it on screen: when your investment
+accounts sit in more than one group, the sidebar, the Accounts page and the
+Overview list them under **Brokerage**, **Retirement** and **Other**, each with
+its subtotal, and the **Investments** page groups them the same way. None of
+them changes a balance, a holding's value or net worth.
+
 ## Two bases, deliberately different
 
 There are two ways to ask "what is the balance", and they differ on
@@ -118,7 +153,8 @@ its first day), and a window it does not cover answers as `all`: the Purser UI
 offers only those. The response carries the change
 over the window (`change`, and `change_pct` when the window does not open at
 zero) and the `low` and `high`, all computed by the server. The account page
-in the Purser UI draws this series above the register.
+in the Purser UI draws the account's chart read (below), which is built on this
+series.
 
 The account type decides the method once for the whole window — an account
 does not change how it is valued partway through. The close cutoff, though,
@@ -153,14 +189,35 @@ A loan is a ledger like any other account: its balance is its register, so a
 payment you enter, an interest charge and the lender's own rows all count, and
 the balance on any date is what the register says on that date.
 
-Purser updates the lender's portion of a mapped loan balance on each
-sync with a dated row labelled **Balance the lender reported**. Rows the
-lender sends import as usual. Uncleared split lines continue to count
-while they wait for the lender's own bank rows. This includes lines from
-splits you make by editing a file-imported transaction. The register lists
-them for [Merge or Keep](../../how-to/split-transactions/#settle-an-account-line).
-Once you Keep a line, the next sync can adjust for it. The adjustment is
-a balance change outside spending and income.
+A mapped loan follows its lender: an entry you make is kept, and the next
+sync on or after its date brings the balance back to the lender's figure,
+with a dated row labelled **Balance the lender reported** for the
+difference. Rows the lender sends import as usual. This holds for a payment
+entered on the paying account too (a split's loan line or a transfer),
+whatever rows the lender uses to describe it: one row, several, or none.
+Nothing on a loan waits for the lender's own row: the paying account's bank
+row is the whole transfer, as for an account with no feed, and a split's
+loan line counts as soon as it is made. A lender row equal to the payment
+still joins it, in the same sync it arrives; the lender's other rows stay
+its own. A transfer pays the whole amount to the loan, so the lender's
+interest share ends up in the balance adjustment, never in spending: to
+track interest, pay with a split, a loan line for the principal and an
+interest line. If the lender posts a payment a few days after you
+enter it, a sync in between brings the balance back to the lender's figure,
+and the sync that brings the lender's row posts the opposite row: the two
+cancel. The adjustment is a balance change outside spending and income.
+A row the lender sends that pays the loan down (a payment, a principal-only
+payment, or the principal, interest and escrow parts of one) repeats money
+your paying account already records, so Purser files it in
+[Balance adjustments](../../explanation/categories/#balance-adjustments): it
+asks for no category and is never counted as income. A charge the lender
+adds (interest, a fee, a draw on a line of credit) still arrives
+uncategorized and asks. A category rule, or the category you chose before
+for that payee on the loan, comes first. A refund or credit posted to a
+loan (a rebate, a merchant refund on store financing) lands in Balance
+adjustments too; recategorize it by hand when it is real income. On a
+loan with a feed, these lender payment rows make up most of the Balance
+adjustments line on the Spending page.
 
 To state the balance yourself, reconcile the loan to the lender's figure, with
 the amount owed as the statement prints it (positive), or record a change in
@@ -231,10 +288,41 @@ one the answer opens at `1y` when the history covers a year, otherwise at
 `all`. `history_start` is the first day the ledger has anything (a transaction
 or a holdings snapshot), `ranges` the windows that history covers, and a window
 it does not cover answers as `all`. `change` and `change_pct` are computed by
-the server. The **Net worth** card on the Overview draws this series and offers
-only the windows in `ranges`; the one chosen is kept in the address
-(`?networth=10y`). For one point per day use `GET /networth/series`, which
-spans at most ten years.
+the server. The **Net worth** card on the Overview draws the net worth chart
+read (below), built on this series, and offers only the windows in `ranges`;
+the one chosen is kept in the address (`?networth=10y`). For one point per day
+use `GET /networth/series`, which spans at most ten years.
+
+### Chart reads
+
+Every chart in a Purser app reads one request that returns everything the
+chart shows, already worked out by the server, so the web app, a native client
+and your agent show the same figures:
+
+- `GET /accounts/{id}/charts/balance?history=3m&forecast=30`: an account's
+  history and forecast in one answer. `history` is a window (or `off` for the
+  forecast alone) and `forecast` the days ahead. It returns the points (what
+  is owed, on a card or loan), the lowest point or the most owed, Today, the
+  minimum balance or credit limit, the days with scheduled transactions and
+  each one's occurrences (payee, signed amount, and the transaction,
+  schedule and slot that identify it, as Bills and Needs attention do), the
+  first day the forecast goes below zero, below the minimum or over the limit,
+  and the figures of the summary tiles.
+- `GET /charts/net-worth?range=5y`: today's net worth, assets and liabilities
+  with the window's points and change.
+- `GET /charts/spending?start=2026-11-01&end=2026-11-30`: spending by
+  top-level category with each category's share, the rest as one bar, income
+  and what is left over; add `previous_start` and `previous_end` for the
+  change from an earlier period.
+- `GET /budgets/{id}/charts/actual?period=2026-11`: budget against actual, a
+  bar per top-level budget line.
+
+A percent change of 1,000% or more is left out (`change_pct` is null): from a
+window that opens near zero it means nothing, and the amount says it alone.
+The figures are the ones `/balance/history`, `/forecast`, `/networth/history`,
+`/spending/summary` and the budget status report, so they always agree. See
+[DESIGN.md](https://github.com/mlamoure/purser/blob/main/DESIGN.md) for each
+field.
 
 
 ## Future value on the Overview

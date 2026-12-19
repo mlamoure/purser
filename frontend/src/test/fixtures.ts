@@ -2,6 +2,7 @@
  * only; money stays in decimal strings, as the API sends it. */
 
 import type { components } from "../api/schema";
+import type { CallInit } from "./api";
 
 type Schemas = components["schemas"];
 
@@ -20,6 +21,8 @@ export const accountOut = (over: Partial<Schemas["AccountOut"]> = {}): Schemas["
   holdings_source: "feed",
   feed_balance_is_cash: false,
   balance_true_up: false,
+  feed_cost_basis: "total",
+  lot_method: "fifo",
   min_balance: null,
   credit_limit: null,
   closed_at: null,
@@ -321,6 +324,19 @@ export const transferCandidate = (
   ...over,
 });
 
+/** GET /connect (#1332) for an install on the home network: Purser's own
+ * certificate authority, pinned by its fingerprint. RFC 1918 address. */
+export const CONNECT_FINGERPRINT = `sha256:${"ab12".repeat(16)}`;
+export const connectLinkOut = (
+  over: Partial<Schemas["ConnectLinkOut"]> = {},
+): Schemas["ConnectLinkOut"] => ({
+  link: `purser://connect?url=https://192.168.1.20:8443&fp=${CONNECT_FINGERPRINT}`,
+  url: "https://192.168.1.20:8443",
+  trust: "purser_ca",
+  fingerprint: CONNECT_FINGERPRINT,
+  ...over,
+});
+
 /** GET /config/network (#632, #771) for a Compose install at its defaults:
  * this machine only, opened directly. RFC 5737 addresses in overrides. */
 export const networkOut = (over: Partial<Schemas["NetworkOut"]> = {}): Schemas["NetworkOut"] => ({
@@ -381,6 +397,7 @@ export const configOut = (
     grafana_url: null,
     session_ttl_days: 7,
     session_idle_hours: 8,
+    grant_ttl_days: 90,
     audit_retention_days: 90,
     agent_ui_enabled: true,
     agent_ui_expire_days: 7,
@@ -395,6 +412,14 @@ export const configOut = (
     price_fallback_provider: "none",
     price_crypto_provider: "none",
     price_stale_days: 7,
+    price_benchmarks: ["SPY"],
+    price_class_benchmarks: {
+      us_stocks: "VTI",
+      international_stocks: "VXUS",
+      bonds: "BND",
+      cash: "BIL",
+      real_estate: "VNQ",
+    },
     feed_stale_days: 4,
     timezone: "UTC",
     ask_before: "never",
@@ -468,33 +493,116 @@ export const splitSuggestion = (
   ...over,
 });
 
-/** A balance-history window (#594): three days, up then down. */
-export const balanceHistoryOut = (
-  over: Partial<Schemas["BalanceHistoryOut"]> = {},
-): Schemas["BalanceHistoryOut"] => ({
-  account_id: "a-1",
-  path: "assets.checking",
-  currency: "USD",
-  range: "1y",
-  // A long history: every window is offered (#1208).
-  ranges: ["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"],
-  start: "2026-11-01",
-  end: "2026-11-03",
-  method: "postings",
-  interval_days: 1,
-  points: [
-    { date: "2026-11-01", balance: "100.0000" },
-    { date: "2026-11-02", balance: "250.0000" },
-    { date: "2026-11-03", balance: "200.0000" },
-  ],
-  current: "200.0000",
-  change: "100.0000",
-  change_pct: "100.00",
-  low: { date: "2026-11-01", balance: "100.0000" },
-  high: { date: "2026-11-02", balance: "250.0000" },
-  first_activity: "2026-11-01",
+type ChartEvent = NonNullable<Schemas["BalanceChartPointOut"]["events"]>[number];
+
+/** A forecast event as the balance chart read sends it. */
+export const chartEvent = (label: string, amount: string, over: Partial<ChartEvent> = {}): ChartEvent => ({
+  label,
+  amount,
+  overdue: false,
+  projected: false,
+  basis: null,
+  certainty: null,
+  range: null,
+  transaction_id: null,
+  payee: null,
+  schedule_id: null,
+  occurrence_date: null,
   ...over,
 });
+
+export type ChartDay = { date: string; value: string; events?: ChartEvent[]; low?: string; high?: string };
+
+/** A balance chart read (#1333). The fixture states every figure the
+ * server would send (nothing is worked out here): by default history Nov 1
+ * to Nov 3 (today), then a forecast from Nov 3: a dip on Nov 4 (Rent and
+ * Phone) and payday on Nov 5. `lowest` is the index of the marked point;
+ * `forecast: null` leaves the forecast out. */
+export function balanceChartOut({
+  history = [
+    ["2026-11-01", "100.0000"],
+    ["2026-11-02", "250.0000"],
+    ["2026-11-03", "200.0000"],
+  ],
+  forecast = [
+    { date: "2026-11-03", value: "200.0000" },
+    { date: "2026-11-04", value: "80.0000", events: [chartEvent("Rent", "-100.0000"), chartEvent("Phone", "-20.0000")] },
+    { date: "2026-11-05", value: "480.0000", events: [chartEvent("Payroll", "400.0000")] },
+  ],
+  lowest,
+  over = {},
+}: {
+  history?: [string, string][];
+  forecast?: ChartDay[] | null;
+  lowest?: number;
+  over?: Partial<Schemas["BalanceChartOut"]>;
+} = {}): Schemas["BalanceChartOut"] {
+  const owed = over.owed ?? false;
+  const points: Schemas["BalanceChartPointOut"][] = [
+    ...history.map(([date, value]) => ({ date, value, forecast: false })),
+    ...(forecast ?? []).map((d) => ({
+      date: d.date,
+      value: d.value,
+      forecast: true,
+      low: d.low ?? null,
+      high: d.high ?? null,
+      scheduled: d.events?.length ?? 0,
+      events: d.events ?? [],
+    })),
+  ];
+  const lowIndex = lowest ?? (forecast ? history.length + 1 : 0);
+  const low = points[lowIndex];
+  const markers: Schemas["BalanceChartMarkerOut"][] = [
+    { kind: owed ? "most_owed" : "lowest", date: low.date, value: low.value, index: lowIndex, forecast: low.forecast },
+  ];
+  if (forecast) markers.push({ kind: "today", date: history[history.length - 1][0], index: history.length - 1 });
+  points.forEach((p, index) => {
+    if (p.scheduled) markers.push({ kind: "scheduled", date: p.date, index, count: p.scheduled });
+  });
+  const last = forecast?.[forecast.length - 1];
+  return {
+    account_id: "a-1",
+    currency: "USD",
+    owed,
+    today: forecast ? forecast[0].date : history[history.length - 1][0],
+    history: "3m",
+    forecast: forecast ? 30 : null,
+    method: "postings",
+    first_activity: history[0][0],
+    // A long history: every window is offered (#1208).
+    ranges: ["1m", "3m", "6m", "ytd", "1y", "5y", "10y", "all"],
+    points,
+    markers,
+    alerts: [],
+    tiles: {
+      change: "100.0000",
+      change_pct: "100.00",
+      opening: { date: history[0][0], value: history[0][1] },
+      current: history[history.length - 1][1],
+      lowest: { date: low.date, value: low.value, forecast: low.forecast, below_minimum: null, over_limit: null },
+      at_end: last ? { date: last.date, value: last.value } : null,
+    },
+    footnote: forecast
+      ? { scheduled_count: 2, flat: false, banded: false, suggestions_open: 0, matches_pending: 0, could_dip: null }
+      : null,
+    ...over,
+  };
+}
+
+/** A route for the balance chart read answering what each call asks for:
+ * its history window, and a flat forecast when it asks for one. */
+export const balanceChartRoute = (init: CallInit) => {
+  const query = (init.params?.query ?? {}) as { history?: string; forecast?: number };
+  const days = query.forecast ?? null;
+  const chart = balanceChartOut({
+    forecast: days == null ? null : [{ date: "2026-11-03", value: "200.0000" }, { date: "2026-11-04", value: "200.0000" }],
+    lowest: 0,
+    over: { history: (query.history ?? "1y") as Schemas["BalanceChartOut"]["history"], forecast: days },
+  });
+  if (chart.footnote) chart.footnote = { ...chart.footnote, scheduled_count: 0, flat: true };
+  if (days != null) chart.tiles = { ...chart.tiles, at_end: null };
+  return { data: chart, status: 200 };
+};
 
 /** A brokerage account's holdings table (#595): two lines and some cash. */
 export const holdingsSummaryOut = (
@@ -542,6 +650,57 @@ export const holdingLine = (
   kind: "security",
   ...over,
 });
+
+/** One account in GET /holdings/portfolio (#1343). */
+export const portfolioAccountOut = (
+  over: Partial<Schemas["PortfolioAccountOut"]> = {},
+): Schemas["PortfolioAccountOut"] => {
+  const { lines, ...summary } = holdingsSummaryOut();
+  return {
+    ...summary,
+    name: "Example Brokerage",
+    path: "assets.example_brokerage",
+    currency: "USD",
+    investment_kind: "brokerage",
+    investment_group: "brokerage",
+    tax_treatment: "taxable",
+    feed_provider: "simplefin",
+    lines: lines.map((line) => ({ ...line, manual_price: false, short_term_gain: null, long_term_gain: null })),
+    unvested: [],
+    ...over,
+  };
+};
+
+/** GET /holdings/portfolio (#684, #1343): the accounts given, one section
+ * per account group, totals per currency. */
+export const portfolioOut = (
+  accounts: Schemas["PortfolioAccountOut"][] = [portfolioAccountOut()],
+  over: Partial<Schemas["PortfolioOut"]> = {},
+): Schemas["PortfolioOut"] => {
+  const groups = (["brokerage", "retirement", "other"] as const).filter((g) =>
+    accounts.some((a) => a.investment_group === g),
+  );
+  return {
+    as_of: "2026-11-20",
+    totals: [{ currency: "USD", market_value: "1900.0000", cash: "500.0000", total: "2400.0000" }],
+    accounts,
+    lines: accounts.reduce((n, a) => n + a.lines.length, 0),
+    stale_price: 0,
+    no_price: 0,
+    unpriceable: 0,
+    groups: [...groups],
+    group_by: "account",
+    sections: groups.map((key) => ({
+      key,
+      account_ids: accounts.filter((a) => a.investment_group === key).map((a) => a.account_id),
+      currency: "USD",
+      total: "2400.0000",
+      unrealized_gain: "400.0000",
+      holdings: [],
+    })),
+    ...over,
+  };
+};
 
 /* Budgets (#706). Money in decimal strings, as the API sends it. */
 
@@ -670,13 +829,14 @@ const ATTENTION_TYPES: [string, string, Schemas["AttentionTypeOut"]["level"], st
   ["reconciliation_adjustments", "Reconciliation adjustments", "problem", "A reconcile posted a difference nobody has explained or accepted.", [], []],
   ["bank_connections", "Bank connections", "problem", "A bank login needs you: sign in again at SimpleFIN Bridge.", [], []],
   ["rules_to_closed_accounts", "Rules to closed accounts", "problem", "An active rule sends rows to an account that is closed, so it files nothing. Reopen the account or change the rule.", [], []],
-  ["payment_variations", "Payment variations", "decide", "A scheduled payment came in different from the plan.", ["match"], ["match"]],
+  ["payment_variations", "Confirm matches", "decide", "Compare bank transactions with their planned payments before confirming.", ["match"], ["match"]],
   ["possible_transfers", "Possible transfers", "decide", "Bank transactions that may be one movement between your accounts, or the other side of a split's account line.", ["transfer_pair", "split_backing"], ["transfer_pair", "split_backing"]],
   ["split_entries", "Split entries to merge", "decide", "A bank row that equals several split lines counted before it came. Review them and merge the row with the lines it covers.", [], []],
   ["uncategorized", "Uncategorized transactions", "decide", "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.", [], []],
   ["recommended_schedules", "Recommended scheduled transactions", "recommended", "Repeating payments Purser found, to add to your forecast.", ["schedule"], ["schedule"]],
   ["category_rules", "Category rules", "recommended", "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.", ["split", "transfer_link", "trade_rule"], ["split", "transfer_link", "trade_rule"]],
   ["uncategorized_other", "Other uncategorized transactions", "recommended", "Transactions with no category that need no review, such as imported history. Categorize them for complete reports.", [], []],
+  ["stale_prices", "Stale prices", "recommended", "Holdings still valued at an old price, so the account's value and net worth may be off. Record a newer price.", [], []],
   ["confirmed_automatically", "Confirmed automatically", "done", "Settled by a schedule's rule, or attached to its split line, in the last 7 days. Nothing to decide.", [], ["auto_confirmed"]],
 ];
 const ATTENTION_LEVELS: [Schemas["AttentionLevelOut"]["key"], string, string][] = [
@@ -878,24 +1038,399 @@ export const mergeOut = (over: Partial<Schemas["MergeOut"]> = {}): Schemas["Merg
   ...over,
 });
 
-/** The Overview's net worth history (#1208): a year of history, every
- * window up to 1Y offered, opened at 1Y. */
-export const netWorthHistoryOut = (
-  over: Partial<Schemas["NetWorthHistoryOut"]> = {},
-): Schemas["NetWorthHistoryOut"] => ({
+/** The net worth chart read (#1333): the history above with today's
+ * figures; the tile values may be given at the top level. */
+export const netWorthChartOut = ({
+  change = "120.2000",
+  change_pct = "12.02",
+  net_worth = "1120.3000",
+  assets = "1500.0000",
+  liabilities = "-380.0000",
+  ...over
+}: Partial<Schemas["NetWorthChartOut"]> & Partial<Schemas["NetWorthChartOut"]["tiles"]> = {}): Schemas["NetWorthChartOut"] => ({
+  today: "2026-11-17",
   range: "1y",
   start: "2025-11-17",
   end: "2026-11-17",
-  interval_days: 1,
   history_start: "2024-06-09",
   ranges: ["1m", "3m", "6m", "ytd", "1y", "all"],
   points: [
-    { date: "2025-11-17", net_worth: "1000.1000" },
-    { date: "2026-05-17", net_worth: "900.0000" },
-    { date: "2026-11-17", net_worth: "1120.3000" },
+    { date: "2025-11-17", value: "1000.1000" },
+    { date: "2026-05-17", value: "900.0000" },
+    { date: "2026-11-17", value: "1120.3000" },
   ],
-  current: "1120.3000",
-  change: "120.2000",
-  change_pct: "12.02",
+  tiles: { net_worth, assets, liabilities, change, change_pct },
+  ...over,
+});
+
+/** The budget chart read (#1333) a server would send for `status`: a bar
+ * per top-most line, grouped as spending, income and yearly lines, named by
+ * `name`. A stand-in for the server in page tests. */
+export function budgetChartOut(
+  status: Schemas["BudgetStatusOut"],
+  name: (path: string) => string = (path) => path,
+): Schemas["BudgetChartOut"] {
+  const bar = (l: Schemas["BudgetStatusLineOut"]): Schemas["BudgetChartBarOut"] => ({
+    category: l.category,
+    name: name(l.category),
+    kind: l.kind,
+    period: l.period,
+    budget: l.budget,
+    actual: l.actual,
+    variance: l.variance,
+    scheduled_remaining: l.scheduled_remaining ?? null,
+    expected_to_date: l.expected_to_date ?? null,
+    state: l.state,
+  });
+  const monthly = status.lines.filter((l) => l.top_most);
+  const groups: Schemas["BudgetChartGroupOut"][] = [
+    { kind: "expense" as const, label: "Spending", bars: monthly.filter((l) => l.kind === "expense").map(bar) },
+    { kind: "income" as const, label: "Income", bars: monthly.filter((l) => l.kind === "income").map(bar) },
+    { kind: "yearly" as const, label: "Yearly lines, year to date", bars: status.yearly_lines.filter((l) => l.top_most).map(bar) },
+  ].filter((g) => g.bars.length > 0);
+  const bars = groups.flatMap((g) => g.bars);
+  return {
+    budget_id: status.budget.id,
+    view: status.view,
+    period: status.period,
+    start: status.start,
+    end: status.end,
+    paced: status.paced,
+    groups,
+    counts: {
+      bars: bars.length,
+      over: bars.filter((b) => b.kind === "expense" && b.state === "over").length,
+      projected_over: bars.filter((b) => b.kind === "expense" && b.state === "projected_over").length,
+    },
+    legend: {
+      scheduled: bars.some((b) => b.scheduled_remaining != null && !/^-|^0(\.0*)?$/.test(b.scheduled_remaining)),
+      paced: bars.some((b) => b.expected_to_date != null),
+    },
+  };
+}
+
+/** GET /investments/performance for a synthetic portfolio (#1344): $10,000
+ * at the start, $6,000 added, a gain of $1,234.56, against SPY. Every figure
+ * is the server's, already consistent. */
+export const performanceOut = (
+  over: Partial<Schemas["InvestmentPerformanceOut"]> = {},
+): Schemas["InvestmentPerformanceOut"] => ({
+  scope: { kind: "all", account_ids: ["a-1", "a-2"] },
+  period: { start: "2025-11-21", end: "2026-11-20", opening_date: "2025-11-20", yearly: false },
+  figures: {
+    start_value: "10000.0000",
+    end_value: "17234.5600",
+    joined: "0.0000",
+    money_added: "6000.0000",
+    gain: "1234.5600",
+    income: "210.0000",
+    fees: "-12.0000",
+    market_gain: "1036.5600",
+    your_return: { value: "8.12", basis: "whole_period" },
+    investment_return: { value: "7.50" },
+    uncategorized: { rows: 0, money_in: "0.0000", money_out: "0.0000" },
+  },
+  steps: [
+    { kind: "start", amount: "10000.00" },
+    { kind: "added", amount: "6000.00" },
+    { kind: "market", amount: "1036.56" },
+    { kind: "income", amount: "210.00" },
+    { kind: "fees", amount: "-12.00" },
+    { kind: "end", amount: "17234.56" },
+  ],
+  benchmarks: [
+    {
+      symbol: "SPY", price_only: false, as_of: "2026-11-20", end_value: "17400.0000", gain: "1400.0000",
+      return: { value: "9.40", basis: "whole_period" }, difference_points: "-1.28", difference_value: "-165.4400",
+    },
+  ],
+  rows: [],
+  series: [
+    { date: "2025-11-20", value: "10000.0000", put_in: "10000.0000", gain: "0.0000", growth: "0", benchmarks: [["10000.0000", "0"]] },
+    { date: "2026-05-20", value: "13500.0000", put_in: "13000.0000", gain: "500.0000", growth: "0.031", benchmarks: [["13600.0000", "0.04"]] },
+    { date: "2026-11-20", value: "17234.5600", put_in: "16000.0000", gain: "1234.5600", growth: "0.075", benchmarks: [["17400.0000", "0.094"]] },
+  ],
+  ...over,
+});
+
+/** GET /prices/status with a provider and two benchmarks (#1344). */
+export const priceStatusOut = (over: Partial<Schemas["PriceStatusOut"]> = {}): Schemas["PriceStatusOut"] => ({
+  provider: "tiingo",
+  fallback_provider: "none",
+  crypto_provider: "none",
+  stale_days: 7,
+  last_fetched_at: null,
+  last_failure: null,
+  symbols: [],
+  benchmarks: [
+    { symbol: "SPY", price_only: false, price_as_of: "2026-11-20" },
+    { symbol: "VTI", price_only: false, price_as_of: "2026-11-20" },
+  ],
+  class_benchmarks: [],
+  ...over,
+});
+
+/** GET /investments/performance for one holding (#1344 D2): XLOT over a
+ * year, its own total return 12.5%, a $300.00 purchase on Jun 2, what it
+ * paid out to cash, and SPY beside it. Every figure is the server's. */
+export const holdingPerformanceOut = (
+  over: Partial<Schemas["InvestmentPerformanceOut"]> = {},
+): Schemas["InvestmentPerformanceOut"] => performanceOut({
+  scope: { kind: "holding", account_id: "broker", symbol: "XLOT", account_ids: ["broker"] },
+  period: { start: "2024-02-29", end: "2025-02-28", opening_date: "2024-02-28", yearly: false },
+  holding: {
+    gain_on_it: "48.0000",
+    money_added: "300.0000",
+    paid_out: "6.0000",
+    security_return: { value: "12.50", basis: "whole_period" },
+    return: { value: "11.80", basis: "whole_period" },
+    price_only: false,
+    changes: [{ date: "2024-06-02", amount: "300.0000" }],
+    benchmark_return: { value: "10.10", basis: "whole_period" },
+    security_vs_benchmark_points: "2.40",
+  },
+  benchmarks: [
+    {
+      symbol: "SPY", price_only: false, as_of: "2025-02-28", end_value: "470.0000", gain: "40.0000",
+      return: { value: "9.40", basis: "whole_period" }, difference_points: "2.40", difference_value: "8.0000",
+    },
+  ],
+  series: [
+    { date: "2024-02-28", value: "112.0000", put_in: "112.0000", gain: "0.0000", growth: "0", benchmarks: [["112.0000", "0"]], price: "14.0000", security_growth: "0" },
+    { date: "2024-06-02", value: "420.0000", put_in: "412.0000", gain: "8.0000", growth: "0.02", benchmarks: [["415.0000", "0.03"]], price: "15.0000", security_growth: "0.071" },
+    { date: "2025-02-28", value: "160.0000", put_in: "112.0000", gain: "48.0000", growth: "0.11", benchmarks: [["470.0000", "0.094"]], price: "20.0000", security_growth: "0.125" },
+  ],
+  ...over,
+});
+
+/** A synthetic scope: a 54/46 blend held in one account, a fund an agent
+ * classified held in two, a crypto symbol, eight unclassified funds and
+ * negative account cash (margin). */
+const mixPart = (over: Partial<components["schemas"]["MixPartOut"]>) => ({
+  symbol: "SYNTD", name: null, value: "0.0000", share: "0.0", weight: "100.0000", source: null,
+  origin: null, account_id: null, ...over,
+});
+
+const UNCLASSIFIED_FUNDS = Array.from({ length: 8 }, (_, i) => ({
+  symbol: `SYNU${i + 1}`, name: i === 0 ? "Example Target Retirement 2050 Trust" : null, value: "100.0000",
+}));
+
+export function allocationOut(over: Partial<components["schemas"]["AllocationOut"]> = {}): components["schemas"]["AllocationOut"] {
+  const cells = (values: [string, string, string], keys: string[], shares: [string, string, string]) =>
+    keys.map((key, i) => ({ key, value: values[i], share_of_class: values[i] === "0.0000" ? null : shares[i] }));
+  const TAX = ["taxable", "tax_deferred", "tax_free"];
+  const GROUP = ["brokerage", "retirement", "other"];
+  return {
+    as_of: "2026-11-17",
+    total: "11500.0000",
+    classes: [
+      { class: "us_stocks", value: "6000.0000", share: "52.2", bar_share: "50.8", holdings: 2, parts: [
+        mixPart({ symbol: "SYNTD", name: "Example Target Fund", value: "5400.0000", share: "47.0", weight: "54.0000",
+          source: "set", origin: "manual", account_id: "a-1" }),
+        mixPart({ symbol: "SYNTX", name: "Example Total Market", value: "600.0000", share: "5.2", source: "set", origin: "agent" }),
+      ] },
+      { class: "bonds", value: "4600.0000", share: "40.0", bar_share: "39.0", holdings: 1, parts: [
+        mixPart({ symbol: "SYNTD", name: "Example Target Fund", value: "4600.0000", share: "40.0", weight: "46.0000",
+          source: "set", origin: "manual", account_id: "a-1" }),
+      ] },
+      { class: "cash", value: "-300.0000", share: "-2.6", bar_share: null, holdings: 1, parts: [
+        mixPart({ symbol: null, value: "-300.0000", share: "-2.6", source: "cash" }),
+      ] },
+      { class: "crypto", value: "400.0000", share: "3.5", bar_share: "3.4", holdings: 1, parts: [
+        mixPart({ symbol: "COIN-USD", value: "400.0000", share: "3.5", source: "crypto", account_id: "a-2" }),
+      ] },
+      { class: "unclassified", value: "800.0000", share: "7.0", bar_share: "6.8", holdings: 8,
+        parts: UNCLASSIFIED_FUNDS.map((s) => mixPart({ ...s, share: "0.9" })) },
+    ],
+    unclassified: { value: "800.0000", share: "7.0", symbols: UNCLASSIFIED_FUNDS },
+    location: {
+      tax_treatment: [
+        { class: "us_stocks", cells: cells(["600.0000", "5400.0000", "0.0000"], TAX, ["10.0", "90.0", "0"]) },
+        { class: "bonds", cells: cells(["0.0000", "4600.0000", "0.0000"], TAX, ["0", "100.0", "0"]) },
+      ],
+      group: [
+        { class: "us_stocks", cells: cells(["600.0000", "5400.0000", "0.0000"], GROUP, ["10.0", "90.0", "0"]) },
+        { class: "bonds", cells: cells(["0.0000", "4600.0000", "0.0000"], GROUP, ["0", "100.0", "0"]) },
+      ],
+      totals: {
+        tax_treatment: TAX.map((key, i) => ({ key, value: ["1000.0000", "10500.0000", "0.0000"][i] })),
+        group: GROUP.map((key, i) => ({ key, value: ["1000.0000", "10500.0000", "0.0000"][i] })),
+      },
+    },
+    ...over,
+  } as components["schemas"]["AllocationOut"];
+}
+
+/** allocationOut with a target for the scope (#1347, decision 373): 60% US
+ * stocks, 30% bonds, 10% real estate. Real estate holds nothing, so it is a
+ * zero-value row; Unclassified has no target. The drifts in dollars and the
+ * unclassified value add up to 0, as the server's do. */
+export function allocationTargetOut(over: Partial<components["schemas"]["AllocationOut"]> = {}): components["schemas"]["AllocationOut"] {
+  const base = allocationOut();
+  const drift: Record<string, [string, string, string]> = {
+    us_stocks: ["60.0", "-7.8", "-900.0000"],
+    bonds: ["30.0", "10.0", "1150.0000"],
+    cash: ["0.0", "-2.6", "-300.0000"],
+    crypto: ["0.0", "3.5", "400.0000"],
+  };
+  const classes = base.classes.flatMap((c) => {
+    const [target_share, drift_points, drift_value] = drift[c.class] ?? [null, null, null];
+    const row = { ...c, target_share, drift_points, drift_value };
+    return c.class !== "cash" ? [row] : [row, {
+      class: "real_estate" as const, value: "0.0000", share: "0.0", bar_share: null, holdings: 0, parts: [],
+      target_share: "10.0", drift_points: "-10.0", drift_value: "-1150.0000",
+    }];
+  });
+  return {
+    ...base,
+    classes,
+    target: {
+      account_id: null, group: null, origin: "manual", updated_at: "2026-11-17T12:00:00Z",
+      mix: { us_stocks: "60.0000", bonds: "30.0000", real_estate: "10.0000" },
+    },
+    ...over,
+  } as components["schemas"]["AllocationOut"];
+}
+
+/** A synthetic mix over a year (#1345): three chart days, account cash
+ * negative (margin) on the last, so it has no `bar_share` there. */
+export function allocationHistoryOut(over: Partial<components["schemas"]["AllocationHistoryOut"]> = {}): components["schemas"]["AllocationHistoryOut"] {
+  const day = (date: string, total: string, classes: Record<string, [string, string | null, string | null]>) => ({
+    date, total,
+    classes: Object.fromEntries(Object.entries(classes).map(([c, [value, share, bar_share]]) => [c, { value, share, bar_share }])),
+  });
+  return {
+    period: { start: "2025-11-17", end: "2026-11-17", opening_date: "2025-11-16" },
+    clamped_from: null,
+    mixes: "today's mixes applied to past holdings",
+    points: [
+      day("2025-11-17", "10000.0000", { us_stocks: ["6000.0000", "60.0", "60.0"], bonds: ["3000.0000", "30.0", "30.0"], cash: ["1000.0000", "10.0", "10.0"] }),
+      day("2026-05-17", "10500.0000", { us_stocks: ["6300.0000", "60.0", "60.0"], bonds: ["3150.0000", "30.0", "30.0"], cash: ["1050.0000", "10.0", "10.0"] }),
+      day("2026-11-17", "11500.0000", {
+        us_stocks: ["6000.0000", "52.2", "50.8"], bonds: ["4600.0000", "40.0", "39.0"], cash: ["-300.0000", "-2.6", null],
+        crypto: ["400.0000", "3.5", "3.4"], unclassified: ["800.0000", "7.0", "6.8"],
+      }),
+    ],
+    end_shares: { us_stocks: "52.2", bonds: "40.0", cash: "-2.6", crypto: "3.5", unclassified: "7.0" },
+    ...over,
+  } as components["schemas"]["AllocationHistoryOut"];
+}
+
+/** GET /investments/tax (#1346): a taxable account with a sale, its lots,
+ * and a Roth IRA left out (synthetic). */
+export const taxSummaryOut = (over: Partial<Schemas["TaxSummaryOut"]> = {}): Schemas["TaxSummaryOut"] => ({
+  year: 2026,
+  years: [2026, 2025],
+  as_of: "2026-11-20",
+  accounts: [{ account_id: "a-1", name: "Index Brokerage", tax_treatment: "taxable" }],
+  left_out: [{ account_id: "a-9", name: "Roth IRA", tax_treatment: "tax_free" }],
+  sold: {
+    gain: "250.0000", short_term_gain: "50.0000", long_term_gain: "200.0000", unknown_term_gain: "0",
+    sales: 1, without_gain: 0, without_term: 0,
+  },
+  not_sold: { gain: "-80.0000", short_term_gain: "120.0000", long_term_gain: "-200.0000", lots: 3 },
+  income: { total: "46.0000", dividends: "40.0000", interest: "6.0000", uncategorized_rows: 0 },
+  losses: { gain: "-200.0000", short_term_gain: "0", long_term_gain: "-200.0000", lots: 1 },
+  excluded: { not_in_lot: [], over_count: [], without_lots: 0, no_cost_lots: 0, no_price_lots: 0 },
+  turning_long: [taxLotOut()],
+  ...over,
+});
+
+export const taxLotOut = (over: Partial<Schemas["TaxLotOut"]> = {}): Schemas["TaxLotOut"] => ({
+  lot_id: "lot-1",
+  account_id: "a-1",
+  account_name: "Index Brokerage",
+  position_id: "p-1",
+  symbol: "VTI",
+  acquired_on: "2025-12-21",
+  long_from: "2026-12-22",
+  quantity: "1",
+  cost_basis: "10.0000",
+  value: "30.0000",
+  gain: "20.0000",
+  term: "short",
+  ...over,
+});
+
+const termTotal = (over: Partial<Schemas["TaxTermTotalOut"]> = {}): Schemas["TaxTermTotalOut"] => ({
+  rows: 0, quantity: "0", proceeds: "0", cost_basis: "0", realized_gain: "0", wash_sale_adjustment: "0",
+  without_gain: 0, ...over,
+});
+
+export const taxSaleOut = (over: Partial<Schemas["TaxSaleOut"]> = {}): Schemas["TaxSaleOut"] => ({
+  id: "d-1",
+  disposition_id: "d-1",
+  event_id: "e-1",
+  capture_id: null,
+  origin: "event",
+  account_id: "a-1",
+  account_name: "Index Brokerage",
+  position_id: "p-1",
+  symbol: "VTI",
+  lot_id: "lot-a",
+  quantity: "5",
+  acquired_on: "2024-03-01",
+  disposed_on: "2026-06-01",
+  proceeds: "150.0000",
+  cost_basis: "50.0000",
+  realized_gain: "100.0000",
+  term: "long",
+  cost_source: "lot",
+  wash_sale_adjustment: null,
+  ...over,
+});
+
+export const taxSalesOut = (over: Partial<Schemas["TaxSalesOut"]> = {}): Schemas["TaxSalesOut"] => ({
+  year: 2026,
+  accounts: [{ account_id: "a-1", name: "Index Brokerage", tax_treatment: "taxable" }],
+  left_out: [],
+  sales: 1,
+  totals: {
+    short: termTotal({ rows: 1, quantity: "4", proceeds: "120.0000", cost_basis: "70.0000", realized_gain: "50.0000" }),
+    long: termTotal({ rows: 1, quantity: "5", proceeds: "150.0000", cost_basis: "50.0000", realized_gain: "100.0000" }),
+    unknown: termTotal(),
+  },
+  rows: [
+    taxSaleOut(),
+    taxSaleOut({ id: "d-2", disposition_id: "d-2", lot_id: "lot-b", quantity: "4", acquired_on: "2026-01-10",
+      proceeds: "120.0000", cost_basis: "70.0000", realized_gain: "50.0000", term: "short" }),
+  ],
+  total: 2,
+  next_cursor: null,
+  feed_accounts: [],
+  ...over,
+});
+
+export const taxHoldingOut = (over: Partial<Schemas["TaxHoldingOut"]> = {}): Schemas["TaxHoldingOut"] => ({
+  account_id: "a-1",
+  account_name: "Index Brokerage",
+  position_id: "p-1",
+  symbol: "VTI",
+  name: "Total Market Index",
+  quantity: "20",
+  market_value: "600.0000",
+  lot_count: 2,
+  lots_cost_basis: "700.0000",
+  lots_value: "600.0000",
+  short_term_gain: "100.0000",
+  long_term_gain: "-200.0000",
+  not_in_lot: "0",
+  over_count: "0",
+  lots_without_gain: 0,
+  ...over,
+});
+
+/** GET /investments/tax/unsold (#1346): what is not sold yet (synthetic). */
+export const taxUnsoldOut = (over: Partial<Schemas["TaxUnsoldOut"]> = {}): Schemas["TaxUnsoldOut"] => ({
+  view: "holding",
+  as_of: "2026-11-20",
+  accounts: [{ account_id: "a-1", name: "Index Brokerage", tax_treatment: "taxable" }],
+  left_out: [],
+  holdings: [taxHoldingOut()],
+  lots: [],
+  totals: { rows: 2, cost_basis: "700.0000", value: "600.0000", short_term_gain: "100.0000", long_term_gain: "-200.0000" },
+  total: 1,
+  next_cursor: null,
+  excluded: { not_in_lot: [], over_count: [], without_lots: 0, no_cost_lots: 0, no_price_lots: 0 },
   ...over,
 });

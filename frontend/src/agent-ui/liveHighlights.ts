@@ -1,5 +1,5 @@
 import { notifyManager, QueryClient, replaceEqualDeep, type QueryFilters } from "@tanstack/react-query";
-import type { Changed } from "./live";
+import type { Changed } from "../lib/live";
 
 export type HighlightRow = {
   type: string;

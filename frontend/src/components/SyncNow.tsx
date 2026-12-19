@@ -46,7 +46,7 @@ const SYNC_CHANGES = [
   "inventory",
   "accounts",
   "account",
-  "balance-history",
+  "balance-chart",
   "networth",
   "transactions",
   "transaction",

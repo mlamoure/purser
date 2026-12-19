@@ -453,6 +453,24 @@ def reconcile_vanished_pendings(
     return voided
 
 
+def _converted_by_its_match(session: Session, tx: Transaction) -> bool:
+    """Whether settling a transfer to an account with no feed made this
+    pending a transfer (#1299): its confirmed match carries to the posted
+    successor and converts that row (``replacement.take``), so the
+    conversion of a person's own ``[account]`` choice leaves it alone."""
+    from purser import matching, replacement, transfers
+
+    live = matching.live_match_on(session, tx)
+    return (
+        live is not None
+        and live.match.state == "confirmed"
+        and replacement.match_conversion(session, tx, live.match.id) is not None
+        # A transfer that holds joined bank rows follows the existing path,
+        # which checks that evidence before it carries anything.
+        and not transfers.has_linked_originals(session, tx.id)
+    )
+
+
 def void_pending(
     session: Session,
     tx: Transaction,
@@ -519,7 +537,9 @@ def void_pending(
     staged_here = staged is not None and successor is not None and successor.id in staged
     target = None
     posted = None
-    if linked_transfer is not None or transfers.is_transfer_shaped(tx):
+    if linked_transfer is not None or (
+        transfers.is_transfer_shaped(tx) and not _converted_by_its_match(session, tx)
+    ):
         assert account_id is not None
         transfer = linked_transfer or tx
         target = next(
@@ -624,6 +644,17 @@ def void_pending(
             tx.status = "void"
             if successor is not None:
                 tx.superseded_by = successor.id
+                from purser import memos
+
+                # A successor that did not take the pending's identity takes
+                # its memo (decision 413).
+                memos.carry(
+                    session,
+                    source=tx,
+                    survivor=successor,
+                    token_id=None,
+                    reason={"pending_id": str(tx.stable_id)},
+                )
             session.flush()
             balances.mark_dirty(session, tx.date)
             audit.record(
@@ -642,7 +673,13 @@ def void_pending(
             )
             if posted is not None:
                 assert target is not None
-                transfers.settle_pending_transfer(session, pending=tx, posted=posted, target=target)
+                transfers.settle_pending_transfer(
+                    session,
+                    pending=tx,
+                    posted=posted,
+                    target=target,
+                    carried=replacement.carried_conversion(session, tx, live),
+                )
             if successor is None or (target is not None and posted is None):
                 events.emit(
                     session,

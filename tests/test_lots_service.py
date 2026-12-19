@@ -413,8 +413,44 @@ class TestCaptureAndBasis:
 
 
 class TestEntryPointsKeepInvariants:
-    def test_sell_without_allocation_refused(self, db_session: Session) -> None:
+    def test_sell_without_allocation_draws_by_the_accounts_method(
+        self, db_session: Session
+    ) -> None:
+        """Every share is in a lot: the sale draws first in, the account's
+        default (decision 370)."""
         account, symbol = _three_lots(db_session)
+        sale = service.record_sale(
+            db_session,
+            account_ref=str(account.id),
+            symbol=symbol,
+            quantity=Decimal("1"),
+            price=Decimal("5"),
+            trade_date=today(),
+            proceeds_to="none",
+            token=None,
+        )
+        [row] = db_session.execute(
+            select(LotDisposition).where(LotDisposition.event_id == sale.event_id)
+        ).scalars()
+        position = _position(db_session, account, symbol)
+        assert row.lot_id == lots.resolve_lot(db_session, position, "R1")
+        assert row.method == "fifo"
+
+    def test_sell_with_shares_outside_every_lot_without_allocation_refused(
+        self, db_session: Session
+    ) -> None:
+        account, symbol = _three_lots(db_session)
+        position = _position(db_session, account, symbol)
+        service.record_event(
+            db_session,
+            position_id=position.id,
+            kind="buy",
+            occurred_on=today(),
+            quantity=Decimal("2"),
+            price=Decimal("5"),
+            unallocated=True,
+            token=None,
+        )
         with pytest.raises(service.LotRuleError) as exc:
             service.record_sale(
                 db_session,

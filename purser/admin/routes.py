@@ -10,18 +10,19 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import func, or_, select, text
 
 from purser import appsettings, audit, crypto, network
-from purser.admin import password, security, service, setup_code
+from purser.admin import grants, oauth, password, security, service, setup_code
 from purser.admin.auth import (
     SESSION_COOKIE,
     AdminSessionToken,
     AdminToken,
     CurrentToken,
-    SessionToken,
+    WebSessionToken,
 )
 from purser.admin.oidc import STATE_TTL_SECONDS, LoginAttempt, OidcClient, state_cookie
 from purser.admin.throttle import LoginThrottle, LoginThrottled
 from purser.config import get_settings
 from purser.db import DbSession
+from purser.live.topics import SETTINGS, TOKENS, WRITES, live, not_live
 from purser.models import ApiToken, EncryptionCanary, User
 
 auth_router = APIRouter(prefix="/auth", tags=["auth"])
@@ -178,6 +179,11 @@ class TokenCreated(TokenOut):
 # --------------------------------------------------------------------------
 
 
+def _device(request: Request) -> str:
+    """This browser's name as a signed-in device (#1330), e.g. "Firefox on Linux"."""
+    return grants.device_from_user_agent(request.headers.get("user-agent"))
+
+
 def _set_session_cookie(response: Response, raw: str) -> None:
     response.set_cookie(
         SESSION_COOKIE,
@@ -190,6 +196,7 @@ def _set_session_cookie(response: Response, raw: str) -> None:
 
 
 @auth_router.get("/setup/status")
+@live(TOKENS)
 def setup_status(session: DbSession) -> dict[str, bool]:
     """Public probe: does this instance still need first-run setup? The SPA
     routes to the wizard when true. Exposes nothing but the boolean."""
@@ -197,6 +204,7 @@ def setup_status(session: DbSession) -> dict[str, bool]:
 
 
 @auth_router.get("/methods")
+@live(SETTINGS, TOKENS)
 def auth_methods() -> AuthMethods:
     """Public probe: which sign-in methods the login page should offer.
     Password auth is always available; SSO reflects the effective OIDC state
@@ -303,7 +311,9 @@ def setup_first_admin(
         entity_id=user.id,
         after={"email": body.email, "ip": ip},
     )
-    login = service.login_with_password(session, email=body.email, password=body.password)
+    login = service.login_with_password(
+        session, email=body.email, password=body.password, device_name=_device(request)
+    )
     assert login is not None  # freshly created with this password
     session.commit()
     throttle.succeeded(attempt)
@@ -354,7 +364,9 @@ def login(body: LoginRequest, request: Request, session: DbSession, response: Re
             f"too many failed sign-in attempts; try again in {exc.retry_after} seconds",
             headers={"Retry-After": str(exc.retry_after)},
         ) from None
-    result = service.login_with_password(session, email=body.email, password=body.password)
+    result = service.login_with_password(
+        session, email=body.email, password=body.password, device_name=_device(request)
+    )
     if result is None:
         service.record_refused_login(session, email=body.email, ip=ip)
         session.commit()
@@ -368,6 +380,8 @@ def login(body: LoginRequest, request: Request, session: DbSession, response: Re
 
 @auth_router.post("/logout")
 def logout(token: CurrentToken, session: DbSession, response: Response) -> dict[str, str]:
+    """Sign out: the calling token is revoked, and with it the signed-in
+    device it belongs to (#1330)."""
     db_token = session.get(ApiToken, token.id)
     assert db_token is not None
     service.revoke_token(session, token=db_token, actor_token_id=token.id)
@@ -403,11 +417,13 @@ _PASSWORD_CHANGE_RESPONSES: dict[int | str, dict[str, Any]] = {
 def change_password(
     body: PasswordChange,
     request: Request,
-    token: SessionToken,
+    token: WebSessionToken,
     session: DbSession,
     response: Response,
 ) -> PasswordChanged:
-    """Change your own password (a signed-in person only; DESIGN decision 164).
+    """Change your own password (a person signed in to the web app in a
+    browser only; DESIGN decisions 164 and 378: a signed-in app gets 403
+    `browser_sign_in_required`, since the answer is a browser session).
 
     Needs the current password, checked under sign-in's throttle for your
     email and address (decision 59: 429 + `Retry-After` before any check). A
@@ -525,7 +541,7 @@ def redeem_password_reset(
         password.record_reset_refused(session, email=body.email, ip=ip)
         session.commit()
         raise HTTPException(status.HTTP_403_FORBIDDEN, password.REFUSED)
-    raw = service._mint_session(session, user, "password")
+    raw = service._mint_session(session, user, "password", device_name=_device(request))
     session.commit()
     throttle.succeeded(attempt)
     _set_session_cookie(response, raw)
@@ -539,6 +555,7 @@ class EncryptionKeyOut(BaseModel):
 
 
 @auth_router.get("/encryption-key")
+@not_live("secret")
 def encryption_key(token: AdminToken, session: DbSession) -> EncryptionKeyOut:
     """Reveal the encryption key ONCE, for the wizard's record-your-key step
     (the wizard holds an admin session right after POST /auth/setup). 410 Gone
@@ -573,6 +590,7 @@ def acknowledge_encryption_key(token: AdminToken, session: DbSession) -> dict[st
 
 
 @auth_router.get("/me")
+@live(TOKENS, SETTINGS)
 def me(token: CurrentToken, session: DbSession) -> dict[str, object]:
     user = session.get(User, token.user_id)
     assert user is not None
@@ -592,6 +610,7 @@ def me(token: CurrentToken, session: DbSession) -> dict[str, object]:
 
 
 @auth_router.get("/oidc/login")
+@not_live("sign-in step, not a read")
 def oidc_login() -> RedirectResponse:
     """Start an SSO sign-in: redirect to the provider with a fresh state,
     nonce and PKCE challenge, kept for the callback in a short-lived cookie."""
@@ -612,6 +631,7 @@ def oidc_login() -> RedirectResponse:
 
 
 @auth_router.get("/oidc/callback")
+@not_live("sign-in step, not a read")
 def oidc_callback(
     request: Request,
     session: DbSession,
@@ -647,12 +667,16 @@ def oidc_callback(
             email_verified=claims.get("email_verified") is True,
             display_name=name if isinstance(name, str) else None,
             allow_provision=eff.oidc_auto_provision,
+            device_name=_device(request),
         )
     except service.OidcLoginError as exc:
         session.commit()  # a refused relink leaves its audit row (#429, D2)
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
     session.commit()
-    response = RedirectResponse("/", status_code=status.HTTP_303_SEE_OTHER)
+    # A native client's sign-in that chose SSO resumes at its consent line
+    # (#1330): the authorize request is still waiting in this browser.
+    resume = oauth.CONSENT_PAGE if oauth.pending_request(request) is not None else "/"
+    response = RedirectResponse(resume, status_code=status.HTTP_303_SEE_OTHER)
     _set_session_cookie(response, raw)
     response.delete_cookie(
         cookie.name, path=cookie.path, secure=cookie.secure, httponly=True, samesite="lax"
@@ -666,6 +690,7 @@ def oidc_callback(
 
 
 @users_router.get("")
+@live(TOKENS)
 def list_users(token: AdminToken, session: DbSession) -> list[UserOut]:
     """Every user (admin scope). `password_reset_expires_at` says when a
     user's outstanding reset code lapses; it is always null on the caller's
@@ -842,6 +867,7 @@ def cancel_password_reset(
 
 
 @tokens_router.get("")
+@live(TOKENS)
 def list_tokens(
     token: CurrentToken,
     session: DbSession,
@@ -875,6 +901,11 @@ def list_tokens(
 
 @tokens_router.post("", status_code=status.HTTP_201_CREATED)
 def create_token(body: TokenCreate, token: AdminToken, session: DbSession) -> TokenCreated:
+    """Create an API token for the caller's user; the secret is in this
+    answer only. Needs the admin scope, from a browser signed in to the web
+    app or an admin API token: a signed-in app (a device signed in through
+    `/oauth/authorize`) gets `403` with `detail.code`
+    `browser_sign_in_required`, as on every admin route (decision 378)."""
     # Structural guarantee (DESIGN §9, issue #207): only an admin principal
     # mints tokens. A scope-subset rule alone let any leaked token mint
     # non-expiring clones of itself that survive the parent's revocation.
@@ -906,7 +937,7 @@ def revoke_token(token_id: uuid.UUID, token: CurrentToken, session: DbSession) -
     token without admin scope can revoke only itself: any other id gets the
     same 404 as an unknown one, so the answer reveals nothing."""
     row = session.get(ApiToken, token_id)
-    if row is None or not service.may_manage_token(token, row):
+    if row is None or not service.may_manage_token(session, token, row):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "token not found")
     service.revoke_token(session, token=row, actor_token_id=token.id)
     session.commit()
@@ -964,6 +995,7 @@ class AuditSessionPage(BaseModel):
 
 
 @audit_router.get("")
+@live(*WRITES)
 def list_audit(
     _: AdminToken,
     session: DbSession,
@@ -1035,6 +1067,7 @@ def list_audit(
 
 
 @audit_router.get("/sessions")
+@live(*WRITES)
 def list_audit_sessions(
     _: AdminToken,
     session: DbSession,

@@ -145,7 +145,7 @@ def observe(
             }
     for external_id, sf_account in by_id.items():
         account = mapped.get(external_id)
-        balance_date = drift.parse_balance_date(sf_account.get("balance-date"))
+        balance_date = drift.balance_day(sf_account.get("balance-date"))
         if account is None or balance_date is None:
             continue
         seen.balance_dates[str(external_id)] = balance_date.isoformat()
@@ -282,7 +282,7 @@ def _check(
     for external_id, stale in prev.stale.items():
         if external_id in now.stale or external_id not in by_id:
             continue  # still frozen, or not in this fetch (unmapped, closed, gone)
-        fresh = drift.parse_balance_date(by_id[external_id].get("balance-date"))
+        fresh = drift.balance_day(by_id[external_id].get("balance-date"))
         emit(
             "feed.recovered",
             {

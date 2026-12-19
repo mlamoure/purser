@@ -20,6 +20,7 @@ from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.feed.sync_window import ForecastUpdating, start_forecast_snapshot
 from purser.ledger import LedgerError, NotFoundError
+from purser.live.topics import FINANCE, LEDGER, SCHEDULES, live
 from purser.models import Schedule, ScheduleLine, Suggestion
 
 router = APIRouter(prefix="/schedules", tags=["schedules"])
@@ -516,6 +517,41 @@ class ForecastEventOut(BaseModel):
         default=None,
         description="an estimated amount's band; null when fixed, overridden or stated",
     )
+    payee: str | None = Field(
+        default=None,
+        description="the payee's name; null when there is none (a transfer). `label` is the "
+        "row's description, which a schedule writes from its memo, payee or other account",
+    )
+    schedule_id: uuid.UUID | None = Field(
+        default=None,
+        description="the schedule the occurrence belongs to; null for a one-off expected row",
+    )
+    occurrence_date: date_value_type | None = Field(
+        default=None,
+        description=(
+            "the rule slot it fills (null for a one-off expected row): with schedule_id it "
+            "names the occurrence as the schedule's instances list it, and addresses a "
+            "projected slot (/schedules/{schedule_id}/occurrences/{occurrence_date}/certainty); an "
+            "instance's transaction_id names it as Needs attention does (#1442)"
+        ),
+    )
+
+
+def forecast_event_out(e: core_forecasting.ForecastEvent) -> ForecastEventOut:
+    """One forecast event as ``/forecast`` and the balance chart read send it."""
+    return ForecastEventOut(
+        label=e.label,
+        amount=e.amount,
+        transaction_id=e.transaction_id,
+        projected=e.projected,
+        overdue=e.overdue,
+        basis=e.basis,
+        certainty=e.certainty,
+        range=ForecastRangeOut(low=e.range[0], high=e.range[1]) if e.range is not None else None,
+        payee=e.payee,
+        schedule_id=e.schedule_id,
+        occurrence_date=e.occurrence_date,
+    )
 
 
 class ForecastDayOut(BaseModel):
@@ -569,6 +605,15 @@ class ForecastOut(BaseModel):
     )
     optimistic_low: ForecastPointOut | None = Field(
         default=None, description="the minimum of the optimistic series; null without a band"
+    )
+    opening_shortfall: bool = Field(
+        default=False,
+        description=(
+            "today's opening balance (start_balance, before what is due today) is already "
+            "below the floor (min_balance, else zero; not for a credit card). first_shortfall "
+            "reads day 0 onward, so an account overdrawn now with a deposit due today has "
+            "this and no first_shortfall"
+        ),
     )
 
 
@@ -685,6 +730,7 @@ def create_schedule(
         )
     ],
 )
+@live(SCHEDULES, LEDGER)
 def list_schedules(
     token: ReadToken,
     session: DbSession,
@@ -731,6 +777,7 @@ class PayeeMatchPreview(BaseModel):
     "/payee-match-preview",
     dependencies=[disclose(Emits(payee=True, description=("rows[].description",)))],
 )
+@live(SCHEDULES, LEDGER)
 def payee_match_preview(
     token: ReadToken,
     session: DbSession,
@@ -809,6 +856,7 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
         )
     ],
 )
+@live(SCHEDULES, LEDGER)
 def get_schedule(schedule_id: uuid.UUID, token: ReadToken, session: DbSession) -> ScheduleDetail:
     """The rule plus its live instances (oldest first; overdue flagged)."""
     try:
@@ -1049,6 +1097,9 @@ def record_statement_balance(
                 ),
                 amount=(
                     "days[].events[].amount",
+                    # The band's edges are the schedule's past amounts (#1446),
+                    # as the purser://forecast resource withholds them.
+                    "days[].events[].range",
                     "days[].events[].certainty.amount.value",
                     "days[].events[].certainty.amount.evidence_value",
                     "days[].events[].certainty.original.amount",
@@ -1059,6 +1110,7 @@ def record_statement_balance(
         )
     ],
 )
+@live(*FINANCE)
 def forecast(
     token: ReadToken,
     session: DbSession,
@@ -1103,28 +1155,13 @@ def forecast(
                 balance=d.balance,
                 low=d.low,
                 high=d.high,
-                events=[
-                    ForecastEventOut(
-                        label=e.label,
-                        amount=e.amount,
-                        transaction_id=e.transaction_id,
-                        projected=e.projected,
-                        overdue=e.overdue,
-                        basis=e.basis,
-                        certainty=e.certainty,
-                        range=(
-                            ForecastRangeOut(low=e.range[0], high=e.range[1])
-                            if e.range is not None
-                            else None
-                        ),
-                    )
-                    for e in d.events
-                ],
+                events=[forecast_event_out(e) for e in d.events],
             )
             for d in fc.days
         ],
         pessimistic_low=point(fc.pessimistic_low),
         optimistic_low=point(fc.optimistic_low),
+        opening_shortfall=fc.opening_shortfall,
     )
 
 
@@ -1147,6 +1184,7 @@ def forecast(
         )
     ],
 )
+@live(SCHEDULES, LEDGER)
 def get_occurrence_certainty(
     transaction_id: uuid.UUID, token: ReadToken, session: DbSession
 ) -> occurrences.CertaintyOut:
@@ -1209,6 +1247,7 @@ def update_occurrence_certainty(
         )
     ],
 )
+@live(SCHEDULES, LEDGER)
 def get_slot_certainty(
     schedule_id: uuid.UUID,
     occurrence_date: date_value_type,

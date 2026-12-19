@@ -1,33 +1,31 @@
 ---
 title: Quickstart
-description: From a compose file to a connected AI agent in three steps.
+description: Start the server, set up your accounts and choose a Purser app.
 ---
 
-This tutorial takes a fresh machine to a running Purser with your AI agent
-connected over MCP.
+You'll start Purser with Docker Compose and finish setup in your browser.
+If you'd like your AI agent to handle the installation, send it
+[Set up Purser with your AI](../ai-setup/).
 
-**Rather have your AI do it?** Hand your agent
-[Set up Purser with your AI](../ai-setup/): it runs the same steps and tells
-you exactly when it needs you.
+Before you begin, install Docker with Compose and curl on a Linux machine
+(amd64 or arm64) or an Apple silicon Mac. Our [Docker on macOS
+guide](../../how-to/macos-uvx/) includes an installation script. Compose
+downloads a ready-to-run image.
 
-**You need:** Docker with Compose on linux/amd64 or linux/arm64 and curl. On a
-Mac without Docker, [Docker on macOS](../../how-to/macos-uvx/) has a script
-that installs it;
-optionally, for live bank data, a [SimpleFIN Bridge](https://bridge.simplefin.org/)
-account. You do not need Git, and nothing is built: Compose pulls the published
-image.
+Bank sync is optional. For live bank data, have your
+[SimpleFIN Bridge](https://bridge.simplefin.org/) setup token handy.
 
 ## 1. Download the compose file and generate the encryption key
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.5/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.6/docker-compose.yml
 docker compose pull
-docker run --rm ghcr.io/mlamoure/purser:v2026.12.5 keygen
+docker run --rm ghcr.io/mlamoure/purser:v2026.12.6 keygen
 ```
 
-The compose file belongs to the latest release, 2026.12.5, and names its image,
-`ghcr.io/mlamoure/purser:v2026.12.5` (linux/amd64 and linux/arm64). Every
+The compose file belongs to the latest release, 2026.12.6, and names its image,
+`ghcr.io/mlamoure/purser:v2026.12.6` (linux/amd64 and linux/arm64). Every
 release publishes its own at the same address under its tag (`vYYYY.M.PATCH`).
 The last command generates a key without starting the app or connecting
 to the database.
@@ -86,8 +84,7 @@ everything else:
    token and shows the exact steps for your client, with the address and
    token filled in: Claude Code, Claude Desktop, Codex, Gemini, OpenClaw or
    any other MCP client. That scope pair lets your agent
-   act for you: every write it makes is recorded in the audit log and can be
-   reversed, and when it acts on its own idea it proposes instead.
+   act for you: you can review its changes in the audit log.
 
 SimpleFIN setup tokens come from your SimpleFIN Bridge account page and are
 one-time secrets — paste them only into the wizard, never into a chat.
@@ -103,6 +100,16 @@ mapping its accounts, connecting an agent), each with the reason and a link to
 where it gets done. The card disappears once everything is done, or when you
 dismiss it. A bank account that arrives after setup is not part of this card:
 the Overview lists it separately until you map or ignore it.
+
+## 4. Choose your app
+
+On a Linux desktop, we recommend trying the
+[Purser for Linux early preview](../../how-to/clients/). The guide walks
+you through installing the app and connecting it to the server you just
+set up. Your accounts are ready there too.
+
+Prefer a browser? Bookmark the address you used in step 3. The full web
+app is included with Purser. **Purser for Mac is coming soon.**
 
 ## Balances match your bank from the start
 

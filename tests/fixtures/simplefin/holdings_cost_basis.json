@@ -1,0 +1,94 @@
+{
+  "accounts": [
+    {
+      "balance": "2500.00",
+      "currency": "USD",
+      "holdings": [
+        {
+          "cost_basis": "200.00",
+          "currency": "USD",
+          "description": "Total basis with a purchase price",
+          "id": "h-total",
+          "market_value": "250.00",
+          "purchase_price": "20.00",
+          "shares": "10",
+          "symbol": "TOTL"
+        },
+        {
+          "cost_basis": "320.00",
+          "currency": "USD",
+          "description": "Total basis, purchase price of the last buy",
+          "id": "h-last-buy",
+          "market_value": "520.00",
+          "purchase_price": "50.00",
+          "shares": "10",
+          "symbol": "LAST"
+        },
+        {
+          "cost_basis": "12.50",
+          "currency": "USD",
+          "description": "Per-share basis, purchase price sent too",
+          "id": "h-per-share-priced",
+          "market_value": "600.00",
+          "purchase_price": "12.50",
+          "shares": "40",
+          "symbol": "PSPP"
+        },
+        {
+          "cost_basis": "30.00",
+          "currency": "USD",
+          "description": "Per-share basis, no purchase price",
+          "id": "h-per-share-bare",
+          "market_value": "320.00",
+          "shares": "8",
+          "symbol": "PSNP"
+        },
+        {
+          "currency": "USD",
+          "description": "No basis at all",
+          "id": "h-no-basis",
+          "market_value": "100.00",
+          "shares": "5",
+          "symbol": "NOBS"
+        },
+        {
+          "currency": "USD",
+          "description": "Purchase price, no cost basis",
+          "id": "h-price-only",
+          "market_value": "110.00",
+          "purchase_price": "25.00",
+          "shares": "4",
+          "symbol": "PONL"
+        }
+      ],
+      "id": "Demo Brokerage",
+      "name": "Demo Brokerage",
+      "org": {
+        "name": "Demo Broker"
+      },
+      "transactions": []
+    },
+    {
+      "balance": "9900.00",
+      "currency": "USD",
+      "holdings": [
+        {
+          "cost_basis": "1.00",
+          "currency": "USD",
+          "description": "Another account's holding of the same symbol",
+          "id": "h-other",
+          "market_value": "9900.00",
+          "shares": "99",
+          "symbol": "TOTL"
+        }
+      ],
+      "id": "Other Brokerage",
+      "name": "Other Brokerage",
+      "org": {
+        "name": "Demo Broker"
+      },
+      "transactions": []
+    }
+  ],
+  "errors": []
+}

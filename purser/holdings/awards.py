@@ -609,6 +609,7 @@ def record_vest(
     token: ApiToken | None,
     dry_run: bool = False,
     today: date | None = None,
+    batch: bool = False,
 ) -> VestOutcome:
     """Record a vest of ``award`` (decision 107).
 
@@ -623,9 +624,14 @@ def record_vest(
     - Otherwise a ``vest`` event adds the net shares and opens their lot
       (basis: the fair market value per share; ``lot_ref`` its reference),
       whatever lots that day already holds (decision 191).
+    - ``batch``: one item of an all-or-nothing batch of position events
+      (decision 368), whose checks and projection run once after its last
+      item.
     """
     today = today or clock.ledger_today()
     found = resolve_award(session, award=award, account=account)
+    # The symbol before the account (#415, decision 340): a new position.
+    projection.share_symbols(session, [found.symbol])
     acct = projection.lock_account(session, found.account_id)
     session.refresh(found)
     if vest_date > today:
@@ -651,8 +657,16 @@ def record_vest(
             "every unit of this vest was withheld: it delivers no shares, so there is no lot "
             "to open or link"
         )
-    if net > 0:
+    if net > 0 and lot is None:
+        if acct.holdings_source != "manual":
+            raise LedgerError(
+                f"{acct.path} takes its holdings from the feed, which already holds this vest's "
+                "shares: capture the broker's lot list (upsert_lots), then record the vest "
+                "linking its lot (lot)"
+            )
         holdings.require_manual(acct)
+    elif net > 0:
+        holdings.require_lot_account(acct)
     if fmv is not None:
         fmv = holdings.checked(core.check_price, fmv, "fmv")
     if lot is not None and lot_ref is not None:
@@ -739,6 +753,7 @@ def record_vest(
                 source_note=source_note,
                 token=token,
                 today=today,
+                batch=batch,
             )
             assert written.lot is not None
             lot_id = written.lot.id
@@ -1010,15 +1025,20 @@ def update_award(
     cancelled_quantity: Decimal | None = None,
     granted_quantity: Decimal | None = None,
     note: str | None = None,
+    plan: str | None = None,
+    plan_set: bool = False,
     token: ApiToken | None,
 ) -> Award:
-    """Correct an award's granted or cancelled units (audited)."""
+    """Correct an award's granted or cancelled units, or name it (audited).
+    ``plan`` applies when ``plan_set`` (None or blank clears it): the name is
+    then the person's, and a later capture keeps it (decision 337)."""
     award = get_award(session, award_id)
     projection.lock_account(session, award.account_id)
     session.refresh(award)
     before = {
         "granted_quantity": plain(award.granted_quantity),
         "cancelled_quantity": plain(award.cancelled_quantity),
+        **({"plan": "set" if award.plan else None} if plan_set else {}),
     }
     granted = Decimal(award.granted_quantity)
     cancelled = Decimal(award.cancelled_quantity)
@@ -1030,11 +1050,15 @@ def update_award(
         cancelled = holdings.checked(core.check_quantity, cancelled_quantity, "cancelled_quantity")
     if cancelled > granted:
         raise LedgerError("cancelled units cannot exceed granted units")
-    check_entitlement(session, award, granted=granted, cancelled=cancelled)
+    if granted_quantity is not None or cancelled_quantity is not None:
+        check_entitlement(session, award, granted=granted, cancelled=cancelled)
     award.granted_quantity = granted
     award.cancelled_quantity = cancelled
     if note is not None:
         award.note = note or None
+    if plan_set:
+        award.plan = holdings.checked(lotbook.person_plan, plan)
+        award.plan_set_by_person = True
     award.updated_at = func.now()
     session.flush()
     audit.record(
@@ -1048,6 +1072,8 @@ def update_award(
             "granted_quantity": plain(granted),
             "cancelled_quantity": plain(cancelled),
             "note": award.note,
+            # The name is narrative (encrypted at rest): set or cleared only.
+            **({"plan": "set" if award.plan else None} if plan_set else {}),
         },
     )
     events.emit(

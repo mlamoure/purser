@@ -13,6 +13,8 @@
  *   directly reaches the REST route of that path, not the Purser UI.
  * - `/?attention=feed&account=<id>` forwards to that account's page with its
  *   feed settings in view (a sign change's item, #638).
+ * - `/?attention=holdings&account=<id>` forwards to that account's Holdings
+ *   tab (a stale prices item, #1457).
  * - `/?attention=transactions&q=<search>[&account=<id>]` forwards to the
  *   Transactions page with that search (Other uncategorized transactions,
  *   #796): a browser that loads `/transactions` directly reaches the REST
@@ -63,6 +65,18 @@ export function feedSettingsRedirect(params: URLSearchParams): string | null {
   return `/accounts/${encodeURIComponent(account)}?feed_settings=1`;
 }
 
+/** An account's Holdings tab. */
+export const holdingsTabPath = (accountId: string) =>
+  `/accounts/${encodeURIComponent(accountId)}?tab=holdings`;
+
+/** Where a holdings link forwards: the account's Holdings tab, or null for
+ * any other link. */
+export function holdingsRedirect(params: URLSearchParams): string | null {
+  const account = params.get("account");
+  if (params.get("attention") !== "holdings" || !account) return null;
+  return holdingsTabPath(account);
+}
+
 /** Where a transactions link forwards: the Transactions page with the
  * link's search and account, or null for any other link. */
 export function transactionsRedirect(params: URLSearchParams): string | null {
@@ -78,11 +92,16 @@ export function transactionsRedirect(params: URLSearchParams): string | null {
 
 /** Where a Dashboard link with `attention=` forwards: the register for a
  * review link with an account, the account's feed settings for a feed link,
- * the Transactions page for a transactions link, else the Needs attention
+ * the account's Holdings tab for a holdings link, the Transactions page for
+ * a transactions link, else the Needs attention
  * page with that key as its type (and the card kept); null for a plain
  * Dashboard visit. */
 export function attentionRedirect(params: URLSearchParams): string | null {
-  const review = reviewRedirect(params) ?? feedSettingsRedirect(params) ?? transactionsRedirect(params);
+  const review =
+    reviewRedirect(params) ??
+    feedSettingsRedirect(params) ??
+    holdingsRedirect(params) ??
+    transactionsRedirect(params);
   if (review) return review;
   const key = params.get("attention");
   return key ? attentionPath(key, params.get("card")) : null;

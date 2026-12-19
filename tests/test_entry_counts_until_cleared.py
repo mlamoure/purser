@@ -1242,10 +1242,13 @@ def test_stale_confirmation_respects_the_first_commit(
     if enter_first:
         entered = client.post(f"/expected/{entry}/enter")
         assert entered.status_code == 200, entered.text
+        # The pair is the entered transfer's two sides: confirming it joins
+        # both rows to that transfer (decision 404), as the pass would.
         confirmed = client.post("/matching/confirm-transfer", json=pair)
-        assert confirmed.status_code == 422, confirmed.text
+        assert confirmed.status_code == 200, confirmed.text
+        assert confirmed.json()["merged_transaction_id"] == entry
         with _session() as session:
-            assert transfers.auto_link_pass(session)["transfers_absorbed"] == 2
+            assert transfers.auto_link_pass(session)["transfers_absorbed"] == 0
             session.commit()
     else:
         confirmed = client.post("/matching/confirm-transfer", json=pair)

@@ -17,7 +17,7 @@ carries one is written that way.
 import logging
 import sys
 import traceback
-from typing import Any
+from typing import Any, TextIO
 
 import structlog
 
@@ -154,10 +154,53 @@ class DatabaseErrorFilter(logging.Filter):
         return True
 
 
-def configure_logging(level: str = "INFO") -> None:
+# Where log lines go (#1223): stdout for the long-running `serve` and `worker`
+# (container log collectors read it, and some platforms mark stderr lines as
+# errors), stderr for a one-shot CLI command, whose stdout is its answer. The
+# stream is looked up when each line is written: a process that swaps
+# sys.stdout or sys.stderr (a test runner, a CLI under a test) never leaves a
+# logger writing to a stream since closed, and a logger structlog has cached
+# follows the latest configure_logging.
+_to_stderr = False
+
+
+def _stream() -> TextIO:
+    return sys.stderr if _to_stderr else sys.stdout
+
+
+class _PrintLogger(structlog.PrintLogger):
+    """structlog's PrintLogger, printing to ``_stream()`` of the moment."""
+
+    def msg(self, message: str) -> None:
+        with self._lock:
+            print(message, file=_stream(), flush=True)
+
+    log = debug = info = warn = warning = msg
+    fatal = failure = err = error = critical = exception = msg
+
+
+class _StreamHandler(logging.StreamHandler):  # type: ignore[type-arg]
+    """The stdlib side of the same: writes to ``_stream()`` of the moment."""
+
+    @property
+    def stream(self) -> TextIO:
+        return _stream()
+
+    @stream.setter
+    def stream(self, _value: object) -> None:
+        pass
+
+
+def configure_logging(level: str = "INFO", *, stderr: bool = False) -> None:
+    """Configure structlog and the stdlib root logger. ``stderr`` sends the
+    lines to stderr (one-shot CLI commands); the default is stdout (``serve``,
+    ``worker`` and the app)."""
+    global _to_stderr
+    _to_stderr = stderr
+    # Installs the handler only on a root logger with none (basicConfig's rule).
     logging.basicConfig(
         format="%(message)s",
-        stream=sys.stdout,
+        handlers=[_StreamHandler()],
         level=getattr(logging, level.upper(), logging.INFO),
     )
     # SimpleFIN access URLs embed credentials as userinfo; httpx logs the full
@@ -185,10 +228,8 @@ def configure_logging(level: str = "INFO") -> None:
         wrapper_class=structlog.make_filtering_bound_logger(
             getattr(logging, level.upper(), logging.INFO)
         ),
-        # No fixed stream: each line goes to the sys.stdout of the moment, so
-        # a process that swaps it (a test runner, a CLI under a test) never
-        # leaves the cached loggers writing to a stream since closed.
-        logger_factory=structlog.PrintLoggerFactory(),
+        # No fixed stream: each line goes to _stream() of the moment (above).
+        logger_factory=lambda *_args: _PrintLogger(),
         cache_logger_on_first_use=True,
     )
 

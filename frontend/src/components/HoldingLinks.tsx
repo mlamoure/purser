@@ -1,12 +1,55 @@
 import { ChevronRight } from "lucide-react";
 import { Link } from "react-router-dom";
 import type { components } from "../api/schema";
+import { api, errorDetail } from "../lib/api";
 import { formatDate } from "../lib/dates";
 import { formatMoney, moneySign } from "../lib/money";
+import { cn } from "../lib/utils";
 import { fmtQuantity } from "../pages/Positions";
 
 type Line = components["schemas"]["HoldingsSummaryLineOut"];
+type Summary = components["schemas"]["HoldingsSummaryOut"];
 export type Unvested = components["schemas"]["UnvestedOut"];
+
+/** "12.50" -> "12.5%", "-3.00" -> "-3%": a percent the API sends at two places. */
+export function pctText(value: string | null | undefined, { sign = false } = {}): string {
+  if (value == null) return "—";
+  const trimmed = value.includes(".") ? value.replace(/0+$/, "").replace(/\.$/, "") : value;
+  return `${sign && moneySign(value) > 0 ? "+" : ""}${trimmed}%`;
+}
+
+/** A gain, green or red, with its percent beside it from `sm` up. */
+export function GainText({
+  amount, pct, currency, showPercentOnPhone = false,
+}: {
+  amount: string | null | undefined;
+  pct: string | null | undefined;
+  currency: string;
+  showPercentOnPhone?: boolean;
+}) {
+  if (amount == null) return <span className="text-muted-foreground">—</span>;
+  const sign = moneySign(amount);
+  return (
+    <span className={cn(sign > 0 && "text-success", sign < 0 && "text-destructive")}>
+      {formatMoney(amount, { currency, signDisplay: "always" })}
+      {pct != null && (
+        <span className={cn("ml-1 text-xs", !showPercentOnPhone && "hidden sm:inline")}>{pctText(pct, { sign: true })}</span>
+      )}
+    </span>
+  );
+}
+
+/** One account's holdings summary (#595): GET /accounts/{id}/holdings/summary. */
+export const holdingsSummaryQuery = (accountId: string) => ({
+  queryKey: ["holdings-summary", accountId],
+  queryFn: async (): Promise<Summary> => {
+    const { data, error } = await api.GET("/accounts/{account_id}/holdings/summary", {
+      params: { path: { account_id: accountId } },
+    });
+    if (!data || error) throw new Error(errorDetail(error));
+    return data;
+  },
+});
 
 export const holdingLinkStyle = "font-medium text-primary underline-offset-4 hover:underline";
 

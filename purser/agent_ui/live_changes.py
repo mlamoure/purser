@@ -15,7 +15,7 @@ _AUDIT_IDS = "agent_ui_live_audit_ids"
 _MAX_ENTITIES = 100
 
 # Only on-screen highlight targets carry IDs. Other writes can refresh the page.
-_HIGHLIGHT_ENTITIES = frozenset({"account", "budget", "schedule", "transaction"})
+_HIGHLIGHT_ENTITIES = frozenset({"account", "budget", "schedule", "transaction", "position", "lot"})
 
 
 def collect(session: Session, audit_id: UUID) -> None:
@@ -68,7 +68,14 @@ def notify_changes(session: Session) -> None:
                 (row.entity_type, entity_id)
             )
 
-    notice: Notice = {"type": "changed"}
+    from purser.live.topics import topics_for_entities
+
+    # The coarse topics this commit touched (#1331): /live re-runs the
+    # subscriptions whose routes read one of them.
+    notice: Notice = {
+        "type": "changed",
+        "topics": sorted(topics_for_entities({row.entity_type for row in rows})),
+    }
     if len(set().union(*groups.values())) > _MAX_ENTITIES or not groups:
         notice["bulk"] = True
     else:
@@ -127,7 +134,7 @@ def browser_messages(session: Session, actor: ApiToken, notice: Notice) -> list[
         message: Notice = {"type": "changed", "entities": entities}
         if group.get("token_id"):
             token = session.get(ApiToken, UUID(group["token_id"]))
-            if token and may_manage_token(actor, token):
+            if token and may_manage_token(session, actor, token):
                 message["token_id"] = group["token_id"]
         if group.get("request_ids"):
             message["request_ids"] = group["request_ids"]

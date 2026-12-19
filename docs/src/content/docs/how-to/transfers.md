@@ -90,6 +90,15 @@ amount. Unlink restores the bank row and leaves the transfer on both
 accounts, with the released side uncleared. Use Void if the transfer did
 not happen.
 
+When the occurrence is still planned and its other account has no bank
+feed, the fed account's bank row settles it by becoming the transfer: the
+row moves the money to the account without a feed, at the bank's amount, so
+both balances change. Undoing that match gives the bank row its earlier
+category back and the occurrence is planned again; if a row on the other
+account was joined to the transfer since, unlink it first. A bank row whose
+category you chose yourself is proposed rather than settled on its own;
+accepting the proposal makes it the transfer.
+
 While the occurrence is still planned, the
 schedule can link its two bank rows even when their descriptions carry no
 transfer keyword. A pair is covered when an instance of an **active**
@@ -138,14 +147,23 @@ when you have verified that the bank mislabeled a genuine transfer.
 Transfer recommendations ignore categories. A bank row a rule, payee memory,
 the AI, you or an agent categorized is a candidate exactly as an uncategorized
 one is: it gets the **Possible transfers** card and the register's **Link
-transfer**. Correcting a posted row writes a reversal and a replacement, and
+transfer**. The one exception is the card: a pair with no transfer signal
+**both** of whose rows a rule, you, an agent or a file import filed under a
+category (a card purchase and a statement credit of the same amount on another
+card, say) gets no card, and an open one is withdrawn at the next sync. A
+transfer signal is a transfer word such as "payment" or the other account's
+name in either row, a transfer rule for the two accounts, or a transfer
+schedule between them. The register's **Link transfer** still lists the pair.
+A pair with one filed row, or rows filed only by payee memory or the AI, keeps
+its card. If your rules file both sides of your card payments under a category
+and their texts carry no signal, link those pairs from the register. Correcting a posted row writes a reversal and a replacement, and
 the replacement carries the bank line on. Linking on its own is narrower: a row
 the categorize pass categorized (a rule, payee memory or the AI) links, absorbs
 and gets its card just as the original would have, but a row **you** (or an
 agent) categorized by hand is never linked automatically. The category you
 chose is a decision, so a pair that would link on its own is offered as a card
 instead, when its newer row is at most 60 days old; an older pair appears only
-in the register's **Link transfer** list. Editing only its description or payee is no such decision: the row
+in the register's **Link transfer** list. Editing only its payee or memo is no such decision: the row
 stays uncategorized and still links. Linking a pair makes the row a transfer,
 so its category goes; unlink gives the two rows back as they were. Confirming
 ids you read before the categorize pass corrected one of them links the
@@ -164,10 +182,13 @@ You meet candidates in two places:
   transfer** remembers that it is not one; snooze hides it for 30 days. See the [suggestions inbox](../../how-to/suggestions/).
 - **The register.** Every candidate, however old, shows **Link transfer**
   in its rows' category cell, and **Not a transfer** beside it. Over the API the
-  list is `GET /matching/transfer-candidates`: the whole history by default,
-  or `?lookback_days=N` for pairs whose newer side is at most N days old. Each
-  pair names its inbox card as `suggestion_id` when it has one. Reading the
-  list changes nothing.
+  list is `GET /matching/transfer-candidates`: the whole history of every
+  account by default, `?account=<id or path>` for the pairs with a row on one
+  account (what that account's register reads; a transfer's row is on both of
+  its accounts), and `?lookback_days=N` for pairs whose newer side is at most
+  N days old. The filters combine, and a filtered list holds the same pairs
+  as the whole one. Each pair names its inbox card as `suggestion_id` when it
+  has one. Reading the list changes nothing.
 
 To merge a pair yourself, use the card, the register's Link transfer, or
 `confirm_transfer` (MCP) / `POST /matching/confirm-transfer`. Or leave it as
@@ -186,8 +207,9 @@ wait for their banks are never offered as a pair: neither bank has reported
 the money yet. Once an entry's own bank row has arrived, that bank row stands
 for it, and the entry itself is no longer offered.
 
-- **Right after you save it**, the register shows "Looks like a transfer from
-  Checking on Dec 7, 2026" on the new row, with **Link transfer**. The answer
+- **Right after you save it**, the register shows **Recommended transfer** on
+  the new row, with **Link transfer**; pointing at it or tabbing to it
+  previews the other side: its account, its row's date and the bank's text. The answer
   to `POST /transactions` and `PATCH /transactions/{id}` (and MCP
   `create_transaction` / `update_transaction`) lists the row's
   `transfer_candidates`, nearest first; `confirm_transfer` links one.
@@ -211,6 +233,14 @@ gets a bank row, so a rule that links a repeating pair may offer this
 period's row as a card while last period's transfer is still within the
 window.
 
+A loan or property whose feed reports its balance behaves like an account
+with no feed here: nothing on it waits for its own bank row. A transfer into
+it is the paying account's bank row alone, and a lender row of exactly that
+amount still joins it; the lender's other rows stay its own (see
+[Loans](../../explanation/balances/#loans)). A transfer pays the whole
+amount to the loan, so to track the interest, pay with a split instead: a
+loan line for the principal and an interest line.
+
 ### When a rule names an account
 
 On an account with bank sync, the rule's answer waits for that account's
@@ -223,7 +253,10 @@ still record the other side on an account with no feed.
 
 Before a scheduled payment enters the register, its first bank row can wait
 for the second. If more than one schedule fits, review the match proposal.
-After entry, each bank row can clear its side independently.
+After entry, each bank row can clear its side independently. Under
+**Recommend**, when both banks have reported a scheduled payment that was
+already entered, the two bank rows are one card: accepting it records both
+as that payment, once on each account.
 
 If Purser already grouped the bank receipts into a transfer, a pending
 scheduled or manual transfer can match that bank transfer. Use **Find

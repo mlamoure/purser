@@ -11,7 +11,11 @@ cluster at the end; it never touches your kubeconfig or another cluster.
    Secret named by `existingSecret`), in a namespace that enforces the
    `restricted` Pod Security Standard: the pods are admitted and become ready.
 2. Through `kubectl port-forward`, as the how-to says: first-run setup, real
-   writes over REST, and an agent token that reads over MCP.
+   writes over REST, and an agent token that reads over MCP. Then the HTTPS
+   port for native clients (#1332): the signed-in admin reads the "Connect a
+   device" link, and a client that pins the certificate authority it names
+   gets an answer through the Service's https port, while one using only the
+   system's trust is refused.
 3. The API pod is deleted; its replacement serves the same data.
 4. `helm upgrade` turns on the worker split and the network policy: exactly
    one scheduler runs (the worker), the data is unchanged, a pod in the
@@ -45,9 +49,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from https_pin import pinned_get, unpinned_refused
 from run_docker import SETUP_CODE_LINE, docker, wait_app
 from run_portability import mcp_accounts
-from run_upgrade import observe, seed
+from run_upgrade import ADMIN, Client, observe, seed
 
 ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "charts/purser"
@@ -186,21 +191,31 @@ class Cluster:
         return f"{pods}\n{events[-3000:]}"
 
     @contextmanager
-    def forward(self, namespace: str) -> Iterator[str]:
+    def forward(self, namespace: str, remote: int = 8000) -> Iterator[str]:
         """`kubectl port-forward` to the Service, as the how-to tells a person
-        to reach Purser; yields the local URL once /healthz answers."""
+        to reach Purser; yields the local URL once /healthz answers (for the
+        HTTP port; the HTTPS port's local address once it accepts)."""
         with socket.socket() as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         process = subprocess.Popen(
-            ["kubectl", "-n", namespace, "port-forward", f"svc/{RELEASE}", f"{port}:8000"],
+            ["kubectl", "-n", namespace, "port-forward", f"svc/{RELEASE}", f"{port}:{remote}"],
             env=self.env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         try:
-            url = f"http://127.0.0.1:{port}"
-            wait_app(url)
+            if remote == 8000:
+                url = f"http://127.0.0.1:{port}"
+                wait_app(url)
+            else:
+                url = f"127.0.0.1:{port}"
+                for _ in range(60):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=2).close()
+                        break
+                    except OSError:
+                        time.sleep(1)
             yield url
         finally:
             process.terminate()
@@ -296,10 +311,19 @@ def drill(cluster: Cluster, image: str, postgres_image: str) -> dict[str, Any]:
 
         # 2. What a person does next, through the port-forward.
         with cluster.forward(external) as url:
-            token = seed(url, cluster.setup_code(external))
-            before = observe(url)
+            token = seed(url, cluster.setup_code(external), narrative_field="memo")
+            before = observe(url, narrative_field="memo")
             assert asyncio.run(mcp_accounts(url, token)) == [p for p, _ in before["balances"]]
         report["first_run"] = "setup, REST writes and an agent's MCP read through port-forward"
+        with cluster.forward(external) as url, cluster.forward(external, 8443) as https:
+            person = Client(url)
+            person.ok("POST", "/auth/login", ADMIN)
+            link = person.ok("GET", "/connect")
+            host, port = https.rsplit(":", 1)
+            via = (host, int(port))
+            assert pinned_get(link, via)["database"] == "ok", link
+            assert unpinned_refused(link, via), "a client without the pin was let in"
+        report["https"] = f"the Service's https port answers a client pinning {link['url']}"
 
         # 3. A replacement pod serves the same data.
         cluster.kubectl("delete", "pod", "-n", external, pods["api"][0]["metadata"]["name"])
@@ -307,7 +331,9 @@ def drill(cluster: Cluster, image: str, postgres_image: str) -> dict[str, Any]:
             "rollout", "status", f"deploy/{RELEASE}-api", "-n", external, "--timeout=4m"
         )
         with cluster.forward(external) as url:
-            assert observe(url) == before, "data changed across a pod replacement"
+            assert observe(url, narrative_field="memo") == before, (
+                "data changed across a pod replacement"
+            )
         report["pod_replaced"] = "same balances, rows and schedules"
 
         # 4. The worker split and the network policy, by upgrade.
@@ -322,7 +348,7 @@ def drill(cluster: Cluster, image: str, postgres_image: str) -> dict[str, Any]:
         assert environment(pods["api"][0]).get("PURSER_DISABLE_SCHEDULER") == "true"
         assert "PURSER_DISABLE_SCHEDULER" not in environment(pods["worker"][0])
         with cluster.forward(external) as url:
-            assert observe(url) == before, "data changed across the upgrade"
+            assert observe(url, narrative_field="memo") == before, "data changed across the upgrade"
             assert asyncio.run(mcp_accounts(url, token))
         report["worker_split"] = "one scheduler (the worker); data unchanged; token still reads"
         assert cluster.reaches_api(external, external, image), "the release's namespace is cut off"
@@ -342,8 +368,10 @@ def drill(cluster: Cluster, image: str, postgres_image: str) -> dict[str, Any]:
         claims = cluster.json("get", "pvc", "-n", bundled)["items"]
         assert [c["status"]["phase"] for c in claims] == ["Bound"], claims
         with cluster.forward(bundled) as url:
-            seed(url, cluster.setup_code(bundled))
-            assert observe(url) == before, "a fresh bundled install answers differently"
+            seed(url, cluster.setup_code(bundled), narrative_field="memo")
+            assert observe(url, narrative_field="memo") == before, (
+                "a fresh bundled install answers differently"
+            )
         report["bundled"] = "database volume bound; ready; first-run setup and writes"
 
         # 6. Uninstall.

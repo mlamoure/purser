@@ -605,11 +605,11 @@ def test_write_only_receipts_do_not_disclose_calculated_lines(
     _match(client, reopened, other)
     assert dict(_lines_of(client, other))[f"[{DEBT}]"] == D("-500")
     changed = client.patch(
-        f"/transactions/{_head(other)}", headers=headers, json={"description": "Example note"}
+        f"/transactions/{_head(other)}", headers=headers, json={"payee": "Example note"}
     )
     assert changed.status_code == 204 and not changed.content
     row = client.get(f"/transactions/{_head(other)}").json()
-    assert row["description"] == "Example note"
+    assert row["payee"] == "Example note"
     assert dict(_lines_of(client, other))[f"[{DEBT}]"] == D("-500")
 
 
@@ -676,7 +676,7 @@ def test_write_only_tokens_cannot_preview_loan_split_details(
     bearer = token.json()["token"]
     headers = {"Authorization": "Bearer " + bearer}
     edit = client.post(
-        f"/transactions/{head}/edit-preview", headers=headers, json={"description": "Example note"}
+        f"/transactions/{head}/edit-preview", headers=headers, json={"payee": "Example note"}
     )
     assert edit.status_code == 403
     rest_preview = client.post(

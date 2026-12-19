@@ -25,7 +25,7 @@ from purser.core import holdings as core
 from purser.core import lots as core_lots
 from purser.decimals import plain
 from purser.holdings import cash as trade_cash
-from purser.holdings import lotbook, projection
+from purser.holdings import held, lotbook, projection
 from purser.ledger import LedgerError, NotFoundError
 from purser.models import (
     Account,
@@ -48,11 +48,22 @@ class PositionConflict(LedgerError):
 
 class LotRuleError(LedgerError):
     """A write that would break a lot invariant (``core.lots.LotError``):
-    REST 422, its ``code`` naming the rule (decision 107)."""
+    REST 422, its ``code`` naming the rule (decision 107); ``day`` the first
+    day it breaks, when it is a day's."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, day: date | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.day = day
+
+
+class TimelineError(LedgerError):
+    """A history that would hold fewer than zero shares, or a figure out of
+    range, on ``day`` (REST 422)."""
+
+    def __init__(self, message: str, *, day: date | None = None) -> None:
+        super().__init__(message)
+        self.day = day
 
 
 class BuyLinkConflict(LedgerError):
@@ -160,20 +171,36 @@ def origin_of(token: ApiToken | None) -> str:
     return "agent"
 
 
-def require_manual(account: Account) -> None:
-    """Positions are written only on an open brokerage account whose
-    holdings are tracked by hand."""
+def require_lot_account(account: Account) -> None:
+    """Lots, captures and splits are written on an open brokerage account,
+    whatever supplies its share count (#1324, decision 364)."""
+    _require_brokerage(account)
+    if account.closed_at is not None:
+        raise LedgerError(f"account {account.path} is closed (read-only)")
+
+
+def _require_brokerage(account: Account) -> None:
     if account.is_virtual:
         raise LedgerError(f"{account.path} is a category; positions belong to brokerage accounts")
     if account.type != "brokerage":
         raise LedgerError(
             f"{account.path} is a {account.type} account; positions belong to brokerage accounts"
         )
+
+
+def require_manual(account: Account) -> None:
+    """Events that move a share count are written only on an open
+    brokerage account whose holdings are tracked by hand: on a feed account
+    the feed is the count (decision 364). The source is checked before the
+    close, so a closed feed account says why it takes no events."""
+    _require_brokerage(account)
     if account.holdings_source != "manual":
         raise LedgerError(
-            f"{account.path} takes its holdings from the feed. An admin switches it to "
-            "holdings_source 'manual' (PATCH /accounts/{id}) before positions are entered in "
-            "Purser; positions entered earlier stay read-only until then."
+            f"{account.path} takes its holdings from the feed, which is its share count: "
+            "Purser records no purchase, sale, count or transfer out there. Its lots come from "
+            "the broker's lot list (upsert_lots, POST /accounts/{id}/lot-captures), and a "
+            "stock split is recorded as usual. To enter positions by hand, an admin switches "
+            "it to holdings_source 'manual' (PATCH /accounts/{id})."
         )
     if account.closed_at is not None:
         raise LedgerError(f"account {account.path} is closed (read-only)")
@@ -205,17 +232,26 @@ def _closed(position: Position) -> LedgerError:
 
 
 def lock_position(
-    session: Session, position_id: uuid.UUID, *, closed_ok: bool = False
+    session: Session,
+    position_id: uuid.UUID,
+    *,
+    closed_ok: bool = False,
+    lots_only: bool = False,
 ) -> tuple[Account, Position]:
     """Lock a position's account, then read the position afresh, then check
     it is writable. A write that waited on the lock acts on the position as
     the writer before it left it: a close committed meanwhile refuses it, and
     an ``opened_on`` another write moved earlier is not overwritten.
-    ``closed_ok`` is the reopen's: a closed position is what it acts on."""
+    ``closed_ok`` is the reopen's: a closed position is what it acts on.
+    ``lots_only``: a write to the lots or a split, allowed on a feed account
+    too (decision 364)."""
     position = get_position(session, position_id)
     account = projection.lock_account(session, position.account_id)
     session.refresh(position)
-    require_manual(account)
+    if lots_only:
+        require_lot_account(account)
+    else:
+        require_manual(account)
     if position.closed_at is not None and not closed_ok:
         raise _closed(position)
     return account, position
@@ -293,9 +329,9 @@ def _new_position(
         raise PositionConflict(
             f"{account.path} already has an open {symbol} position; record an event on it"
         )
-    # The account starts holding the symbol: wait out a close being
-    # recorded before this write projects (#415).
-    projection.share_symbols(session, [symbol])
+    # The account starts holding the symbol (#415): the caller took it
+    # shared BEFORE the account lock (``projection.share_symbols``), so a
+    # close being recorded is waited out and none waits on this account.
     position = Position(
         account_id=account.id, symbol=symbol, name=name_of(name), opened_on=opened_on
     )
@@ -338,13 +374,15 @@ def create_position(
     PositionConflict while an open position in that symbol exists."""
     today = today or clock.ledger_today()
     resolved = ledger_service.resolve_account(session, account_ref)
+    normalized = symbol_of(symbol)
+    projection.share_symbols(session, [normalized])  # before the account (_new_position)
     account = projection.lock_account(session, resolved.id)
     require_manual(account)
     opened = opened_on or today
     if opened > today:
         raise LedgerError("opened_on cannot be in the future")
     return _new_position(
-        session, account, symbol=symbol_of(symbol), name=name, opened_on=opened, token=token
+        session, account, symbol=normalized, name=name, opened_on=opened, token=token
     )
 
 
@@ -433,15 +471,19 @@ def _check_timeline(
         book = core_lots.with_disposals(book, adding.id, adding.occurred_on, allocations_adding)
     try:
         if book.lots or book.disposals:
-            timeline = core_lots.check(facts, book)
+            # Lots meet the count only on the days the events are the count
+            # (decision 365): a feed day's count is the feed's, never refused.
+            own = held.own_days_of(session, position.account_id)
+            timeline = core_lots.check(facts, book, own, own.firsts if own else ())
         else:
             timeline = core.Timeline(core.quantity_timeline(facts))
     except core_lots.LotError as exc:
-        raise LotRuleError(exc.code, f"{position.symbol}: {exc}") from exc
+        raise LotRuleError(exc.code, f"{position.symbol}: {exc}", day=exc.on) from exc
     except core.NegativeQuantity as exc:
-        raise LedgerError(
+        raise TimelineError(
             f"{position.symbol}: this would leave {exc.quantity:f} shares on "
-            f"{exc.on.isoformat()}; a position never holds fewer than zero shares"
+            f"{exc.on.isoformat()}; a position never holds fewer than zero shares",
+            day=exc.on,
         ) from exc
     except core.OutOfRange as exc:
         raise LedgerError(f"{position.symbol}: {exc}") from exc
@@ -478,6 +520,9 @@ class _Written:
     # day that drew (in part) on no lot: (event, date, shares outside lots).
     unallocated_before_capture: tuple[tuple[uuid.UUID, date, Decimal], ...] = ()
     started_lots: bool = False  # the event opened the position's first lot
+    # Where the write re-projects from (``_project_from``): a batch projects
+    # once, from the earliest of its events' (decision 368).
+    project_from: date | None = None
 
 
 def _record(
@@ -510,6 +555,7 @@ def _record(
     split: tuple[int, int] | None = None,
     in_lieu_of: uuid.UUID | None = None,
     link_lot: str | None = None,
+    batch: bool = False,
 ) -> _Written:
     """Record one event; the caller holds the account lock. A buy or sell
     that moves cash posts (or links) its cash first (``holdings.cash``):
@@ -518,7 +564,9 @@ def _record(
     probe found (audited with that row's id).
 
     Lots (decision 107): a sell or transfer_out on a day the position's
-    lots can be drawn on needs an ``allocation``; a vest always opens a lot,
+    lots can be drawn on needs an ``allocation``, except a sell of shares
+    all in lots that day, which draws by the account's ``lot_method``
+    (decision 370); a vest always opens a lot,
     and a buy opens one when ``lot`` is given or the position tracks lots
     (``unallocated`` keeps a buy's shares outside every lot).
 
@@ -528,7 +576,15 @@ def _record(
     date and must be absorbed by a recount by the day the lot starts
     counting, and the lot takes the buy's cost as its basis when it has
     none. A buy recorded without the link opens its own lot, whatever lots
-    that day already holds (decision 191)."""
+    that day already holds (decision 191).
+
+    ``batch`` (decision 368): one item of an all-or-nothing batch. The
+    timeline, lot and overlap checks are left to the batch, which runs them
+    once over the whole history after its last item; the event emits no
+    ``position.updated`` of its own and projects nothing (the batch does
+    both once)."""
+    if batch:
+        defer_projection = True
     if position.closed_at is not None:
         raise _closed(position)
     if replaces is not None:
@@ -578,8 +634,8 @@ def _record(
         links_lot=link.lot.id if link is not None else None,
         absorbed_by=link.lot.effective_on if link is not None else None,
     )
-    _facts, book = _facts_and_book(session, position, trial)
-    allocations = _allocations(
+    facts, book = _facts_and_book(session, position, trial)
+    allocation, allocations = _allocations(
         book,
         kind=kind,
         occurred_on=occurred_on,
@@ -589,6 +645,11 @@ def _record(
         proceeds_to=proceeds_to,
         allocation=allocation,
         symbol=position.symbol,
+        lot_method=account.lot_method,
+        # The count the sale's lots must cover, read only when it names none.
+        held=_held_before(facts, trial, occurred_on)
+        if kind == core.SELL and allocation is None
+        else None,
     )
     opening = (
         _opening_lot(
@@ -609,15 +670,17 @@ def _record(
     )
     # The shares first: the event as it will be ordered, after every event
     # recorded so far (its created_at is the insert's clock_timestamp()),
-    # with the lot it opens and the dispositions it makes.
+    # with the lot it opens and the dispositions it makes. A batch's item
+    # is checked with the whole batch, after its last item.
     try:
-        _check_timeline(
-            session,
-            position,
-            adding=trial,
-            lots_adding=(opening.fact,) if opening is not None else (),
-            allocations_adding=tuple(allocations),
-        )
+        if not batch:
+            _check_timeline(
+                session,
+                position,
+                adding=trial,
+                lots_adding=(opening.fact,) if opening is not None else (),
+                allocations_adding=tuple(allocations),
+            )
     except LotRuleError as exc:
         if link is None or not link.unallocated:
             raise
@@ -692,9 +755,11 @@ def _record(
     if link is not None and link.fill is not None:
         _fill_linked_basis(session, link, event, token)
     disposal_rows = _write_dispositions(session, position, event, allocations, allocation)
-    timeline = _check_timeline(session, position)
-    _check_no_overlap(session, account, position, today=today)
-    held = timeline.quantity_on(today)
+    held: Decimal | None = None
+    if not batch:
+        timeline = _check_timeline(session, position)
+        _check_no_overlap(session, account, position, today=today)
+        held = timeline.quantity_on(today)
     audit.record(
         session,
         actor_token_id=token.id if token else None,
@@ -762,7 +827,8 @@ def _record(
                 if disposal_rows
                 else {}
             ),
-            "quantity_held": plain(held),
+            # A batch's item: the count after it is the batch's to report.
+            **({"batch": True} if held is None else {"quantity_held": plain(held)}),
             **(
                 {"opened_on": {"from": opened_before.isoformat(), "to": occurred_on.isoformat()}}
                 if position.opened_on != opened_before
@@ -793,29 +859,29 @@ def _record(
             ),
         },
     )
-    events.emit(
-        session,
-        type_="position.updated",
-        entity_type="position",
-        entity_id=position.id,
-        payload=_event_payload(
-            account,
-            position,
-            change="recorded",
-            kind=kind,
-            occurred_on=occurred_on.isoformat(),
-            quantity_held=plain(held),
-            **({"cash_transaction_id": str(cash_tx.id)} if cash_tx is not None else {}),
-            **({"linked_lot_id": str(link.lot.id)} if link is not None else {}),
-        ),
-    )
+    if held is not None:
+        events.emit(
+            session,
+            type_="position.updated",
+            entity_type="position",
+            entity_id=position.id,
+            payload=_event_payload(
+                account,
+                position,
+                change="recorded",
+                kind=kind,
+                occurred_on=occurred_on.isoformat(),
+                quantity_held=plain(held),
+                **({"cash_transaction_id": str(cash_tx.id)} if cash_tx is not None else {}),
+                **({"linked_lot_id": str(link.lot.id)} if link is not None else {}),
+            ),
+        )
     # A bulk capture owns the same account lock and projects once after all
     # symbols and lots are applied, in this transaction. Individual writes
     # must still leave the projection current before returning.
+    project_from = _project_from(occurred_on, allocations)
     if not defer_projection:
-        projection.project_account(
-            session, account, from_date=_project_from(occurred_on, allocations), today=today
-        )
+        projection.project_account(session, account, from_date=project_from, today=today)
     return _Written(
         event,
         settled.overridden,
@@ -825,6 +891,7 @@ def _record(
         basis_filled=link is not None and link.fill is not None,
         unallocated_before_capture=link.unallocated if link is not None else (),
         started_lots=opening is not None and not book.lots,
+        project_from=project_from,
     )
 
 
@@ -1080,6 +1147,14 @@ def _proceeds(
     return trade_cash.cash_amount(kind, quantity, price, fees)
 
 
+def _held_before(facts: list[core.Event], trial: core.Event, day: date) -> Decimal:
+    """The position's count at the end of ``day`` without the event being
+    recorded (``trial``, ordered after every recorded event)."""
+    return core.Timeline(core.quantity_timeline(f for f in facts if f.id != trial.id)).quantity_on(
+        day
+    )
+
+
 def _allocations(
     book: core_lots.Book,
     *,
@@ -1091,23 +1166,38 @@ def _allocations(
     proceeds_to: str | None,
     allocation: AllocationRequest | None,
     symbol: str,
-) -> list[core_lots.Allocation]:
+    lot_method: str,
+    held: Decimal | None,
+) -> tuple[AllocationRequest | None, list[core_lots.Allocation]]:
+    """The allocation a sell or transfer_out draws by, and its dispositions.
+    One that names no lots on a day they can be drawn on is refused
+    (``allocation_required``), except a sell whose shares are all in lots
+    that day (the lots cover ``held``, its count before the sale): it draws by
+    the account's ``lot_method`` (decision 370)."""
     if kind not in core.REMOVES:
         if allocation is not None:
             raise LedgerError("lot allocations apply to a sell or transfer_out")
-        return []
+        return None, []
     start = book.first_disposable()
     if allocation is None:
-        if start is not None and occurred_on >= start:
+        if start is None or occurred_on < start:
+            return None, []
+        if kind == core.SELL and held is not None and book.covered(occurred_on) == held:
+            allocation = AllocationRequest(method=lot_method)
+        else:
             open_lots = len(core_lots.candidates(book, occurred_on))
+            reason = (
+                "a transfer_out names them"
+                if kind != core.SELL
+                else "some of its shares are outside every lot, so the sale names them"
+            )
             raise LotRuleError(
                 "allocation_required",
                 f"{symbol} tracks lots ({open_lots} can be drawn on "
-                f"{occurred_on.isoformat()}), so a {kind} names them: pass lot_method "
+                f"{occurred_on.isoformat()}) and {reason}: pass lot_method "
                 "(fifo, lifo, hifo) or lots [{lot_id, quantity}] — 'unallocated' for "
                 "shares outside every lot",
             )
-        return []
     if not book.lots:
         raise LedgerError(
             f"{symbol} tracks no lots; record the {kind} without an allocation, or add its "
@@ -1131,7 +1221,9 @@ def _allocations(
     except core_lots.LotError as exc:
         raise LotRuleError(exc.code, f"{symbol}: {exc}") from exc
     _ = proceeds_to  # the proceeds are the sale's own whatever its cash does
-    return core_lots.allocate(book, occurred_on, pieces, _proceeds(kind, quantity, price, fees))
+    return allocation, core_lots.allocate(
+        book, occurred_on, pieces, _proceeds(kind, quantity, price, fees)
+    )
 
 
 @dataclass(frozen=True)
@@ -1687,9 +1779,10 @@ def record_buy(
     today = today or clock.ledger_today()
     resolved = ledger_service.resolve_account(session, account_ref)
     require_manual(resolved)
+    normalized = symbol_of(symbol)
+    projection.share_symbols(session, [normalized])  # before the account (_new_position)
     account = projection.lock_account(session, resolved.id)
     require_manual(account)
-    normalized = symbol_of(symbol)
     existing = open_position(session, account.id, normalized)
     before = quantity_on(session, existing, today) if existing is not None else Decimal(0)
     tracked = existing is not None and bool(_facts_and_book(session, existing)[1].lots)
@@ -1882,13 +1975,62 @@ def record_split(
     left."""
     today = today or clock.ledger_today()
     numerator, denominator = check_ratio(numerator, denominator)
-    account, position = lock_position(session, position_id)
+    account, position = lock_position(session, position_id, lots_only=True)
+    return split_position(
+        session,
+        account,
+        position,
+        occurred_on=occurred_on,
+        numerator=numerator,
+        denominator=denominator,
+        cash_in_lieu=cash_in_lieu,
+        note=note,
+        source_note=source_note,
+        replaces=replaces,
+        settle_on=settle_on,
+        transaction_id=transaction_id,
+        force_cash=force_cash,
+        allocation=allocation,
+        token=token,
+        today=today,
+    )
+
+
+def split_position(
+    session: Session,
+    account: Account,
+    position: Position,
+    *,
+    occurred_on: date,
+    numerator: int,
+    denominator: int,
+    cash_in_lieu: Decimal | None,
+    note: str | None,
+    source_note: str | None,
+    replaces: uuid.UUID | None,
+    settle_on: date | None,
+    transaction_id: uuid.UUID | None,
+    force_cash: bool,
+    allocation: AllocationRequest | None,
+    token: ApiToken | None,
+    today: date,
+    batch: bool = False,
+) -> SplitRecorded:
+    """``record_split`` under the account lock the caller holds; ``batch``
+    leaves the checks and the projection to the batch (decision 368)."""
+    numerator, denominator = check_ratio(numerator, denominator)
     if cash_in_lieu is None and (
         settle_on is not None or transaction_id is not None or allocation is not None or force_cash
     ):
         raise LedgerError(
             "settle_on, transaction_id, force_cash and lot allocations apply to a split's "
             "cash_in_lieu"
+        )
+    feed = held.feeds_count(account)
+    if cash_in_lieu is not None and feed:
+        raise LedgerError(
+            f"{account.path} takes its holdings and cash from the feed: record the split without "
+            "cash in lieu (the fraction's sale and its cash are the broker's)"
         )
     if cash_in_lieu is not None:
         cash_in_lieu = checked(core.check_money, cash_in_lieu, "cash_in_lieu")
@@ -1905,8 +2047,12 @@ def record_split(
             "reverse it to record another"
         )
     try:
-        before = core.Timeline(core.quantity_timeline(facts)).quantity_on(
-            occurred_on - timedelta(days=1)
+        before = (
+            held.quantity_on(session, position, occurred_on - timedelta(days=1))
+            if feed
+            else core.Timeline(core.quantity_timeline(facts)).quantity_on(
+                occurred_on - timedelta(days=1)
+            )
         )
     except (core.NegativeQuantity, core.OutOfRange) as exc:  # never stored
         raise LedgerError(f"{position.symbol}: {exc}") from exc
@@ -1937,6 +2083,7 @@ def record_split(
         today=today,
         split=(numerator, denominator),
         defer_projection=True,
+        batch=batch,
     )
     in_lieu: PositionEvent | None = None
     if cash_in_lieu is not None:
@@ -1966,8 +2113,10 @@ def record_split(
             allocation=allocation,
             in_lieu_of=written.event.id,
             defer_projection=True,
+            batch=batch,
         ).event
-    projection.project_account(session, account, from_date=occurred_on, today=today)
+    if not batch:
+        projection.project_account(session, account, from_date=occurred_on, today=today)
     return SplitRecorded(
         split=written.event,
         in_lieu=in_lieu,
@@ -2007,9 +2156,10 @@ def record_position(
     instead of recording on it."""
     today = today or clock.ledger_today()
     resolved = ledger_service.resolve_account(session, account_ref)
+    normalized = symbol_of(symbol)
+    projection.share_symbols(session, [normalized])  # before the account (_new_position)
     account = projection.lock_account(session, resolved.id)
     require_manual(account)
-    normalized = symbol_of(symbol)
     position = open_position(session, account.id, normalized)
     if position is not None and require_new:
         raise PositionConflict(
@@ -2060,7 +2210,14 @@ def reverse_event(
     original = session.get(PositionEvent, event_id)
     if original is None:
         raise NotFoundError(f"position event {event_id} not found")
-    account, position = lock_position(session, original.position_id)
+    # A split is reversed on a feed account too (decision 364), unless it
+    # sold a fraction for cash: that sale and its cash were Purser's.
+    split_alone = (
+        original.kind == core.SPLIT
+        and original.reverses_id is None
+        and _standing_in_lieu(session, original) is None
+    )
+    account, position = lock_position(session, original.position_id, lots_only=split_alone)
     if original.in_lieu_of is not None:
         raise LedgerError(
             f"position event {original.id} is the cash in lieu of split {original.in_lieu_of}; "
@@ -2234,7 +2391,7 @@ def _linked_basis_to_release(
     if lot is None or lot.voided_at is not None or lot.basis_source != "event":
         return None
     _facts, book = _facts_and_book(session, position)
-    drawing = sorted({d.event_id for d in book.of(lot.id)})
+    drawing = sorted({str(d.event_id or d.id) for d in book.of(lot.id)})
     if drawing:
         raise LotRuleError(
             "basis_locked",
@@ -2508,7 +2665,9 @@ def switch_source(
 
     Either way ``holdings_source_changed_at`` becomes the switch's moment
     (the database clock, like ``raw_fetches.fetched_at``): the importer's
-    line between the two periods. The account row is locked first."""
+    line between the two periods. The account row is locked first; on a
+    switch to manual the caller has taken the shared locks of the account's
+    symbols before it (``projection.share_symbols``)."""
     if source not in SOURCES:
         raise LedgerError(f"holdings_source must be one of: {', '.join(SOURCES)}")
     if account.type != "brokerage":
@@ -2545,13 +2704,8 @@ def switch_source(
         switched["feed_balance_is_cash_cleared"] = True
     session.flush()
     if source == "manual":
-        # Its positions' symbols are held again from now on (#415).
-        projection.share_symbols(
-            session,
-            session.execute(
-                select(Position.symbol).where(Position.account_id == account.id)
-            ).scalars(),
-        )
+        # The caller took its positions' symbols shared before the account
+        # (#415, decision 340).
         result = projection.project_account(session, account, today=today)
         switched["manual_rows_written"] = result.inserted
     return switched
@@ -2635,6 +2789,11 @@ class PositionState:
     lots: core_lots.Basis | None = None
     open_lots: int = 0
     kind: str = "security"  # the symbol's type: security | crypto (#1211)
+    # Where the count comes from (#1324): its events, or the feed's set on
+    # an account whose holdings come from the feed; and where its cost
+    # comes from (decision 365): lots | feed | average, None when unknown.
+    count_source: str = "events"
+    cost_source: str | None = None
 
 
 def symbol_kinds(session: Session, symbols: set[str]) -> dict[str, str]:
@@ -2661,7 +2820,18 @@ def _state_of(
     stale_days: int,
     today: date,
     kind: str = "security",
+    feed: "held.FeedLine | bool | None" = False,
 ) -> PositionState:
+    if feed is not False:
+        return _feed_state_of(
+            position,
+            facts,
+            feed if isinstance(feed, held.FeedLine) else None,
+            lot_book,
+            stale_days=stale_days,
+            today=today,
+            kind=kind,
+        )
     try:
         state = core.Timeline(core.quantity_timeline(facts)).state_on(today)
     except core.OutOfRange as exc:  # never stored by the writes; a 422, not a 500
@@ -2700,6 +2870,65 @@ def _state_of(
         lots=lots_basis,
         open_lots=open_lots,
         kind=kind,
+        cost_source=("lots" if lots_basis is not None else "average")
+        if basis is not None
+        else None,
+    )
+
+
+def _feed_state_of(
+    position: Position,
+    facts: list[core.Event],
+    line: "held.FeedLine | None",
+    lot_book: core_lots.Book | None,
+    *,
+    stale_days: int,
+    today: date,
+    kind: str,
+) -> PositionState:
+    """A position on an account whose holdings come from the feed (decision
+    364): its count, value and price are the feed's line of its symbol
+    (none when the set does not list it), its cost the lots' when they hold
+    every share, else the feed's (decision 365)."""
+    from purser.holdings import lots as lot_service
+
+    quantity = line.quantity if line is not None else Decimal(0)
+    market = line.market_value if line is not None else None
+    price = (
+        core.PricePoint(line.as_of, line.price, "feed")
+        if line is not None and line.price is not None
+        else None
+    )
+    cost, source = lot_service.line_cost(
+        lot_book, today, quantity, line.cost_basis if line is not None else None
+    )
+    lots_basis = (
+        core_lots.position_basis(lot_book, today, quantity)
+        if lot_book is not None and lot_book.counted(today)
+        else None
+    )
+    open_lots = (
+        sum(1 for lot in lot_book.counted(today) if lot_book.remaining(lot) > 0)
+        if lot_book is not None
+        else 0
+    )
+    return PositionState(
+        position=position,
+        quantity=quantity,
+        cost_basis=cost,
+        price=price,
+        market_value=market,
+        value_out_of_range=False,
+        stale_price=quantity > 0
+        and price is not None
+        and core.stale(price.price_date, today, stale_days),
+        unrealized_gain=core.unrealized_gain(market, cost) if quantity > 0 else None,
+        events=len(core.effective_events(facts)),
+        lots=lots_basis,
+        open_lots=open_lots,
+        kind=kind,
+        count_source="feed",
+        cost_source=source,
     )
 
 
@@ -2726,6 +2955,7 @@ def position_states(
     all_facts = {p.id: [projection.event_fact(r) for r in rows.get(p.id, [])] for p in positions}
     lot_books = lotbook.books(session, all_facts)
     kinds = symbol_kinds(session, {p.symbol for p in positions})
+    lines = held.feed_lines(session, account.id, today) if held.feeds_count(account) else None
     return [
         _state_of(
             position,
@@ -2735,6 +2965,7 @@ def position_states(
             stale_days=stale_days,
             today=today,
             kind=kinds.get(position.symbol, "security"),
+            feed=lines.get(position.symbol) if lines is not None else False,
         )
         for position in positions
     ]
@@ -2753,6 +2984,11 @@ def position_state(
     ]
     books = projection.latest_books(session, {position.symbol}, today=today)
     lot_books = lotbook.books(session, {position.id: facts})
+    account = session.get(Account, position.account_id)
+    assert account is not None
+    feed: held.FeedLine | bool | None = False
+    if held.feeds_count(account):
+        feed = held.feed_lines(session, account.id, today).get(position.symbol)
     return _state_of(
         position,
         facts,
@@ -2761,6 +2997,7 @@ def position_state(
         stale_days=stale_days,
         today=today,
         kind=symbol_kinds(session, {position.symbol}).get(position.symbol, "security"),
+        feed=feed,
     )
 
 

@@ -57,6 +57,10 @@ export const SPLIT_ENTRY_STATES: Record<string, { label: string; why: string }> 
     label: "no bank feed",
     why: "This account has no bank feed, so the entry is its record here.",
   },
+  follows_balance: {
+    label: "follows the balance",
+    why: "This account follows the balance its bank feed reports: the line counts here and each sync keeps the account on that balance. A bank row of exactly this amount still settles it.",
+  },
   imported: {
     label: "imported",
     why: "Imported with the account's history, not entered by a person: no bank row is waited for.",

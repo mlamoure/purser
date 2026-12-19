@@ -1,41 +1,38 @@
 import { usePickable } from "../agent-ui/Pickable";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "../api/schema";
-import { api, errorDetail } from "../lib/api";
 import {
   FORECAST_OPTIONS,
-  FLOOR_TYPES,
   HISTORY_PHRASES,
-  eventCount,
-  forecastQuery,
+  balanceChartQuery,
+  chartPoints,
   isHistory,
-  joinSeries,
-  includeHistoryLow,
-  lowIndex,
+  marker,
   offeredOptions,
+  type BalanceChartOut,
   type BalancePoint,
   type ChartRanges,
   type ForecastRange,
   type HistoryRange,
 } from "../lib/accountChart";
 import { ATTENTION_PAGE } from "../lib/attention";
-import { dayNumber, isLiabilityType, shownValue } from "../lib/balanceChart";
+import { dayNumber, isLiabilityType } from "../lib/balanceChart";
 import { formatDate } from "../lib/dates";
 import { amountBasisLabel } from "../lib/labels";
-import { compareMoney, formatEstimate, formatMoney, formatNonzeroMoney, formatThresholdMoney, moneySign, negateMoney, sumMoney, typographicMinus } from "../lib/money";
+import { compareMoney, formatEstimate, formatMoney, formatNonzeroMoney, formatThresholdMoney, moneySign, typographicMinus } from "../lib/money";
 import { cn } from "../lib/utils";
 import { EstimatedAmount } from "./EstimatedAmount";
 import { OccurrenceCertainty, OccurrenceEvidence } from "./OccurrenceCertainty";
 import { Segmented } from "./Segmented";
-import { TrendChart, type TrendBand, type TrendReference } from "./TrendChart";
-import { DetailCard } from "./Tooltip";
+import { TrendChart, type TrendBand, type TrendGap, type TrendLine, type TrendReference } from "./TrendChart";
+import { LegendItem, PUT_IN_COLOR, PUT_IN_HINT, PUT_IN_LABEL } from "./ChartLegend";
+import { DetailCard, Hint } from "./Tooltip";
 import { Card } from "./ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
-type BalanceHistoryOut = components["schemas"]["BalanceHistoryOut"];
-type ForecastOut = components["schemas"]["ForecastOut"];
+type BalanceChartAlertOut = components["schemas"]["BalanceChartAlertOut"];
 
 const METHOD_HINTS: Record<string, string> = {
   "postings+holdings": "Cash and holdings",
@@ -48,6 +45,28 @@ export function trimZeros(value: string): string {
 }
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** An alert of the chart read in words: the first forecast day the balance
+ * goes below zero or the minimum, or what is owed goes over the limit. */
+export function alertText(alert: BalanceChartAlertOut, currency: string, limit: string | null = null): string {
+  const on = formatDate(alert.date);
+  // An over-limit alert's threshold is the read's credit_limit.
+  const line = alert.threshold ?? limit;
+  const threshold = line != null ? formatThresholdMoney(line, currency) : null;
+  // An opening alert: today's balance, before what is due today, is
+  // already past the line.
+  const now = alert.opening;
+  switch (alert.kind) {
+    case "below_zero":
+      return now ? "Is below zero now." : `Falls below zero on ${on}.`;
+    case "below_minimum":
+      return now ? `Is below your ${threshold} minimum now.` : `Falls below your ${threshold} minimum on ${on}.`;
+    case "over_limit": {
+      const yours = threshold ? `your ${threshold} limit` : "your limit";
+      return now ? `Is over ${yours} now.` : `Goes over ${yours} on ${on}.`;
+    }
+  }
+}
 
 function SummaryTile({
   label,
@@ -70,6 +89,9 @@ function SummaryTile({
     </div>
   );
 }
+
+/** The day card's last line where selecting a day opens the register. */
+const PICK_HINT = "Click to see it in the register";
 
 /** The most events a day card lists before "+N more". */
 const DAY_CARD_EVENTS = 5;
@@ -94,11 +116,7 @@ export function BalanceCard({
   onRangesChange: (next: ChartRanges) => void;
   onPickDate?: (date: string, ahead: boolean) => void;
 }) {
-  const owed = isLiabilityType(account.type);
   const currency = account.currency;
-  const floor = FLOOR_TYPES.has(account.type) ? account.min_balance : null;
-  const limit = account.type === "credit_card" ? account.credit_limit : null;
-  const lowLabel = owed ? "Most owed" : "Lowest";
   const closed = !!account.closed_at;
   const money = (v: string | null | undefined) => formatMoney(v, { currency });
   // A day card's event amount, signed as a change with a real minus sign
@@ -107,115 +125,111 @@ export function BalanceCard({
     e.certainty?.amount_estimated
       ? formatEstimate(e.amount, { currency, signDisplay: "always" })
       : typographicMinus(formatMoney(e.amount, { currency, signDisplay: "always" }));
+  // A day card names an occurrence by its payee, as the register does, or
+  // by its description where it has none (a transfer) (#1442); the
+  // description follows when it says something else, so two schedules from
+  // one payee on one day are told apart.
+  const eventName = (e: { payee?: string | null; label: string }) => e.payee ?? e.label;
+  const eventDetail = (e: { payee?: string | null; label: string }) =>
+    e.payee != null && e.label !== e.payee ? e.label : null;
   const range = ranges.history;
   const days = ranges.forecast === "off" ? null : Number(ranges.forecast);
 
-  const history = useQuery({
-    queryKey: ["balance-history", account.id, range],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/accounts/{account_id}/balance/history", {
-        params: { path: { account_id: account.id }, query: { range } },
-      });
-      if (error) throw new Error(errorDetail(error));
-      return data as BalanceHistoryOut;
-    },
+  // One read (#1333): history and forecast from one snapshot, with every
+  // figure the card shows already computed by the server.
+  const read = useQuery({
+    ...balanceChartQuery(account.id, range, days),
     placeholderData: (previous) => previous,
   });
-  const forecast = useQuery({
-    ...forecastQuery(account.id, days),
-    placeholderData: (previous) => previous,
+  // A failed read with the forecast on leaves the history to draw alone,
+  // with the error (#1152): what loaded stays on screen.
+  const historyAlone = useQuery({
+    ...balanceChartQuery(account.id, range, null),
+    enabled: days != null && read.isError,
   });
-  // History can finish during matching while the forecast keeps retrying.
-  // Refresh it once matching finishes before replacing the displayed pair.
-  const [refreshHistory, setRefreshHistory] = useState(false);
-  const refetchHistory = history.refetch;
-  const readingForecast = days != null && forecast.fetchStatus !== "idle";
-  if (readingForecast && forecast.failureCount > 0 && !refreshHistory) setRefreshHistory(true);
-  useEffect(() => {
-    if (!refreshHistory || readingForecast) return;
-    if (days == null || forecast.isError) {
-      setRefreshHistory(false);
-      return;
-    }
-    let current = true;
-    void refetchHistory().finally(() => {
-      if (current) setRefreshHistory(false);
-    });
-    return () => { current = false; };
-  }, [refreshHistory, readingForecast, days, range, forecast.isError, refetchHistory]);
+  const answer = days != null && read.isError ? historyAlone : read;
 
-  // Draw once (#1152): the chart waits for both answers for the chosen
-  // ranges (a failed forecast leaves the history to draw alone, with its
-  // error), and until then keeps what it last drew, dimmed, rather than
-  // replaying the draw-in on the previous range's placeholder data. A
-  // background refetch of the same ranges is fresh at once: no dim, no replay.
+  // Draw once (#1152): until the read for the chosen ranges is in, the chart
+  // keeps what it last drew, dimmed, rather than replaying the draw-in on the
+  // previous range's placeholder data. A background refetch of the same
+  // ranges is fresh at once: no dim, no replay.
   const rangeKey = `${account.id}:${range}:${ranges.forecast}`;
   const ready =
-    history.data != null &&
-    !history.isPlaceholderData &&
-    !history.isError &&
-    history.fetchStatus === "idle" &&
-    !readingForecast &&
-    !refreshHistory &&
-    (days == null || forecast.isError || (forecast.data != null && !forecast.isPlaceholderData));
-  const [shown, setShown] = useState<{
-    hist: BalanceHistoryOut;
-    fc: ForecastOut | undefined;
-    range: HistoryRange;
-    forecast: ForecastRange;
-    key: string;
-  } | null>(null);
-  const freshFc = days != null && !forecast.isError ? forecast.data : undefined;
-  if (ready && (shown?.hist !== history.data || shown?.fc !== freshFc || shown?.key !== rangeKey)) {
-    setShown({ hist: history.data, fc: freshFc, range, forecast: ranges.forecast, key: rangeKey });
+    answer.data != null && !answer.isPlaceholderData && !answer.isError && answer.fetchStatus === "idle";
+  const [shown, setShown] = useState<{ chart: BalanceChartOut; range: HistoryRange; forecast: ForecastRange; key: string } | null>(null);
+  if (ready && answer.data && (shown?.chart !== answer.data || shown?.key !== rangeKey)) {
+    setShown({ chart: answer.data, range, forecast: ranges.forecast, key: rangeKey });
   }
-  const hist = shown?.hist;
-  const fc = shown?.fc;
+  const chart = shown?.chart;
+  // What is owed on a card or loan, as the read says; the account's type
+  // names the card until the first read is in.
+  const owed = chart?.owed ?? isLiabilityType(account.type);
+  const lowLabel = owed ? "Most owed" : "Lowest";
+  const error = read.error
+    ? days != null && !historyAlone.isError
+      ? `Could not load the forecast: ${read.error.message}`
+      : `Could not load the balance chart: ${(historyAlone.error ?? read.error).message}`
+    : null;
+  const forecastOn = chart?.forecast != null;
   // The windows the drawn chart covers (the chosen ones once it has drawn).
   // The server answers a window the account's history does not cover as
   // all (#1208): the drawn chart's window is its answer.
-  const answered = shown?.hist.range;
+  const answered = chart?.history;
   const shownRange = isHistory(answered) ? answered : (shown?.range ?? range);
   const drawKey = shown?.key ?? rangeKey;
   const stale = shown != null && shown.key !== rangeKey;
   // Only the windows the account's history covers, the chosen one pressed
   // at once while it loads.
-  const historyOptions = offeredOptions(hist?.ranges);
+  const historyOptions = offeredOptions(chart?.ranges);
   const historyValue = stale ? range : shownRange;
 
+  const minimum = marker(chart, "minimum_balance")?.value ?? null;
+  const limit = chart?.credit_limit ?? null;
   const view = useMemo(() => {
-    if (!hist || hist.first_activity == null) return null;
-    const joined = joinSeries(hist, fc, owed);
-    const { points } = joined;
+    if (!chart || chart.first_activity == null) return null;
+    const points = chartPoints(chart);
     if (points.length < 2) return null;
-    const joinIndex = includeHistoryLow(points, hist, joined.joinIndex, owed);
-    const ahead = joinIndex >= 0;
-    const index = lowIndex(points, owed);
-    const low = points[index];
-    const forecastPoints = ahead ? points.slice(joinIndex + 1) : [];
-    const changed = ahead && forecastPoints.some((p) => compareMoney(p.balance, points[joinIndex].balance) !== 0);
-    const end = changed ? forecastPoints.at(-1) : undefined;
-    const underFloor = floor != null && compareMoney(low.balance, floor) < 0;
-    const overLimit = limit != null && forecastPoints.some((p) => compareMoney(p.balance, limit) > 0);
-    const dots = points.flatMap((p, i) => i !== index && p.ahead && eventCount(p.day) > 0 ? [i] : []);
+    const lowest = chart.tiles.lowest;
+    const index = (marker(chart, "lowest") ?? marker(chart, "most_owed"))?.index ?? 0;
+    const joinIndex = marker(chart, "today")?.index ?? -1;
+    // Every scheduled day (#1442): the chart rings it, rows it under the
+    // axis, snaps to it and jumps to it with [ and ].
+    const scheduledDays = chart.markers.flatMap((m) => (m.kind === "scheduled" && m.index != null ? [m.index] : []));
     const band: (TrendBand | null)[] | null = points.some((p) => p.band) ? points.map((p) => p.band ?? null) : null;
     const spanDays = dayNumber(points[points.length - 1].date) - dayNumber(points[0].date);
-    return { points, joinIndex, ahead, index, low, end, underFloor, overLimit, dots, band, spanDays };
-  }, [hist, fc, owed, floor, limit]);
+    return { points, joinIndex, ahead: joinIndex >= 0, index, lowest, end: chart.tiles.at_end, scheduledDays, band, spanDays };
+  }, [chart]);
 
-  const change = hist ? (owed ? negateMoney(hist.change) : hist.change) : null;
-  // A window that opens near zero makes any percent absurd (+31,864%), so
-  // past 1,000% the amount speaks alone.
-  const rawPct = hist?.change_pct ?? null;
-  const changePct =
-    rawPct != null && compareMoney(rawPct.replace(/^-/, ""), "1000") < 0 ? (owed ? negateMoney(rawPct) : rawPct) : null;
+  // A brokerage account (#1344): the dashed "Starting value plus money
+  // added" from the same read, and at the right edge the gap to it, the
+  // server's gain (only while no forecast follows the history).
+  const putIn = useMemo<TrendLine[]>(() => {
+    const line = (chart?.points ?? []).flatMap((p) => (p.put_in == null ? [] : [{ date: p.date, balance: p.put_in }]));
+    return line.length > 1 ? [{ id: "put-in", points: line, color: PUT_IN_COLOR, dash: "5 4" }] : [];
+  }, [chart]);
+  const putInByDate = useMemo(
+    () => new Map((chart?.points ?? []).flatMap((p) => (p.put_in == null ? [] : [[p.date, p] as const]))),
+    [chart],
+  );
+  const accountGain = chart?.tiles.gain ?? null;
+  const gap: TrendGap | null = putIn.length > 0 && accountGain != null && !view?.ahead
+    ? {
+      to: "put-in",
+      label: `${formatMoney(accountGain, { currency, places: 0, signDisplay: "always" })} gain`,
+      tone: moneySign(accountGain) > 0 ? "positive" : moneySign(accountGain) < 0 ? "negative" : undefined,
+    }
+    : null;
+
+  const tilesOut = chart?.tiles;
+  const change = tilesOut?.change ?? null;
+  const changePct = tilesOut?.change_pct ?? null;
   // Good news is green: a balance going up, or what is owed going down.
   const changeGood = change != null && (owed ? moneySign(change) < 0 : moneySign(change) > 0);
   const changeFlat = change == null || moneySign(change) === 0;
 
-  const today = fc?.days[0]?.date ?? null;
+  const today = chart?.today ?? null;
   const forecastDays = shown?.forecast;
-  const threshold = limit ?? floor;
+  const threshold = limit ?? minimum;
   const references: TrendReference[] = threshold != null ? [{
     id: limit != null ? "limit" : "floor",
     value: threshold,
@@ -223,15 +237,12 @@ export function BalanceCard({
     label: limit != null ? "Limit" : "Minimum",
     shade: limit == null,
   }] : [];
-  const warning = view?.underFloor || view?.overLimit;
-  const lowDetail = view && (view.underFloor || view.overLimit) && threshold != null
-    ? `${formatDate(view.low.date)} · ${formatNonzeroMoney(
-        view.underFloor
-          ? sumMoney([threshold, negateMoney(view.low.balance)])
-          : sumMoney([view.low.balance, negateMoney(threshold)]),
-        currency,
-      )} ${view.underFloor ? "below" : "over"} your ${formatThresholdMoney(threshold, currency)} ${view.underFloor ? "minimum" : "limit"}`
-    : view && `${formatDate(view.low.date)}${view.low.ahead ? " · forecast" : ""}`;
+  const lowest = view?.lowest;
+  const beyond = lowest?.below_minimum ?? lowest?.over_limit ?? null;
+  const warning = beyond != null;
+  const lowDetail = lowest && beyond != null && threshold != null
+    ? `${formatDate(lowest.date)} · ${formatNonzeroMoney(beyond, currency)} ${lowest.below_minimum != null ? "below" : "over"} your ${formatThresholdMoney(threshold, currency)} ${lowest.below_minimum != null ? "minimum" : "limit"}`
+    : lowest && `${formatDate(lowest.date)}${lowest.forecast ? " · forecast" : ""}`;
 
   // The figures behind the change chip, all the server's (#1153): the
   // window's first point, today's balance and the change, as owed on a
@@ -241,9 +252,9 @@ export function BalanceCard({
     change != null
       ? `${formatMoney(change, { currency, signDisplay: "always" })}${changePct != null ? ` (${moneySign(changePct) > 0 ? "+" : ""}${trimZeros(changePct)}%)` : ""}`
       : "";
-  const opening = hist?.points[0] ?? null;
-  const openingText = opening ? money(shownValue(opening.balance, owed)) : "";
-  const currentText = hist ? money(shownValue(hist.current, owed)) : "";
+  const opening = tilesOut?.opening ?? null;
+  const openingText = opening ? money(opening.value) : "";
+  const currentText = tilesOut?.current != null ? money(tilesOut.current) : "";
   // The chip's words for a screen reader (the card is visual only); the
   // period is the lead just before it.
   const changeWords = opening
@@ -270,17 +281,19 @@ export function BalanceCard({
     </div>
   );
 
-  const label = view
+  const label = view && lowest
     ? `${owed ? "Amount owed" : "Balance"} ${period.toLowerCase()}: ${money(view.points[0].balance)} on ${formatDate(view.points[0].date)}` +
       (view.ahead
         ? `, ${money(view.points[view.joinIndex].balance)} today.`
         : ` to ${money(view.points[view.points.length - 1].balance)} on ${formatDate(view.points[view.points.length - 1].date)}.`) +
-      ` ${lowLabel} ${money(view.low.balance)} on ${lowDetail}.` +
-      (view.end ? ` In ${forecastDays} days, ${money(view.end.balance)} on ${formatDate(view.end.date)}.` : "") +
-      " Use the arrow keys to read each day."
+      ` ${lowLabel} ${money(lowest.value)} on ${lowDetail}.` +
+      (view.end ? ` In ${forecastDays} days, ${money(view.end.value)} on ${formatDate(view.end.date)}.` : "") +
+      " Use the arrow keys to read each day." +
+      (onPickDate ? " Select a day to see it in the register." : "") +
+      (view.scheduledDays.length > 0 ? " Press [ and ] to jump between scheduled days, Enter to keep a day's card open." : "")
     : "";
   const percentText = changePct == null ? "" : `${moneySign(changePct) > 0 ? "+" : ""}${trimZeros(changePct)}% · `;
-  const tiles = view && change != null && (
+  const tiles = view && lowest && change != null && (
     <div
       className={cn("mt-3 grid gap-3", view.end ? "sm:grid-cols-3" : "sm:grid-cols-2")}
       data-testid="balance-summary-tiles"
@@ -298,47 +311,50 @@ export function BalanceCard({
         valueClassName={changeFlat ? "text-muted-foreground" : changeGood ? "text-success" : "text-destructive"}
         detail={`${percentText}the forecast is not counted`}
       />
-      <SummaryTile label={lowLabel} value={money(view.low.balance)} detail={lowDetail} warning={warning} />
+      <SummaryTile label={lowLabel} value={money(lowest.value)} detail={lowDetail} warning={warning} />
       {view.end && (
         <SummaryTile
           label={`In ${forecastDays} days`}
-          value={`${money(view.end.balance)}${owed ? " owed" : ""}`}
+          value={`${money(view.end.value)}${owed ? " owed" : ""}`}
           detail={`${formatDate(view.end.date)} · forecast`}
         />
       )}
     </div>
   );
 
-  const scheduled = fc?.coverage.schedules_active ?? 0;
-  const flat = !!fc && scheduled === 0 && fc.days.every((d) => d.events.length === 0);
-  const banded = !!fc && fc.days.some((d) => d.low != null && d.high != null);
+  // Selecting a day opens the register there: the day card says so (#1490).
+  const pickHint = onPickDate ? <span className="mt-1 text-xs text-muted-foreground">{PICK_HINT}</span> : null;
+  const foot = chart?.footnote ?? null;
+  const scheduled = foot?.scheduled_count ?? 0;
+  const banded = !!foot?.banded;
+  const aheadPoints = view ? view.points.filter((p) => p.ahead) : [];
 
-  const chartName = fc ? "Balance and forecast" : "Balance history";
-  const chart = usePickable<HTMLDivElement>(
+  const chartName = forecastOn ? "Balance and forecast" : "Balance history";
+  const pick = usePickable<HTMLDivElement>(
     {
       kind: "chart",
-      chart: fc ? "forecast" : "balance_history",
+      chart: forecastOn ? "forecast" : "balance_history",
       account_id: account.id,
       range: view ? { start: view.points[0].date, end: view.points[view.points.length - 1].date } : shownRange,
       series: [
         owed ? "amount owed" : "balance",
-        ...(fc ? ["forecast"] : []),
+        ...(forecastOn ? ["forecast"] : []),
         ...(banded ? ["estimated range"] : []),
         ...references.map(({ label }) => label),
       ],
     },
-    `Chart · ${chartName} · ${account.name} · ${period}${fc && forecastDays ? ` + ${forecastDays} days` : ""}`,
+    `Chart · ${chartName} · ${account.name} · ${period}${forecastOn && forecastDays ? ` + ${forecastDays} days` : ""}`,
   );
   return (
     // Clipped sideways only: the day card hangs below the plot (#1143).
-    <Card {...chart.props} className="overflow-x-clip p-4 sm:px-6 sm:py-4" role="region" aria-label="Balance">
+    <Card {...pick.props} className="overflow-x-clip p-4 sm:px-6 sm:py-4" role="region" aria-label="Balance">
       <TrendChart
         title={
           <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             <h2 className="text-sm font-semibold">
               {owed ? "Amount owed" : "Balance"}
-              {hist && METHOD_HINTS[hist.method] && (
-                <span className="text-xs font-normal text-muted-foreground"> · {METHOD_HINTS[hist.method]}</span>
+              {chart?.method && METHOD_HINTS[chart.method] && (
+                <span className="text-xs font-normal text-muted-foreground"> · {METHOD_HINTS[chart.method]}</span>
               )}
             </h2>
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
@@ -376,18 +392,12 @@ export function BalanceCard({
         label={label}
         drawKey={drawKey}
         stale={stale}
-        loading={!shown && !history.isError}
-        error={
-          history.error
-            ? `Could not load the balance history: ${history.error.message}`
-            : forecast.error && days != null
-              ? `Could not load the forecast: ${forecast.error.message}`
-              : null
-        }
-        empty={hist && !view ? "No balance history yet." : null}
+        loading={!shown && !answer.isError}
+        error={error}
+        empty={chart && !view ? "No balance history yet." : null}
         marks={view ? [{ index: view.index, label: lowLabel, direct: true, above: owed, warning }] : undefined}
         references={references}
-        dots={view?.dots}
+        scheduled={view?.ahead ? view.scheduledDays : undefined}
         band={view?.band}
         dashFrom={view?.ahead ? view.joinIndex : undefined}
         nowIndex={view?.ahead ? view.joinIndex : undefined}
@@ -403,16 +413,68 @@ export function BalanceCard({
               <span className="text-lg font-semibold">{money(point.balance)}</span>
               <span className="text-sm text-muted-foreground">
                 {formatDate(point.date)}
-                {point.ahead &&
-                  `, forecast${eventCount(point.day) > 0 ? `, ${eventCount(point.day)} scheduled` : ""}`}
+                {point.ahead && `, forecast${point.scheduled > 0 ? `, ${point.scheduled} scheduled` : ""}`}
               </span>
             </>
           );
         }}
+        additionalLines={putIn}
+        gap={gap}
+        dayWords={(point) => {
+          // The day card's text for a screen reader (#1442): what the card
+          // shows, in the same order.
+          const p = point as BalancePoint;
+          const invested = !p.ahead ? putInByDate.get(p.date) : undefined;
+          if (invested?.put_in != null && invested.gain != null) {
+            return `Value ${money(p.balance)}, ${PUT_IN_LABEL} ${money(invested.put_in)}, gain ${formatMoney(invested.gain, { currency, signDisplay: "always" })}.`;
+          }
+          const events = p.ahead ? (p.events ?? []) : [];
+          if (events.length === 0) return null;
+          const ranged =
+            p.band != null && (compareMoney(p.band.low, p.balance) !== 0 || compareMoney(p.band.high, p.balance) !== 0);
+          const listed = events.slice(0, DAY_CARD_EVENTS).map(
+            (e) =>
+              `${eventName(e)}${eventDetail(e) ? `, ${eventDetail(e)}` : ""} ${eventAmount(e)}${e.overdue ? ", overdue" : ""}`,
+          );
+          const more = events.length > DAY_CARD_EVENTS ? `, and ${events.length - DAY_CARD_EVENTS} more` : "";
+          return (
+            `${owed ? "Owed after" : "Balance after"} ${money(p.balance)}.` +
+            (ranged && p.band ? ` Could be ${money(p.band.low)} to ${money(p.band.high)}.` : "") +
+            ` ${plural(events.length, "scheduled transaction")}: ${listed.join("; ")}${more}.`
+          );
+        }}
         dayCard={(point) => {
           const p = point as BalancePoint;
-          const day = p.ahead ? p.day : undefined;
-          if (!day || day.events.length === 0) return null;
+          const invested = !p.ahead ? putInByDate.get(p.date) : undefined;
+          if (invested?.put_in != null && invested.gain != null) {
+            const rows: [string, string][] = [
+              ["Value", money(p.balance)],
+              [PUT_IN_LABEL, money(invested.put_in)],
+              ["Gain", formatMoney(invested.gain, { currency, signDisplay: "always" })],
+            ];
+            return (
+              <table className="w-full text-xs tabular-nums" aria-label={formatDate(p.date)}>
+                <caption className="mb-1 text-left font-semibold">{formatDate(p.date)}</caption>
+                <tbody>
+                  {rows.map(([name, value]) => (
+                    <tr key={name}>
+                      <td className="pr-3 text-muted-foreground">{name}</td>
+                      <td className="text-right">{value}</td>
+                    </tr>
+                  ))}
+                </tbody>
+                {onPickDate && (
+                  <tfoot>
+                    <tr>
+                      <td colSpan={2} className="pt-1 text-muted-foreground">{PICK_HINT}</td>
+                    </tr>
+                  </tfoot>
+                )}
+              </table>
+            );
+          }
+          const events = p.ahead ? (p.events ?? []) : [];
+          if (events.length === 0) return null;
           const ranged =
             p.band != null && (compareMoney(p.band.low, p.balance) !== 0 || compareMoney(p.band.high, p.balance) !== 0);
           return (
@@ -434,10 +496,13 @@ export function BalanceCard({
                 </div>
               )}
               <div className="mb-1 mt-1.5 border-t border-border" />
-              {day.events.slice(0, DAY_CARD_EVENTS).map((e, i) => (
+              {events.slice(0, DAY_CARD_EVENTS).map((e, i) => (
                 <div key={i} className="flex justify-between gap-3">
                   <span className="min-w-0">
-                    <span className="block truncate">{e.label}</span>
+                    <span className="block truncate">{eventName(e)}</span>
+                    {eventDetail(e) && (
+                      <span className="block truncate text-xs text-muted-foreground">{eventDetail(e)}</span>
+                    )}
                     {e.certainty?.amount_estimated && e.basis && (
                       <span className="block truncate text-xs text-muted-foreground">{amountBasisLabel(e.basis)}</span>
                     )}
@@ -450,46 +515,100 @@ export function BalanceCard({
                   </span>
                 </div>
               ))}
-              {day.events.length > DAY_CARD_EVENTS && (
-                <span className="text-xs text-muted-foreground">+{day.events.length - DAY_CARD_EVENTS} more</span>
+              {events.length > DAY_CARD_EVENTS && (
+                <span className="text-xs text-muted-foreground">+{events.length - DAY_CARD_EVENTS} more</span>
               )}
+              {pickHint}
             </>
           );
         }}
       />
 
-      {view && fc && (
+      {view && putIn.length > 0 && !foot && (
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          <LegendItem color="var(--color-primary)">Value</LegendItem>
+          <LegendItem color={PUT_IN_COLOR} dashed hint={PUT_IN_HINT}>{PUT_IN_LABEL}</LegendItem>
+        </div>
+      )}
+      {view && foot && (
         <>
-          <p className="mt-2 text-xs text-muted-foreground">
-            {flat
-              ? "No scheduled transactions on this account, so the forecast is flat."
-              : `Dashed: what ${plural(scheduled, "scheduled transaction")} will do to the balance.` +
-                (banded ? " Shaded: the range of the estimated amounts." : "")}
-            {fc.coverage.suggestions_open > 0 && (
+          {chart && chart.alerts.length > 0 && (
+            <ul className="mt-2 text-sm font-medium text-warning" data-testid="balance-alerts">
+              {chart.alerts.map((a) => (
+                <li key={a.kind}>{alertText(a, currency, limit)}</li>
+              ))}
+            </ul>
+          )}
+          {/* A cash account's worst case, when its estimates could take it
+              under its minimum (or zero) though the expected line stays
+              above: a warning line of its own (#1490). */}
+          {foot.could_dip && (
+            <p className="mt-2 text-sm font-medium text-warning" data-testid="balance-could-dip">
+              <Hint text="If estimated amounts come in at the edge of their range." focusable>
+                <span className="rounded-sm">
+                  Could dip to {money(foot.could_dip.value)} on {formatDate(foot.could_dip.date)}
+                </span>
+              </Hint>
+            </p>
+          )}
+          {/* The legend (#1490, decision 416): only what the chart draws,
+              each key explaining itself on hover and focus. */}
+          <div
+            role="group"
+            aria-label="Chart legend"
+            data-testid="balance-legend"
+            className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-muted-foreground"
+          >
+            {putIn.length > 0 ? (
               <>
-                {" "}
-                <Link to={ATTENTION_PAGE} className="underline">
-                  {plural(fc.coverage.suggestions_open, "suggestion")} open
-                </Link>
-                .
+                <LegendItem color="var(--color-primary)">Value</LegendItem>
+                <LegendItem color={PUT_IN_COLOR} dashed hint={PUT_IN_HINT}>{PUT_IN_LABEL}</LegendItem>
               </>
+            ) : (
+              <LegendItem
+                color="var(--color-primary)"
+                hint={owed ? "What is owed at the end of each day." : "The balance at the end of each day."}
+              >
+                {owed ? "Amount owed" : "Balance"}
+              </LegendItem>
             )}
-            {(fc.coverage.matches_pending ?? 0) > 0 &&
-              ` ${fc.coverage.matches_pending} awaiting match confirmation (left out as paid).`}
-            {/* A cash account's worst case, when its estimates could take it
-                under its minimum (or zero) though the expected line stays above. */}
-            {!owed &&
-              fc.pessimistic_low &&
-              compareMoney(fc.pessimistic_low.balance, fc.min_balance ?? "0") < 0 &&
-              !fc.first_shortfall &&
-              ` Could dip to ${money(fc.pessimistic_low.balance)} on ${formatDate(fc.pessimistic_low.date)} if estimates come in at the edge of their range.`}
-            {onPickDate && " Select a day to see it in the register."}
-          </p>
+            {foot.flat ? (
+              <LegendItem color="var(--color-primary)" dashed hint="Nothing is scheduled on this account, so the forecast stays flat.">
+                No scheduled transactions
+              </LegendItem>
+            ) : (
+              <LegendItem
+                color="var(--color-primary)"
+                dashed
+                hint={`What your ${plural(scheduled, "scheduled transaction")} do${scheduled === 1 ? "es" : ""} to the ${owed ? "amount owed" : "balance"}.`}
+              >
+                Forecast · {scheduled} scheduled
+              </LegendItem>
+            )}
+            {banded && (
+              <LegendItem color="var(--chart-band)" band hint="Bills with estimated amounts could land anywhere in the band.">
+                Estimate range
+              </LegendItem>
+            )}
+            {foot.matches_pending > 0 && (
+              <Hint
+                text={`${foot.matches_pending === 1 ? "A bill has a bank row" : "Bills have bank rows"} waiting for you to confirm; the forecast already counts ${foot.matches_pending === 1 ? "it" : "them"} as paid.`}
+              >
+                <Link
+                  to={ATTENTION_PAGE}
+                  className="inline-flex items-center gap-1.5 font-medium text-warning hover:underline"
+                >
+                  <span aria-hidden="true" className="inline-block size-1.5 rounded-full bg-warning" />
+                  {plural(foot.matches_pending, "match", "matches")} to confirm
+                </Link>
+              </Hint>
+            )}
+          </div>
           <details className="mt-1 text-sm">
             <summary className="cursor-pointer text-xs font-medium text-primary">Upcoming and estimate details</summary>
             <div className="max-h-80 space-y-2 overflow-auto">
-              {fc.days.flatMap((day) =>
-                day.events.map((event, index) => (
+              {aheadPoints.flatMap((day) =>
+                (day.events ?? []).map((event, index) => (
                   <div key={`${day.date}-${index}`}>
                     <span>
                       {formatDate(day.date)} · {event.label} ·{" "}
@@ -508,7 +627,7 @@ export function BalanceCard({
                       <OccurrenceEvidence
                         slot={event.certainty.slot}
                         onSaved={() => {
-                          void forecast.refetch();
+                          void read.refetch();
                         }}
                       />
                     )}
@@ -518,9 +637,6 @@ export function BalanceCard({
             </div>
           </details>
         </>
-      )}
-      {view && !fc && onPickDate && (
-        <p className="mt-1 text-xs text-muted-foreground">Select a day to see its transactions.</p>
       )}
     </Card>
   );

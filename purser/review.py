@@ -47,7 +47,7 @@ import uuid
 from collections.abc import Collection
 from typing import Any
 
-from sqlalchemy import ColumnElement, Select, and_, case, func, literal, select
+from sqlalchemy import ColumnElement, Select, and_, case, func, literal, select, true
 from sqlalchemy.orm import Session, aliased
 
 from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
@@ -92,7 +92,10 @@ def _one_real_leg(tx_id: Any) -> ColumnElement[bool]:
 
 
 def review_rows(
-    *, ids: Collection[uuid.UUID] | None = None, uncategorized: bool | None = None
+    *,
+    ids: Collection[uuid.UUID] | None = None,
+    uncategorized: bool | None = None,
+    account_id: uuid.UUID | None = None,
 ) -> Select[uuid.UUID, str | None, bool]:
     """Every row the predicate asks about — a live chain head with a posting
     on an uncategorized category or the reconciliation-adjustment category —
@@ -102,6 +105,9 @@ def review_rows(
     (``uncategorized_other``, #796), so one statement can count both.
     ``uncategorized`` overrides the ``review_uncategorized`` setting (None
     reads it); with it off, no row has the uncategorized reason.
+    ``account_id`` asks only about the rows with a posting on that account
+    (one register's, #1433): a row's answer depends on its own lineage walk
+    alone, so it is the same answer the whole ledger's set gives that row.
 
     Self-contained SQL (its CTEs nest inside whatever statement uses it)."""
     if uncategorized is None:
@@ -129,11 +135,20 @@ def review_rows(
     )
     if ids is not None:
         candidates = candidates.where(Transaction.id.in_(list(ids)))
+    if account_id is not None:
+        candidates = candidates.where(
+            Transaction.id.in_(
+                select(Posting.transaction_id).where(Posting.account_id == account_id)
+            )
+        )
     cand = candidates.cte("review_candidates", nesting=True)
 
     # The lineage walk, back from each candidate (lineage.ancestry in SQL):
     # a replacement to the row its correction replaced, else a one-sided row
-    # to the void one-sided row it carries on — not a matched expected.
+    # to the void one-sided row it carries on — not a matched expected. Each
+    # step and each row's facts are LATERAL lookups by key (#1433): a plain
+    # join let the planner, which cannot estimate a recursive walk, hash the
+    # whole transactions table for a walk of a few hundred rows.
     walk = select(cand.c.id.label("start"), cand.c.id.label("cur"), literal(0).label("depth")).cte(
         "review_lineage", recursive=True, nesting=True
     )
@@ -141,45 +156,62 @@ def review_rows(
     settled = select(Match.id).where(
         Match.expected_id == earlier.id, Match.posted_id == earlier.superseded_by
     )
-    previous = func.coalesce(reversal.reverses_id, earlier.id)
-    walk = walk.union_all(
-        select(walk.c.start, previous, walk.c.depth + 1)
-        .select_from(walk)
-        .join(row, row.id == walk.c.cur)
-        .outerjoin(reversal, reversal.id == row.reverses_id)
-        .outerjoin(
-            earlier,
-            and_(
-                reversal.reverses_id.is_(None),
-                earlier.superseded_by == row.id,
-                earlier.status == "void",
-                _one_real_leg(earlier.id),
-                _one_real_leg(row.id),
-                ~settled.exists(),
-            ),
+    corrected = (
+        select(reversal.reverses_id.label("previous"))
+        .select_from(row)
+        .join(reversal, reversal.id == row.reverses_id)
+        .where(row.id == walk.c.cur, reversal.reverses_id.is_not(None))
+    )
+    unreversed = aliased(Transaction)
+    carried_on = (
+        select(earlier.id.label("previous"))
+        .select_from(row)
+        .outerjoin(unreversed, unreversed.id == row.reverses_id)
+        .join(earlier, earlier.superseded_by == row.id)
+        .where(
+            row.id == walk.c.cur,
+            unreversed.reverses_id.is_(None),
+            earlier.status == "void",
+            _one_real_leg(earlier.id),
+            _one_real_leg(row.id),
+            ~settled.exists(),
         )
-        .where(previous.is_not(None), walk.c.depth < _MAX_HOPS)
+    )
+    step = corrected.union_all(carried_on).lateral("review_step")
+    walk = walk.union_all(
+        select(walk.c.start, step.c.previous, walk.c.depth + 1)
+        .select_from(walk)
+        .join(step, true())
+        .where(walk.c.depth < _MAX_HOPS)
     )
 
     # Per candidate: is any row of its lineage a feed row, and is any the
     # adjustment of a reconciliation nobody accepted?
     feed = aliased(Transaction)
+    from_feed = (
+        select(and_(feed.origin == "import", feed.source_fetch_id.is_not(None)).label("from_feed"))
+        .where(feed.id == walk.c.cur)
+        # One row by key; the LIMIT keeps the planner from pulling the
+        # lookup up into a hash join over every transaction.
+        .limit(1)
+        .lateral("review_feed")
+    )
+    unaccepted = (
+        select(AccountReconciliation.id)
+        .where(
+            AccountReconciliation.adjustment_tx_id == walk.c.cur,
+            AccountReconciliation.adjustment_accepted_at.is_(None),
+        )
+        .exists()
+    )
     roots = (
         select(
             walk.c.start.label("id"),
-            func.bool_or(and_(feed.origin == "import", feed.source_fetch_id.is_not(None))).label(
-                "from_feed"
-            ),
-            func.bool_or(
-                and_(
-                    AccountReconciliation.id.is_not(None),
-                    AccountReconciliation.adjustment_accepted_at.is_(None),
-                )
-            ).label("unaccepted"),
+            func.bool_or(from_feed.c.from_feed).label("from_feed"),
+            func.bool_or(unaccepted).label("unaccepted"),
         )
         .select_from(walk)
-        .join(feed, feed.id == walk.c.cur)
-        .outerjoin(AccountReconciliation, AccountReconciliation.adjustment_tx_id == walk.c.cur)
+        .join(from_feed, true())
         .group_by(walk.c.start)
         .cte("review_roots", nesting=True)
     )
@@ -195,16 +227,22 @@ def review_rows(
 
 
 def flagged_rows(
-    *, ids: Collection[uuid.UUID] | None = None, uncategorized: bool | None = None
+    *,
+    ids: Collection[uuid.UUID] | None = None,
+    uncategorized: bool | None = None,
+    account_id: uuid.UUID | None = None,
 ) -> Select[uuid.UUID, str]:
     """THE predicate: ``(transaction id, reason)`` for every row that needs
     review, or for those of ``ids`` that do: the rows of ``review_rows``
     with a reason. ``uncategorized`` overrides the ``review_uncategorized``
-    setting (None reads it).
+    setting (None reads it); ``account_id`` asks only about that account's
+    rows (``review_rows``).
 
     Self-contained SQL (its CTEs nest inside whatever statement uses it), so
     a caller can filter, count or group by it in one statement."""
-    rows = review_rows(ids=ids, uncategorized=uncategorized).cte("review_flagged", nesting=True)
+    rows = review_rows(ids=ids, uncategorized=uncategorized, account_id=account_id).cte(
+        "review_flagged", nesting=True
+    )
     return select(rows.c.id, rows.c.reason).where(rows.c.reason.is_not(None))
 
 
@@ -216,8 +254,7 @@ def is_uncategorized_other(rows: Any) -> ColumnElement[bool]:
 
 def needs_review_clause(*, uncategorized: bool | None = None) -> ColumnElement[bool]:
     """SQL: the enclosing query's ``transactions`` row needs review. Its
-    exact complement (``~``) is every other row, so ``?needs_review=false``
-    with ``include_collapsed`` puts a corrected row and its reversal there."""
+    exact complement (``~``) is every other row (``?needs_review=false``)."""
     flagged = flagged_rows(uncategorized=uncategorized).subquery("needs_review")
     return Transaction.id.in_(select(flagged.c.id))
 
@@ -437,7 +474,9 @@ def batch(
     if offset < 0:
         raise LedgerError("offset must not be negative")
     limit = max(1, min(limit, BATCH_CAP))
-    flagged_stmt = flagged_rows()
+    account = ledger_service.resolve_account(session, account_ref) if account_ref else None
+    # One account's batch builds the set for that account's rows only (#1433).
+    flagged_stmt = flagged_rows(account_id=account.id if account is not None else None)
     if reason is not None:
         flagged_stmt = flagged_stmt.where(flagged_stmt.selected_columns[1] == reason)
     flagged = flagged_stmt.subquery("flagged")
@@ -447,8 +486,7 @@ def batch(
         .order_by(Transaction.date.desc(), Transaction.id.desc())
     )
     total_stmt = select(func.count()).select_from(flagged)
-    if account_ref:
-        account = ledger_service.resolve_account(session, account_ref)
+    if account is not None:
         on_account = Transaction.id.in_(
             select(Posting.transaction_id).where(Posting.account_id == account.id)
         )
