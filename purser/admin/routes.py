@@ -16,7 +16,7 @@ from purser.admin.auth import (
     AdminSessionToken,
     AdminToken,
     CurrentToken,
-    WebSessionToken,
+    PersonSessionToken,
 )
 from purser.admin.oidc import STATE_TTL_SECONDS, LoginAttempt, OidcClient, state_cookie
 from purser.admin.throttle import LoginThrottle, LoginThrottled
@@ -417,20 +417,18 @@ _PASSWORD_CHANGE_RESPONSES: dict[int | str, dict[str, Any]] = {
 def change_password(
     body: PasswordChange,
     request: Request,
-    token: WebSessionToken,
+    token: PersonSessionToken,
     session: DbSession,
     response: Response,
 ) -> PasswordChanged:
-    """Change your own password (a person signed in to the web app in a
-    browser only; DESIGN decisions 164 and 378: a signed-in app gets 403
-    `browser_sign_in_required`, since the answer is a browser session).
+    """Change your own password from a signed-in device with role access.
+    A native device signs in again after a successful change.
 
     Needs the current password, checked under sign-in's throttle for your
     email and address (decision 59: 429 + `Retry-After` before any check). A
     wrong one is 403 (`auth.password_change_failed`). On success every
-    browser sign-in of yours ends and this browser gets a fresh session
-    cookie in place of its old one, so a copy of the old cookie stops
-    working; an outstanding reset code stays valid; API tokens keep working.
+    sign-in ends. A browser receives a fresh cookie. Outstanding reset
+    codes stay valid and API tokens keep working.
     Audited as `user.password_change`, without either password. An API token
     gets 403 whatever its scopes; an SSO-only account gets 409.
 
@@ -481,7 +479,8 @@ def change_password(
         raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
     session.commit()
     throttle.succeeded(attempt)
-    _set_session_cookie(response, raw)
+    if raw is not None:
+        _set_session_cookie(response, raw)
     return PasswordChanged(sessions_ended=ended)
 
 
@@ -728,7 +727,7 @@ def create_user(body: UserCreate, admin: AdminToken, session: DbSession) -> User
     """Create a user (admin scope; audited as `user.create`).
 
     Any admin-scoped credential may create a member. Making someone an
-    administrator needs an administrator's own browser sign-in (DESIGN
+    administrator needs an administrator's own sign-in (DESIGN
     decision 164): an API token of any scope gets 403 for `role: admin`.
     Otherwise an admin token could create an administrator with a password
     it chose, sign in as that person and take over any account through a
@@ -901,11 +900,8 @@ def list_tokens(
 
 @tokens_router.post("", status_code=status.HTTP_201_CREATED)
 def create_token(body: TokenCreate, token: AdminToken, session: DbSession) -> TokenCreated:
-    """Create an API token for the caller's user; the secret is in this
-    answer only. Needs the admin scope, from a browser signed in to the web
-    app or an admin API token: a signed-in app (a device signed in through
-    `/oauth/authorize`) gets `403` with `detail.code`
-    `browser_sign_in_required`, as on every admin route (decision 378)."""
+    """Create an API token for the caller's user. The secret appears once.
+    Requires an administrator with role access or an admin API token."""
     # Structural guarantee (DESIGN §9, issue #207): only an admin principal
     # mints tokens. A scope-subset rule alone let any leaked token mint
     # non-expiring clones of itself that survive the parent's revocation.

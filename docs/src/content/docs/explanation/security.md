@@ -189,8 +189,8 @@ and whether the answer returned identifiable data. See
 copy of itself or grant itself stronger scopes. An **admin-scoped API token can
 create tokens**, just as an admin's browser session can. Reserve that scope for
 trusted administration; it does not distinguish a human caller from automation.
-A signed-in app never creates tokens, even an administrator's (see
-[What only the browser can do](#what-only-the-browser-can-do)).
+An administrator can also create tokens from an app they approved for
+[account access](#device-permissions).
 
 ## Who can revoke a token
 
@@ -198,9 +198,8 @@ Any token can revoke itself. A person signed in to the web UI sees and revokes
 every token of their own account under **Settings -> Agents & API** (the **Tokens** tab;
 their browsers and apps are on **Signed-in devices**, below),
 and, for the admin, every agent token, since agent tokens are created under the
-admin's account. An `admin`-scoped API token can revoke any token; an administrator's app
-only their own (see
-[What only the browser can do](#what-only-the-browser-can-do)). Any other agent
+admin's account. An `admin`-scoped API token can revoke any token; an administrator with
+[device permissions](#device-permissions) can do the same. Any other agent
 token sees only itself in `GET /tokens` and can revoke only itself. A request
 to revoke any other token gets the same `404` as a token that does not exist,
 so a leaked read-only token can neither sign the admin out, nor cut off the
@@ -245,43 +244,23 @@ a password or single sign-on:
   replaced, so whoever holds an old one can sign that app out, as presenting
   it to `/oauth/token` would (a reused token revokes the device).
 
-An app acts with your own authority, exactly as your browser does: what it
-writes is recorded as yours, not an agent's. Agent tokens are unchanged; you
-still create them, in the browser, and hand them to your agent.
+### Device permissions
 
-### What only the browser can do
+When you sign in, check the account, app and device on the approval screen.
+Only approve a request you started on a device you trust. The app can act
+as you. If you are an administrator, this includes managing users, settings,
+other devices and API tokens. Members keep their usual permissions.
 
-Administration and new credentials come only from a browser signed in to
-Purser's web app, never from an app, even one an administrator signed in:
+Older app sign-ins keep their original limits. If you see
+`browser_sign_in_required` on an administrative action, update the server
+and sign out of the app, then sign in again and review the permissions.
+Only the browser where you started a pairing request can approve it.
 
-- every administrator action: users and roles, reset codes, settings
-  (General, Security, single sign-on, market data, AI), connections, Plaid,
-  webhooks, event subscriptions and callbacks, the audit log and the
-  encryption key;
-- the administrator-only settings inside other forms, such as an account's
-  bank feed settings, and replacing an account's feed when mapping accounts;
-- creating an API token, including one that replaces an agent's token;
-- changing your password, whose answer is a new browser session;
-- allowing another device to sign in (the consent step of `/oauth/authorize`);
-- renaming or revoking another person's devices and tokens.
-
-An app that asks gets `403` with a `detail` whose `code` is
-`browser_sign_in_required` and whose `message` says to do it in the web app in
-a browser; the MCP tools answer the same way. The rule follows the device, not
-how its token is sent: an app's access token presented as the browser's
-session cookie is refused too. Reading, writing your own data and the agent
-are unchanged, and **revoking your own stays allowed everywhere**: an app can
-sign itself out and rename or revoke your other devices and your tokens. On
-an app, Signed-in devices lists only your own devices, even for an
-administrator; another person's are managed from the browser, so a copied app
-token cannot keep signing out the browsers its owner signs in with.
-
-The reason is the refresh token. It lasts up to `PURSER_GRANT_TTL_DAYS` and
-sits in the computer's keyring, where any program running as you can read it.
-If it could administer Purser, whoever copied it could mint an API token that
-never expires, or sign in a device of their own, and keep access after you
-revoke the app. API tokens are not affected: an administrator gave one its
-scopes in the browser, and its scopes still decide.
+Protect your desktop account and keyring. Someone with the device's refresh
+token could act as you. If you lose control of a device, sign it out under
+**Signed-in devices**. Review the audit log, other sign-ins, users and API
+tokens. Revoke any credentials you do not recognize. Signing out a device
+does not revoke API tokens it created.
 
 Three things to know when you run Purser for apps:
 
@@ -442,9 +421,8 @@ argon2 hash is stored. It can be changed or reset three ways, and in each the
 person types the new password into Purser's own page:
 
 - **Change password** (Settings, Agents & API, Signed-in devices) needs the current
-  password and a person signed in to the web app in a browser: an API token is
-  refused whatever its scopes, and so is an app
-  ([What only the browser can do](#what-only-the-browser-can-do)). Wrong current passwords count toward
+  password and your own signed-in session with [device permissions](#device-permissions).
+  API tokens cannot change passwords. A native app asks you to sign in again after the change. Wrong current passwords count toward
   [sign-in throttling](#sign-in-throttling) for that email. Every other
   signed-in device of the person (browser or app) is signed out, and the
   browser in use gets a fresh session, so a

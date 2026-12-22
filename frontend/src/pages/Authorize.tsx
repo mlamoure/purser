@@ -27,7 +27,7 @@ export default function Authorize({ onSignOut }: { onSignOut: () => void }) {
   const answer = useMutation({
     mutationFn: async (allow: boolean) => {
       const { data, error: err } = await api.POST("/oauth/authorize/request", {
-        body: { allow },
+        body: { allow, ...(allow && pending.data?.request_id ? { approve_role_for: pending.data.request_id } : {}) },
       });
       if (err) throw new Error(errorDetail(err));
       return { allow, redirect: data!.redirect_to };
@@ -65,6 +65,13 @@ export default function Authorize({ onSignOut }: { onSignOut: () => void }) {
               Signed in as {request.user_email}. You can sign the app out at any time under
               Settings, Signed-in devices.
             </p>
+            {request.request_id && (
+              <p>
+                Only allow a sign-in you started on a device you trust. This app will have
+                your account permissions. If you are an administrator, that includes changing
+                server settings, managing users and creating API tokens.
+              </p>
+            )}
             <div className="flex gap-2">
               <Button disabled={answer.isPending} onClick={() => answer.mutate(true)}>
                 Allow

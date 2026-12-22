@@ -1,13 +1,16 @@
 # Purser — Design Document
 
-**The privately hosted finance back-end, designed for use by your personal AI Agent.**
+**Self-hosted personal finance software, built to work safely with your own AI agent.**
 
-Purser is mostly headless: your personal AI agent handles day-to-day work
-through MCP or REST, and a web UI provides administrative controls. Purser
-stores financial records, performs calculations and exposes tools and context.
-It is an AI enablement engine, not an AI. The core requires no AI subscription;
-the optional model integration for categorization is off by default.
-Users choose their agent's access scopes and disclosure defaults.
+Purser is a complete personal finance application that a person runs on their
+own computer or server. Its apps, the web app and the native clients (§2
+"Clients"), cover accounts and their registers, bills and income, budgets,
+forecasts, investments and loans, and a person can run their finances from
+them alone. The person's own AI agent is a second way in, through MCP or REST,
+with a token the person creates and the scopes they give it. Purser stores
+financial records, performs calculations and exposes tools and context; it is
+not an AI and needs no AI subscription. The optional model integration for
+categorization is off by default.
 
 This document is ground truth for v1.0. Implementation tracking: issue #14.
 
@@ -15,8 +18,10 @@ This document is ground truth for v1.0. Implementation tracking: issue #14.
 
 ## 1. Design principles
 
-1. **Agent-first interfaces.** MCP + REST are the primary interfaces; the web UI
-   is administrative only. Tool ergonomics are the product: every aggregate
+1. **One API for the apps and the agent.** The web app and the native clients
+   are full clients for a person; MCP + REST are the agent's interfaces, and the
+   apps use the same public REST API an agent does (decision 11), never a
+   private endpoint. Tool ergonomics are part of the product: every aggregate
    question should be answerable in one tool call, in a compact response.
    **Financial computation server-side, interpretation normally client-side.**
    Optional server-side AI categorization follows its configured controls
@@ -41,21 +46,36 @@ This document is ground truth for v1.0. Implementation tracking: issue #14.
 5. **Match expected and imported transactions.** Expected transactions (manual entries
    and schedule instances) reconcile against imported reality. The posted
    amount always wins; the variance is recorded and useful.
-6. **Optional AI, BYO provider.** The core is fully functional with AI disabled.
+6. **AI is optional.** Every feature is usable from the apps with no agent
+   connected: an agent is an additional way in, never a requirement (an
+   operation reachable only through REST or MCP is a gap in the apps, tracked
+   in #1537). Purser needs no AI subscription, and it is fully functional with
+   its own model integration disabled (§11, BYO provider, off by default).
    Model output carries provenance and is attributed and reversible like any
    agent write; what is the user's to decide (activating a rule, a detected
    schedule) stays a draft or a suggestion.
 7. **Share the reporting data.** The SPA draws each account's history and forecast and MCP
    clients can render widgets. A stable read schema and shipped Grafana
    templates support broader reporting outside the app.
+8. **The user's data stays under their control.** Purser, on the user's own
+   server, is the only party that talks to the bank-feed provider. The
+   connection's credential (a SimpleFIN access URL, a Plaid access token and
+   the Plaid keys) is stored encrypted there and is used only for those
+   requests: no REST response, MCP tool or resource result, event, webhook or
+   log line carries it, and no prompt sent to a model does (§7, §9, §11). An
+   agent reaches only what its token's scopes allow and reads only what it
+   asks for; the person creates the token, chooses its scopes and can revoke
+   it. Every REST request made with a token, every MCP tool call and every
+   read of a financial resource is recorded in the audit log before its answer
+   is released (§9 "Capture before release"), and the log is kept for the
+   configured retention.
 
-**Clients extend the agent relationship** (issue #1329, decision 309; §2
-"Clients"). First-party native clients, one per operating system, do not turn
-Purser into a click-through budgeting app: each is the person's side of the
-agent relationship, with the financial picture as the context for asking their
-own agent. Owner (2026-12-13): "the Purser app is really an interface to their
-personal agent, just giving them the financial picture context so that they can
-use a UI to ask the financial questions."
+**The apps are full clients** (issue #1329, decisions 309–311 and 421; §2
+"Clients"). The web app is the reference implementation, and first-party
+native clients, one per operating system, follow it: the same pages, words
+and flows, kept in parity (the beta's scope is in §2). Each also carries the person's side of the agent relationship (the Agent Purser UI
+integration, §10): from any screen a person can ask their own agent about what
+they are looking at, or do the work themselves.
 
 ## 2. System architecture
 
@@ -325,17 +345,18 @@ table shows, and says when the chart read fails.
 ### Clients (issue #1329, decisions 309–312)
 
 A **client** is a first-party native Purser app: one per operating system,
-each in its own repository, the person's window onto their own agent with the
-financial picture as context (§1). The first is **Purser for Linux**
+each in its own repository, a full client for the person's finances that also
+carries their side of the agent relationship (§1). The first is **Purser for Linux**
 (`purser-desktop-linux`). This section holds what every client shares: what
 each page and flow does, its words and its API, written once. Each client's
 own `DESIGN.md` holds what is specific to its platform, with its own decision
 log, and links back here; on shared behaviour this document wins.
 
-- **What a client is** (decision 309). The Agent Purser UI integration (§10,
-  decisions 280–287) is the centre of every client: ask from any screen or
-  row, the anchor travels with the question, answers and change requests show
-  live. A client never talks to the agent; Purser stays the relay. A client
+- **What a client is** (decisions 309 and 421). A full app for the person's
+  finances, working with no agent connected (§1, principle 6). Every client
+  also has the Agent Purser UI integration (§10, decisions 280–287): ask from
+  any screen or row, the anchor travels with the question, answers and change
+  requests show live. A client never talks to the agent; Purser stays the relay. A client
   needs only the public REST API and `/live`, never a private endpoint, the
   rule the SPA follows (decision 11). A client has no AI of its own: the
   person's agent answers.
@@ -348,6 +369,10 @@ log, and links back here; on shared behaviour this document wins.
   above; how they are drawn is consistent within each app and may differ
   between platforms. A client feature the web app lacks comes to the web app
   too: the command palette (`Ctrl+K`, #1334).
+- **First-party permissions** (decision 420). All interactive clients support the
+  operations the API allows the person. Enforce role, scope, ownership, server
+  state and any proof specific to the action. A public client identifier alone
+  never establishes the identity of the caller. See §9 for device approval.
 - **Scope: the beta, then full parity kept in step** (decisions 310 and 311).
   - **The beta is scope A** (owner: "A for beta"): the financial picture plus
     the agent. Setup and administration (first run, tokens, connections, Plaid
@@ -476,6 +501,7 @@ CREATE TABLE oauth_grants (       -- one signed-in device (0122, #1330, decision
   client_id     TEXT NOT NULL,    -- a pre-registered public client: purser-web | purser-linux
   device_name   TEXT NOT NULL,    -- from the client (or the browser's User-Agent); editable
   scopes        TEXT[] NOT NULL,  -- the person's own authority, refreshed from the role on mint
+  role_access   BOOLEAN NOT NULL DEFAULT false, -- 0143, explicit approval on native grants
   created_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
   activated_at  TIMESTAMPTZ,      -- first tokens issued; NULL = a code awaiting its exchange
   last_used_at  TIMESTAMPTZ,      -- last mint (the list also reads its tokens' last use)
@@ -9368,7 +9394,7 @@ it off. The release that ships Plaid is expected to remove the switch.
   (`AdminToken`): an administrator's sign-in or an admin API token, so an
   administrator may script the keys (decision 206). Every link route
   (start, read, poll, remove) needs an **administrator's own browser
-  sign-in** (`AdminSessionToken`, the web app's grant, decision 378), the
+  sign-in** (`AdminSessionToken`, a role-approved personal session, decision 420), the
   rule decision 164 set for making an administrator: a new link can spend a Trial Item for good, and a hosted
   URL is a bearer value. An API token of any scope gets 403 there. An
   agent reads how links stand (`feed_status`, `needs_attention`) and tells
@@ -12869,7 +12895,7 @@ instance may be reachable before setup is done (#657, decision 157).
     whose callback sends the browser back to `/authorize` instead of `/`
     while the cookie holds a request. Then one consent line, "⟨client⟩ on
     ⟨device⟩ will act as you": `GET /oauth/authorize/request` reads it and
-    `POST /oauth/authorize/request {allow}` answers, both needing the
+    `POST /oauth/authorize/request {allow, approve_role_for?}` answers, both needing the
     browser's own cookie session (a bearer token, even a session-kind one,
     is 403). Allow creates the grant with a single-use code (32 random
     bytes, SHA-256 stored, 60 seconds; `oauth.grant_create` under the
@@ -12946,39 +12972,22 @@ instance may be reachable before setup is done (#657, decision 157).
     gets 403 on the list. The Purser UI shows it as Settings -> Agents &
     API -> Signed-in devices (the former Sign-ins tab), beside Change
     password and the Connect a device card (#1332).
-  - **Administration and new credentials only from the browser's grant**
-    (#1443, decision 378). A session of any grant but `purser-web` (and a
-    session without a grant, which no sign-in makes, and any token kind but
-    `api` and `session`) may not administer or hand out a credential:
-    `grants.from_browser`. `require_admin` and `require_admin_session` check
-    the scope, then the grant, so every admin route and `POST /tokens`
-    (`replaces_token_id` included) carries it. `POST /auth/password` takes
-    `require_web_session`: its answer is the web app's session cookie, which
-    would turn an app into a browser sign-in. The consent `GET`/`POST
-    /oauth/authorize/request` carries it through `require_browser_session`,
-    so a native access token presented as the session cookie cannot sign in
-    a further device. A route or tool that lets an admin do more than others
-    asks `grants.acts_as_admin` inline: an account's feed settings,
-    `replace_feed` when mapping (REST and `map_feed_accounts` refuse it with
-    the code), an import's holdings source (the Quicken investment refusal
-    names the browser for an admin's app), `can_open_audit_log`, the agent
-    panel's change feed (access and configuration rows), and managing
-    another user's devices and tokens (`service.may_manage_token`,
-    `oauth._sees_everyone`: an app lists, renames and revokes only its own
-    user's). The refusal is `403` with `detail {"code":
-    "browser_sign_in_required", "message"}` naming the web app in a browser
-    and the client; MCP raises the same code from an `admin` tool,
-    `update_account`'s `feed_cost_basis` and `map_feed_accounts`'
-    `replace_feed` (`Principal.may_administer`, false unless the
-    authenticating wrapper sets it). The scope is checked first, so a member
-    still reads `requires scope: admin`. Unchanged: reads (events' undeclared
-    keys), the person's writes, the agent panel, and revoking one's own
-    (`DELETE /tokens/{id}`, `DELETE /oauth/grants/{id}`, `POST /oauth/revoke`,
-    `POST /auth/logout`). API tokens are no device's sign-in and keep their
-    scopes. `tests/test_browser_grant.py` calls every route behind the
-    browser-only dependencies with a native token, as a bearer and as the
-    cookie, and counts every reference to `is_admin` and `SCOPE_ADMIN` per
-    site against a reviewed table.
+  - **Device permissions** (decision 420, superseding 378). The sign-in page
+    displays the account, client, device and implications of role access.
+    It echoes the pending request's `request_id` as `approve_role_for` on Allow.
+    The server derives the identifier from a random value in the sealed request
+    and the session viewing it. A changed request or session returns 409.
+    Old consent pages omit the field. Existing grants and outstanding codes
+    keep their prior limits until a new sign-in. Refresh preserves approval.
+    The grant creation audit records the decision.
+    `grants.has_role_access` accepts a web grant or a live approved first-party
+    device grant belonging to the caller. API credentials retain their own scopes.
+    `require_admin` and `grants.acts_as_admin` also require admin scope, including
+    for account feed changes, imports, audit, agent activity and device management.
+    Creating an administrator and issuing reset codes require a personal admin
+    sign-in. Password changes require the current password. Consent still requires
+    the browser holding the request and its own session cookie. A native token
+    cannot approve another device. Legacy denials keep `browser_sign_in_required`.
   - **Cleanup.** The hourly `sessions.cleanup` also deletes grants no token
     refers to that are revoked, expired, or a browser grant (its session was
     deleted). A sign-out's `oauth.grant_revoke` row counts as the session's own
@@ -13042,10 +13051,8 @@ instance may be reachable before setup is done (#657, decision 157).
   the new one** (issue #785, decision 164; `purser/admin/password.py`).
   Before, a password was set once, at user creation, and a sole
   administrator who forgot it was locked out with the data intact.
-  - **Change** (`POST /auth/password`, `require_web_session`: a person's own
-    sign-in in the web app, any scope; an API token gets `403` whatever its
-    scopes, so an agent acting for the person cannot change their sign-in,
-    and a signed-in app gets `403` `browser_sign_in_required`, decision 378). Body:
+  - **Change** (`POST /auth/password`, `require_person_session`). Requires a
+    personal session with role access. An API token gets 403. Body fields are
     `current_password`, `new_password` (the creation rule,
     `password.MIN_LENGTH` = 8). The current password is checked under the
     **sign-in throttle** for the user's email and the address (decision 59;
@@ -13055,9 +13062,8 @@ instance may be reachable before setup is done (#657, decision 157).
     address only), throttled is `429` + `Retry-After`
     (`auth.password_change_throttled`). An SSO-only account is `409`. On
     success the password hash is replaced, every live session of the user is
-    stamped expired **including the one making the request**, and a fresh
-    session replaces it (a new cookie on the response), so a copy of this
-    browser's old cookie dies with the others; `user.password_change`
+    stamped expired **including the one making the request**, and only a
+    browser gets a replacement cookie. A native app signs in again. `user.password_change`
     records `sessions_ended` (the other sessions) and `session_replaced`. An
     outstanding reset code is **not** touched: the current password keeps
     working until a code is redeemed (below), so whoever knows it must not
@@ -13120,7 +13126,7 @@ instance may be reachable before setup is done (#657, decision 157).
     until redemption, so a reset issued by mistake locks no one out.
     - **An administrator** issues one with `POST /users/{id}/password-reset`
       (`require_admin_session`: the admin scope on a person's own sign-in
-      in the browser, decision 378; an admin-scoped API token gets `403`) for another user (`409` for oneself, who uses
+      with role access, decision 420; an admin-scoped API token gets `403`) for another user (`409` for oneself, who uses
       Change; `409` for SSO-only; `409` while a host-issued code is
       outstanding for the user, below; `404` unknown). The response carries
       `reset_code`, `expires_at` (24 h), `reset_url`
@@ -14222,8 +14228,8 @@ A person working in the web UI points at something on the page and either **asks
 agent a question** about it or **has the agent change something**. Purser includes no AI. The
 person's agent picks the item up and works through the existing REST and MCP interfaces with its
 own token, so **tokens, scopes and permissions are unchanged**: an agent request is a communication
-mechanism to the agent only, and it never blocks or grants a write (decision 282). The UI stays
-administrative. This lets the person's agent connect into it.
+mechanism to the agent only, and it never blocks or grants a write (decision 282). The web UI
+works in full without it (§1, principle 6). This lets the person's agent connect into it.
 
 - **Vocabulary.**
   - The feature is the *Agent Purser UI integration* ("seat" is not used).
@@ -14907,7 +14913,7 @@ Never built, and withdrawn with Memories (§3.6, decision 153).
 | 11 | React (Vite/TS/shadcn/Tailwind) static SPA served by FastAPI; same public API as agents | Design potential + agent-assisted development velocity; no Node at runtime; UI dogfoods the API. |
 | 12 | Durable events table + webhooks (not LISTEN/NOTIFY only) | Agents replay missed events; alert primitives in app, alert judgment in agent. |
 | 13 | Docker Compose is the supported release path: app + Postgres, amd64 Linux and arm64 containers on Apple Silicon (#426). Native macOS packaging is retired; Helm remains experimental. | One installation and recovery model across supported hosts; each architecture requires native qualification evidence. |
-| 14 | Grafana over in-app viz; read views as a public contract | Audience already runs Grafana; keeps UI administrative. |
+| 14 | *(amended by 421: the apps draw their own charts and are full clients; the read views and Grafana templates remain for reporting outside the app)* Grafana over in-app viz; read views as a public contract | Audience already runs Grafana; keeps UI administrative. |
 | 15 | *(superseded by 23)* Direct-to-Bank as a second `provider='direct'` feed path ingesting by POST, not a new feed client | Preserves every downstream invariant; Direct is a new *entry* into the raw-first pipeline, not a new pipeline. |
 | 16 | *(superseded by 23)* Direct ingest is feed-authority (propose token + per-connection binding, imports `token=None` → posted) | Mirrors the SimpleFIN sync precedent; the token/binding/signed-skill gate the submission, the rows carry the bank's status. |
 | 17 | *(superseded by 23)* Skills emit one canonical `purser.direct.v1` envelope; per-bank logic lives in the skill | Purser needs one direct importer mapping, not one per bank. |
@@ -15165,7 +15171,7 @@ Never built, and withdrawn with Memories (§3.6, decision 153).
 | 306 | *(amended by 390: on a loan or property account the lender comparison holds back no split entry or entered transfer leg)* *(amended by 406: nothing on a loan or property waits, so its waiting set is empty: no Keep listing, no Unmatched row, `split_entry` reads `follows_balance`)* **The register shows every split entry the sync holds back** (#1312, §3.3, §5, §7.4, §8, amends 246). A split made by editing a file-imported row waits on an eligible destination inside feed coverage until its own bank row settles it or a person uses Keep. Merge, reconciliation and the Not cleared register use the same set as the sync. Not cleared includes each waiting destination movement in its totals, while the side's clearing mark reflects its bank evidence. Merge offers bank rows in every waiting direction, and a register row continues to show waiting while any of its lines on that account still waits. | A loan or brokerage adjustment could hold a file-history line that the person had no way to Keep. The existing hold protects the dated balance when the bank's own receipt is later matched. Exposing the entry lets the person end the hold when that receipt will never come. |
 | 307 | **The first interest posting replaces the estimate for its installment** (#1311, §8, amends 298). Its installment is the latest contractual due on or before the earliest category posting date, including a future booked date. Estimate only installments before that due and before today. With no posting, estimate through yesterday. | A late first posting counted its interest both on its original due date and on the booked date. A date-only rule makes early postings cover the preceding due when there is one. This can leave out one estimate and requires no schedule link for imported history. |
 | 308 | **A scheduled split is real from entry onward, and the forecast reads its lines while planned** (#1316, §3, §3.3, §3.5, §4, §5 and §6; no migration; amends 189, 248, 250 and 301). A planned occurrence stays one expected row on the schedule's account; every account an `[Account]` line names gets that line in its forecast on the occurrence's date, for materialized rows and projected slots, from the current template. An open proposal leaves the occurrence out only on the account its bank row is on; nothing new is counted elsewhere. Budgets never count a line item. Entry (Enter, automatic entry, a due-date edit, and Mark paid or Post, which enter and then post) writes the occurrence as the split of its captured lines: the own leg keeps the occurrence amount, the schedule's difference rule places any difference, and where that rule would ask the difference goes on one added line to the occurrence's category; a line on an account closed since is left out and its amount goes on an added uncategorized line; an entry left with one category line (an all-interest loan payment) is flat in that category, so its bank row takes it whatever the amount. Its account lines are split entries (decision 185) that wait for their accounts' own bank rows: `merges._written_split` accepts a split head carrying entry terms, which corrections and the unmatch clone keep. Entry takes the open line accounts before the schedule and the row; a line account a concurrent edit added and another writer holds refuses Enter and defers automatic entry (`LinesBusy`). The bank row takes an entered split as it is: account lines and their merges are never rebuilt or released on a difference; `line` and `category` place it as configured, and when the written split has no category line an entered occurrence's captured template decides as `line` would (a zero line dropped at entry included, keeping 301's zero interest line eligible); `ask`, a manual split with no category line, and a template with none put it on one added line on the uncategorized placeholder of the row's direction, which the review predicate flags while `review_uncategorized` is on, with no split card. A planned occurrence's template now splits a pending bank row at confirmation as well as a posted one; the pending row's split carries to its successor (248). Undo returns an entered occurrence with its account entries and their merges. Occurrences entered before this change keep their flat rows, and their bank rows settle flat in the schedule's category. | The owner: "the projected balance for that account ... does not represent or show the income coming in from those scheduled transactions", and "now that scheduled transactions are automatically added and there's specific match criteria ... this feature really shouldn't take any outside of the ordinary intent to work around double counting. We need to make sure that we're getting the scheduled transaction accurate and the matching to be accurate, and if those things happen, then the projected balance is accurate." A split that exists only after its bank row arrives hides money from the accounts its lines name; writing it at entry makes every account's register, balance and forecast show it with no special double-count logic, since an entered row is in the balance and no longer an expected event. See [Schedules and bills](docs/src/content/docs/how-to/schedules-and-bills.md#split-lines), [Forecasting](docs/src/content/docs/explanation/forecasting.md) and [Split transactions](docs/src/content/docs/how-to/split-transactions.md). |
-| 309 | **A client is the person's side of the agent relationship and uses only the public REST API and `/live`** (issue #1329, §1 and §2 "Clients"; no schema change). A first-party native client centres on the Agent Purser UI integration (280–287): ask from any screen or row, the anchor travels with the question, answers and change requests show live. It never talks to the agent: Purser stays the relay. It uses only the public REST API and `/live`, never a private endpoint, as the SPA does (decision 11). Agent-first (§1) stands: a client is not a click-through budgeting app and has no AI of its own. | Owner, 2026-12-13: "I want the clients to extend the agent in the UI that we just introduced in the last web release. In other words, the Purser app is really an interface to their personal agent, just giving them the financial picture context so that they can use a UI to ask the financial questions." With Purser as the relay, a client holds no agent credential or protocol, and an agent that answers the web app's requests answers every client's. |
+| 309 | *(amended by 421: a client is a full app for the person's finances that also carries the agent relationship; "agent-first" and "not a click-through budgeting app" no longer hold)* **A client is the person's side of the agent relationship and uses only the public REST API and `/live`** (issue #1329, §1 and §2 "Clients"; no schema change). A first-party native client centres on the Agent Purser UI integration (280–287): ask from any screen or row, the anchor travels with the question, answers and change requests show live. It never talks to the agent: Purser stays the relay. It uses only the public REST API and `/live`, never a private endpoint, as the SPA does (decision 11). Agent-first (§1) stands: a client is not a click-through budgeting app and has no AI of its own. | Owner, 2026-12-13: "I want the clients to extend the agent in the UI that we just introduced in the last web release. In other words, the Purser app is really an interface to their personal agent, just giving them the financial picture context so that they can use a UI to ask the financial questions." With Purser as the relay, a client holds no agent credential or protocol, and an agent that answers the web app's requests answers every client's. |
 | 310 | **One native app per operating system; the web app is the reference implementation; every product increment has a Clients step** (issue #1329, §2 "Clients"). Each client has its own repository and `DESIGN.md` with a decision log for what is specific to its platform, linked both ways; shared behaviour (each page and flow, its words, its API) is written once in this document. No cross-platform web wrapper and no UI framework shared between clients. Clients use the web app's vocabulary, pages and flows and their platform's interaction conventions; a client feature the web app lacks comes to it too (the command palette, #1334). Each increment's design answers its OS-specific questions with the owner for each native client and files one issue per client repository with those answers; a parity table in `STATE.md` shows where each client stands. | Owner, 2026-12-13: "eventually move to full parity and for design decisions that are operating system specific to be documented for each native app. As I continue to evolve Purser, I want the web app and any client app that we've built to remain in parity in parallel ... I want each product increment to design specifically for the native operating system app. When you and I work together to continue to evolve Purser, we will design and answer for any os specific questions". An issue that carries the answers lets an agent build each client from the issue alone. |
 | 311 | **The beta is scope A: the financial picture and the agent, with no links out, no notifications and no crash reporting** (issue #1329, §2 "Clients", §13). Setup and administration (first run, tokens, connections, Plaid Link, imports, settings) stay in the web app during the beta. A page is in the client or not shown: a client never links to the web app for what it lacks. The Accounts list is in; the Account options menu and the loan payoff, equity and holdings cards are out, expected soon after. No desktop notifications in the beta (Purser still sends no push notifications), and no crash reporting in any client. | Owner, 2026-12-13: "A for beta"; "let's introduce new features but not link to web for missing"; "no notifications yet"; "The beta will move quickly to a full version so missing is okay." Crash reporting was ruled out with the release decisions after the mock-up review: a client talks only to its own Purser (309). |
 | 312 | **A client release supports the current server release, ships the same day with the server's CalVer, and the server also accepts the previous release's clients** (issue #1329, §2 "Clients"; reads 313's discovery). The client compares `purser_version` and `purser_oldest_client_version` (the previous release, set at each release bump) from discovery and says plainly which side needs an update; the server does not enforce it. A breaking API change keeps its `Release note:` line; "fix the go-forward" is unchanged inside that one-release window. Clients carry the server's licence (PolyForm Noncommercial 1.0.0) and publication (one snapshot per release on GitHub). A private pilot comes first; the public launch designs the server's rebrand, and until then the image, chart, MCP server name and skills keep their names. | Owner agreed same-day releases, and to accepting the previous release's clients: "yes". A server that updates itself would otherwise break every client until each is updated. On publication: "private but we'll move to public soon. Once we move to public we need to rebrand the current purser to purser server / purser web." |
@@ -15254,6 +15260,8 @@ Never built, and withdrawn with Memories (§3.6, decision 153).
 | 417 | **A register row's transfer recommendation is its open card; no register read pairs the ledger** (#1491, D8 of the register cleanup approved 2026-12-18; §5 "Confirm-first candidates"; amends 102's "the register keeps the whole-history list" and 377's "an account's register reads its own account's pairs"; no schema change). `GET /transactions` fills each row's `transfer_card` from the stored `transfer_pair` cards (`matching.row_transfer_cards`, for the page's rows only, like `split_card_id`): an open card that is not snoozed and whose fingerprint names the row's correction root, read in the candidate list's shape (`outgoing_id`, `incoming_id`, `amount`, `date_gap_days`, both bank texts, account names and dates) plus its `suggestion_id`. The row stands for its own side (which side comes from the correction roots of the draft's two ids); the other side is the row its bank line is on now (`lineage.current_rows`), described from that live row, and a card whose other side is now void or superseded is not shown. A row two live cards name (205 lists every fit) shows the smaller date gap, then the other side's (date, created_at, id). The bank texts and the amount are withheld with `withhold=description` / `withhold=amount`. The registers draw rows from it and stop reading `GET /matching/transfer-candidates` (the web register's switch is its own change under #1491, the native client's follows in its repository), which stays for Find transfer and agents and gains `transaction` (a row's public id): the pairs that row is a side of, over its whole history, narrowed to that row's amounts before pairing (`transfers.candidate_amounts(transaction_id=…)`, decision 377's exactness argument), so a row's read never pairs the ledger. A one-sided bank row with no inline recommendation offers "Find transfer…" in its row menu, which reads its pairs that way only when opened; Link transfer and Not a transfer work there as on the inline card. Rows that lose an inline recommendation they had from the list (the list still offers each): a pair with a bank pending row; a pair both of whose rows were filed under a category with no transfer signal (401); a bank row's one-row join to an entered scheduled transfer whose other bank row is in (404); a pair that appeared since the last matching pass (the next import or the daily job cards it); a snoozed card's pair; a pair whose newer row is older than the 60-day card window. Decision 242's at-once answer holds: a row a person or an agent just entered still shows the save answer's `transfer_candidates` until its card exists. *Release note:* a register no longer reads the whole ledger's transfer pairs to draw its rows; "Looks like a transfer" comes from the inbox's cards, so it shows for pairs of the last 60 days that the matching pass has seen, and an older pair is found from the row. | Owner, 2026-12-18 (D8, approved): rows show a transfer recommendation only from the stored cards, "older rows use Find transfer… from the row menu". On a 6,005-row account the candidate read took 15 s (9.3 s for one account) and held up the first page; a page of cards costs a few page-bounded queries. A card is already the one decision surface (decision 102), so the row and the inbox now agree on what is recommended. |
 | 418 | **A row's own actions live in one "⋯" menu at the row's end, in every list** (#1498; presentation only, no API change; the register's pattern since #818). `components/RowMenu`: a ghost "⋯" button named "More actions for <row>", a menu of the row's actions with destructive ones after a separator in the destructive style (their confirmations kept, none added), and a hint that sat on a button beside its item (decision 210). An item that opens a form (Override…, Statement…, Set quantity…, Record buy…, Record split…) opens it in or under the row with focus in its first control (`focusSoon`), and the ⋯ button takes focus back when the form closes (`useFocusOnClose`). Applied to Bills & income (a schedule: Show/Hide occurrences, Edit…, Pause or Resume, End…; an occurrence: Enter, Override…, Statement… on a card payment, Reset when pinned, Update evidence… (its form under the row; the certainty disclosure stays on the row as information), Skip), Positions (Set quantity…, Record buy…, Record split…, Close), Settings › Market data symbol rows (Edit, Remove), Settings › Rules (a categorize or rename rule: Pause or Resume, Delete…; a transfer rule: Edit…, Pause or Resume, Show/Hide its links, Delete…), Settings › Users (Reset password…, Cancel reset code, Unlink SSO…) and Settings › Agents & API › Events webhooks (Edit…, Send test, Show/Hide deliveries, Turn off/on). A pending decision stays a visible button: Activate on a draft rule, a feed account's Map and Ignore under Connections, an agent's callback request's Allow and Dismiss. Not changed: a form's own Save and Cancel, a list's page-level buttons, Needs attention cards' decisions. *Release note:* a row's actions on Bills & income, Positions and the Settings lists are in its ⋯ menu, as in the register. | The owner, 2026-12-18: "on the Bills & income page -- the buttons should be a single pull down menu, with the "..." like on the register. apply consistently." Four or five buttons side by side on every occurrence row crowded the table and differed from the register, the page people use most. A decision a row waits on stays visible, as the register keeps a row's pending decisions visible. |
 | 419 | **Confirm matches groups payment decisions regardless of variation** (#1510, Linux #69, amends 397). The display name changes across clients, while the type key stays `payment_variations`. Distinguish approval from a warning. For two competing proposals, show both schedules and their bank rows together. The user chooses a one-to-one assignment. Revalidate both proposals and commit both confirmations in one transaction or neither. No automatic reassignment. |
+| 420 | **First-party interactive clients follow the same role and ownership rules** (supersedes the client restrictions in 378, migration 0143). The authorizing browser binds consent to its own session and the pending request. Old grants retain their limits. Native password changes end every session without issuing a cookie. | Owner, “if the api allows it, then the client should be able to do it.” Treat a device approved by an administrator as a privileged credential. Revoking a device cannot retract credentials it already issued. |
+| 421 | **Purser is a complete personal finance application with full apps; AI is optional; the user's data stays under their control** (issue #1536, §1 principles 1, 6 and 8, §2 "Clients"; amends 14 and 309; no schema, API or behaviour change). The web app and the native clients are full clients for accounts, registers, bills and income, budgets, forecasts, investments and loans, on the same public REST API an agent uses (decision 11). Every feature is to be usable from the apps with no agent connected; the operations still reachable only through REST or MCP are gaps to close (#1537). The bank-feed credential is never carried by a response, an event, a log line or a model prompt, an agent reads within its token's scopes, and its calls are recorded before their answers are released (what is not recorded: #1538). | Owner, 2026-12-21: "I agree that the product has evolved, these items are obsolete." The README and docs home page (#1528) describe a complete replacement for Quicken that works without an agent; the design document described a mostly headless back-end with an administrative UI, which the web app has not been since it gained the register, budgets, bills, forecasts and investments. |
 
 ## 13. Non-goals (v1)
 

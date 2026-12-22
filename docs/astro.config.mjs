@@ -20,11 +20,11 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'Purser',
-      description: 'Self-hosted personal finance with a web app, a Linux preview and access for your own AI agent.',
+      description: 'Self-hosted personal finance software, built to work safely with your own AI agent.',
       favicon: '/favicon.svg',
       // Purser's green as the site accent, and the home page's layout (#1200).
       customCss: ['./src/styles/theme.css', './src/styles/landing.css'],
-      // The home page's hero: the headline beside an example conversation.
+      // The home page's hero: the tagline, where Purser runs and the web app.
       components: { Hero: './src/components/Hero.astro' },
       social: [
         { icon: 'github', label: 'Source on GitHub', href: 'https://github.com/mlamoure/purser' },
@@ -43,7 +43,7 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'Purser',
           description:
-            'Self-hosted personal finance. Use the web app or Linux preview, and connect your own agent over MCP or REST with permissions you choose.',
+            'Self-hosted personal finance software, built to work safely with your own AI agent. Use the web app or the Linux preview, and connect your own agent over MCP or REST with permissions you choose.',
         }),
         starlightMdTxt({ format: '.md.txt' }),
         starlightLinksValidator({ errorOnRelativeLinks: false }),
@@ -56,7 +56,7 @@ export default defineConfig({
         {
           label: 'Accounts and imports',
           items: [
-            'how-to/simplefin', 'how-to/move-from-quicken-mac',
+            'how-to/bank-sync-providers', 'how-to/simplefin', 'how-to/move-from-quicken-mac',
             'how-to/import-qif-csv', 'how-to/starting-balance',
           ],
         },

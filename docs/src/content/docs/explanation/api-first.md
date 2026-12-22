@@ -1,18 +1,18 @@
 ---
 title: API-first design
-description: Mostly headless operation through your AI agent, with server-side calculations and the Purser UI.
+description: One public API for the Purser apps and your AI agent, with calculations done on the server.
 ---
 
-Purser is a privately hosted finance back-end designed for your personal AI
-agent. It is mostly headless: day-to-day work happens through the agent over
-MCP or REST. The Purser UI provides administrative controls and record inspection.
-Its operations use the public API and require the corresponding scopes;
-a normal agent token cannot manage tokens or configuration.
+Purser is self-hosted personal finance software, built to work safely with
+your own AI agent. Its apps are full clients: you can run your finances from
+the web app alone, with no agent connected. Your agent is a second way in,
+over MCP or REST. The apps use the same public API an agent does, and every
+operation requires the corresponding scope; a normal agent token cannot manage
+tokens or configuration.
 
-Purser is an AI enablement engine. It stores records, performs financial
-calculations and supplies tools and context to an external agent. It is not
-an AI and requires no AI subscription. Optional model integrations are
-described below.
+Purser stores records, performs financial calculations and supplies tools and
+context to an external agent. It is not an AI and requires no AI
+subscription. Optional model integrations are described below.
 
 An agent's `present` link opens selected records in full detail for a signed-in
 person, without including those records in the tool response.
@@ -23,7 +23,7 @@ Purser computes financial results; your agent interprets them. Aggregate tools
 return answers without requiring the agent to retrieve and sum transactions:
 `spending_summary`, `net_worth`,
 `balance_history`, `forecast_balance`, `list_recurring`, `list_unmatched`. The
-agent decides what to ask and how to narrate it; Purser does the arithmetic.
+agent decides what to ask and how to narrate it.
 
 The same calculations answer over REST. `GET /spending/summary` (read scope)
 groups spending by `category`, `payee` or `month` between `start` and `end`,
@@ -112,10 +112,8 @@ them), **Import**, and one **Settings**
 area: Connections, Categories (with Rules and AI categorization as
 its tabs), Market data, Agents & API (with Tokens, Signed-in devices, Events and Ask me before as its tabs), General, Users, Security and Audit log. A member sees the sections their own
 access works in; the admin-only ones (General, Users, Security, Audit log)
-are hidden from them. Administration and creating API tokens happen only here,
-in a browser: a signed-in Purser app reads and writes as you but cannot
-administer
-([What only the browser can do](../../explanation/security/#what-only-the-browser-can-do)).
+are hidden from them. First-party apps use the same roles and
+[device permissions](../../explanation/security/#device-permissions).
 Your agent is the intended interface for day-to-day work.
 [Grafana](../../how-to/grafana/) supplies broader dashboards over the stable read
 schema. Both use the same underlying financial data and public interfaces.

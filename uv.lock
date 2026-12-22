@@ -1654,7 +1654,7 @@ wheels = [
 
 [[package]]
 name = "purser"
-version = "2026.12.6"
+version = "2026.12.7"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },

@@ -106,15 +106,12 @@ def require_write(token: CurrentToken) -> ApiToken:
     return token
 
 
-# Administration and new credentials come only from the browser's grant
-# (#1443, decision 378). The error's ``code`` is stable; clients branch on it.
+# Preserve the established error code for devices awaiting role approval (#1443).
 BROWSER_ONLY_CODE = "browser_sign_in_required"
 
 
 def browser_only(session: Session, token: ApiToken, more: str = "") -> HTTPException:
-    """The 403 a device other than the browser gets for administration or a
-    new credential: a stable ``code`` and a sentence naming where to do it,
-    then ``more`` when the route has something to add."""
+    """Compatibility error for a grant missing the required approval."""
     grant = session.get(OAuthGrant, token.grant_id) if token.grant_id is not None else None
     client = grants.CLIENTS.get(grant.client_id) if grant is not None else None
     where = client.name if client is not None else "this device"
@@ -123,33 +120,33 @@ def browser_only(session: Session, token: ApiToken, more: str = "") -> HTTPExcep
         detail={
             "code": BROWSER_ONLY_CODE,
             "message": (
-                f"do this in Purser's web app, signed in from a browser: {where} cannot "
-                "administer Purser, create API tokens or sign in another device" + more
+                "Use Purser's web app in a browser to approve this action. "
+                f"The current sign-in on {where} lacks this permission." + more
             ),
         },
     )
 
 
 def require_browser_grant(token: CurrentToken, session: DbSession) -> ApiToken:
-    """The browser's grant or an API token, never another device's sign-in
-    (decision 378). Every admin route carries it through ``require_admin``
-    or ``require_admin_session``, a password change through
-    ``require_web_session``, and consent to a new device's sign-in through
-    ``oauth.require_browser_session`` (``tests/test_browser_grant.py``
-    walks the routes). A route that lets an admin do more than others asks
-    ``grants.acts_as_admin`` inline instead."""
+    """Only the initiating browser session may approve an OAuth request."""
     if not grants.from_browser(session, token):
         raise browser_only(session, token)
+    return token
+
+
+def require_role_access(token: ApiToken, session: Session) -> ApiToken:
+    if not grants.has_role_access(session, token):
+        raise browser_only(session, token, ". Sign in again to approve your role on this device.")
     return token
 
 
 def require_admin(token: CurrentToken, session: DbSession) -> ApiToken:
     if not security.is_admin(token.scopes):
         raise _forbid("admin")
-    return require_browser_grant(token, session)
+    return require_role_access(token, session)
 
 
-SESSION_ONLY = "this needs a person signed in to Purser's web app; an API token cannot do it"
+SESSION_ONLY = "this needs a person signed in to Purser; an API token cannot do it"
 
 
 def require_session(token: CurrentToken) -> ApiToken:
@@ -165,21 +162,17 @@ def require_session(token: CurrentToken) -> ApiToken:
 def require_admin_session(
     token: Annotated[ApiToken, Depends(require_session)], session: DbSession
 ) -> ApiToken:
-    """An administrator's own sign-in in the browser: the admin scope, on
-    the web app's session (decision 378)."""
+    """An administrator's own sign-in with role access."""
     if not security.is_admin(token.scopes):
         raise _forbid("admin")
-    return require_browser_grant(token, session)
+    return require_role_access(token, session)
 
 
-def require_web_session(
+def require_person_session(
     token: Annotated[ApiToken, Depends(require_session)], session: DbSession
 ) -> ApiToken:
-    """A person signed in to the web app in a browser (decision 378): a
-    session of the ``purser-web`` grant. Changing a password mints the web
-    app's session cookie, so from another device it would turn that device
-    into a browser sign-in that could then administer."""
-    return require_browser_grant(token, session)
+    """Password changes require a personal sign-in with role access."""
+    return require_role_access(token, session)
 
 
 ReadToken = Annotated[ApiToken, Depends(require_read)]
@@ -187,4 +180,4 @@ WriteToken = Annotated[ApiToken, Depends(require_write)]
 AdminToken = Annotated[ApiToken, Depends(require_admin)]
 SessionToken = Annotated[ApiToken, Depends(require_session)]
 AdminSessionToken = Annotated[ApiToken, Depends(require_admin_session)]
-WebSessionToken = Annotated[ApiToken, Depends(require_web_session)]
+PersonSessionToken = Annotated[ApiToken, Depends(require_person_session)]

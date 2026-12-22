@@ -5,6 +5,7 @@ import { renderWithProviders } from "../test/render";
 import Authorize, { navigation } from "./Authorize";
 
 const REQUEST = {
+  request_id: "example-request",
   client_id: "purser-linux",
   client_name: "Purser for Linux",
   device_name: "Example laptop",
@@ -26,8 +27,9 @@ describe("Authorize (#1330)", () => {
     expect(await screen.findByText(/will act as you/)).toHaveTextContent(
       "Purser for Linux on Example laptop will act as you.",
     );
+    expect(screen.getByText(/device you trust/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Allow" }));
-    expect(apiMock.POST).toHaveBeenCalledWith("/oauth/authorize/request", { body: { allow: true } });
+    expect(apiMock.POST).toHaveBeenCalledWith("/oauth/authorize/request", { body: { allow: true, approve_role_for: REQUEST.request_id } });
     await waitFor(() => expect(assign).toHaveBeenCalledWith(target));
     expect(screen.getByText(/return to the app/)).toBeInTheDocument();
   });

@@ -34,7 +34,7 @@ def _authenticate(raw: str) -> Principal | None:
             scopes=tuple(token.scopes),
             identity=identity(session, token),
             token_hash=token.token_hash,
-            may_administer=grants.from_browser(session, token),
+            may_administer=grants.has_role_access(session, token),
         )
         session.commit()  # persist last_used_at
         return principal

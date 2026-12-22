@@ -1,0 +1,76 @@
+---
+// The feature tour (#1528): TourPanel children, one per area. Without
+// JavaScript the panels are stacked sections, each with its heading and
+// screenshot. The script below turns them into tabs: one panel shown at a
+// time, the tab buttons built from each panel's label, operable with the
+// arrow, Home and End keys (the WAI-ARIA tabs pattern, automatic activation).
+interface Props {
+	label: string;
+}
+const { label } = Astro.props;
+---
+
+<div class="lp-tour" data-tour>
+	<div class="lp-tour-tabs" role="tablist" aria-label={label} hidden></div>
+	<div class="lp-tour-panels"><slot /></div>
+</div>
+
+<script>
+	for (const tour of document.querySelectorAll<HTMLElement>('[data-tour]')) {
+		const list = tour.querySelector<HTMLElement>('[role="tablist"]');
+		const panels = [...tour.querySelectorAll<HTMLElement>('[data-tour-panel]')];
+		if (!list || panels.length === 0) continue;
+
+		const tabs = panels.map((panel) => {
+			const tab = document.createElement('button');
+			tab.type = 'button';
+			tab.className = 'lp-tour-tab';
+			tab.id = `${panel.id}-tab`;
+			tab.textContent = panel.dataset.tourPanel ?? '';
+			tab.setAttribute('role', 'tab');
+			tab.setAttribute('aria-controls', panel.id);
+			panel.setAttribute('role', 'tabpanel');
+			panel.setAttribute('aria-labelledby', tab.id);
+			list.append(tab);
+			return tab;
+		});
+
+		const select = (index: number, focus = false) => {
+			tabs.forEach((tab, i) => {
+				const on = i === index;
+				tab.setAttribute('aria-selected', String(on));
+				tab.tabIndex = on ? 0 : -1;
+				panels[i].hidden = !on;
+			});
+			if (focus) tabs[index].focus();
+		};
+
+		tabs.forEach((tab, i) => {
+			tab.addEventListener('click', () => select(i));
+			tab.addEventListener('keydown', (event) => {
+				const last = tabs.length - 1;
+				const next = {
+					ArrowRight: i === last ? 0 : i + 1,
+					ArrowLeft: i === 0 ? last : i - 1,
+					Home: 0,
+					End: last,
+				}[event.key];
+				if (next === undefined) return;
+				event.preventDefault();
+				select(next, true);
+			});
+		});
+
+		// A link to a panel's heading opens that panel.
+		const fromHash = () => {
+			const target = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+			const index = target ? panels.findIndex((panel) => panel.contains(target)) : -1;
+			if (index >= 0) select(index);
+			return index >= 0;
+		};
+		list.hidden = false;
+		tour.dataset.enhanced = '';
+		if (!fromHash()) select(0);
+		window.addEventListener('hashchange', fromHash);
+	}
+</script>

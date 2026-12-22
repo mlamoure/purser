@@ -1,0 +1,18 @@
+---
+// One area of the feature tour: its Markdown text beside a screenshot of the
+// same thing. `label` is the tab's name once Tour.astro's script has run.
+import Shot from './Shot.astro';
+
+interface Props {
+	id: string;
+	label: string;
+	src: string;
+	alt: string;
+}
+const { id, label, src, alt } = Astro.props;
+---
+
+<div class="lp-tour-panel" id={`tour-${id}`} data-tour-panel={label}>
+	<div class="lp-tour-text"><slot /></div>
+	<Shot src={src} alt={alt} ratio="4 / 3" />
+</div>

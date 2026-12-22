@@ -1,0 +1,62 @@
+---
+// The hero's four rows: where the server runs, what runs it, the native apps
+// and the agent clients (#1528). The agent clients are the ones
+// how-to/connect-an-agent.md lists as working: change them together. An app
+// that is coming soon is shown faded and has an open issue behind it.
+import Logo from './Logo.astro';
+import logos from './logos.json';
+
+type Item = { logo?: keyof typeof logos; text: string; soon?: boolean; plain?: boolean };
+const rows: { label: string; items: Item[] }[] = [
+	{
+		label: 'Runs on',
+		items: [
+			{ logo: 'linux', text: 'Linux' },
+			{ logo: 'apple', text: 'Mac' },
+			{ logo: 'windows', text: 'Windows' },
+		],
+	},
+	{
+		label: 'Using',
+		items: [
+			{ logo: 'docker', text: 'Docker' },
+			{ logo: 'docker', text: 'Docker Compose' },
+			{ logo: 'kubernetes', text: 'Kubernetes' },
+		],
+	},
+	{
+		label: 'Native apps',
+		items: [
+			{ logo: 'linux', text: 'Linux, early preview' },
+			{ logo: 'apple', text: 'Mac, coming soon', soon: true },
+			{ logo: 'windows', text: 'Windows, coming soon', soon: true },
+		],
+	},
+	{
+		label: 'Works with',
+		items: [
+			{ logo: 'openclaw', text: 'OpenClaw' },
+			{ logo: 'claude', text: 'Claude Code and Desktop' },
+			{ logo: 'openai', text: 'Codex' },
+			{ logo: 'gemini', text: 'Gemini CLI' },
+			{ text: 'any MCP client · REST', plain: true },
+		],
+	},
+];
+---
+
+<dl class="lp-platforms">
+	{
+		rows.map((row) => (
+			<div class="lp-platform-row">
+				<dt>{row.label}</dt>
+				{row.items.map((item) => (
+					<dd class:list={{ 'lp-soon': item.soon, 'lp-platform-plain': item.plain }}>
+						{item.logo && <Logo name={item.logo} />}
+						{item.text}
+					</dd>
+				))}
+			</div>
+		))
+	}
+</dl>

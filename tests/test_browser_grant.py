@@ -1,16 +1,8 @@
-"""Administration and new credentials only from the browser's grant (#1443,
-decision 378).
+"""Legacy native grants retain the limits explicitly approved at sign-in (#1443).
 
-A native app's access token (#1330) is a ``session`` token of its own grant.
-It reads and writes as the person, but administration, API-token creation, a
-password change (whose answer is a browser session) and consent to another
-device's sign-in answer 403 ``browser_sign_in_required``, however the token is
-presented. It revokes and renames its own user's devices and tokens, never
-another user's. An API token is no device's sign-in: its scopes decide, as
-before.
 
 Completeness is structural and pinned here: every route behind the
-browser-only dependencies is called with a native token and must refuse, and
+role dependencies is called with a legacy device token and must refuse, and
 every reference to ``is_admin`` and ``SCOPE_ADMIN`` in the package is counted
 at a reviewed site, so an admin check added later either carries the rule or
 fails ``test_every_admin_scope_reference_is_a_reviewed_site``.
@@ -33,7 +25,7 @@ from purser.admin.auth import (
     SESSION_COOKIE,
     require_admin,
     require_admin_session,
-    require_web_session,
+    require_person_session,
 )
 from purser.mcp import _registry
 from purser.models import ApiToken, OAuthGrant, User
@@ -80,7 +72,7 @@ def _calls(dependant: Any) -> set[Any]:
 BROWSER_ONLY_DEPENDENCIES = {
     require_admin,
     require_admin_session,
-    require_web_session,
+    require_person_session,
     oauth.require_browser_session,
 }
 
@@ -609,4 +601,90 @@ def test_the_mcp_principal_records_the_device(admin_client: TestClient) -> None:
         "/tokens", json={"name": "ops", "scopes": ["read", "write", "admin"]}
     ).json()["token"]
     assert _authenticate(native).may_administer is False  # type: ignore[union-attr]
+    approved = _approved(admin_client)["access_token"]
+    assert _authenticate(approved).may_administer is True  # type: ignore[union-attr]
     assert _authenticate(admin_api).may_administer is True  # type: ignore[union-attr]
+
+
+def _approved(browser: TestClient) -> dict[str, Any]:
+    from tests.test_oauth_grants import _exchange, _query
+
+    verifier, challenge = _pkce()
+    browser.get("/oauth/authorize", params=_authorize_params(challenge), follow_redirects=False)
+    request_id = browser.get("/oauth/authorize/request").json()["request_id"]
+    assert request_id
+    stale = browser.post(
+        "/oauth/authorize/request", json={"allow": True, "approve_role_for": str(uuid.uuid4())}
+    )
+    assert stale.status_code == 409
+    answer = browser.post(
+        "/oauth/authorize/request", json={"allow": True, "approve_role_for": request_id}
+    )
+    code = _query(answer.json()["redirect_to"])["code"]
+    return _exchange(browser, code, verifier).json()
+
+
+def test_approved_admin_role_survives_rotation_but_cannot_consent_from_device(
+    admin_client: TestClient,
+) -> None:
+    from tests.test_oauth_grants import _refresh
+
+    app = _anonymous(admin_client)
+    tokens = _approved(admin_client)
+    headers = _bearer(tokens["access_token"])
+    assert app.get("/users", headers=headers).status_code == 200
+    assert app.post("/tokens", json={"name": "agent"}, headers=headers).status_code == 201
+    app.cookies.set(SESSION_COOKIE, tokens["access_token"])
+    assert app.get("/oauth/authorize/request").status_code == 403
+    app.cookies.clear()
+    rotated = _refresh(app, tokens["refresh_token"]).json()
+    assert app.get("/users", headers=_bearer(rotated["access_token"])).status_code == 200
+
+
+def test_approved_member_stays_member(admin_client: TestClient) -> None:
+    member, _ = _member_with_devices(admin_client)
+    headers = _bearer(_approved(member)["access_token"])
+    app = _anonymous(member)
+    assert app.get("/auth/me", headers=headers).status_code == 200
+    assert app.get("/users", headers=headers).status_code == 403
+    assert app.post("/tokens", json={"name": "agent"}, headers=headers).status_code == 403
+
+
+def test_approved_password_change_ends_sessions_without_cookie(admin_client: TestClient) -> None:
+    from tests.conftest import ADMIN_CREDENTIALS
+    from tests.test_oauth_grants import _refresh
+
+    app = _anonymous(admin_client)
+    tokens = _approved(admin_client)
+    headers = _bearer(tokens["access_token"])
+    changed = app.post(
+        "/auth/password",
+        json={
+            "current_password": ADMIN_CREDENTIALS["password"],
+            "new_password": "another-long-password",
+        },
+        headers=headers,
+    )
+    assert changed.status_code == 200, changed.text
+    assert SESSION_COOKIE not in changed.cookies
+    assert app.get("/auth/me", headers=headers).status_code == 401
+    assert admin_client.get("/auth/me").status_code == 401
+    assert _refresh(app, tokens["refresh_token"]).status_code == 400
+
+
+def test_role_approval_is_bound_to_the_displayed_sign_in(admin_client: TestClient) -> None:
+    member, _ = _member_with_devices(admin_client)
+    _, challenge = _pkce()
+    member.get("/oauth/authorize", params=_authorize_params(challenge), follow_redirects=False)
+    approval = member.get("/oauth/authorize/request").json()["request_id"]
+    pending = member.cookies[oauth.request_cookie_name()]
+    member.cookies.clear()
+    member.cookies.update(admin_client.cookies)
+    # Simulate another tab signing in as the administrator after the member saw consent.
+    member.cookies.set(oauth.request_cookie_name(), pending)
+    other = member.get("/oauth/authorize/request").json()["request_id"]
+    assert approval != other
+    answer = member.post(
+        "/oauth/authorize/request", json={"allow": True, "approve_role_for": approval}
+    )
+    assert answer.status_code == 409

@@ -2,7 +2,7 @@
 
 Run via:
   uv run --group e2e python tests/e2e/run_upgrade.py \
-      --old-image ghcr.io/mlamoure/purser:v2026.12.5 --new-image purser:dev
+      --old-image ghcr.io/mlamoure/purser:v2026.12.6 --new-image purser:dev
 
 For a pre-write-scope image, add --legacy-scopes to exercise conversion from
 the retired propose scope. Current-release upgrades preserve read/write scopes.
@@ -91,8 +91,8 @@ def seed(
 ) -> str:
     """First-run setup and writes; returns the agent token. ``code`` is the
     setup code the instance printed to its log at start (#657); a version
-    that predates the code printed none and takes none. The upgrade seeds the
-    old API with description, while fresh Helm installs write memo."""
+    that predates the code printed none and takes none. A baseline older than
+    2026.12.6 takes the narrative as description; later ones take memo."""
     admin = Client(url)
     admin.ok("POST", "/auth/setup", {**ADMIN, "setup_code": code} if code else ADMIN)
     for account in (
@@ -278,6 +278,9 @@ def main() -> int:
         help="Fixed port when Docker runs remotely (tunnel it to this host's 127.0.0.1)",
     )
     args = parser.parse_args()
+    # Memo replaced description on manual writes in 2026.12.6 (#1487); the
+    # flags below name the older baselines.
+    narrative = "description" if args.legacy_scopes or args.backed_splits else "memo"
     prefix = "purser-upgrade-" + uuid.uuid4().hex[:10]
     network = prefix + "-net"
     db, rollback_db = prefix + "-db", prefix + "-rollback"
@@ -339,10 +342,15 @@ def main() -> int:
             configure(db)
             start(prefix + "-old", args.old_image, publish=True)
             wait_app(url)
-            agent_token = seed(url, setup_code(prefix + "-old"), legacy_scopes=args.legacy_scopes)
+            agent_token = seed(
+                url,
+                setup_code(prefix + "-old"),
+                legacy_scopes=args.legacy_scopes,
+                narrative_field=narrative,
+            )
             if args.backed_splits:
                 seed_backed_splits(prefix + "-old")
-            before = observe(url)
+            before = observe(url, narrative_field=narrative)
             totals_before = sql(db, TOTALS)
             old_revision = sql(db, "SELECT version_num FROM alembic_version")
             stop(prefix + "-old")
@@ -380,7 +388,7 @@ def main() -> int:
             assert "Traceback" not in logs, "a startup traceback in the API or worker logs"
 
             # 4. The same answers, and the old agent token still works.
-            after = observe(url)
+            after = observe(url, narrative_field=narrative)
             if args.backed_splits:
                 # Every account's and category's total is identical; the
                 # rows of a converted line differ by design (each backer is
@@ -449,7 +457,9 @@ def main() -> int:
             configure(rollback_db)
             start(prefix + "-rolled-back", args.old_image, publish=True)
             wait_app(url)
-            assert observe(url) == before, "the rolled-back instance answers differently"
+            assert observe(url, narrative_field=narrative) == before, (
+                "the rolled-back instance answers differently"
+            )
             print(
                 json.dumps(
                     {

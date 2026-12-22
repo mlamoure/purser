@@ -1,31 +1,39 @@
 ---
-// The home page's hero (issue #1200): the headline and actions from the page's
-// frontmatter beside an example conversation. Replaces Starlight's Hero, which
-// only pages with `hero:` frontmatter render.
+// The home page's hero (issues #1200, #1528): the tagline as the headline, the
+// actions from the page's frontmatter, where Purser runs and what it works
+// with, and the web app with the agent panel open. Replaces Starlight's Hero,
+// which only pages with `hero:` frontmatter render.
 import { LinkButton } from '@astrojs/starlight/components';
-import Conversation from './landing/Conversation.astro';
+import Platforms from './landing/Platforms.astro';
+import Shot from './landing/Shot.astro';
 
 const { data } = Astro.locals.starlightRoute.entry;
 const { title = data.title, tagline, actions = [] } = data.hero || {};
-// One sentence of the headline per line.
-const sentences = title.match(/[^.?!]+[.?!]*/g)?.map((s) => s.trim()) ?? [title];
 ---
 
 <div class="lp-hero">
-	<div class="lp-hero-copy">
-		<h1 id="_top" data-page-title>{sentences.map((s) => <span>{s} </span>)}</h1>
-		{tagline && <p class="lp-hero-tagline">{tagline}</p>}
-		{
-			actions.length > 0 && (
-				<div class="lp-hero-actions">
-					{actions.map(({ link, text, variant, icon }) => (
-						<LinkButton href={link} variant={variant} icon={icon?.name}>
-							{text}
-						</LinkButton>
-					))}
-				</div>
-			)
-		}
-	</div>
-	<Conversation />
+	<p class="lp-hero-eyebrow">Purser</p>
+	<h1 id="_top" data-page-title>{title}</h1>
+	{tagline && <p class="lp-hero-tagline">{tagline}</p>}
+	{
+		actions.length > 0 && (
+			<div class="lp-hero-actions">
+				{actions.map(({ link, text, variant, icon }) => (
+					<LinkButton href={link} variant={variant} icon={icon?.name}>
+						{text}
+					</LinkButton>
+				))}
+			</div>
+		)
+	}
+	<p class="lp-hero-note">Free for personal use · No Purser cloud account</p>
+	<Platforms />
+	<Shot
+		src="screenshots/agent-ui.png"
+		ratio="16 / 10"
+		eager
+		alt="A credit card account in Purser with its balance chart and register. In a panel beside it, the person asks what a Spotify charge is and their agent answers that it is a monthly subscription and offers to track it as a bill."
+	>
+		Purser's web app with the agent panel open. Demo data.
+	</Shot>
 </div>

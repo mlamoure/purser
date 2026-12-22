@@ -112,13 +112,7 @@ def session_scopes(user: User) -> list[str]:
 
 
 def from_browser(session: Session, token: ApiToken) -> bool:
-    """Whether ``token`` may administer Purser and hand out credentials
-    (#1443, decision 378): any credential but a signed-in device's that is
-    not the web app's. A session belongs to a grant (#1330); only a
-    ``purser-web`` grant's passes, and a session without one, which no
-    sign-in makes, does not. An API token is no device's sign-in: an
-    administrator gave it its scopes in the browser, and they decide as
-    before."""
+    """Recognize web grants and independently scoped API credentials."""
     if token.kind == "api":
         return True
     if token.kind != "session":
@@ -127,10 +121,28 @@ def from_browser(session: Session, token: ApiToken) -> bool:
     return grant is not None and grant.client_id == WEB
 
 
+def has_role_access(session: Session, token: ApiToken) -> bool:
+    """Only a signed-in person's explicit approval extends a device grant.
+    API tokens still depend on their own scopes. Unknown clients fail closed.
+    """
+    if from_browser(session, token):
+        return True
+    if token.kind != "session" or token.grant_id is None:
+        return False
+    grant = session.get(OAuthGrant, token.grant_id)
+    return (
+        grant is not None
+        and grant.client_id in CLIENTS
+        and grant.user_id == token.user_id
+        and grant.role_access
+        and is_live(session, grant)
+    )
+
+
 def acts_as_admin(session: Session, token: ApiToken) -> bool:
-    """The admin scope on a credential allowed to administer (decision 378):
+    """The admin scope on a credential allowed to administer (decision 420):
     what a route or tool that lets an admin do more than others asks."""
-    return security.is_admin(token.scopes) and from_browser(session, token)
+    return security.is_admin(token.scopes) and has_role_access(session, token)
 
 
 def clean_device_name(name: str | None, default: str = DEFAULT_DEVICE_NAME) -> str:
@@ -337,6 +349,7 @@ def issue_code(
     redirect_uri: str,
     code_challenge: str,
     actor_token_id: uuid.UUID,
+    role_access: bool = False,
 ) -> str:
     """The person consented: create the grant, waiting for its code to be
     exchanged, and return the code (shown only in the redirect). Audited
@@ -347,6 +360,7 @@ def issue_code(
         client_id=client.client_id,
         device_name=clean_device_name(device_name),
         scopes=session_scopes(user),
+        role_access=role_access,
         expires_at=_now() + CODE_TTL,
         code_hash=_hash(raw),
         code_challenge=code_challenge,
@@ -362,6 +376,7 @@ def issue_code(
         entity_id=grant.id,
         after={
             "client_id": client.client_id,
+            "role_access": role_access,
             "device_name": grant.device_name,
             "user_id": str(user.id),
         },

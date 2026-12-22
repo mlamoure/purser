@@ -793,14 +793,14 @@ def map_accounts(body: MapAccountsRequest, token: WriteToken, session: DbSession
     A line onto an existing account that already takes a feed is refused,
     naming that feed, unless it says ``replace_feed`` and the token is an
     admin's (decision 134); such a line names the feed it replaces in
-    ``replaces``, the dry run included. An admin's ``replace_feed`` from a
-    signed-in app is 403 ``browser_sign_in_required`` (decision 378).
+    ``replaces``, the dry run included. An admin using an older device grant
+    needs to sign in again to approve role access (decision 420).
 
     The bank's account ids and balances are never part of the answer."""
     from purser.feed import proposals
 
     replacing = any(item.replace_feed for item in body.accounts or [])
-    if replacing and security.is_admin(token.scopes) and not grants.from_browser(session, token):
+    if replacing and security.is_admin(token.scopes) and not grants.has_role_access(session, token):
         raise browser_only(session, token)
 
     try:

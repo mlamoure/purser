@@ -1279,16 +1279,14 @@ export interface paths {
         put?: never;
         /**
          * Change Password
-         * @description Change your own password (a person signed in to the web app in a
-         *     browser only; DESIGN decisions 164 and 378: a signed-in app gets 403
-         *     `browser_sign_in_required`, since the answer is a browser session).
+         * @description Change your own password from a signed-in device with role access.
+         *     A native device signs in again after a successful change.
          *
          *     Needs the current password, checked under sign-in's throttle for your
          *     email and address (decision 59: 429 + `Retry-After` before any check). A
          *     wrong one is 403 (`auth.password_change_failed`). On success every
-         *     browser sign-in of yours ends and this browser gets a fresh session
-         *     cookie in place of its old one, so a copy of the old cookie stops
-         *     working; an outstanding reset code stays valid; API tokens keep working.
+         *     sign-in ends. A browser receives a fresh cookie. Outstanding reset
+         *     codes stay valid and API tokens keep working.
          *     Audited as `user.password_change`, without either password. An API token
          *     gets 403 whatever its scopes; an SSO-only account gets 409.
          *
@@ -2073,8 +2071,8 @@ export interface paths {
          *     A line onto an existing account that already takes a feed is refused,
          *     naming that feed, unless it says ``replace_feed`` and the token is an
          *     admin's (decision 134); such a line names the feed it replaces in
-         *     ``replaces``, the dry run included. An admin's ``replace_feed`` from a
-         *     signed-in app is 403 ``browser_sign_in_required`` (decision 378).
+         *     ``replaces``, the dry run included. An admin using an older device grant
+         *     needs to sign in again to approve role access (decision 420).
          *
          *     The bank's account ids and balances are never part of the answer.
          */
@@ -5119,11 +5117,8 @@ export interface paths {
         put?: never;
         /**
          * Create Token
-         * @description Create an API token for the caller's user; the secret is in this
-         *     answer only. Needs the admin scope, from a browser signed in to the web
-         *     app or an admin API token: a signed-in app (a device signed in through
-         *     `/oauth/authorize`) gets `403` with `detail.code`
-         *     `browser_sign_in_required`, as on every admin route (decision 378).
+         * @description Create an API token for the caller's user. The secret appears once.
+         *     Requires an administrator with role access or an admin API token.
          */
         post: operations["create_token_tokens_post"];
         delete?: never;
@@ -5729,7 +5724,7 @@ export interface paths {
          * @description Create a user (admin scope; audited as `user.create`).
          *
          *     Any admin-scoped credential may create a member. Making someone an
-         *     administrator needs an administrator's own browser sign-in (DESIGN
+         *     administrator needs an administrator's own sign-in (DESIGN
          *     decision 164): an API token of any scope gets 403 for `role: admin`.
          *     Otherwise an admin token could create an administrator with a password
          *     it chose, sign in as that person and take over any account through a
@@ -7474,6 +7469,8 @@ export interface components {
             client_name: string;
             /** Device Name */
             device_name: string;
+            /** Request Id */
+            request_id?: string | null;
             /** User Email */
             user_email: string;
         };
@@ -10968,6 +10965,8 @@ export interface components {
         ConsentIn: {
             /** Allow */
             allow: boolean;
+            /** Approve Role For */
+            approve_role_for?: string | null;
         };
         /** ConsentOut */
         ConsentOut: {

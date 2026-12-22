@@ -643,7 +643,7 @@ def _options(
 def needs_admin(session: Session, token: ApiToken | None, accounts: list[str]) -> HTTPException:
     """The refusal of an import that would give accounts hand-tracked
     holdings (decision 88): the admin scope is missing, or it comes from a
-    device other than the browser (decision 378)."""
+    device without role approval (decision 420)."""
     what = (
         "This import would create or switch these accounts with holdings entered in "
         f"Purser: {', '.join(accounts)}"

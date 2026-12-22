@@ -1,351 +1,434 @@
 ---
 title: Purser
-description: Track spending, bills and investments on your own server. Connect your AI agent to Purser on the web or try the Linux app.
+description: Self-hosted personal finance software, built to work safely with your own AI agent. A complete replacement for Quicken that runs on your own computer or server.
 template: splash
 hero:
-  title: See where your money goes. Ask your own agent.
-  tagline: Purser tracks your spending, bills and investments on your own server. Ask whether checking will cover next month's bills and get an answer based on your balances and upcoming payments.
+  title: Self-hosted personal finance software, built to work safely with your own AI agent.
+  tagline: 'Purser is a complete replacement for Quicken: accounts, bills, budgets, forecasts and investments. Easy connectors wire it to the AI agent you already use, and your bank connection never leaves your server.'
   actions:
-    - text: Get started
+    - text: Install Purser
       link: '#get-started'
       variant: primary
-    - text: Choose a client
-      link: '#choose-a-client'
+    - text: See what it does
+      link: '#what-it-does'
       variant: secondary
-    - text: Source on GitHub
-      link: https://github.com/mlamoure/purser
-      variant: minimal
-      icon: external
 ---
 
 import Section from '../../components/landing/Section.astro';
 import Block from '../../components/landing/Block.astro';
 import Shot from '../../components/landing/Shot.astro';
-import Feature from '../../components/landing/Feature.astro';
-import AuditRows from '../../components/landing/AuditRows.astro';
+import Conversation from '../../components/landing/Conversation.astro';
+import Tour from '../../components/landing/Tour.astro';
+import TourPanel from '../../components/landing/TourPanel.astro';
 
-<Section kind="clients">
-
-## Choose a client
-
-Start in your browser. Once your server is running, you can connect a desktop
-app to the same accounts.
-
-<Block kind="clients">
-
-<Block kind="web">
-
-### Web
-
-**Included**
-
-Set up Purser, import your records and manage access from your browser.
-
-[Set up the server](./tutorials/quickstart/)
-
-</Block>
-
-<Block kind="linux">
-
-### Linux
-
-**Early preview**
-
-Explore your accounts and ask your agent about a transaction in the native desktop app.
-
-[Get Purser for Linux](./how-to/clients/)
-
-</Block>
-
-<Block kind="mac">
-
-### Mac
-
-**Coming soon**
-
-Use the web app on your Mac while you wait for the native client.
-
-[Run the server on a Mac](./how-to/macos-uvx/)
-
-</Block>
-
-</Block>
-
-</Section>
-
-<Section kind="agent-ui">
+<Section kind="why">
 
 <Block kind="eyebrow">
 
-In the web app
+Why Purser
 
 </Block>
 
-## Ask about a charge
+## Replace Quicken. Add your own AI. Keep your data.
 
-Select a charge and ask, “Have I paid this before?” Your agent can find
-earlier payments and offer to track a subscription.
+<Block kind="cards">
 
-<Shot src="screenshots/agent-ui.png" ratio="1600 / 1000" eager alt="The agent panel open beside a credit card register searched for Spotify. The person asked about the newest charge, and the agent, connected with an example token, answers that it is a monthly subscription of four 11.99 charges, links the earlier charges and offers to track it as a monthly bill." />
+<Block kind="card">
 
-<Block kind="steps">
+### A complete replacement for Quicken
 
-- **Point at it.** A transaction, account, budget line, bill or chart, or the whole page.
-- **Ask, or request a change.** The answer opens in the panel, with links to the rows it cites.
-- **Review what changed.** Changed rows glow with their old values, and **Show what changed** lists every write.
-- **Keep working.** If your agent is offline, Purser queues your request until it reconnects.
+Bank sync, a register you can reconcile, bills and paychecks, budgets, cash-flow forecasts, investments with tax lots, mortgages and home equity. Bring your Quicken history with you and pick up where you left off.
 
 </Block>
 
-[Work with your agent in the Purser UI](./how-to/agent-ui/)
+<Block kind="card">
 
-</Section>
+### Connects to your own AI
 
-<Section kind="asks">
+Purser provides easy connectors to wire it up to your personal AI agent: a command or a few lines of configuration for Claude Code, Codex, Gemini CLI or OpenClaw. Ask about your finances, or have your agent keep them up to date.
 
-## What you can ask your agent
+</Block>
 
-<Block kind="asks">
+<Block kind="card">
 
-- How much did we spend on groceries last month, compared with the month before?
-- What's our net worth, and how has it changed this year?
-- Will checking stay above $500 until the end of the month?
-- Which bills haven't come in yet?
-- Help me set up a monthly budget from last year's spending.
-- Am I on budget this month, counting the bills still to come?
-- Here's my card statement email. Set the payment to the statement balance.
-- Anything new or unusual since yesterday?
-- What in Purser needs a decision from me?
+### Your data stays under your control
+
+Other ways of putting AI on your finances have you connect your bank accounts to an AI provider. With Purser the bank connection and the records stay on your server, and you decide what your agent may see.
+
+</Block>
 
 </Block>
 
 </Section>
 
-<Section kind="features">
+<Section kind="how" band="tint">
 
-## What Purser does
+<Block kind="eyebrow">
 
-<Feature src="screenshots/account.png" alt="A synced checking account showing the Purser and online balances, the Not cleared shortcut, the full difference, and clearing marks in the register">
+How it works
 
-### Accounts and imports
+</Block>
 
-- [Bank sync](./how-to/simplefin/) for checking, savings, credit cards and brokerage accounts.
-- [QIF and CSV imports](./how-to/import-qif-csv/) with a preview and duplicate detection.
-- [Quicken for Mac import](./how-to/move-from-quicken-mac/) that reads the data file directly.
-- [Property and other assets](./how-to/hand-valued-assets/) you value yourself.
-- A [balance check](./how-to/reconcile-an-account/#preview-then-reconcile) of the Purser balance against the bank's, and optional [card credit limits](./explanation/forecasting/#credit-limit).
+## Your bank connection never goes to an AI company.
 
-</Feature>
+Purser sits between your banks and your agent, on hardware you own. The agent talks to Purser, not to your bank, and gets only what it asks for and you allow.
 
-<Feature flip src="screenshots/register.png" alt="The checking account's Not cleared view with two transactions and their total">
+<Block kind="diagram">
 
-### Ledger
+<Shot src="architecture.svg" ratio="960 / 408" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call is logged. The Purser apps reach it with your sign-in: the web app in any browser and Purser for Linux in early preview, with Mac and Windows apps coming soon. Your AI agent, such as OpenClaw, Claude or OpenAI Codex, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon." />
 
-- [Balanced entries](./explanation/ledger/) that keep the original bank records.
-- [Reconciliation](./how-to/reconcile-an-account/) against your statements.
-- [Transfers](./how-to/transfers/) between your own accounts, left out of spending totals.
-- [Clear marks for cleared and uncleared transactions](./explanation/matching/#register-views) on each row, and a **Not cleared** view of what the bank has yet to show.
-- [Categories, rules](./how-to/rules/) and [search](./how-to/search-transactions/) across every account.
+</Block>
 
-</Feature>
+<Block kind="cards cards-4">
 
-<Feature src="screenshots/loan.png" alt="A mortgage's page: the Loan card with its rate, payment, interest paid to date and this year, interest still to pay and projected payoff, above the Payoff chart of the balance and the cumulative interest and a comparison of the household's schedule with the required payments">
+<Block kind="card">
 
-### Mortgages and loans
+### Permissions you set
 
-- [Loan terms](./how-to/track-a-loan/) from your closing papers, with interest paid and still to pay.
-- [Payoff comparisons](./how-to/track-a-loan/#compare-your-payments) of your payments against the required ones, with a what-if for extra payments.
-- [Equity in your home](./how-to/track-a-loan/#see-how-your-equity-grew): what the loan leaves of its value, and what built it.
+Each agent gets its own token: read only, or read and write. Creating tokens and changing settings needs a separate admin permission.
 
-</Feature>
+</Block>
 
-<Feature flip src="screenshots/holding.png" alt="A holding's page for an employer's stock: shares, value, cost basis and gain, then its lots from restricted stock unit vests with their cost, gain and term, and the vest schedule">
+<Block kind="card">
 
-### Investments
+### Only what the question needs
 
-- [Holdings](./how-to/manual-holdings/) priced daily and counted in net worth, [crypto](./how-to/crypto/) included.
-- [Tax lots](./how-to/lots-and-awards/) with their cost, gain and term.
-- [Equity awards](./how-to/lots-and-awards/) with the vests delivered and still to come.
+“How many times did we eat out?” needs a count, not the restaurants. Your agent can ask Purser to leave out names and amounts, and totals stay exact.
 
-</Feature>
+</Block>
 
-<Feature src="screenshots/budgets.png" alt="Budgets: a month's spending and income against the active budget, one bar per line with the lines over budget in red">
+<Block kind="card">
 
-### Bills, forecasts and budgets
+### See every change
 
-- [Recurring bills and income](./how-to/schedules-and-bills/), detected or entered, and confirmed automatically within limits you set.
-- Late bills and price changes are flagged, and card payments follow the statement balance.
-- [Cash-flow forecasts](./explanation/forecasting/) that warn when a balance will fall below your minimum or a card will go over its limit.
-- [Budgets](./how-to/budgets/) by month or year, built with your agent from your spending history.
+Rows your agent changed glow with their old values. Corrections keep the original entry and its history.
 
-</Feature>
+</Block>
 
-<Feature flip src="screenshots/needs-attention.png" alt="The Needs attention page: chips that filter by type, then a late bill, an entry the bank never matched and a reconciliation adjustment marked as problems, a payment that came in different from its schedule, and a recurring charge Purser detected">
+<Block kind="card">
 
-### Working with your agent
+### A full audit log
 
-- [Ask from the Purser UI](./how-to/agent-ui/) about anything on screen, and review what your agent changed.
-- [One answer for what needs your attention](./how-to/decide-from-a-chat/), with the decisions ready to make in the conversation.
-- [Events](./how-to/watch-for-events/) such as a late bill or a projected shortfall, by polling or signed webhook.
-- [Ask me before](./how-to/ask-before-writes/): an optional confirmation before consequential writes.
-- [Skills served by Purser](./how-to/agent-skills/), so your agent's instructions match the version you run.
+Every call is recorded with what the agent was given and what it changed, marked **Privacy used** or **Identifiable**.
 
-</Feature>
+</Block>
 
-</Section>
+</Block>
 
-<Section kind="ui">
+<Block kind="more">
 
-## The Purser UI
-
-Open the web app to see your net worth, review transactions or ask your
-agent about a bill. These examples use demo data. Switch between light and
-dark mode to see both versions of the overview.
-
-<Shot src="screenshots/dashboard.png" dark="screenshots/dashboard-dark.png" ratio="16 / 9" alt="The Overview beside the sidebar with every account and its balance. The page shows net worth with its chart over the past year, assets and liabilities, and the Needs attention card with one problem">
-
-**Overview.** Net worth over time, what needs your attention, this month's spending and what is coming up.
-
-</Shot>
-
-<Block kind="gallery">
-
-<Shot crop ratio="4 / 3" src="screenshots/transactions.png" alt="The Transactions page with clearing marks, search and filters across accounts">
-
-**Transactions.** Every account in one list, with search and filters.
-
-</Shot>
-
-<Shot crop ratio="4 / 3" src="screenshots/spending.png" alt="The Spending page for this month: income, spending and what was left over, spending month by month as a bar chart, and where it went by category">
-
-**Spending.** Where the month's money went, by category or by payee.
-
-</Shot>
-
-<Shot crop ratio="4 / 3" src="screenshots/schedules.png" alt="Bills and income: the checking account's scheduled transactions with how often each repeats, amount, next due date and status">
-
-**Bills & income.** The bills, paychecks and transfers behind each forecast.
-
-</Shot>
-
-<Shot crop ratio="4 / 3" src="screenshots/tokens.png" alt="Settings, Agents and API: where agents connect, creating a token with its scopes, and the list of API tokens">
-
-**Access.** Scoped agent tokens, sign-ins and events.
-
-</Shot>
+[How privacy works, with examples](./explanation/privacy-and-agents/) · [Security model](./explanation/security/) · [Encryption at rest](./explanation/encryption-at-rest/)
 
 </Block>
 
 </Section>
 
-<Section kind="fits">
-
-## How it fits together
-
-Purser calculates your balances and forecasts on your server. Your agent
-uses MCP or REST to request the numbers and explain them. You choose the
-agent and model. Purser itself needs no AI subscription. You can also
-configure a model to categorize transactions. That option is off by default.
-
-<Shot src="architecture.svg" ratio="960 / 500" alt="How Purser fits together. You ask your AI agent a question. The agent asks Purser, which runs on your own computer or server. Purser returns exact figures, worked out from your financial records, which are stored on the same machine and encrypted, with no cloud account. The agent answers you. Separately, Purser can sync transactions from your banks through SimpleFIN Bridge." />
-
-<Block kind="points">
-
-- **Privately hosted.** Your records stay on your server, with sensitive fields encrypted at rest. There is no Purser cloud account.
-- **Scoped access.** Give an agent read access, or read and write. Tokens and configuration need a separate admin scope.
-- **Exact answers.** Purser computes totals, balances, net worth and forecasts, so the agent never adds up rows itself.
-- **An audit log.** What each agent was given and what it changed. Corrections keep the original entry.
-
-</Block>
-
-Read about the [security model](./explanation/security/) and [encryption at rest](./explanation/encryption-at-rest/).
-
-</Section>
-
-<Section kind="privacy">
+<Section kind="agent" band="night">
 
 <Block kind="split">
 
 <Block kind="split-text">
 
-## Choose what your agent sees
+<Block kind="eyebrow">
 
-What your agent reads may reach its model provider. So on any call, it can ask
-Purser to leave out the payee names, descriptions or individual amounts the
-question doesn't need. Totals and balances stay exact.
-
-Set permissions on the agent's token to limit what it can read. The audit log marks every call **Privacy used** or **Identifiable**.
-
-[How privacy works, with examples](./explanation/privacy-and-agents/)
+Ask in plain language
 
 </Block>
 
-<AuditRows />
+## Questions you used to need a spreadsheet for.
+
+Connect the agent you already use: Claude Code, Claude Desktop, Codex, Gemini CLI, OpenClaw or any client that speaks MCP or REST. Ask from your agent, or from inside Purser about whatever is on screen.
+
+<Block kind="asks">
+
+- “How much did we spend on groceries last month, against the month before?”
+- “Which bills haven't come in yet?”
+- “Am I on budget this month, counting the bills still to come?”
+- “Here's my card statement email. Set the payment to the statement balance.”
+- “Build me a monthly budget from last year's spending.”
 
 </Block>
 
-</Section>
+<Block kind="fine">
 
-<Section kind="fit">
-
-## Is Purser for you?
-
-<Block kind="columns">
-
-<Block kind="yes">
-
-### What you can bring
-
-- Your own AI agent, with permissions you choose.
-- A computer or server running Docker or Kubernetes.
-- Your history from Quicken for Mac, a QIF file or a CSV export.
+Purser is not an AI and needs no AI subscription. Everything works from the web app without an agent. [Connect an agent](./how-to/connect-an-agent/)
 
 </Block>
 
-<Block kind="no">
-
-### Before you install
-
-- Purser is designed for working with your agent.
-- There is no mobile app.
-
-Bank sync is optional and uses [SimpleFIN Bridge](https://bridge.simplefin.org/),
-a separate paid service. Check that it covers your banks. Without it you can
-import files or enter transactions.
-
 </Block>
+
+<Conversation />
 
 </Block>
 
 </Section>
 
-<Section kind="start">
+<Section kind="features" id="what-it-does">
 
-## Get started
+<Block kind="eyebrow">
 
-To set up the server with your agent, send it this instruction.
+What it does
+
+</Block>
+
+## Everything you would open a finance app for.
+
+Use it in the browser like any money app. Every screen below is also something your agent can read and, with your permission, change.
+
+<Tour label="What Purser does">
+
+<TourPanel id="overview" label="Overview" src="screenshots/dashboard.png" alt="The Overview: net worth with its chart, assets and liabilities, and the Needs attention card">
+
+### Net worth and the month at a glance
+
+- Net worth over time, with every account grouped by kind.
+- This month's spending against your budget.
+- The bills, paychecks and transfers coming up, and whether checking covers them.
+- One list of what needs your attention, problems first.
+
+</TourPanel>
+
+<TourPanel id="accounts" label="Accounts" src="screenshots/account.png" alt="A synced checking account showing the Purser and online balances and a register with clearing marks">
+
+### Accounts that agree with the bank
+
+- [Bank sync](./how-to/bank-sync-providers/) for checking, savings, cards and brokerage accounts, or import [QIF and CSV files](./how-to/import-qif-csv/).
+- Bring your [Quicken for Mac history](./how-to/move-from-quicken-mac/): every account, split and transfer, with a report comparing each balance to Quicken's.
+- [Reconcile](./how-to/reconcile-an-account/) against statements, and see the Purser balance beside the bank's with what has not cleared.
+- [Transfers](./how-to/transfers/) between your own accounts are linked and left out of spending.
+
+</TourPanel>
+
+<TourPanel id="bills" label="Bills and cash flow" src="screenshots/needs-attention.png" alt="The Needs attention page with a late bill, a payment that differs from its schedule and a detected recurring charge">
+
+### Bills, paychecks and a forecast you can act on
+
+- [Recurring bills and income](./how-to/schedules-and-bills/) are detected for you, matched to incoming transactions and confirmed within limits you set.
+- Late bills and price changes are flagged.
+- A [cash-flow forecast](./explanation/forecasting/) warns before a balance falls below your minimum or a card passes its limit.
+- Problems, decisions and recommendations wait on one page.
+
+</TourPanel>
+
+<TourPanel id="budgets" label="Budgets" src="screenshots/budgets.png" alt="Budgets: a month's spending and income against the budget, one bar per line">
+
+### Budgets built from what you actually spend
+
+- [Monthly or yearly targets](./how-to/budgets/) on your own categories.
+- Ask your agent to draft a budget from last year's spending, then adjust it.
+- See which lines went over, with the bills still to come counted in.
+
+</TourPanel>
+
+<TourPanel id="investments" label="Investments" src="screenshots/holding.png" alt="A holding's page with shares, value, cost basis, tax lots and a vesting schedule">
+
+### Investments, down to the tax lot
+
+- [Holdings](./how-to/manual-holdings/) priced daily and counted in net worth, [crypto](./how-to/crypto/) included.
+- Each [lot's](./how-to/lots-and-awards/) cost, gain and short or long term.
+- Equity awards: vests delivered, shares withheld for tax and the schedule still to come.
+
+</TourPanel>
+
+<TourPanel id="loans" label="Mortgages and loans" src="screenshots/loan.png" alt="A mortgage page with its terms, interest paid and a payoff chart">
+
+### Your mortgage, and what it is really costing
+
+- Interest paid so far and still to pay, from your [loan's terms](./how-to/track-a-loan/).
+- [Compare your payments](./how-to/track-a-loan/#compare-your-payments) with the required ones and try an extra payment before you make it.
+- [Home equity](./how-to/track-a-loan/#see-how-your-equity-grew) over time, and what built it.
+
+</TourPanel>
+
+</Tour>
+
+</Section>
+
+<Section kind="fit" band="tint">
+
+<Block kind="eyebrow">
+
+Is it for you?
+
+</Block>
+
+## For people who want their finances kept private, with AI when they want it.
+
+<Block kind="cards cards-2">
+
+<Block kind="card yes">
+
+### A good fit if you
+
+- want to keep your financial data private, on hardware you control;
+- want the option of asking an AI about your finances, without handing it your bank accounts;
+- are leaving Quicken or a spreadsheet and want your history to come with you;
+- can run Docker or Kubernetes, or have an agent that can do it for you.
+
+</Block>
+
+<Block kind="card know">
+
+### Know before you install
+
+- There is no hosted version. You run the server.
+- There is no mobile app yet. Use the web app from a browser on your home network, or from anywhere over Tailscale.
+- Bank sync is optional and runs through a supported provider: SimpleFIN Bridge today, with Plaid coming soon. These are separate services with their own fees and bank coverage. [Bank sync providers](./how-to/bank-sync-providers/)
+- The licence covers personal and household use, not commercial use.
+
+</Block>
+
+</Block>
+
+</Section>
+
+<Section kind="start" band="night" id="get-started">
+
+<Block kind="eyebrow">
+
+Get started
+
+</Block>
+
+## Running in a few minutes.
+
+Pick the way you like to install things. All three end at the same setup page, where you create your account and save your encryption key.
+
+<Block kind="cards cards-3">
+
+<Block kind="card">
+
+<Block kind="eyebrow">
+
+Easiest
+
+</Block>
+
+### Have your agent install it
+
+Paste this into Claude Code, Codex or another agent with a terminal.
 
 ```text wrap
 Set up Purser for me by following https://mlamoure.github.io/purser/tutorials/ai-setup/
 ```
 
-Create your admin account and save your encryption key. You decide whether
-to connect a bank and which permissions to give your agent. After setup, [choose a client](./how-to/clients/). If you use Linux,
-try the desktop preview.
+</Block>
 
-The server runs with Docker on Linux (amd64 or arm64) and on Macs with
-Apple Silicon, or on Kubernetes.
+<Block kind="card">
 
-<Block kind="links">
+<Block kind="eyebrow">
 
-- [Quickstart](./tutorials/quickstart/) to install it by hand.
-- [Helm chart](./how-to/kubernetes-helm/) for Kubernetes.
-- [Connect an agent](./how-to/connect-an-agent/) and give it [Purser's skills](./how-to/agent-skills/).
-- [MCP tools](./reference/mcp-tools/) and the [REST API](./reference/rest-api/).
+By hand
 
 </Block>
 
-Questions, bugs and ideas are welcome in [GitHub Issues](https://github.com/mlamoure/purser/issues).
-The PolyForm Noncommercial License 1.0.0 lets you self-host Purser for household finances.
+### Docker Compose
+
+For Linux (amd64 or arm64) and Apple Silicon Macs. Download one file and start it.
+
+[Quickstart](./tutorials/quickstart/)
+
+</Block>
+
+<Block kind="card">
+
+<Block kind="eyebrow">
+
+Clusters
+
+</Block>
+
+### Kubernetes with Helm
+
+A chart tested on every release alongside Docker Compose.
+
+[Deploy with Helm](./how-to/kubernetes-helm/)
+
+</Block>
+
+</Block>
+
+<Block kind="apps">
+
+**Then open it in**
+
+- **Any browser** · included, every feature
+- **[Purser for Linux](./how-to/clients/)** · early preview
+- *Purser for Mac · coming soon*
+- *Purser for Windows · coming soon*
+
+</Block>
+
+</Section>
+
+<Section kind="docs">
+
+<Block kind="eyebrow">
+
+Documentation
+
+</Block>
+
+## Find your way in.
+
+<Block kind="cards cards-3 cards-link">
+
+<Block kind="card">
+
+### [Move from Quicken](./how-to/move-from-quicken-mac/)
+
+Bring over every account, split and transfer, and check the balances.
+
+</Block>
+
+<Block kind="card">
+
+### [Connect your bank](./how-to/bank-sync-providers/)
+
+Set up sync with SimpleFIN Bridge, or import QIF and CSV files.
+
+</Block>
+
+<Block kind="card">
+
+### [Connect your agent](./how-to/connect-an-agent/)
+
+Create a token, add Purser to your client and give it Purser's skills.
+
+</Block>
+
+<Block kind="card">
+
+### [Everyday finances](./how-to/review-new-transactions/)
+
+Review transactions, reconcile, schedule bills and keep a budget.
+
+</Block>
+
+<Block kind="card">
+
+### [Run your server](./how-to/docker-compose/)
+
+Reverse proxy, single sign-on, backup and restore.
+
+</Block>
+
+<Block kind="card">
+
+### [Reference](./reference/mcp-tools/)
+
+MCP tools, REST API, configuration, command line and events.
+
+</Block>
+
+</Block>
+
+</Section>
+
+<Section kind="foot">
+
+Purser is free for personal use under the PolyForm Noncommercial License 1.0.0.
+
+[Source on GitHub](https://github.com/mlamoure/purser) · [Questions and bugs](https://github.com/mlamoure/purser/issues) · [Security](https://github.com/mlamoure/purser/security)
 
 </Section>

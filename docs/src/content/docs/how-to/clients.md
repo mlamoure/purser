@@ -4,7 +4,7 @@ description: Use Purser in your browser or install the Linux early preview and c
 ---
 
 Start in your browser to [set up Purser](../../tutorials/quickstart/).
-After setup, choose the app you want to use each day. Both apps work with
+After setup, choose the app you want to use each day. The web and Linux apps work with
 the same accounts on your server. A change you make in one is visible in
 the other, so you can switch without copying or importing your records.
 
@@ -13,8 +13,14 @@ the other, so you can switch without copying or importing your records.
 | **Web** | Open your Purser address in a browser. The web app comes with the server and gives you access to every feature. |
 | **Linux** | [Get the early preview](https://github.com/mlamoure/purser-desktop-linux/releases) for a keyboard-friendly desktop app. Keep the web app handy for features the preview doesn't cover. |
 | **Mac** | **Coming soon.** Use the web app for now. You can already [run the server on a Mac](../macos-uvx/). |
+| **Windows** | **Coming soon.** Use the web app for now. |
 
 ## Install Purser for Linux
+
+On the approval screen, verify the account and device. A newly approved
+device can use your [account permissions](../../explanation/security/#device-permissions),
+including administrative actions if you are an administrator. Sign out and
+pair again to grant these permissions to a device connected before this change.
 
 **Before you download**, open your server's HTTPS address in a browser on
 your Linux desktop. Sign-in requires a certificate that both your desktop

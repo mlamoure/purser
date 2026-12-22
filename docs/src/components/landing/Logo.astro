@@ -1,0 +1,15 @@
+---
+// A small product or platform mark beside its name (#1528). The paths are in
+// logos.json: Simple Icons marks, plus OpenClaw's own. One-colour marks take
+// the text colour, so they follow the light and dark themes. Decorative: the
+// name is always written next to the mark.
+import logos from './logos.json';
+
+interface Props {
+	name: keyof typeof logos;
+}
+const { name } = Astro.props;
+const { viewBox, body } = logos[name];
+---
+
+<svg class="lp-logo" aria-hidden="true" viewBox={viewBox} width="16" height="16" set:html={body} />

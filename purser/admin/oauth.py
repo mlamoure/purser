@@ -14,6 +14,7 @@
 Grants, codes and tokens live in ``purser.admin.grants``.
 """
 
+import hashlib
 import html
 import json
 import time
@@ -43,7 +44,7 @@ from purser.models import ApiToken, OAuthGrant, User
 # accepts the previous release's clients. The release bump sets it to the
 # previous release's version. A client reads it from discovery and says
 # plainly which side needs an update; the server does not enforce it.
-OLDEST_CLIENT_VERSION = "2026.12.5"
+OLDEST_CLIENT_VERSION = "2026.12.6"
 
 discovery_router = APIRouter(tags=["oauth"])
 oauth_router = APIRouter(prefix="/oauth", tags=["oauth"])
@@ -235,6 +236,7 @@ def authorize(
     if not code_challenge or not grants.valid_challenge(code_challenge):
         return fail("invalid_request", "code_challenge must be a base64url SHA-256 digest")
     pending = {
+        "request_id": str(uuid.uuid4()),
         "client_id": client.client_id,
         "redirect_uri": redirect_uri,
         "state": state,
@@ -297,7 +299,15 @@ BrowserSession = Annotated[ApiToken, Depends(require_browser_session)]
 _NO_REQUEST = "no sign-in request is waiting in this browser; start again from the app"
 
 
+def _consent_id(pending: dict[str, Any], token: ApiToken) -> str | None:
+    """Bind the displayed request to this sign-in, even across a switch in another tab."""
+    if not (request_id := pending.get("request_id")):
+        return None
+    return hashlib.sha256(f"{request_id}:{token.id}".encode()).hexdigest()
+
+
 class AuthorizeRequestOut(BaseModel):
+    request_id: str | None = None
     client_id: str
     client_name: str
     device_name: str
@@ -306,6 +316,8 @@ class AuthorizeRequestOut(BaseModel):
 
 class ConsentIn(BaseModel):
     allow: bool
+    # Legacy web clients omit this field and keep the original limited grant.
+    approve_role_for: str | None = None
 
 
 class ConsentOut(BaseModel):
@@ -327,6 +339,7 @@ def authorize_request(
         raise HTTPException(status.HTTP_404_NOT_FOUND, _NO_REQUEST)
     user = session.get_one(User, token.user_id)
     return AuthorizeRequestOut(
+        request_id=_consent_id(pending, token),
         client_id=pending["client_id"],
         client_name=grants.CLIENTS[pending["client_id"]].name,
         device_name=pending["device_name"],
@@ -349,6 +362,10 @@ def answer_authorize_request(
         raise HTTPException(status.HTTP_404_NOT_FOUND, _NO_REQUEST)
     back = {"state": pending["state"], "iss": pending["iss"]}
     if body.allow:
+        if body.approve_role_for is not None and body.approve_role_for != _consent_id(
+            pending, token
+        ):
+            raise HTTPException(409, "The sign-in request changed. Review the new request.")
         user = session.get_one(User, token.user_id)
         code = grants.issue_code(
             session,
@@ -357,6 +374,7 @@ def answer_authorize_request(
             device_name=pending["device_name"],
             redirect_uri=pending["redirect_uri"],
             code_challenge=pending["code_challenge"],
+            role_access=body.approve_role_for is not None,
             actor_token_id=token.id,
         )
         session.commit()
@@ -566,8 +584,7 @@ _NOT_FOUND = "signed-in device not found"
 
 
 def _sees_everyone(session: Session, token: ApiToken) -> bool:
-    """Every user's devices: an administrator, from the browser or an admin
-    API token (decision 378). An app sees and manages its own user's."""
+    """An approved administrator or an admin API token sees every device."""
     return grants.acts_as_admin(session, token)
 
 

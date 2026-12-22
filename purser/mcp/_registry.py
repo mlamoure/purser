@@ -63,10 +63,7 @@ class Principal:
     # grant's access-token row keeps its id across refreshes, so what was
     # made with a token is bound to this, not to the row.
     token_hash: str | None = None
-    # Whether this credential may administer (#1443, decision 378,
-    # ``grants.from_browser``): False for a signed-in device other than the
-    # web app, which never acts as an admin here whatever its scopes. Fails
-    # closed: only the authenticating wrapper (``mount._authenticate``) sets it.
+    # The authenticating wrapper checks grant approval. Scopes are checked separately.
     may_administer: bool = False
 
 
@@ -91,9 +88,7 @@ def _require(check: Any, needed: str) -> Principal:
     return principal
 
 
-# The refusal an admin act gets from a device other than the browser
-# (decision 378); REST answers 403 ``browser_sign_in_required`` with the same
-# sentence.
+# Keep the legacy error code for an unapproved device grant.
 BROWSER_ONLY = (
     "browser_sign_in_required: do this in Purser's web app, signed in from a browser: "
     "this device cannot administer Purser, create API tokens or sign in another device"

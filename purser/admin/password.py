@@ -194,7 +194,7 @@ def check_current(session: Session, user: User, current_password: str) -> str | 
 
 def change(
     session: Session, *, token: ApiToken, user: User, verified_hash: str, new_password: str
-) -> tuple[int, str]:
+) -> tuple[int, str | None]:
     """Set a new password for the session's own user, after the caller has
     checked the current one (``check_current``, which gave ``verified_hash``),
     and audit ``user.password_change``.
@@ -207,10 +207,8 @@ def change(
     had verified the old password could land after a redemption and put a
     password of its choosing back (#870). Nothing is written when it refuses.
 
-    Every session of the user ends, the one making the request included, and
-    a fresh session replaces that one: a copy of this browser's old cookie
-    stops working too. Returns the number of OTHER sessions ended and the new
-    session's raw value for the cookie.
+    Every session ends. Return the count of other sessions ended and, for
+    a browser only, the replacement cookie. An app must sign in again.
 
     An outstanding reset code is left alone: it stays valid until it is used,
     withdrawn or expires. The current password keeps working until a code is
@@ -224,6 +222,7 @@ def change(
     if locked is None or locked.password_hash != verified_hash:
         raise PasswordSuperseded(WRONG_CURRENT)
     user.password_hash = new_hash
+    replace_browser = grants.from_browser(session, token)
     others = end_sessions(session, user.id, keep=token.id)
     audit.record(
         session,
@@ -231,11 +230,14 @@ def change(
         action="user.password_change",
         entity_type="user",
         entity_id=user.id,
-        after={"sessions_ended": others, "session_replaced": True},
+        after={"sessions_ended": others, "session_replaced": replace_browser},
     )
     # The replacement session is this device's again, under its name (#1330).
     device = session.get(OAuthGrant, token.grant_id) if token.grant_id else None
     end_sessions(session, user.id)
+    # Native sessions must go through OAuth again. Never issue a browser cookie to them.
+    if not replace_browser:
+        return others, None
     raw = service._mint_session(
         session, user, "password", device_name=device.device_name if device else None
     )

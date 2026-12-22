@@ -4210,6 +4210,17 @@
             "title": "Device Name",
             "type": "string"
           },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          },
           "user_email": {
             "title": "User Email",
             "type": "string"
@@ -12951,6 +12962,17 @@
           "allow": {
             "title": "Allow",
             "type": "boolean"
+          },
+          "approve_role_for": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approve Role For"
           }
         },
         "required": [
@@ -48582,7 +48604,7 @@
     },
     "summary": "The privately hosted finance back-end, designed for use by your personal AI Agent.",
     "title": "Purser",
-    "version": "2026.12.6"
+    "version": "2026.12.7"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -53099,7 +53121,7 @@
     },
     "/auth/password": {
       "post": {
-        "description": "Change your own password (a person signed in to the web app in a\nbrowser only; DESIGN decisions 164 and 378: a signed-in app gets 403\n`browser_sign_in_required`, since the answer is a browser session).\n\nNeeds the current password, checked under sign-in's throttle for your\nemail and address (decision 59: 429 + `Retry-After` before any check). A\nwrong one is 403 (`auth.password_change_failed`). On success every\nbrowser sign-in of yours ends and this browser gets a fresh session\ncookie in place of its old one, so a copy of the old cookie stops\nworking; an outstanding reset code stays valid; API tokens keep working.\nAudited as `user.password_change`, without either password. An API token\ngets 403 whatever its scopes; an SSO-only account gets 409.\n\nA change, a reset or an issued code that lands while the current password\nis being checked wins: this request then changes nothing, with 401 when it\nended this sign-in and otherwise 403 as for a wrong current password.",
+        "description": "Change your own password from a signed-in device with role access.\nA native device signs in again after a successful change.\n\nNeeds the current password, checked under sign-in's throttle for your\nemail and address (decision 59: 429 + `Retry-After` before any check). A\nwrong one is 403 (`auth.password_change_failed`). On success every\nsign-in ends. A browser receives a fresh cookie. Outstanding reset\ncodes stay valid and API tokens keep working.\nAudited as `user.password_change`, without either password. An API token\ngets 403 whatever its scopes; an SSO-only account gets 409.\n\nA change, a reset or an issued code that lands while the current password\nis being checked wins: this request then changes nothing, with 401 when it\nended this sign-in and otherwise 403 as for a wrong current password.",
         "operationId": "change_password_auth_password_post",
         "requestBody": {
           "content": {
@@ -55353,7 +55375,7 @@
     },
     "/connections/map-accounts": {
       "post": {
-        "description": "Map the bank accounts SimpleFIN delivers onto ledger accounts, in one\nbatch (decision 126; write scope).\n\nWithout ``accounts`` it answers the **plan** and writes nothing: for each\ndelivered account no ledger account takes, a proposed name, type and\nledger path, derived from what the feed states (its name, its bank, its\nbalance and whether it lists holdings; the feed carries no type). A\nduplicate, the same account through a second login at the same bank, is\nproposed as ``ignore``.\n\nWith ``accounts`` it applies those lines: each names a delivered account\nby its ``ref`` and takes the proposal unless it overrides a field. The\nwhole batch is checked first and lands whole or not at all; ``dry_run``\nanswers the same without writing. Mapping imports what was already\nfetched and, by default, starts a cash or card account from the bank's\nbalance. **An account's type can change afterwards only among checking,\nsavings and cash**, so confirm the plan with the person before applying it.\n\nA line onto an existing account that already takes a feed is refused,\nnaming that feed, unless it says ``replace_feed`` and the token is an\nadmin's (decision 134); such a line names the feed it replaces in\n``replaces``, the dry run included. An admin's ``replace_feed`` from a\nsigned-in app is 403 ``browser_sign_in_required`` (decision 378).\n\nThe bank's account ids and balances are never part of the answer.",
+        "description": "Map the bank accounts SimpleFIN delivers onto ledger accounts, in one\nbatch (decision 126; write scope).\n\nWithout ``accounts`` it answers the **plan** and writes nothing: for each\ndelivered account no ledger account takes, a proposed name, type and\nledger path, derived from what the feed states (its name, its bank, its\nbalance and whether it lists holdings; the feed carries no type). A\nduplicate, the same account through a second login at the same bank, is\nproposed as ``ignore``.\n\nWith ``accounts`` it applies those lines: each names a delivered account\nby its ``ref`` and takes the proposal unless it overrides a field. The\nwhole batch is checked first and lands whole or not at all; ``dry_run``\nanswers the same without writing. Mapping imports what was already\nfetched and, by default, starts a cash or card account from the bank's\nbalance. **An account's type can change afterwards only among checking,\nsavings and cash**, so confirm the plan with the person before applying it.\n\nA line onto an existing account that already takes a feed is refused,\nnaming that feed, unless it says ``replace_feed`` and the token is an\nadmin's (decision 134); such a line names the feed it replaces in\n``replaces``, the dry run included. An admin using an older device grant\nneeds to sign in again to approve role access (decision 420).\n\nThe bank's account ids and balances are never part of the answer.",
         "operationId": "map_accounts_connections_map_accounts_post",
         "requestBody": {
           "content": {
@@ -66297,7 +66319,7 @@
         }
       },
       "post": {
-        "description": "Create an API token for the caller's user; the secret is in this\nanswer only. Needs the admin scope, from a browser signed in to the web\napp or an admin API token: a signed-in app (a device signed in through\n`/oauth/authorize`) gets `403` with `detail.code`\n`browser_sign_in_required`, as on every admin route (decision 378).",
+        "description": "Create an API token for the caller's user. The secret appears once.\nRequires an administrator with role access or an admin API token.",
         "operationId": "create_token_tokens_post",
         "requestBody": {
           "content": {
@@ -68216,7 +68238,7 @@
         }
       },
       "post": {
-        "description": "Create a user (admin scope; audited as `user.create`).\n\nAny admin-scoped credential may create a member. Making someone an\nadministrator needs an administrator's own browser sign-in (DESIGN\ndecision 164): an API token of any scope gets 403 for `role: admin`.\nOtherwise an admin token could create an administrator with a password\nit chose, sign in as that person and take over any account through a\nreset code.",
+        "description": "Create a user (admin scope; audited as `user.create`).\n\nAny admin-scoped credential may create a member. Making someone an\nadministrator needs an administrator's own sign-in (DESIGN\ndecision 164): an API token of any scope gets 403 for `role: admin`.\nOtherwise an admin token could create an administrator with a password\nit chose, sign in as that person and take over any account through a\nreset code.",
         "operationId": "create_user_users_post",
         "requestBody": {
           "content": {

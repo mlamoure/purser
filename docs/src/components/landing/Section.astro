@@ -3,8 +3,12 @@
 // the page's Markdown copy for agents (index.md.txt) keeps them.
 interface Props {
 	kind?: string;
+	// An anchor for links to the band (the hero's buttons, the README).
+	id?: string;
+	// A full-width background: `tint` (pale green) or `night` (the dark band).
+	band?: 'tint' | 'night';
 }
-const { kind = 'plain' } = Astro.props;
+const { kind = 'plain', id, band } = Astro.props;
 ---
 
-<section class:list={['lp-section', `lp-section-${kind}`]}><slot /></section>
+<section id={id} class:list={['lp-section', `lp-section-${kind}`, band && `lp-band-${band}`]}><slot /></section>

@@ -44,7 +44,7 @@ Follow the guide for network access and keep setup on the home network.
 
    ```bash
    mkdir purser && cd purser
-   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.6/docker-compose.yml
+   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.7/docker-compose.yml
    docker compose pull
    ```
 

@@ -96,6 +96,7 @@ class OAuthGrant(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id"))
     client_id: Mapped[str]
     device_name: Mapped[str]
+    role_access: Mapped[bool] = mapped_column(server_default=text("false"))
     scopes: Mapped[list[str]] = mapped_column(ARRAY(TEXT))
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
     activated_at: Mapped[datetime | None]
