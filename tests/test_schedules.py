@@ -26,7 +26,7 @@ def _near_term_bymonthday() -> int:
     Day of (today + 3), clamped to <= 28 so the day exists in every month.
     The first occurrence lands in [today, today+3] (clamping day 29-31 down
     to 28 moves it earlier, but never before today), so the second lands at
-    most ~34 days out — safely inside MATERIALIZE_HORIZON_DAYS=60. Hardcoded
+    most ~34 days out — safely inside the default 60-day window. Hardcoded
     days failed deterministically when run just after the rule day: the
     first occurrence slid ~30 days out and the second past the horizon.
     """
@@ -201,6 +201,37 @@ def seeded(admin_client: TestClient) -> None:
 
 
 class TestSchedulesApi:
+    def test_materialization_window(self, seeded: None, client: TestClient) -> None:
+        key = "schedule_materialize_days"
+        assert client.get("/config").json()["values"][key] == 60
+        for bad in (29, 366, 30.5, None):
+            assert client.put("/config", json={key: bad}).status_code == 422
+
+        resp = client.post(
+            "/schedules",
+            json={
+                "name": "Rent",
+                "account": "assets.checking",
+                "rrule": "FREQ=DAILY;INTERVAL=60",
+                "dtstart": (today() + timedelta(days=1)).isoformat(),
+                "amount_type": "fixed",
+                "amount": "-100.00",
+                "category": "expenses.housing",
+            },
+        )
+        assert resp.status_code == 201, resp.text
+
+        def count() -> int:
+            return client.get("/transactions", params={"status": "expected"}).json()["total"]
+
+        assert count() == 1
+        for days in (365, 30):
+            resp = client.put("/config", json={key: days})
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["values"][key] == days
+            assert client.post("/schedules/materialize").is_success
+            assert count() == 7  # Days 1 through 361, retained when the window shrinks.
+
     def test_fixed_schedule_materializes_expected_instances(
         self, seeded: None, client: TestClient
     ) -> None:

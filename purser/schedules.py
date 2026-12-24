@@ -72,7 +72,6 @@ from purser.models import (
     Transaction,
 )
 
-MATERIALIZE_HORIZON_DAYS = 60
 DETECTION_LOOKBACK_DAYS = 400
 NEXT_DUE_LOOKAHEAD_DAYS = 366
 
@@ -2422,7 +2421,7 @@ def materialize_schedule(
     session: Session,
     schedule: Schedule,
     *,
-    horizon_days: int = MATERIALIZE_HORIZON_DAYS,
+    horizon_days: int | None = None,
     actor_token_id: uuid.UUID | None = None,
     enter_due: bool = True,
 ) -> int:
@@ -2438,6 +2437,8 @@ def materialize_schedule(
     if account.closed_at is not None:
         return 0  # a closed account accepts no new expected instances (DESIGN §3.4)
     today = clock.ledger_today()
+    if horizon_days is None:
+        horizon_days = appsettings.effective().schedule_materialize_days
     # A one-time schedule makes its one instance even on a date before today:
     # it waits as a late instance (decision 211). A repeating rule starts today.
     once = core_forecasting.is_once(schedule.rrule)
@@ -3338,8 +3339,7 @@ def forecast_items(
             )
         )
     instances = len(items)
-    # Honour the horizon (#235): slots past MATERIALIZE_HORIZON_DAYS have no
-    # rows yet, so the rules are expanded on the fly for them.
+    # Honour the horizon (#235): expand rules on the fly for slots without rows.
     projected, schedules_active = _projected_items(
         session, account, start=today, end=end, estimates=estimates
     )

@@ -84,6 +84,7 @@ class ConfigValues(BaseModel):
     # Needs attention counts uncategorized rows dated today or in this many
     # days before it toward its total (#750); every row stays listed.
     attention_uncategorized_days: int
+    schedule_materialize_days: int
     grafana_url: str | None
     session_ttl_days: int
     session_idle_hours: int
@@ -261,6 +262,9 @@ class ConfigUpdate(BaseModel):
         description="Bank-sync transactions with no category need review. Reconciliation "
         "adjustments need review whatever this says.",
     )
+    schedule_materialize_days: int | None = Field(
+        None, ge=30, le=365, description="Days ahead to create scheduled transactions."
+    )
     attention_uncategorized_days: int | None = Field(
         None,
         ge=1,
@@ -437,6 +441,7 @@ def _config_out(session: Session) -> ConfigOut:
             ai_daily_limit=eff.ai_daily_limit,
             review_uncategorized=eff.review_uncategorized,
             attention_uncategorized_days=eff.attention_uncategorized_days,
+            schedule_materialize_days=eff.schedule_materialize_days,
             grafana_url=eff.grafana_url,
             session_ttl_days=eff.session_ttl_days,
             session_idle_hours=eff.session_idle_hours,

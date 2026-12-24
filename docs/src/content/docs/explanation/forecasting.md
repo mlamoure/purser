@@ -86,7 +86,8 @@ or `""` in MCP removes the threshold and stops its alerts.
 ## Horizon semantics
 
 The horizon is a count of days forward from today, up to 365. Schedules
-materialize their instances on a rolling 60-day window; for slots past that the
+materialize their instances on a rolling window (60 days by default, configurable
+under **Settings -> General**). For slots past that the
 forecaster expands the rules on the fly, so a 180-day call still shows every
 occurrence. Those events are flagged `projected` — the rule expects them, but
 no instance row exists yet to edit or match — while events with a

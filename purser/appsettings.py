@@ -92,6 +92,7 @@ OVERLAY_KEYS = (
     "ai_daily_limit",
     # The look-back window of Needs attention's uncategorized count (#750).
     "attention_uncategorized_days",
+    "schedule_materialize_days",
     "price_provider",
     "price_fallback_provider",
     # The crypto price provider (#1211, decision 239): none | coinbase.

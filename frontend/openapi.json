@@ -12159,6 +12159,20 @@
             "description": "Bank-sync transactions with no category need review. Reconciliation adjustments need review whatever this says.",
             "title": "Review Uncategorized"
           },
+          "schedule_materialize_days": {
+            "anyOf": [
+              {
+                "maximum": 365.0,
+                "minimum": 30.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Days ahead to create scheduled transactions.",
+            "title": "Schedule Materialize Days"
+          },
           "session_idle_hours": {
             "anyOf": [
               {
@@ -12417,6 +12431,10 @@
             "title": "Review Uncategorized",
             "type": "boolean"
           },
+          "schedule_materialize_days": {
+            "title": "Schedule Materialize Days",
+            "type": "integer"
+          },
           "session_idle_hours": {
             "title": "Session Idle Hours",
             "type": "integer"
@@ -12450,6 +12468,7 @@
           "ai_daily_limit",
           "review_uncategorized",
           "attention_uncategorized_days",
+          "schedule_materialize_days",
           "grafana_url",
           "session_ttl_days",
           "session_idle_hours",

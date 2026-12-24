@@ -10592,6 +10592,11 @@ export interface components {
              * @description Bank-sync transactions with no category need review. Reconciliation adjustments need review whatever this says.
              */
             review_uncategorized?: boolean | null;
+            /**
+             * Schedule Materialize Days
+             * @description Days ahead to create scheduled transactions.
+             */
+            schedule_materialize_days?: number | null;
             /** Session Idle Hours */
             session_idle_hours?: number | null;
             /** Session Ttl Days */
@@ -10698,6 +10703,8 @@ export interface components {
             price_stale_days: number;
             /** Review Uncategorized */
             review_uncategorized: boolean;
+            /** Schedule Materialize Days */
+            schedule_materialize_days: number;
             /** Session Idle Hours */
             session_idle_hours: number;
             /** Session Ttl Days */

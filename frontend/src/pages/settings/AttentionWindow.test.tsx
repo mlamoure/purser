@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { configOut, networkOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
-import AttentionWindowCard, { parseDays } from "./AttentionWindow";
+import AttentionWindowCard, { parseDays, ScheduleWindowCard } from "./AttentionWindow";
 import General from "./General";
 
 const LABEL = "Count uncategorized transactions from the last";
@@ -68,7 +68,7 @@ describe("Settings, General: the Needs attention window", () => {
     expect(headings.slice(at - 1, at + 2)).toEqual([
       "When a bank row arrives for something Purser already recorded",
       "Needs attention",
-      "Links",
+      "Scheduled transactions",
     ]);
     await user.clear(input);
     await user.type(input, "30");
@@ -76,6 +76,24 @@ describe("Settings, General: the Needs attention window", () => {
     await user.click(within(card).getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { attention_uncategorized_days: 30 } }),
+    );
+  });
+
+  it("saves only a schedule window in range", async () => {
+    mockApi({ "PUT /config": ok(configOut({ schedule_materialize_days: 365 })) });
+    const { user } = renderWithProviders(<ScheduleWindowCard initial={configOut()} />);
+    const input = screen.getByLabelText("Create scheduled transactions for the next");
+    expect(input).toHaveValue(60);
+    for (const value of ["29", "366", "30.5"]) {
+      await user.clear(input);
+      await user.type(input, value);
+      expect(saveDays()).toBeDisabled();
+    }
+    await user.clear(input);
+    await user.type(input, "365");
+    await user.click(saveDays());
+    await waitFor(() =>
+      expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { schedule_materialize_days: 365 } }),
     );
   });
 

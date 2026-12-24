@@ -225,10 +225,14 @@ of the last six statements (`statement_average`).
 
 The schedule is the durable **rule**. What you actually see in a register and
 in the forecast are its **instances**: `expected` transactions materialized on
-a rolling 60-day horizon, nightly and whenever a schedule is activated or
+a rolling horizon (60 days by default), nightly and whenever a schedule is activated or
 edited. Each instance fills one **slot** of the rule (its `occurrence_date`),
 and materialization never creates a second instance for a slot that already
 has one — matched, skipped, or edited.
+
+In **Settings -> General -> Scheduled transactions**, choose 30 to 365 days.
+Set it to 365 to list a full year in Upcoming after the next nightly run.
+Shortening the window leaves existing transactions in place.
 
 Instances are yours to edit; the rule never overrides what you touched:
 
@@ -781,7 +785,7 @@ Changing it to `estimated` selects a history-based estimator and can change the
 forecast. To mark a fixed planning value uncertain without changing it, annotate
 its occurrence instead.
 
-For a projection beyond the 60-day materialization window, use the forecast
+For a projection beyond the materialization window, use the forecast
 **Upcoming and estimate details** list and **Update evidence**. The
 amount calculation is shown separately from the Estimate label. This form keeps
 the amount and date unchanged.

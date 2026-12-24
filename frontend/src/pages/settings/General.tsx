@@ -5,7 +5,7 @@ import { QueryState } from "../../components/QueryState";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import { Saved, selectClass, useSaveConfig, type ConfigOut } from "./saveConfig";
 import Reachability from "./Reachability";
-import AttentionWindowCard from "./AttentionWindow";
+import AttentionWindowCard, { ScheduleWindowCard } from "./AttentionWindow";
 
 /** IANA zones the browser knows, for the time zone suggestions. UTC first:
  * some engines leave it out of supportedValuesOf. */
@@ -237,6 +237,7 @@ export default function General() {
           <TimeZoneCard initial={config.data} />
           <MatchingCard initial={config.data} />
           <AttentionWindowCard initial={config.data} />
+          <ScheduleWindowCard initial={config.data} />
           <LinksCard initial={config.data} />
         </>
       ) : (

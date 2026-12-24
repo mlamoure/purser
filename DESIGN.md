@@ -5974,7 +5974,7 @@ entered as their split (decision 308, below).
   ended schedule, as for any ended schedule.
 - **Rule vs instance (decision 55).** The schedule is the durable rule;
   instances materialize as `expected` transactions on a rolling horizon
-  (`MATERIALIZE_HORIZON_DAYS`, nightly + on activate/edit), idempotent on
+  (`schedule_materialize_days`, default 60, range 30–365, nightly + on activate/edit), idempotent on
   `(schedule_id, occurrence_date)` across every status. Instances are what a
   user edits: **override** (amount/date via the ordinary transaction edit;
   a transfer instance moves both legs, its amount read from the schedule

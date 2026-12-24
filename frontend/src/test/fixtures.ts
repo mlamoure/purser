@@ -394,6 +394,7 @@ export const configOut = (
     ai_daily_limit: 200,
     review_uncategorized: true,
     attention_uncategorized_days: 90,
+    schedule_materialize_days: 60,
     grafana_url: null,
     session_ttl_days: 7,
     session_idle_hours: 8,
