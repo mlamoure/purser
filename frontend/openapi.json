@@ -16260,6 +16260,7 @@
                   "override",
                   "statement",
                   "statement_close",
+                  "cycle_to_date",
                   "cycle_projection",
                   "statement_average",
                   "same_cycle_last_year"
@@ -16270,7 +16271,7 @@
                 "type": "null"
               }
             ],
-            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)",
+            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), cycle_to_date (posted net spending so far), statement_average or same_cycle_last_year (later payments)",
             "title": "Basis"
           },
           "certainty": {
@@ -18980,7 +18981,7 @@
             "title": "Amount"
           },
           "basis": {
-            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)",
+            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), cycle_to_date (posted net spending so far), statement_average or same_cycle_last_year (later payments)",
             "enum": [
               "fixed",
               "last",
@@ -18990,6 +18991,7 @@
               "override",
               "statement",
               "statement_close",
+              "cycle_to_date",
               "cycle_projection",
               "statement_average",
               "same_cycle_last_year"
@@ -37316,6 +37318,7 @@
               {
                 "enum": [
                   "statement_balance",
+                  "cycle_to_date",
                   "minimum_due",
                   "fixed",
                   "current_balance"
@@ -37326,7 +37329,7 @@
                 "type": "null"
               }
             ],
-            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance",
+            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance",
             "title": "Payment Amount"
           },
           "propose": {
@@ -37664,6 +37667,7 @@
               {
                 "enum": [
                   "statement_balance",
+                  "cycle_to_date",
                   "minimum_due",
                   "fixed",
                   "current_balance"
@@ -37674,7 +37678,7 @@
                 "type": "null"
               }
             ],
-            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment",
+            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment",
             "title": "Payment Amount"
           },
           "rrule": {
@@ -38108,6 +38112,7 @@
               {
                 "enum": [
                   "statement_balance",
+                  "cycle_to_date",
                   "minimum_due",
                   "fixed",
                   "current_balance"
@@ -38118,7 +38123,7 @@
                 "type": "null"
               }
             ],
-            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment",
+            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment",
             "title": "Payment Amount"
           },
           "rrule": {
@@ -38509,6 +38514,7 @@
               {
                 "enum": [
                   "statement_balance",
+                  "cycle_to_date",
                   "minimum_due",
                   "fixed",
                   "current_balance"
@@ -38519,7 +38525,7 @@
                 "type": "null"
               }
             ],
-            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off",
+            "description": "a payment to a credit card with a statement closing day (decision 136): how much is paid \u2014 statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off",
             "title": "Payment Amount"
           },
           "rrule": {
@@ -40963,7 +40969,7 @@
             "title": "Amount"
           },
           "basis": {
-            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)",
+            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), cycle_to_date (posted net spending so far), statement_average or same_cycle_last_year (later payments)",
             "enum": [
               "fixed",
               "last",
@@ -40973,6 +40979,7 @@
               "override",
               "statement",
               "statement_close",
+              "cycle_to_date",
               "cycle_projection",
               "statement_average",
               "same_cycle_last_year"

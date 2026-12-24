@@ -41,7 +41,7 @@ def _months_back(close: date, months: int) -> date:
     return core_cycles.close_date(year, month, _close_day())
 
 
-def _charge(client: TestClient, amount: str, on: date) -> None:
+def _charge(client: TestClient, amount: str, on: date, *, status: str = "posted") -> None:
     resp = client.post(
         "/transactions",
         json={
@@ -49,7 +49,7 @@ def _charge(client: TestClient, amount: str, on: date) -> None:
             "category": "expenses.housing",
             "amount": amount,
             "date": on.isoformat(),
-            "status": "posted",
+            "status": status,
         },
     )
     assert resp.status_code == 201, resp.text
@@ -118,6 +118,53 @@ def _upcoming(client: TestClient, schedule_id: str) -> list[dict[str, Any]]:
 
 
 class TestStatementCycleSizing:
+    def test_cycle_to_date_keeps_the_zero_slot_and_tracks_postings(
+        self, with_card: None, client: TestClient
+    ) -> None:
+        _charge(client, "-300.00", _last_close())
+        _set_close_day(client, _close_day())
+        sid = _payment_schedule(
+            client, payment_amount="cycle_to_date", later_estimate="fixed", amount="0"
+        )
+        prior, current = _upcoming(client, sid)[:2]
+        assert (prior["basis"], prior["amount"]) == ("statement_close", "-300.0000")
+        assert current["status"] == "expected"
+
+        def check(amount: str) -> None:
+            live = _upcoming(client, sid)[1]
+            assert live["transaction_id"] == current["transaction_id"]
+            assert (live["basis"], Decimal(live["amount"])) == ("cycle_to_date", Decimal(amount))
+            forecast = client.get(
+                "/forecast", params={"account": "assets.checking", "days": 120}
+            ).json()
+            events = [
+                e
+                for day in forecast["days"]
+                for e in day["events"]
+                if e["basis"] == "cycle_to_date"
+            ]
+            assert [Decimal(e["amount"]) for e in events] == [Decimal(amount)]
+
+        _charge(client, "-75.00", today(), status="expected")
+        check("0")
+        _charge(client, "-40.00", today())
+        check("-40")
+        _charge(client, "-0.25", today())
+        check("-40.25")
+        _pay(client, "300.00", today())
+        check("-40.25")
+        _charge(client, "10.00", today())
+        check("-30.25")
+        _charge(client, "35.00", today())
+        check("0")
+        resp = client.post(
+            "/schedules/statement-balance",
+            json={"account": CARD, "due_date": current["date"], "statement_balance": "42.00"},
+        )
+        assert resp.status_code == 200, resp.text
+        recorded = _upcoming(client, sid)[1]
+        assert (recorded["basis"], recorded["amount"]) == ("statement", "-42.0000")
+
     def test_closed_statement_then_projection_then_average(
         self, card_history: dict[str, Any], client: TestClient
     ) -> None:

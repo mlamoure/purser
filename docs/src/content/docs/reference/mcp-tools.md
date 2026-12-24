@@ -481,8 +481,10 @@ instance once.
 A payment to a CREDIT CARD that has a statement closing day
 (update_account statement_close_day) can be sized from the statement
 cycle: payment_amount = statement_balance (what the statement showed,
-less credits since), minimum_due (a recorded statement's minimum, else
-amount), fixed (amount, never more than the statement) or
+less credits since), cycle_to_date (posted charges and fees less credits
+since the last close, excluding transfers and unposted rows, zero until
+owed, no projection, then statement balance at close), minimum_due (a recorded
+statement's minimum, else amount), fixed (amount, never more than the statement) or
 current_balance; later_estimate sizes the payments after the next =
 statement_average (the average of the last later_window statements,
 default 6), same_cycle_last_year or fixed (amount). An estimated payment
@@ -808,7 +810,8 @@ An event with basis
 'statement' carries a card statement balance someone recorded
 (record_statement_balance) and one with 'override' an amount the user
 set; 'statement_close' is a card payment whose statement has closed
-(what remains of it after credits since) and 'cycle_projection' the next
+(what remains of it after credits since), 'cycle_to_date' posted net spending
+since the last close, and 'cycle_projection' the next
 statement projected to its close (a card with a statement_close_day
 whose payment schedule sets payment_amount). Without basis the amount is
 the schedule's own (fixed or an estimate — later card payments sized
@@ -3386,6 +3389,7 @@ labels set by hand stay. category and counterparty_account are mutually
 exclusive: sending one switches the schedule's shape between flat and
 transfer. payment_amount, later_estimate and later_window size a card
 payment from the statement cycle (see create_schedule);
+cycle_to_date uses posted net spending until close.
 payment_amount=off turns that off. amount_match (exact | within | any, see
 create_schedule) replaces the tolerance with the one sent beside it, and
 confirms the schedule's waiting match proposals it now makes certain at

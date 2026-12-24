@@ -1355,8 +1355,8 @@ CREATE TABLE schedules (
   estimate_basis  TEXT,                  -- last | rolling_avg_3 | rolling_avg_12
                                          --   | counterparty_balance (transfer schedules, #232)
   payment_amount  TEXT,                  -- statement_balance | minimum_due | fixed
-                                         --   | current_balance: a card payment sized from
-                                         --   its statement cycle (#674, decision 136, 0063)
+                                         --   | current_balance | cycle_to_date (decision 422)
+                                         --   sized from its statement cycle (136, 0063, 0144)
   later_estimate  TEXT,                  -- statement_average | same_cycle_last_year | fixed
   later_window    SMALLINT,              -- 1..24 statements averaged; NULL = 6
                                          --   CHECK: payment_amount and later_estimate are
@@ -6058,7 +6058,8 @@ entered as their split (decision 308, below).
   never below zero (`statement_close`); (2) the first slot whose close is
   ahead → the card's reported balance now, less the closed statements still
   to be paid, plus the average daily spending of recent cycles until the
-  close (`cycle_projection`); (3) later slots → `later_estimate`: the mean
+  close (`cycle_projection`), or just posted net spending since the last
+  close for `cycle_to_date` (decision 422); (3) later slots → `later_estimate`: the mean
   of the last `later_window` statements (default 6, a statement with
   nothing owed counting as zero; `statement_average`), the statement a year
   earlier when the history reaches it (`same_cycle_last_year`, else the
@@ -6069,7 +6070,7 @@ entered as their split (decision 308, below).
   pays the card's balance on the first unpaid slot and the later estimate
   after. A card with no usable history falls back to the schedule's estimate
   basis. The nightly refresh moves a live, un-pinned instance to its slot's
-  plan exactly once its statement has closed, and otherwise only past 5% (and
+  plan exactly at close and for open `cycle_to_date` amounts, otherwise only past 5% (and
   1.00) of its amount, audited `schedule.refresh` with
   `statement_cycle: true`; setting or changing `statement_close_day`
   resizes that card's cycle-sized schedules at once. A new *estimated*
@@ -15262,6 +15263,7 @@ Never built, and withdrawn with Memories (§3.6, decision 153).
 | 419 | **Confirm matches groups payment decisions regardless of variation** (#1510, Linux #69, amends 397). The display name changes across clients, while the type key stays `payment_variations`. Distinguish approval from a warning. For two competing proposals, show both schedules and their bank rows together. The user chooses a one-to-one assignment. Revalidate both proposals and commit both confirmations in one transaction or neither. No automatic reassignment. |
 | 420 | **First-party interactive clients follow the same role and ownership rules** (supersedes the client restrictions in 378, migration 0143). The authorizing browser binds consent to its own session and the pending request. Old grants retain their limits. Native password changes end every session without issuing a cookie. | Owner, “if the api allows it, then the client should be able to do it.” Treat a device approved by an administrator as a privileged credential. Revoking a device cannot retract credentials it already issued. |
 | 421 | **Purser is a complete personal finance application with full apps; AI is optional; the user's data stays under their control** (issue #1536, §1 principles 1, 6 and 8, §2 "Clients"; amends 14 and 309; no schema, API or behaviour change). The web app and the native clients are full clients for accounts, registers, bills and income, budgets, forecasts, investments and loans, on the same public REST API an agent uses (decision 11). Every feature is to be usable from the apps with no agent connected; the operations still reachable only through REST or MCP are gaps to close (#1537). The bank-feed credential is never carried by a response, an event, a log line or a model prompt, an agent reads within its token's scopes, and its calls are recorded before their answers are released (what is not recorded: #1538). | Owner, 2026-12-21: "I agree that the product has evolved, these items are obsolete." The README and docs home page (#1528) describe a complete replacement for Quicken that works without an agent; the design document described a mostly headless back-end with an administrative UI, which the web app has not been since it gained the register, budgets, bills, forecasts and investments. |
+| 422 | **A pay-in-full card can forecast just the open cycle's posted spending** (amends 136, migration 0144). With `payment_amount: cycle_to_date`, the first payment whose close is ahead counts posted charges and fees less credits since the last close, excluding payments and unposted rows. A zero floor keeps the expected occurrence live. Schedule detail and forecast use the current figure between refreshes. At close the normal remaining statement takes over. Recorded statements, overrides and later estimates retain their precedence (80, 136). |
 
 ## 13. Non-goals (v1)
 

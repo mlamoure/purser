@@ -121,11 +121,12 @@ the instance with a different amount or date) or `statement` (a recorded
 A card payment sized from its
 [statement cycle](../../how-to/schedules-and-bills/#card-payments-from-the-statement-cycle)
 is `statement_close` (the statement has closed), `cycle_projection` (the next
-statement, projected to its close), or `statement_average` /
+statement, projected to its close), `cycle_to_date` (posted charges and fees
+less credits since the last close, floored at zero, with no projection), or `statement_average` /
 `same_cycle_last_year` (a later month).
 The REST forecast and the full daily series carry `basis` on every event;
 `forecast_balance` names it only for `statement`, `override`,
-`statement_close` and `cycle_projection`, the amounts an agent should be
+`statement_close`, `cycle_projection` and `cycle_to_date`, the amounts an agent should be
 able to explain, and leaves it off the rest to stay inside its budget.
 
 ## Estimate range

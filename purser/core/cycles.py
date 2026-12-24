@@ -25,11 +25,13 @@ QUANT = Decimal("0.0001")
 ZERO = Decimal(0)
 
 PAYMENT_STATEMENT_BALANCE = "statement_balance"
+PAYMENT_CYCLE_TO_DATE = "cycle_to_date"
 PAYMENT_MINIMUM_DUE = "minimum_due"
 PAYMENT_FIXED = "fixed"
 PAYMENT_CURRENT_BALANCE = "current_balance"
 PAYMENT_AMOUNTS: tuple[str, ...] = (
     PAYMENT_STATEMENT_BALANCE,
+    PAYMENT_CYCLE_TO_DATE,
     PAYMENT_MINIMUM_DUE,
     PAYMENT_FIXED,
     PAYMENT_CURRENT_BALANCE,
@@ -50,6 +52,7 @@ MAX_LATER_WINDOW = 24
 # Where a cycle-sized amount came from: the forecast's ``basis`` vocabulary
 # (``core.forecasting.AMOUNT_BASES``).
 BASIS_STATEMENT_CLOSE = forecasting.BASIS_STATEMENT_CLOSE  # close passed: what remains
+BASIS_CYCLE_TO_DATE = forecasting.BASIS_CYCLE_TO_DATE
 BASIS_CYCLE_PROJECTION = forecasting.BASIS_CYCLE_PROJECTION  # next payment, close ahead
 BASIS_STATEMENT_AVERAGE = forecasting.BASIS_STATEMENT_AVERAGE
 BASIS_SAME_CYCLE_LAST_YEAR = forecasting.BASIS_SAME_CYCLE_LAST_YEAR
@@ -57,6 +60,7 @@ BASIS_CURRENT_BALANCE = forecasting.EstimateBasis.COUNTERPARTY_BALANCE.value
 BASIS_FIXED = forecasting.BASIS_FIXED
 CYCLE_BASES: tuple[str, ...] = (
     BASIS_STATEMENT_CLOSE,
+    BASIS_CYCLE_TO_DATE,
     BASIS_CYCLE_PROJECTION,
     BASIS_STATEMENT_AVERAGE,
     BASIS_SAME_CYCLE_LAST_YEAR,
@@ -230,7 +234,8 @@ def plan_payments(
 
     Precedence (recorded statements and overrides sit above this, on the
     instance): a slot whose close has passed pays what remains of that
-    statement; the first slot whose close is still ahead pays a projection
+    statement; the first slot whose close is still ahead pays posted net spending
+    for ``cycle_to_date``, otherwise a projection
     (what is owed now, less the closed statements still to be paid, plus
     the average daily spending until the close); every later slot takes the
     later estimate. ``current_balance`` pays the current balance on the
@@ -288,6 +293,11 @@ def plan_payments(
             continue
         if not projected and close > today:
             projected = True
+            if plan.payment_amount == PAYMENT_CYCLE_TO_DATE:
+                start = last_close_on_or_before(today, plan.close_day)
+                spent = history.spending(start, today).quantize(QUANT)
+                out[slot] = SlotFigure(spent, BASIS_CYCLE_TO_DATE, close)
+                continue
             ahead = max(ZERO, current_owed - pending_closed)
             figure = (ahead + rate * (close - today).days).quantize(QUANT)
             out[slot] = apply_payment(

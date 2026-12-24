@@ -38,6 +38,7 @@ AmountBasisLiteral = Literal[
     "override",
     "statement",
     "statement_close",
+    "cycle_to_date",
     "cycle_projection",
     "statement_average",
     "same_cycle_last_year",
@@ -48,13 +49,18 @@ _BASIS_DESCRIPTION = (
     "pinned instance: the amount is yours), statement (a recorded card statement, decision "
     "80), or a card payment sized from its statement cycle (decision 136): statement_close "
     "(the statement has closed; what remains of it), cycle_projection (the next statement, "
-    "projected to its close), statement_average or same_cycle_last_year (later payments)"
+    "projected to its close), cycle_to_date (posted net spending so far), "
+    "statement_average or same_cycle_last_year (later payments)"
 )
-PaymentAmountLiteral = Literal["statement_balance", "minimum_due", "fixed", "current_balance"]
+PaymentAmountLiteral = Literal[
+    "statement_balance", "cycle_to_date", "minimum_due", "fixed", "current_balance"
+]
 LaterEstimateLiteral = Literal["statement_average", "same_cycle_last_year", "fixed"]
 _PAYMENT_AMOUNT_DESCRIPTION = (
     "a payment to a credit card with a statement closing day (decision 136): how much is "
-    "paid — statement_balance (what the statement showed, less credits since), minimum_due "
+    "paid — statement_balance (what the statement showed, less credits since), cycle_to_date "
+    "(posted charges and fees less credits since the last close, excluding payments, "
+    "then statement balance at close), minimum_due "
     "(a recorded statement's minimum; else the schedule's amount), fixed (the schedule's "
     "amount, never more than the statement) or current_balance (the card's balance now). "
     "Null: the estimate basis sizes every payment"

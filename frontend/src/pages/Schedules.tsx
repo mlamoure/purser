@@ -63,6 +63,7 @@ function BasisBadge({ instance, currency }: { instance: InstanceOut; currency?: 
   if (instance.basis === "counterparty_balance") return <Badge>current balance</Badge>;
   // Statement cycle (#674): a closed statement is known, the rest projected.
   if (instance.basis === "statement_close") return <Badge variant="green">closed statement</Badge>;
+  if (instance.basis === "cycle_to_date") return <Badge>cycle spending to date</Badge>;
   if (instance.basis === "cycle_projection") return <Badge>projected statement</Badge>;
   if (instance.basis === "statement_average" || instance.basis === "same_cycle_last_year")
     return <Badge>{amountBasisLabel(instance.basis)}</Badge>;

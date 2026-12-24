@@ -12153,9 +12153,9 @@ export interface components {
             amount: string;
             /**
              * Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), cycle_to_date (posted net spending so far), statement_average or same_cycle_last_year (later payments)
              */
-            basis?: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_projection" | "statement_average" | "same_cycle_last_year") | null;
+            basis?: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year") | null;
             certainty?: components["schemas"]["CertaintyOut"] | null;
             /** Label */
             label: string;
@@ -13278,10 +13278,10 @@ export interface components {
             amount: string | null;
             /**
              * Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), cycle_to_date (posted net spending so far), statement_average or same_cycle_last_year (later payments)
              * @enum {string}
              */
-            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_projection" | "statement_average" | "same_cycle_last_year";
+            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year";
             certainty?: components["schemas"]["CertaintyOut"] | null;
             /**
              * Date
@@ -20310,9 +20310,9 @@ export interface components {
             payee_match_text?: string | null;
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance
              */
-            payment_amount?: ("statement_balance" | "minimum_due" | "fixed" | "current_balance") | null;
+            payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /**
              * Propose
              * @description land a suggestion in the inbox for the user to decide instead of creating the schedule; for an agent acting on its own initiative (#436)
@@ -20471,9 +20471,9 @@ export interface components {
             payee_match_text?: string | null;
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
              */
-            payment_amount?: ("statement_balance" | "minimum_due" | "fixed" | "current_balance") | null;
+            payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /** Rrule */
             rrule: string;
             /** Source */
@@ -20667,9 +20667,9 @@ export interface components {
             payee_match_text?: string | null;
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
              */
-            payment_amount?: ("statement_balance" | "minimum_due" | "fixed" | "current_balance") | null;
+            payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /** Rrule */
             rrule: string;
             /** Source */
@@ -20791,9 +20791,9 @@ export interface components {
             payee_match_text?: string | null;
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (posted charges and fees less credits since the last close, excluding payments, then statement balance at close), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off
              */
-            payment_amount?: ("statement_balance" | "minimum_due" | "fixed" | "current_balance") | null;
+            payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /**
              * Rrule
              * @description replaces the whole rule, its UNTIL, EXDATE and RDATE included
@@ -21838,10 +21838,10 @@ export interface components {
             amount: string | null;
             /**
              * Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), cycle_to_date (posted net spending so far), statement_average or same_cycle_last_year (later payments)
              * @enum {string}
              */
-            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_projection" | "statement_average" | "same_cycle_last_year";
+            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year";
             certainty?: components["schemas"]["CertaintyOut"] | null;
             /**
              * Close Day Hint

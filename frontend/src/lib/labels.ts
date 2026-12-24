@@ -152,6 +152,7 @@ export const AMOUNT_BASIS_LABELS: Record<string, string> = {
   statement: "statement balance",
   // A card payment sized from its statement cycle (#674, decision 136).
   statement_close: "closed statement",
+  cycle_to_date: "cycle spending to date",
   cycle_projection: "next statement (projected)",
   statement_average: "average statement",
   same_cycle_last_year: "same statement last year",

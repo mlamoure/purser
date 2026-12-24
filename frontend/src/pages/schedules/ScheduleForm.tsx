@@ -90,7 +90,7 @@ type FormState = {
   payee_match_text: string;
   // A payment to a credit card sized from its statement cycle (#674); "" = by the
   // estimate basis, as before.
-  payment_amount: "" | "statement_balance" | "minimum_due" | "fixed" | "current_balance";
+  payment_amount: "" | "statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance";
   later_estimate: "statement_average" | "same_cycle_last_year" | "fixed";
   later_window: number;
 };
@@ -653,6 +653,7 @@ export default function ScheduleForm({
             >
               <option value="">By the amount settings</option>
               <option value="statement_balance">Statement balance</option>
+              <option value="cycle_to_date">Cycle spending to date (no projection)</option>
               <option value="minimum_due">Minimum due</option>
               <option value="fixed">Fixed amount</option>
               <option value="current_balance">Current balance</option>

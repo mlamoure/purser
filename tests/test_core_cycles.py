@@ -131,6 +131,28 @@ class TestPlan:
             cycles.statement_balances(history, 15, today, 6)
         )
 
+    def test_cycle_to_date_switches_to_the_statement_at_close(self) -> None:
+        slot = date(2027, 8, 10)
+        history = self._card()
+        plan = _plan(payment_amount=cycles.PAYMENT_CYCLE_TO_DATE)
+
+        def figure(today: date) -> cycles.SlotFigure:
+            return cycles.plan_payments(
+                [(slot, date(2027, 7, 10))],
+                plan=plan,
+                history=history,
+                current_owed=history.owed_at(today),
+                today=today,
+            )[slot]
+
+        # The prior 900 is still outstanding. Only the new 200 counts until close.
+        close = date(2027, 7, 15)
+        assert figure(date(2027, 6, 16)) == cycles.SlotFigure(D(0), "cycle_to_date", close)
+        assert figure(close - timedelta(days=1)) == cycles.SlotFigure(
+            D(200), "cycle_to_date", close
+        )
+        assert figure(close) == cycles.SlotFigure(D(1100), "statement_close", close)
+
     def test_a_fixed_payment_never_pays_more_than_the_statement(self) -> None:
         history = self._card()
         today = date(2027, 6, 25)

@@ -899,6 +899,8 @@ def _as_instance(tx: Transaction, active: Mapping[uuid.UUID, Schedule]) -> _Inst
         return None
     outgoing, incoming = sorted(tx.postings, key=lambda p: Decimal(p.amount))
     schedule = active[tx.schedule_id]
+    if incoming.amount == 0 and incoming.account_id == schedule.account_id:
+        outgoing, incoming = incoming, outgoing
     return _Instance(
         expected_id=tx.id,
         schedule_id=tx.schedule_id,
@@ -2745,6 +2747,15 @@ def transfer_shape(tx: Transaction) -> core.TransferShape | None:
         return None
     if any(p.account is None for p in tx.postings):
         return None
+    # An open cycle-to-date payment can have two zero legs before any spending.
+    if (
+        tx.schedule_id is not None
+        and tx.status == core.Status.EXPECTED
+        and len(tx.postings) == 2
+        and tx.postings[0].account_id != tx.postings[1].account_id
+        and all(not p.account.is_virtual and p.amount == 0 for p in tx.postings)
+    ):
+        return core.TransferShape.PLAIN
     return core.transfer_shape(
         [core.Leg(p.account_id, Decimal(p.amount), p.account.is_virtual) for p in tx.postings]
     )
@@ -3096,7 +3107,11 @@ def set_amount_in_place(
     if new_amount == 0:
         raise LedgerError("amount must be nonzero")
     current = Decimal(leg.amount)
-    if (new_amount < 0) != (current < 0):
+    outgoing = current < 0
+    if current == 0 and tx.schedule_id is not None:
+        schedule = session.get(Schedule, tx.schedule_id)
+        outgoing = schedule is not None and leg.account_id == schedule.account_id
+    if (new_amount < 0) != outgoing:
         raise LedgerError(
             f"amount {new_amount} would reverse this transfer: its {leg.account.path} leg "
             f"is {current}; keep that sign, or name the other side in account"

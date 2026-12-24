@@ -1508,7 +1508,9 @@ def schedule_estimate(session: Session, schedule: Schedule) -> ScheduleEstimate:
         upcoming = sorted(s for s in plan.figures if s >= today) or sorted(plan.figures)
         for slot in upcoming:
             amount = plan.amount(slot)
-            if amount:
+            if amount is not None and (
+                amount or plan.basis(slot) == core_cycles.BASIS_CYCLE_TO_DATE
+            ):
                 basis = plan.basis(slot)
                 assert basis is not None
                 return ScheduleEstimate(amount=amount, basis=basis, actuals=plan.band_actuals())
@@ -1693,7 +1695,9 @@ def _resync_instances(
             else flat_amount
         )
         row = occurrences.ensure(session, tx)
-        if amount != 0 and not occurrences.held(row, "amount", occurrences.amount_of(tx, schedule)):
+        if (
+            amount or (plan and plan.basis(tx.occurrence_date) == core_cycles.BASIS_CYCLE_TO_DATE)
+        ) and not occurrences.held(row, "amount", occurrences.amount_of(tx, schedule)):
             _set_instance_amount(session, tx, amount, schedule.account_id)
             row.amount_overridden = False
     session.flush()
@@ -1756,14 +1760,17 @@ def _refresh_cycle(
         if tx.schedule_pinned_at is not None or tx.occurrence_date is None:
             continue
         new = plan.amount(tx.occurrence_date)
-        if not new:
+        if new is None or (
+            not new and schedule.payment_amount != core_cycles.PAYMENT_CYCLE_TO_DATE
+        ):
             continue
         leg = next((p for p in tx.postings if p.account_id == schedule.account_id), None)
         if leg is None:
             continue
         old = Decimal(leg.amount)
         closed = plan.basis(tx.occurrence_date) == core_cycles.BASIS_STATEMENT_CLOSE
-        if not cycles_service.should_refresh(old, new, closed=closed):
+        exact = closed or plan.basis(tx.occurrence_date) == core_cycles.BASIS_CYCLE_TO_DATE
+        if not cycles_service.should_refresh(old, new, closed=exact):
             continue
         row = occurrences.ensure(session, tx)
         if occurrences.held(row, "amount", old):
@@ -1955,9 +1962,10 @@ def reset_instance(session: Session, *, tx_id: uuid.UUID, token: ApiToken) -> Tr
     if statement is not None:
         before["statement"] = _statement_audit_shape(statement)
         session.delete(statement)
-    if not in_rule or amount == 0 or reshaped:
+    sized = amount != 0 or schedule.payment_amount == core_cycles.PAYMENT_CYCLE_TO_DATE
+    if not in_rule or not sized or reshaped:
         _void_and_release(session, tx, actor_token_id=token.id, reason="reset")
-        if in_rule and amount != 0:
+        if in_rule and sized:
             materialize_schedule(session, schedule, actor_token_id=token.id)
     else:
         assert tx.occurrence_date is not None
@@ -1990,6 +1998,32 @@ def reset_instance(session: Session, *, tx_id: uuid.UUID, token: ApiToken) -> Tr
     return tx
 
 
+def _live_cycle_amount(
+    schedule: Schedule | None,
+    tx: Transaction,
+    plan: cycles_service.SchedulePlan | None,
+    basis: str,
+    detail: dict[str, Any] | None,
+) -> Decimal | None:
+    """Reflect new postings between nightly refreshes without changing a held amount."""
+    if (
+        schedule is None
+        or schedule.payment_amount != core_cycles.PAYMENT_CYCLE_TO_DATE
+        or plan is None
+        or tx.occurrence_date is None
+        or tx.status != core.Status.EXPECTED
+        or tx.schedule_pinned_at is not None
+        or basis not in (core_cycles.BASIS_CYCLE_TO_DATE, core_cycles.BASIS_STATEMENT_CLOSE)
+        or detail is None
+        or detail["amount"]["state"] == "confirmed"
+    ):
+        return None
+    amount = plan.amount(tx.occurrence_date)
+    if amount is not None:
+        detail["amount"]["value"] = str(amount)
+    return amount
+
+
 def list_instances(
     session: Session, schedule: Schedule, *, matched: bool = False
 ) -> list[dict[str, Any]]:
@@ -2020,19 +2054,21 @@ def list_instances(
             if plan is not None and tx.occurrence_date is not None
             else None
         )
+        basis = instance_basis(schedule, tx, statement, detail=detail, plan_basis=plan_basis)
+        amount = _live_cycle_amount(schedule, tx, plan, basis, detail)
+        if amount is None and leg is not None:
+            amount = Decimal(leg.amount)
         out.append(
             {
                 "transaction_id": tx.id,
                 "status": tx.status,
                 "date": tx.date,
                 "occurrence_date": tx.occurrence_date,
-                "amount": Decimal(leg.amount) if leg is not None else None,
+                "amount": amount,
                 "certainty": detail,
                 "pinned": tx.schedule_pinned_at is not None,
                 "overdue": tx.date < clock.ledger_today(),
-                "basis": instance_basis(
-                    schedule, tx, statement, detail=detail, plan_basis=plan_basis
-                ),
+                "basis": basis,
                 "statement_balance": (
                     Decimal(statement.statement_balance) if statement is not None else None
                 ),
@@ -2082,7 +2118,7 @@ def instance_basis(
       statement overridden to another amount afterwards lands here too;
     - otherwise the rule's: ``fixed``, or the schedule's estimate basis —
       for a cycle-sized card payment (#674) the slot's ``plan_basis``
-      (``statement_close``, ``cycle_projection``, ``statement_average``,
+      (``statement_close``, ``cycle_to_date``, ``cycle_projection``, ``statement_average``,
       ``same_cycle_last_year``, ``counterparty_balance`` or ``fixed``).
 
     ``tx=None`` is a projected occurrence (no row yet); ``schedule=None`` an
@@ -2156,10 +2192,22 @@ class RecordedStatement:
     close_day_hint: str | None = None
 
 
-def _card_leg(tx: Transaction) -> Posting | None:
-    """The leg a card payment pays INTO: a credit card's, positive."""
+def _card_leg(tx: Transaction, schedule: Schedule) -> Posting | None:
+    """A zero cycle-to-date payment still identifies the card by its schedule."""
     return next(
-        (p for p in tx.postings if p.account.type == "credit_card" and Decimal(p.amount) > 0),
+        (
+            p
+            for p in tx.postings
+            if p.account.type == "credit_card"
+            and (
+                p.amount > 0
+                or (
+                    p.amount == 0
+                    and schedule.payment_amount == core_cycles.PAYMENT_CYCLE_TO_DATE
+                    and p.account_id == schedule.counterparty_account_id
+                )
+            )
+        ),
         None,
     )
 
@@ -2186,7 +2234,8 @@ def _statement_figure(statement_balance: Decimal) -> Decimal:
 def _statement_instance(session: Session, *, card: Account, due_date: date_type) -> Transaction:
     """The live payment instance to ``card`` due nearest ``due_date``, within
     ``STATEMENT_DUE_WINDOW_DAYS``: an expected transfer of any schedule whose
-    card leg is positive. An equally near pair is refused, never guessed."""
+    card leg is positive or a zero cycle-to-date payment.
+    An equally near pair is refused, never guessed."""
     candidates = list(
         session.execute(
             select(Transaction)
@@ -2198,7 +2247,12 @@ def _statement_instance(session: Session, *, card: Account, due_date: date_type)
                 Transaction.superseded_by.is_(None),
                 Schedule.counterparty_account_id.is_not(None),
                 Posting.account_id == card.id,
-                Posting.amount > 0,
+                or_(
+                    Posting.amount > 0,
+                    (Posting.amount == 0)
+                    & (Schedule.payment_amount == core_cycles.PAYMENT_CYCLE_TO_DATE)
+                    & (Schedule.counterparty_account_id == card.id),
+                ),
             )
             .order_by(Transaction.date, Transaction.id)
         )
@@ -2300,7 +2354,7 @@ def record_statement_balance(
     tx = ledger_service.lock_transaction(session, tx.id)
     if not due_entries.is_plan(tx):
         raise LedgerError("not a live schedule instance")
-    card_leg = _card_leg(tx) if schedule.counterparty_account_id is not None else None
+    card_leg = _card_leg(tx, schedule) if schedule.counterparty_account_id is not None else None
     if card_leg is None:
         raise LedgerError(
             "a statement balance is recorded only on a payment to a credit card; "
@@ -2465,14 +2519,14 @@ def materialize_schedule(
         if due in taken:
             continue
         amount = slot_amount(session, schedule, due, plan) if plan is not None else flat_amount
-        if amount == 0:
+        if amount == 0 and (plan is None or plan.basis(due) != core_cycles.BASIS_CYCLE_TO_DATE):
             continue  # estimated schedule with no history and no fallback yet
         if schedule.counterparty_account_id is not None:
             # Two-leg expected transfer (#232): amount is the schedule
             # account's leg, so a negative amount flows OUT to the counterparty.
             outgoing, incoming = (
                 (account.id, schedule.counterparty_account_id)
-                if amount < 0
+                if amount <= 0
                 else (schedule.counterparty_account_id, account.id)
             )
             created_tx = ledger_service.create_transfer(
@@ -2530,7 +2584,7 @@ def refresh_entry_amount(session: Session, schedule: Schedule, tx: Transaction) 
     if occurrences.held(evidence, "amount", old):
         return
     new = slot_amount(session, schedule, tx.occurrence_date)
-    if new and new != old:
+    if new != old and (new or schedule.payment_amount == core_cycles.PAYMENT_CYCLE_TO_DATE):
         _set_instance_amount(session, tx, new, schedule.account_id)
         evidence.amount_overridden = False
         audit.record(
@@ -3128,7 +3182,9 @@ def _projected_items(
             rule_amount = (
                 slot_amount(session, schedule, slot, plan) if plan is not None else estimate.amount
             )
-            if rule_amount == 0:
+            if rule_amount == 0 and (
+                plan is None or plan.basis(slot) != core_cycles.BASIS_CYCLE_TO_DATE
+            ):
                 continue
             if not own_side:
                 items.extend(
@@ -3274,6 +3330,11 @@ def forecast_items(
                 else None
             ),
         )
+        amount = _live_cycle_amount(owner, tx, plan, basis, detail)
+        if amount is None:
+            amount = Decimal(leg.amount)
+        elif owner is not None and owner.account_id != account.id:
+            amount = -amount
         band = None
         if (
             owner is not None
@@ -3291,7 +3352,7 @@ def forecast_items(
         items.append(
             core_forecasting.ExpectedItem(
                 date=tx.date,
-                amount=Decimal(leg.amount),
+                amount=amount,
                 label=tx.description or (tx.payee.name if tx.payee else "expected"),
                 transaction_id=tx.id,
                 certainty=(

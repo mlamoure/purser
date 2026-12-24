@@ -648,7 +648,7 @@ describe("Amount may differ (#705, #1047)", () => {
 });
 
 describe("Card payments sized from the statement cycle (#674)", () => {
-  it("sets the card payment and later-payment options on an edit", async () => {
+  it.each(["statement_balance", "cycle_to_date"])("sets %s and later payments on edit", async (payment) => {
     mockApi({
       ...pageRoutes([listed({ amount_type: "estimated", amount: null })]),
       "PATCH /schedules/{schedule_id}": ok(listed({})),
@@ -657,7 +657,7 @@ describe("Card payments sized from the statement cycle (#674)", () => {
 
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
     await rowAction(user, checking, "Edit…");
-    await user.selectOptions(screen.getByLabelText("Card payment"), "statement_balance");
+    await user.selectOptions(screen.getByLabelText("Card payment"), payment);
     expect(screen.getByLabelText("Later payments")).toHaveValue("statement_average");
     expect(
       screen.getByText("Set the card's statement closing day for this to take effect."),
@@ -666,7 +666,7 @@ describe("Card payments sized from the statement cycle (#674)", () => {
 
     const patch = apiMock.PATCH.mock.calls.find(([path]) => path === "/schedules/{schedule_id}");
     expect((patch?.[1] as { body: Record<string, unknown> }).body).toMatchObject({
-      payment_amount: "statement_balance",
+      payment_amount: payment,
       later_estimate: "statement_average",
       later_window: 6,
     });

@@ -313,7 +313,9 @@ _FORECAST_BUDGET_CHARS = 1900
 # A card payment sized from its statement cycle (decision 136) also names
 # where it sits in the cycle, which differs slot by slot: what remains of a
 # closed statement, or the next statement projected to its close.
-_SUPPLIED_BASES = frozenset({"statement", "override", "statement_close", "cycle_projection"})
+_SUPPLIED_BASES = frozenset(
+    {"statement", "override", "statement_close", "cycle_projection", "cycle_to_date"}
+)
 
 
 def _cents(value: Decimal | None) -> str | None:
@@ -440,7 +442,8 @@ async def forecast_balance(
     'statement' carries a card statement balance someone recorded
     (record_statement_balance) and one with 'override' an amount the user
     set; 'statement_close' is a card payment whose statement has closed
-    (what remains of it after credits since) and 'cycle_projection' the next
+    (what remains of it after credits since), 'cycle_to_date' posted net spending
+    since the last close, and 'cycle_projection' the next
     statement projected to its close (a card with a statement_close_day
     whose payment schedule sets payment_amount). Without basis the amount is
     the schedule's own (fixed or an estimate — later card payments sized

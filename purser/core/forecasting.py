@@ -41,6 +41,7 @@ BASIS_STATEMENT = "statement"
 # the close-passed remainder, the next-cycle projection and the two later
 # estimates (``purser.core.cycles``).
 BASIS_STATEMENT_CLOSE = "statement_close"
+BASIS_CYCLE_TO_DATE = "cycle_to_date"
 BASIS_CYCLE_PROJECTION = "cycle_projection"
 BASIS_STATEMENT_AVERAGE = "statement_average"
 BASIS_SAME_CYCLE_LAST_YEAR = "same_cycle_last_year"
@@ -50,6 +51,7 @@ AMOUNT_BASES: tuple[str, ...] = (
     BASIS_OVERRIDE,
     BASIS_STATEMENT,
     BASIS_STATEMENT_CLOSE,
+    BASIS_CYCLE_TO_DATE,
     BASIS_CYCLE_PROJECTION,
     BASIS_STATEMENT_AVERAGE,
     BASIS_SAME_CYCLE_LAST_YEAR,

@@ -189,6 +189,7 @@ card payment keeps following its estimate basis, as above.
 | `payment_amount` | The payment is |
 | --- | --- |
 | `statement_balance` | what the statement showed, less credits since |
+| `cycle_to_date` | posted net spending so far, then the remaining statement balance at close |
 | `minimum_due` | the minimum a recorded statement printed; else the schedule's amount |
 | `fixed` | the schedule's amount, never more than a known statement |
 | `current_balance` | the card's balance now, on the next payment only |
@@ -203,14 +204,20 @@ Each payment then shows where its amount comes from:
 
 - `statement_close`: the statement has closed, so the figure is known (what
   remains of it after credits since);
+- `cycle_to_date`: posted charges and fees since the previous close, less
+  refunds and credits. Payments into the card, pending and expected rows
+  do not count. The payment stays visible at zero until money is owed.
+  Each forecast includes new postings without projecting future spending.
+  For a pay-in-full card, set **Later payments** to **Fixed** and the
+  amount to zero to leave future spending out of later months too;
 - `cycle_projection`: the next statement, projected to its close from what
   the card owes now plus its usual daily spending;
 - `statement_average` or `same_cycle_last_year`: a later month.
 
 A [recorded statement](#card-statement-balances) still wins over all of these, and a
 payment you override keeps your amount. The nightly refresh moves a payment
-exactly once its statement has closed. Before that it moves only when the
-projection changes by more than 5%, so a few new charges do not rewrite the
+exactly once its statement has closed. Before that, cycle-to-date amounts track every change. A
+projection moves only when it changes by more than 5%, so a few new charges do not rewrite the
 forecast every night. Changing the card's closing day resizes its payments at
 once.
 

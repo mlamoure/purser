@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from purser import audit, balances, due_entries, events, hand_entries
+from purser.core import cycles
 from purser.core import ledger as core
 from purser.ledger.accounts import (
     _assert_accounts_open,
@@ -19,7 +20,7 @@ from purser.ledger.accounts import (
 )
 from purser.ledger.errors import LedgerError
 from purser.ledger.payees import resolve_payee
-from purser.models import Account, ApiToken, Posting, Transaction
+from purser.models import Account, ApiToken, Posting, Schedule, Transaction
 
 # ---------------------------------------------------------------------------
 # Transactions — create
@@ -135,7 +136,17 @@ def create_transfer(
         raise LedgerError("transfer accounts must differ")
     if from_account.currency.strip() != to_account.currency.strip():
         raise LedgerError("currency mismatch (v1 has no FX)")
-    if amount <= 0:
+    # A cycle-to-date rule can start with a zero expected payment.
+    if amount < 0 or (
+        amount == 0
+        and not (
+            schedule_id is not None
+            and origin == core.Origin.RULE
+            and requested_status == core.Status.EXPECTED
+            and (rule := session.get(Schedule, schedule_id)) is not None
+            and rule.payment_amount == cycles.PAYMENT_CYCLE_TO_DATE
+        )
+    ):
         raise LedgerError("transfer amount must be positive (direction is from -> to)")
     if (origin or _actor_origin(token)).value in hand_entries.HAND_ENTRY_ORIGINS:
         # A hand entry that would lose a side (#824): a bank feed on one of
