@@ -17,100 +17,83 @@
 # Re-reviewed 2026-12-22 (#1547): the 2026.12.7 candidate's arm64 scan failed on glibc's
 # CVE-2026-146838 (libc6, libc-bin 2.41-12+deb13u6; Debian trixie no-dsa, no fixed version). It needs a
 # process running in a locale built from the CP1255 charmap (yi_US); the image has no such locale.
+# Re-reviewed 2026-12-24 (#1550), every entry, on fresh amd64 and arm64 builds of main (a91b6ad2):
+# the two OpenSSL QUIC entries (CVE-2026-124709, CVE-2026-107494) are gone, fixed in Debian's
+# 3.5.10-1~deb13u1; the other 16 IDs are still reported on the same versions, with no fixed version
+# in trixie. Statements that said Purser starts no process are corrected: with PURSER_SERVE_PROCESSES
+# above 1, serve starts copies of itself (#1435), and never any other program.
 # Re-review reachability on code/image changes; never extend dates automatically.
 # Raw scan artifacts retain all findings. New versions and new IDs fail closed.
 vulnerabilities:
-  - id: CVE-2026-124709
-    expired_at: 2026-12-31
-    statement: >-
-      Reviewed 2026-11-21. OpenSSL's QUIC stack is reachable only through its QUIC API. Purser serves HTTP/1.1 over TCP (uvicorn), its clients use TLS over TCP (httpx), the image has no web server binary and no QUIC or HTTP/3 library, and Python's ssl module exposes no QUIC. Debian's 3.5.9-1~deb13u1 still carries it.
-    purls:
-      - pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3
-      - pkg:deb/debian/openssl@3.5.7-1~deb13u3
-      - pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3
-      - pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1
-      - pkg:deb/debian/openssl@3.5.9-1~deb13u1
-      - pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1
-  - id: CVE-2026-107494
-    expired_at: 2026-12-31
-    statement: >-
-      Reviewed 2026-11-24. Unbounded RETIRE_CONNECTION_ID queueing from retransmitted NEW_CONNECTION_ID frames in OpenSSL's QUIC stack, reachable only through its QUIC API. Purser serves HTTP/1.1 over TCP (uvicorn), its clients use TLS over TCP (httpx), the image has no web server binary and no QUIC or HTTP/3 library, and Python's ssl module exposes no QUIC. Debian has no fixed version; its 3.5.9-1~deb13u1 still carries it (re-reviewed 2026-11-24, #692).
-    purls:
-      - pkg:deb/debian/libssl3t64@3.5.7-1~deb13u3
-      - pkg:deb/debian/openssl@3.5.7-1~deb13u3
-      - pkg:deb/debian/openssl-provider-legacy@3.5.7-1~deb13u3
-      - pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1
-      - pkg:deb/debian/openssl@3.5.9-1~deb13u1
-      - pkg:deb/debian/openssl-provider-legacy@3.5.9-1~deb13u1
   - id: CVE-2025-69720
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Purser serves HTTP and runs a background worker; it does not use curses or parse untrusted terminal definitions.
+      Reviewed 2026-12-24. Stack overflow in the infocmp command-line tool (analyze_string in progs/infocmp.c). The image has infocmp (ncurses-bin), but Purser's code starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435), and nothing in Purser takes a terminal description. No ncurses library is loaded in Purser's process (checked in the built image with every purser module imported). Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libncursesw6@6.5%2B20250216-2
       - pkg:deb/debian/libtinfo6@6.5%2B20250216-2
       - pkg:deb/debian/ncurses-base@6.5%2B20250216-2
       - pkg:deb/debian/ncurses-bin@6.5%2B20250216-2
   - id: CVE-2026-119373
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-11-29 (#878). Heap overflow in FTS5's fts5MergeRowidLists; needs a prefix full-text query on a detail=none FTS5 table. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, which opens the file through quicken_mac's same hardened connection). The file is opened read-only (mode=ro or immutable=1, query_only on), and views and triggers are disabled on the connection (SQLITE_DBCONFIG_ENABLE_VIEW and ENABLE_TRIGGER off). Before any table is read, the reader reads the file's catalog (the catalog table itself, never an index on it: a plain read that compiles nothing the file defines) and refuses a catalog not written exactly as SQLite writes it (a type other than table, index, view or trigger as lower-case text, a name or definition that is not text, a NUL in any of them, an index or trigger on one of SQLite's own tables, another object named like SQLite's own), a file that defines any view, or one in which a name the reader reads is not a plain table (a virtual table, or a name held twice); it then refuses a computed column in those plain tables, and asks SQLite about no other table. Only then do the readers' fixed SELECTs run, on those plain tables, under a deny-by-default authorizer that allows only the reader's own reads of the columns it names, in the tables the catalog check found plain, and no function but coalesce. No full-text query is issued, and no virtual table the file defines is opened (tests/test_quicken_mac.py, tests/test_quicken_mac_investments.py). Debian trixie has no fixed version (no-dsa).
+      Reviewed 2026-11-29 (#878), re-reviewed 2026-12-24. Heap overflow in FTS5's fts5MergeRowidLists; needs a prefix full-text query on a detail=none FTS5 table. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, which opens the file through quicken_mac's same hardened connection). The file is opened read-only (mode=ro or immutable=1, query_only on), and views and triggers are disabled on the connection (SQLITE_DBCONFIG_ENABLE_VIEW and ENABLE_TRIGGER off). Before any table is read, the reader reads the file's catalog (the catalog table itself, never an index on it: a plain read that compiles nothing the file defines) and refuses a catalog not written exactly as SQLite writes it (a type other than table, index, view or trigger as lower-case text, a name or definition that is not text, a NUL in any of them, an index or trigger on one of SQLite's own tables, another object named like SQLite's own), a file that defines any view, or one in which a name the reader reads is not a plain table (a virtual table, or a name held twice); it then refuses a computed column in those plain tables, and asks SQLite about no other table. Only then do the readers' fixed SELECTs run, on those plain tables, under a deny-by-default authorizer that allows only the reader's own reads of the columns it names, in the tables the catalog check found plain, and no function but coalesce. No full-text query is issued, and no virtual table the file defines is opened (tests/test_quicken_mac.py, tests/test_quicken_mac_investments.py). Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-119374
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-11-29 (#878). Heap overflow in FTS5's fts5DoSecureDelete; needs a DELETE on an FTS5 table with secure-delete on. Purser's only SQLite use is reading a supplied Quicken for Mac data file (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection): the file is opened read-only (mode=ro or immutable=1, query_only on) and only SELECTs, pragmas and its read transaction run, nothing that writes. The authorizer denies every write, triggers are disabled and never fire, and no virtual table the file defines is opened: a file in which a name the reader reads is a virtual table, or whose catalog is not written exactly as SQLite writes it, is refused from its catalog first (tests/test_quicken_mac.py). Debian trixie has no fixed version (no-dsa).
+      Reviewed 2026-11-29 (#878), re-reviewed 2026-12-24. Heap overflow in FTS5's fts5DoSecureDelete; needs a DELETE on an FTS5 table with secure-delete on. Purser's only SQLite use is reading a supplied Quicken for Mac data file (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection): the file is opened read-only (mode=ro or immutable=1, query_only on) and only SELECTs, pragmas and its read transaction run, nothing that writes. The authorizer denies every write, triggers are disabled and never fire, and no virtual table the file defines is opened: a file in which a name the reader reads is a virtual table, or whose catalog is not written exactly as SQLite writes it, is refused from its catalog first (tests/test_quicken_mac.py). Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-119379
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-11-29 (#878). Heap overflow in the session extension's sqlite3changeset_apply(), a C API. Purser reaches SQLite only through Python's sqlite3 module, in the Quicken for Mac reader (purser.core.quicken_mac, #810; purser.core.quicken_mac_investments, #811, opens the file through it), which has no binding to the session extension; no SQL function applies a changeset, extension loading is disabled on the connection, and the reader's authorizer allows no function call but coalesce. No other SQLite binding is installed. Debian trixie has no fixed version (no-dsa).
+      Reviewed 2026-11-29 (#878), re-reviewed 2026-12-24. Heap overflow in the session extension's sqlite3changeset_apply(), a C API. Purser reaches SQLite only through Python's sqlite3 module, in the Quicken for Mac reader (purser.core.quicken_mac, #810; purser.core.quicken_mac_investments, #811, opens the file through it), which has no binding to the session extension (the built image's libsqlite3 has it compiled in; the module exposes nothing of it); no SQL function applies a changeset, extension loading is disabled on the connection, and the reader's authorizer allows no function call but coalesce. No other SQLite binding is installed. Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-119586
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-12-16. Command injection in the sqlite3 command-line shell's .recover dot-command: the shell writes dot-commands planted in a crafted file's schema into its output, which runs when that output is fed back to the shell. It is in the shell program, not in the library's SQL interface. The image has no sqlite3 shell (no sqlite3 binary and no sqlite3 package; checked with command -v and dpkg-query in the built image), and the libsqlite3.so.0 that Python's _sqlite3 links exports no sqlite3_recover_* function. Purser starts no process (no subprocess, os.system or exec anywhere in purser/), and its only SQLite use, the Quicken for Mac reader (purser.core.quicken_mac, #810; quicken_mac_investments, #811), runs fixed SELECTs through Python's sqlite3 module on a read-only connection, with extension loading disabled and a deny-by-default authorizer. Runs as UID 999 with all capabilities dropped and no-new-privileges in Compose and Helm. Debian trixie has no fixed version.
+      Reviewed 2026-12-16, re-reviewed 2026-12-24. Command injection in the sqlite3 command-line shell's .recover dot-command: the shell writes dot-commands planted in a crafted file's schema into its output, which runs when that output is fed back to the shell. It is in the shell program, not in the library's SQL interface. The image has no sqlite3 shell (no sqlite3 binary and no sqlite3 package; checked with command -v and dpkg-query in the built image), and the libsqlite3.so.0 that Python's _sqlite3 links exports no sqlite3_recover_* function. Purser's code starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435), and its only SQLite use, the Quicken for Mac reader (purser.core.quicken_mac, #810; quicken_mac_investments, #811), runs fixed SELECTs through Python's sqlite3 module on a read-only connection, with extension loading disabled and a deny-by-default authorizer. Runs as UID 999 with all capabilities dropped and no-new-privileges in Compose and Helm. Debian trixie has no fixed version.
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-154739
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-12-19. Heap overflow in FTS5's fts5ExprNearIsMatch(); needs a NEAR full-text query on an FTS5 table whose page size (pgsz) is 65536, so that a leaf's size overflows its 16-bit header. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection). No full-text query is issued and no virtual table the file defines is opened: a reader's name that is a virtual table is refused from the catalog before anything is read, and the readers' fixed SELECTs then run only on the plain tables the catalog check found, under a deny-by-default authorizer that allows reads of the columns they name in those tables, the schema pragmas they use on those tables, and no function but coalesce (tests/test_quicken_mac.py: an FTS5 table in the file is never opened). In the built image, libsqlite3.so.0 (3.46.1, FTS5 compiled in) is loaded only by Python's _sqlite3, which only the two readers import (SQLAlchemy's unused sqlite dialect aside; the database is Postgres), and by liblastlog2 for lslogins, which Purser never runs (it starts no process); there is no sqlite3 shell. Debian trixie has no fixed version.
+      Reviewed 2026-12-19, re-reviewed 2026-12-24. Heap overflow in FTS5's fts5ExprNearIsMatch(); needs a NEAR full-text query on an FTS5 table whose page size (pgsz) is 65536, so that a leaf's size overflows its 16-bit header. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection). No full-text query is issued and no virtual table the file defines is opened: a reader's name that is a virtual table is refused from the catalog before anything is read, and the readers' fixed SELECTs then run only on the plain tables the catalog check found, under a deny-by-default authorizer that allows reads of the columns they name in those tables, the schema pragmas they use on those tables, and no function but coalesce (tests/test_quicken_mac.py: an FTS5 table in the file is never opened). In the built image, libsqlite3.so.0 (3.46.1, FTS5 compiled in) is loaded only by Python's _sqlite3, which only the two readers import (SQLAlchemy's unused sqlite dialect aside; the database is Postgres), and by liblastlog2 for lslogins, which Purser never runs (it starts no program but its own Python serve processes); there is no sqlite3 shell. Debian has no fixed version, in trixie or in sid.
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-154740
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-12-19. Heap overflow in FTS5's fts5MergePrefixLists(); needs a prefix full-text query (MATCH 'term*') on an FTS5 table whose index holds malformed position lists, which SQL or a crafted database file can leave. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection). No full-text query is issued and no virtual table the file defines is opened: a reader's name that is a virtual table is refused from the catalog before anything is read, and the readers' fixed SELECTs then run only on the plain tables the catalog check found, under a deny-by-default authorizer that allows reads of the columns they name in those tables, the schema pragmas they use on those tables, and no function but coalesce (tests/test_quicken_mac.py: an FTS5 table in the file is never opened). In the built image, libsqlite3.so.0 (3.46.1, FTS5 compiled in) is loaded only by Python's _sqlite3, which only the two readers import (SQLAlchemy's unused sqlite dialect aside; the database is Postgres), and by liblastlog2 for lslogins, which Purser never runs (it starts no process); there is no sqlite3 shell. Debian trixie has no fixed version.
+      Reviewed 2026-12-19, re-reviewed 2026-12-24. Heap overflow in FTS5's fts5MergePrefixLists(); needs a prefix full-text query (MATCH 'term*') on an FTS5 table whose index holds malformed position lists, which SQL or a crafted database file can leave. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection). No full-text query is issued and no virtual table the file defines is opened: a reader's name that is a virtual table is refused from the catalog before anything is read, and the readers' fixed SELECTs then run only on the plain tables the catalog check found, under a deny-by-default authorizer that allows reads of the columns they name in those tables, the schema pragmas they use on those tables, and no function but coalesce (tests/test_quicken_mac.py: an FTS5 table in the file is never opened). In the built image, libsqlite3.so.0 (3.46.1, FTS5 compiled in) is loaded only by Python's _sqlite3, which only the two readers import (SQLAlchemy's unused sqlite dialect aside; the database is Postgres), and by liblastlog2 for lslogins, which Purser never runs (it starts no program but its own Python serve processes); there is no sqlite3 shell. Debian has no fixed version, in trixie or in sid.
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-146838
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-12-22 (#1547). glibc's CP1255 charmap declares MB_CUR_MAX 1 although the charset needs up to 3 bytes a character, so a program running in a locale compiled from that charmap (only yi_US.CP1255) that sizes an output buffer with MB_CUR_MAX before wcrtomb() or wcsrtombs() can overflow it. The upstream fix (glibc 622b721b, GLIBC-SA-2026-0036) changes only the CP1255 and CP1258 charmap sources that localedef compiles; the iconv converters (gconv modules) are not changed and not affected. The built image cannot enter that locale: locale -a lists only C, C.utf8 and POSIX, there is no /usr/lib/locale/locale-archive, no /usr/share/i18n charmaps and no locales or locales-all package, and setlocale(LC_CTYPE, "yi_US.CP1255") fails (checked in the built amd64 and arm64 images). The image sets LANG=C.UTF-8 (MB_CUR_MAX 6, correct); Purser never calls setlocale, the locale comes only from the operator's environment, and imported data (files, bank feeds) never selects it; Python decodes text with its own codecs, not glibc. No library Purser loads imports wcrtomb or wcsrtombs (nm -D over every ELF file in the image: libpython imports wcstombs, psycopg's bundled libldap wcstombs and wctomb; the rest are base-system tools Purser never starts, as it starts no process). Debian trixie has no fixed version (no-dsa, minor issue); fixed in sid's 2.43-10.
+      Reviewed 2026-12-22 (#1547), re-reviewed 2026-12-24. glibc's CP1255 charmap declares MB_CUR_MAX 1 although the charset needs up to 3 bytes a character, so a program running in a locale compiled from that charmap (only yi_US.CP1255) that sizes an output buffer with MB_CUR_MAX before wcrtomb() or wcsrtombs() can overflow it. The upstream fix (glibc 622b721b, GLIBC-SA-2026-0036) changes only the CP1255 and CP1258 charmap sources that localedef compiles; the iconv converters (gconv modules) are not changed and not affected. The built image cannot enter that locale: locale -a lists only C, C.utf8 and POSIX, there is no /usr/lib/locale/locale-archive, no /usr/share/i18n charmaps and no locales or locales-all package, and setlocale(LC_CTYPE, "yi_US.CP1255") fails (checked in the built amd64 and arm64 images). The image sets LANG=C.UTF-8 (MB_CUR_MAX 6, correct); Purser never calls setlocale, the locale comes only from the operator's environment, and imported data (files, bank feeds) never selects it; Python decodes text with its own codecs, not glibc. No library Purser loads imports wcrtomb or wcsrtombs (nm -D over every ELF file in the image: libpython imports wcstombs, psycopg's bundled libldap wcstombs and wctomb; the rest are base-system tools Purser never starts, and libraries it does not load, such as libstdc++ and libreadline). Debian trixie has no fixed version (no-dsa, minor issue); fixed in sid's 2.43-10.
     purls:
       - pkg:deb/debian/libc6@2.41-12%2Bdeb13u6
       - pkg:deb/debian/libc-bin@2.41-12%2Bdeb13u6
   - id: CVE-2026-16742
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      systemd-homed is absent from the runtime image; Purser is the entrypoint, with no systemd service manager.
+      Reviewed 2026-12-24. Privilege escalation through systemd-homed, for a logged-in user homed manages. The image has only the client libraries libsystemd0 and libudev1: no systemd, systemd-homed or homectl, and no service manager (Purser is the entrypoint). Neither library is loaded in Purser's process (checked in the built image). Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/libsystemd0@257.13-1~deb13u1
       - pkg:deb/debian/libudev1@257.13-1~deb13u1
   - id: CVE-2026-54369
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      No ACL manipulation or untrusted filesystem extraction in Purser. The application runs as UID 999, without privileged mounts; Compose and Helm disable privilege escalation.
+      Reviewed 2026-12-24. Symlink traversal in libacl's pathname functions, when a privileged caller works on a path an attacker controls. Purser reads and sets no ACL and does not load libacl; in the image only cp, install, mv, sed, tar, useradd and usermod link it, and Purser's code starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435). It runs as UID 999, so it is no privileged caller; Compose and Helm drop all capabilities and disable privilege escalation. Debian trixie has no fixed version (planned for a point release, after 2.4.0 in unstable).
     purls:
       - pkg:deb/debian/libacl1@2.3.2-2%2Bb1
   - id: CVE-2026-76642
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      No mount or nsenter invocation, mount helpers, or user-controlled mount options in Purser. UID 999 with all capabilities dropped and no-new-privileges in Compose/Helm prevents the required privileged execution.
+      Reviewed 2026-12-24. mount runs its privileged X-mount.idmap and X-mount.owner hooks even after a mount helper failed. Purser mounts nothing and starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435). The image's /etc/fstab has no entries, so a non-root mount has nothing it may mount; mount and umount are setuid root there, which no-new-privileges in Compose and Helm makes ineffective, with UID 999 and all capabilities dropped. Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1
@@ -122,9 +105,9 @@ vulnerabilities:
       - pkg:deb/debian/mount@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1
   - id: CVE-2026-78408
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      No mount or nsenter invocation, mount helpers, or user-controlled mount options in Purser. UID 999 with all capabilities dropped and no-new-privileges in Compose/Helm prevents the required privileged execution.
+      Reviewed 2026-12-24. nsenter --join-cgroup leaves a cgroup file opened as root open in the program it starts; it needs a privileged operator to run nsenter with that option against an attacker's target. Purser mounts nothing and starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435). nsenter is not setuid in the image, and Purser runs as UID 999 with all capabilities dropped and no-new-privileges in Compose and Helm. Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1
@@ -136,9 +119,9 @@ vulnerabilities:
       - pkg:deb/debian/mount@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1
   - id: CVE-2026-78409
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      No mount or nsenter invocation, mount helpers, or user-controlled mount options in Purser. UID 999 with all capabilities dropped and no-new-privileges in Compose/Helm prevents the required privileged execution.
+      Reviewed 2026-12-24. mount's X-mount.subdir can follow a symlink out of the new filesystem; it needs an fstab entry with that option that a local user may mount. Purser mounts nothing and starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435). The image's /etc/fstab has no entries, so a non-root mount has nothing it may mount; mount and umount are setuid root there, which no-new-privileges in Compose and Helm makes ineffective, with UID 999 and all capabilities dropped. Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1
@@ -150,9 +133,9 @@ vulnerabilities:
       - pkg:deb/debian/mount@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1
   - id: CVE-2026-78410
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      No mount or nsenter invocation, mount helpers, or user-controlled mount options in Purser. UID 999 with all capabilities dropped and no-new-privileges in Compose/Helm prevents the required privileged execution.
+      Reviewed 2026-12-24. mount does not pin the source of a restricted bind mount taken from fstab; it needs an fstab entry a local user may mount and whose source that user can replace. Purser mounts nothing and starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435). The image's /etc/fstab has no entries, so a non-root mount has nothing it may mount; mount and umount are setuid root there, which no-new-privileges in Compose and Helm makes ineffective, with UID 999 and all capabilities dropped. Debian trixie has no fixed version (no-dsa).
     purls:
       - pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/libblkid1@2.41.5-0%2Bdeb13u1
@@ -164,14 +147,14 @@ vulnerabilities:
       - pkg:deb/debian/mount@2.41.5-0%2Bdeb13u1
       - pkg:deb/debian/util-linux@2.41.5-0%2Bdeb13u1
   - id: CVE-2026-9538
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Archive::Tar is absent from perl-base in this image (perl -MArchive::Tar fails). Purser does not invoke Perl.
+      Reviewed 2026-12-24. Memory exhaustion in Perl's Archive::Tar on a crafted tar header. The module is absent from perl-base in this image (perl -MArchive::Tar fails, and no Archive/Tar file exists), and Purser's code starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435). Debian trixie has no fixed version (postponed).
     purls:
       - pkg:deb/debian/perl-base@5.40.1-6%2Bdeb13u1
   - id: CVE-2026-91094
-    expired_at: 2026-12-31
+    expired_at: 2027-01-31
     statement: >-
-      Reviewed 2026-12-16. Directory traversal in dpkg-source unpacking a "3.0 (quilt)" source package whose .pc directory holds symlinks; it needs dpkg-source run on an attacker's source package. The image has dpkg only as the base system's package manager: there is no dpkg-source, no dpkg-dev or libdpkg-perl (no Dpkg perl modules), and no quilt or patch (checked with command -v and perl -MDpkg::Source::Package in the built image). Purser starts no process (no subprocess, os.system or exec anywhere in purser/) and never runs dpkg; the entrypoint is purser, running as UID 999 with all capabilities dropped and no-new-privileges in Compose and Helm. Debian trixie has no fixed version (fixed only in sid's 1.23.12).
+      Reviewed 2026-12-16, re-reviewed 2026-12-24. Directory traversal in dpkg-source unpacking a "3.0 (quilt)" source package whose .pc directory holds symlinks; it needs dpkg-source run on an attacker's source package. The image has dpkg only as the base system's package manager: there is no dpkg-source, no dpkg-dev or libdpkg-perl (no Dpkg perl modules), and no quilt or patch (checked with command -v and perl -MDpkg::Source::Package in the built image). Purser's code starts no other program (no subprocess, os.system or exec in purser/; its only child processes are its own Python serve processes, #1435) and never runs dpkg; the entrypoint is purser, running as UID 999 with all capabilities dropped and no-new-privileges in Compose and Helm. Debian trixie has no fixed version (fixed only in sid's 1.23.12).
     purls:
       - pkg:deb/debian/dpkg@1.22.22

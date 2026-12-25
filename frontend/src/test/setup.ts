@@ -30,6 +30,8 @@ export const DEFAULT_CLOCK = { ledger_today: "2026-11-17", timezone: "UTC" };
 // GET /categorize/status decides whether the registers and the selection
 // page offer to send rows to the AI for categorization (#776, #1046): AI
 // categorization is off unless a test routes its own.
+// GET /payees completes a payee as it is typed in every form (#1591): the
+// ledger has none unless a test routes its own.
 beforeEach(() => {
   // AppShell connects only in the browser. Tests can drive their own socket.
   vi.stubGlobal("WebSocket", class {
@@ -48,6 +50,7 @@ beforeEach(() => {
     "GET /agent-requests/questions": ok({}),
     "GET /attention/summary": ok(attentionSummaryOut()),
     "GET /categorize/status": ok(categorizeStatus()),
+    "GET /payees": ok({ items: [] }),
   });
 });
 

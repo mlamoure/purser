@@ -25,7 +25,7 @@ export function labelFor(map: Record<string, string>, value: string | null | und
   return map[value] ?? humanize(value);
 }
 
-/** Account types (DESIGN §3.1). */
+/** Account types (the CHECK on `accounts.type`; SCHEMA.md). */
 export const ACCOUNT_TYPE_LABELS: Record<string, string> = {
   checking: "Checking",
   savings: "Savings",
@@ -159,15 +159,6 @@ export const AMOUNT_BASIS_LABELS: Record<string, string> = {
 
 export const amountBasisLabel = (basis: string | null | undefined) =>
   basis ? (AMOUNT_BASIS_LABELS[basis] ?? humanize(basis).toLowerCase()) : "—";
-
-/** How far a bank row's amount may differ from a scheduled one for the
- * match to be certain (schedules.amount_match, #705, #1047). Whether a
- * certain match settles on its own is the household option's. */
-export const AMOUNT_MATCH_LABELS: Record<"exact" | "within" | "any", string> = {
-  exact: "Exact amount",
-  within: "Within an amount or percent",
-  any: "Any amount",
-};
 
 /** The last label of an ltree path, as words: the fallback name for a path
  * no list knows yet ("expenses.dining.coffee_shops" -> "Coffee shops"). */

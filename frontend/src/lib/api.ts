@@ -47,6 +47,9 @@ export function errorDetail(error: unknown): string {
   if (error && typeof error === "object" && "detail" in error) {
     const detail = (error as { detail: unknown }).detail;
     if (typeof detail === "string") return detail;
+    // A refusal with a code and ids beside its sentence: a person reads the sentence.
+    if (detail && typeof detail === "object" && "message" in detail && typeof detail.message === "string")
+      return detail.message;
     return JSON.stringify(detail);
   }
   return "request failed";

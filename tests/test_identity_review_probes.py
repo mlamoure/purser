@@ -121,7 +121,7 @@ def test_legacy_restore_replay_validates_after_purge(
     )
     assert result.status_code == 201, result.text
     first = result.json()["id"]
-    result = client.post(f"/transactions/{first}/void", json={"reason": "information_only"})
+    result = client.post(f"/transactions/{first}/void")
     assert result.status_code == 200, result.text
     result = client.post(f"/transactions/{first}/restore")
     assert result.status_code == 200, result.text
@@ -168,9 +168,7 @@ def test_void_waiting_for_correction_uses_latest_row(seeded, client, monkeypatch
 
     monkeypatch.setattr(transaction_identity, "resolve", pause_first_resolution)
     with ThreadPoolExecutor(max_workers=1) as executor:
-        pending_void = executor.submit(
-            client.post, f"/transactions/{first}/void", json={"reason": "information_only"}
-        )
+        pending_void = executor.submit(client.post, f"/transactions/{first}/void")
         try:
             assert resolved.wait(timeout=10)
             edit = client.patch(f"/transactions/{first}", json={"amount": "-24.00"})
@@ -253,7 +251,7 @@ def test_agent_fragment_restore_does_not_restore_anchor(
         f"/transactions/{anchor}/split", params={"category": "expenses.utilities"}
     )
     assert response.status_code == 200, response.text
-    response = client.post(f"/transactions/{anchor}/void", json={"reason": "information_only"})
+    response = client.post(f"/transactions/{anchor}/void")
     assert response.status_code == 200, response.text
     original = client.post(f"/transactions/{fragment}/restore")
     assert original.status_code == 422 and "absorbed by an edit" in original.text
@@ -266,4 +264,4 @@ def test_agent_fragment_restore_does_not_restore_anchor(
     assert result.is_error and "absorbed by an edit" in result.content[0].text, result.content
     survivor = client.get(f"/transactions/{anchor}").json()
     assert survivor["amount"] == "0.0000" and survivor["id"] == anchor
-    assert survivor["void"]["reason"] == "information_only"
+    assert survivor["void"] is not None

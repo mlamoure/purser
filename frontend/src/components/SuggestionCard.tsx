@@ -43,9 +43,11 @@ import { Badge, Button, ErrorText, Input, Label, Table, Td, Th } from "./ui";
 import SplitEditor from "./SplitEditor";
 import { DetailCard, Explainer, Hint } from "./Tooltip";
 import { RecommendedMatchBody, RecommendedSplitBody, RecommendedTransferBody } from "./Recommended";
+import BankTextOffer, { type BankTextAnswer } from "./BankTextOffer";
 import PaidPicker from "./PaidPicker";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
 import CategorySelect from "./CategorySelect";
+import { PayeeInput } from "./PayeeInput";
 import { LinkRuleOptions } from "./LinkRule";
 import { accountNamesQuery, useAccountNames, usePathNames } from "../lib/names";
 import MatchEvidence from "./MatchEvidence";
@@ -308,15 +310,18 @@ function RejectButtons({
 export function SuggestionCard({
   suggestion,
   outcome,
+  bankText,
   onDecided,
 }: {
   suggestion: SuggestionOut;
-  /** A match card's decision made outside it (a bulk confirm, #705). */
+  /** A match card's decision made outside it (a bulk confirm, #705), and
+   * what its answer said about the bank's text. */
   outcome?: MatchOutcome;
+  bankText?: BankTextAnswer;
   onDecided?: (outcome?: MatchOutcome) => void;
 }) {
   if (suggestion.kind === "match")
-    return <MatchCard suggestion={suggestion} outcome={outcome} onDecided={onDecided} />;
+    return <MatchCard suggestion={suggestion} outcome={outcome} bankText={bankText} onDecided={onDecided} />;
   if (suggestion.kind === "transfer_pair")
     return <TransferPairCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "split")
@@ -395,8 +400,8 @@ function SplitBackingCard({
       </Table>
       <p className="mt-1 text-xs text-muted-foreground">
         {several
-          ? "These rows arrived together and add up to the entry exactly. Matching them settles it: the money counts once."
-          : "Its amount is exactly the entry's. Matching it settles the entry: the money counts once instead of twice."}
+          ? "These rows arrived together and add up to the entry exactly. Match them and the money counts once."
+          : "Its amount is exactly the entry's. Match it and the money counts once instead of twice."}
       </p>
       <Link
         className="mt-2 inline-block text-xs underline"
@@ -420,7 +425,7 @@ function SplitBackingCard({
       )}
       <div className="mt-3 flex flex-wrap gap-2">
         {!linking && (
-          <Hint text="The row settles the split entry and becomes its record on that account, without changing the split">
+          <Hint text="The row becomes the split entry's record on that account, without changing the split">
             <Button size="sm" disabled={decide.isPending} onClick={() => setLinking(true)}>
               Match to the split entry…
             </Button>
@@ -581,7 +586,6 @@ function SplitCard({
                   accountPath={draft.account}
                   source={{ amount: draft.template_amount, payee: draft.payee, schedule: draft.schedule }}
                   pathName={pathName}
-                  hint="Splits the row into these lines."
                 />
               }
             >
@@ -722,7 +726,6 @@ function TransferPairCard({
                     amount: draft.amount,
                   }}
                   currency={currency}
-                  hint="Links the two rows as one transfer."
                 />
               }
             >
@@ -821,21 +824,6 @@ const REASON_TEXT: Record<string, string> = {
   payee: "The bank's text doesn't name it the same way.",
   price_changed: "The amount changed: the bank posted a different amount than expected.",
 };
-
-/** The bank's text a payee rule can remember (decision 397): the first
- * run of consecutive words without a digit, since bank text leads with the
- * merchant ("CHIPOTLE 2419 DENVER CO" is "CHIPOTLE"). Words with digits
- * change from one payment to the next (reference numbers, dates, store
- * numbers), and a run of the row's own words is one the row passes as a
- * "contains" rule, which joining the words around a number is not. */
-export function rememberedBankText(text: string): string {
-  const run: string[] = [];
-  for (const word of text.split(/\s+/).filter(Boolean)) {
-    if (!/\d/.test(word)) run.push(word);
-    else if (run.length > 0) break;
-  }
-  return run.join(" ");
-}
 
 /** A certain match the household option holds for approval (#1047): said so,
  * and still confirmable in bulk, since nothing argues against it. */
@@ -1079,10 +1067,12 @@ function SignChangeCard({
 function MatchCard({
   suggestion,
   outcome: decidedOutside,
+  bankText: answeredOutside,
   onDecided,
 }: {
   suggestion: SuggestionOut;
   outcome?: MatchOutcome;
+  bankText?: BankTextAnswer;
   onDecided?: (outcome?: MatchOutcome) => void;
 }) {
   const qc = useQueryClient();
@@ -1093,11 +1083,14 @@ function MatchCard({
   const [outcome, setOutcome] = useState<MatchOutcome | "picked" | null>(decidedOutside ?? null);
   const [offer, setOffer] = useState<AmountMatchOffer | null>(null);
   const [priceOffer, setPriceOffer] = useState<PriceChangeOffer | null>(null);
+  const [bankText, setBankText] = useState<BankTextAnswer>(answeredOutside);
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
-    if (decidedOutside) setOutcome(decidedOutside);
-  }, [decidedOutside]);
+    if (!decidedOutside) return;
+    setOutcome(decidedOutside);
+    if (answeredOutside) setBankText(answeredOutside);
+  }, [decidedOutside, answeredOutside]);
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["suggestions"] });
     qc.invalidateQueries({ queryKey: ["late-bills"] });
@@ -1120,6 +1113,7 @@ function MatchCard({
       setOutcome(done);
       setOffer(data.amount_match_offer ?? null);
       setPriceOffer(data.price_change_offer ?? null);
+      setBankText(decision === "accept" ? data.match?.bank_text : null);
       refresh();
       onDecided?.(done);
     },
@@ -1137,20 +1131,23 @@ function MatchCard({
       setOutcome(null);
       setOffer(null);
       setPriceOffer(null);
+      setBankText(null);
       refresh();
     },
     onError: (e: Error) => setError(e.message),
   });
   const pick = useMutation({
     mutationFn: async (postedId: string) => {
-      const { error: err } = await api.POST("/matching/match", {
+      const { data, error: err } = await api.POST("/matching/match", {
         body: { expected_id: draft.expected_id, posted_id: postedId },
       });
       if (err) throw new Error(errorDetail(err));
+      return data;
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       setError(null);
       setPicking(false);
+      setBankText(data?.bank_text);
       setOutcome("picked");
       refresh();
     },
@@ -1165,12 +1162,6 @@ function MatchCard({
         : draft.reason
           ? REASON_TEXT[draft.reason]
           : undefined;
-  // A card asking about the payee can remember the bank's text as the
-  // schedule's rule, in its editor beside the preview (decision 397).
-  const bankText =
-    draft.reason === "payee" && draft.schedule_id
-      ? rememberedBankText(draft.posted_description ?? "")
-      : "";
   const busy = decide.isPending || undo.isPending || pick.isPending;
 
   return (
@@ -1241,20 +1232,15 @@ function MatchCard({
           </>
         )}
         {outcome === "picked" && <span role="status">Matched to the transaction you picked.</span>}
-        {bankText && (
-          <Link
-            className="text-xs underline"
-            to={`/schedules?edit=${draft.schedule_id}&payee_text=${encodeURIComponent(bankText)}`}
-          >
-            Remember this bank text
-          </Link>
-        )}
         <Link
           className="ml-auto text-xs underline"
           to={`/selection?id=${draft.expected_id}&id=${draft.posted_id}`}
         >
           Details
         </Link>
+        {(outcome === "accepted" || outcome === "picked") && (
+          <BankTextOffer answer={bankText} label={draft.label} />
+        )}
         {outcome === "accepted" && priceOffer && (
           <PriceChangePrompt offer={priceOffer} label={draft.label} />
         )}
@@ -1288,19 +1274,19 @@ function MatchPreview({ draft, currency }: { draft: MatchDraft; currency?: strin
   return (
     <RecommendedMatchBody
       match={{
-        schedule_name: live?.schedule_name ?? null,
+        schedule_name: live?.schedule_name ?? (draft.schedule_id ? draft.label : null),
         expected_payee: draft.label,
         expected_description: null,
         expected_date: draft.expected_date,
-        expected_amount: draft.expected_amount,
+        expected_row_amount: draft.expected_amount,
         variance: draft.variance,
-        expected_category: live?.expected_category ?? null,
-        expected_lines: live?.expected_lines ?? [],
+        recorded_category: live?.recorded_category ?? null,
+        recorded_lines: live?.recorded_lines ?? [],
+        asks_first: live?.asks_first ?? false,
       }}
-      accountPath={draft.account}
+      amount={draft.posted_amount}
       currency={currency}
       pathName={pathName}
-      hint="Confirm settles it."
     />
   );
 }
@@ -1423,6 +1409,13 @@ function ScheduleCard({
                   currentAccountPath={draft.account ?? ""}
                   direction={moneySign(edits.amount) > 0 ? "credit" : "debit"}
                   onChange={(value) => setEdits({ ...edits, target: value })}
+                />
+              ) : key === "payee" ? (
+                <PayeeInput
+                  id={`${formId}-${key}`}
+                  account={draft.account ?? undefined}
+                  value={edits.payee}
+                  onChange={(value) => setEdits({ ...edits, payee: value })}
                 />
               ) : (
                 <Input

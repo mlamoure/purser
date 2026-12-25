@@ -1,4 +1,4 @@
-"""Durable event emission (DESIGN §12 decision: events table, replayable).
+"""Durable event emission (decision 12: events table, replayable).
 
 Emitters call this inside the same DB transaction as the change; webhook
 delivery consumes the table asynchronously (issue #11).

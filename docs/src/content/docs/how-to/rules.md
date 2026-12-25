@@ -336,7 +336,7 @@ curl -sX POST https://purser.example.com/rules/$RULE_ID/state \
 The count is computed by the same selection the sweep runs, so it is the
 number that links: pairs of one-sided rows merged into a transfer, rows
 absorbed into an existing transfer that was waiting for its other side, and
-split entries it settles (below). It matches what the preview above reported
+split entries it matches (below). It equals what the preview above reported
 for the same history (`split_entries` says how many of them are split
 entries).
 
@@ -364,17 +364,17 @@ the rule at once; the links it made stay.
 
 ### Split entries a pair rule covers
 
-A split's `[Account]` line (a split entry) and the bank row that settles it
+A split's `[Account]` line (a split entry) and the bank row that matches it
 on that account are a link too. A pair rule whose two accounts are the
 split's own account and the line's account covers such an entry and a row,
 by its payee test (on the split or the row), amount, start date and window
-(never more than the split entry's own -7 to +14 days). The entry settles on
+(never more than the split entry's own -7 to +14 days). The entry is matched on
 its own when the rule covers it and it is the only fit both ways: no other
 row of exactly that amount inside the window, and no other waiting entry the
 row fits there, covered or not. The other checks of a split entry still
 apply (a posted row, no nearer paycheck from the split's payer, no transfer
 reading, nothing rejected). Otherwise the entry and the row wait as a card,
-as before, and an entry no rule covers settles as it always has. See
+as before, and an entry no rule covers is matched as it always was. See
 [Split a transaction](../../how-to/split-transactions/).
 
 ## The Rules page
@@ -480,5 +480,4 @@ person's yes the link takes `create_rule=true`.
 - [Categories](../../explanation/categories/) — why a category is an account
 - [Link these automatically from now on](../../how-to/transfers/#link-these-automatically-from-now-on) — the rule a link offers as you make it
 - [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-  sections 5 (matching), 7.1 (import order) and 11 (optional AI), plus decisions 46,
-  66 and 67
+  sections 5 (matching), 7.1 (import order) and 11 (optional AI)

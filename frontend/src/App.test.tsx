@@ -1,6 +1,7 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import App, { pageTitle } from "./App";
+import { afterReset } from "./pages/ResetPassword";
 import { apiMock, fail, mockApi, ok } from "./test/api";
 import { useLocation } from "react-router-dom";
 import {
@@ -219,9 +220,9 @@ describe("Primary navigation (#542, #818)", () => {
       "All accounts",
       "Import",
       "Settings",
+      "admin@example.test",
     ]);
     expect(within(mainNav()).getByRole("button", { name: "Log out" })).toBeInTheDocument();
-    expect(within(mainNav()).getByText("admin@example.test")).toBeInTheDocument();
   });
 
   it("opens the Accounts page from the sidebar, current and named", async () => {
@@ -380,6 +381,54 @@ describe("Needs attention in the navigation (#750)", () => {
   });
 });
 
+describe("The reset page (#1556)", () => {
+  const methods = { password: true, oidc: false, forgot_password_url: "https://docs.example.test/" };
+
+  it("shows the form in a browser that is signed in, and says who is", async () => {
+    signedIn(MEMBER, { "GET /auth/methods": ok(methods) });
+    renderWithProviders(<App />, { route: "/reset-password" });
+
+    expect(await screen.findByLabelText("One-time code")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "This browser is signed in as admin@example.test; setting a password here signs it in as the account the code is for.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("navigation", { name: "Main" })).not.toBeInTheDocument();
+    await waitFor(() => expect(document.title).toBe("Set your password · Purser"));
+  });
+
+  it("shows the form when signed out, with nothing about an account", async () => {
+    mockApi({
+      "GET /auth/setup/status": ok({ setup_needed: false }),
+      "GET /auth/me": fail(401, "not signed in"),
+      "GET /auth/methods": ok(methods),
+    });
+    renderWithProviders(<App />, { route: "/reset-password" });
+
+    expect(await screen.findByLabelText("One-time code")).toBeInTheDocument();
+    expect(screen.queryByText(/This browser is signed in/)).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Back to sign in" })).toBeInTheDocument();
+  });
+
+  it("opens Purser afresh once the password is set", async () => {
+    signedIn(MEMBER, {
+      "GET /auth/methods": ok(methods),
+      "POST /auth/password/reset": ok({ id: "u-2", email: "member@example.test" }),
+    });
+    // A whole page load: nothing read as the earlier account stays on screen.
+    const go = vi.spyOn(afterReset, "go").mockImplementation(() => {});
+    const { user } = renderWithProviders(<App />, { route: "/reset-password" });
+    await user.type(await screen.findByLabelText("Email"), "member@example.test");
+    await user.type(screen.getByLabelText("One-time code"), "K7QM-2XPA-9TDW-4HRC");
+    await user.type(screen.getByLabelText("New password (8+ characters)"), "a-new-passphrase");
+    await user.type(screen.getByLabelText("New password again"), "a-new-passphrase");
+    await user.click(screen.getByRole("button", { name: "Set password" }));
+    await waitFor(() => expect(go).toHaveBeenCalledOnce());
+    go.mockRestore();
+  });
+});
+
 describe("Settings area (#542)", () => {
   it("shows an admin every section, marks the active one and names the tab", async () => {
     signedIn(ADMIN, { "GET /users": ok([]) });
@@ -394,6 +443,7 @@ describe("Settings area (#542)", () => {
       "Rules",
       "Market data",
       "Agents & API",
+      "Your account",
       "General",
       "Users",
       "Security",
@@ -404,7 +454,7 @@ describe("Settings area (#542)", () => {
       .getAllByRole("list")
       .slice(1)
       .map((g) => document.getElementById(g.getAttribute("aria-labelledby") ?? "")?.textContent);
-    expect(groupNames).toEqual(["Your finances", "Agents", "Administration"]);
+    expect(groupNames).toEqual(["Your finances", "Agents", "You", "Administration"]);
     // The sr-only group names stay inside the nav's sideways scroll at phone
     // width (absolutely positioned, they need a positioned nav to hold them).
     expect(settingsNav()).toHaveClass("relative", "overflow-x-auto");
@@ -437,11 +487,25 @@ describe("Settings area (#542)", () => {
       "Rules",
       "Market data",
       "Agents & API",
+      "Your account",
     ]);
     // No empty Administration group (#827).
-    expect(within(settingsNav()).getAllByRole("list")).toHaveLength(3);
+    expect(within(settingsNav()).getAllByRole("list")).toHaveLength(4);
     expect(within(settingsNav()).queryByText("Administration")).not.toBeInTheDocument();
     await waitFor(() => expect(document.title).toBe("Categories · Settings · Purser"));
+  });
+
+  it.each([
+    ["an admin", ADMIN],
+    ["a member", MEMBER],
+  ])("leads %s from the sidebar's email to Change password (#1556)", async (_who, scopes) => {
+    signedIn(scopes);
+    const { user } = renderWithProviders(<App />, { route: "/selection" });
+    await user.click(await within(await screen.findByRole("navigation", { name: "Main" })).findByRole("link", { name: "admin@example.test" }));
+
+    expect(await screen.findByRole("heading", { level: 1, name: "Your account" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Change password" })).toBeInTheDocument();
+    await waitFor(() => expect(document.title).toBe("Your account · Settings · Purser"));
   });
 
   it("tells a member who reaches an admin-only section directly, without calling it", async () => {

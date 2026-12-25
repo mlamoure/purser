@@ -1,15 +1,15 @@
-/** The "Lines" section of the schedule form (#1079, decision 189): the split
- * lines a settled occurrence's bank row is divided into, written as a
- * split's lines are (a category or a `[Account]` target, an amount in the
- * schedule's sign, a memo), and what happens when the bank amount differs
- * from their total. "Use a transaction's lines" copies one of the payee's
- * recent split rows on the schedule's account. The occurrence itself stays
+/** The "Split" box of the schedule form (#1079, decision 189): the lines a
+ * matched bank transaction is split into, written as a split's lines are (a
+ * category or a `[Account]` target, an amount in the schedule's sign, a
+ * memo), and what happens when the bank amount differs from their total.
+ * "Use a transaction's split" copies one of the payee's recent splits on the
+ * schedule's account. The occurrence itself stays
  * one row in the schedule's category, so nothing here changes the forecast.
  *
  * Money stays a decimal string; totals are exact integer arithmetic on
  * ten-thousandths (`toUnits`), never a float. */
 
-import { useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
 import CategorySelect from "../../components/CategorySelect";
@@ -159,6 +159,14 @@ export default function ScheduleLines({
   const id = useId();
   const [open, setOpen] = useState(state.lines.length > 0);
   const [picking, setPicking] = useState(false);
+  // "Remove split" goes with the box, so focus moves to the button that opens it.
+  const opener = useRef<HTMLButtonElement>(null);
+  const removed = useRef(false);
+  useEffect(() => {
+    if (open || !removed.current) return;
+    removed.current = false;
+    opener.current?.focus();
+  }, [open]);
   const accounts = useQuery({ ...accountNamesQuery, enabled: open });
   const lines = state.lines;
   const loanTargets = new Set(accounts.data?.filter((item) => item.type === "loan").map((item) => `[${item.path}]`));
@@ -176,9 +184,12 @@ export default function ScheduleLines({
 
   if (!open) {
     return (
-      <div className="md:col-span-3">
+      <div>
         <Button
-          variant="ghost"
+          ref={opener}
+          type="button"
+          variant="outline"
+          size="sm"
           onClick={() => {
             setOpen(true);
             if (lines.length === 0) {
@@ -189,7 +200,7 @@ export default function ScheduleLines({
             }
           }}
         >
-          Split into lines…
+          Split…
         </Button>
       </div>
     );
@@ -199,11 +210,10 @@ export default function ScheduleLines({
   const expected = toUnits(amount);
   const problem = linesProblem(state);
   return (
-    <fieldset className="min-w-0 rounded-lg border border-border p-3 md:col-span-3">
-      <legend className="px-1 text-sm font-medium">Lines</legend>
+    <fieldset className="min-w-0 rounded-lg border border-border p-3">
+      <legend className="px-1 text-sm font-medium">Split</legend>
       <p className="text-xs text-muted-foreground">
-        When an occurrence settles, its bank row is split into these lines. The occurrence itself
-        stays one row in the category above.
+        When the bank transaction is matched, it is split into these lines.
       </p>
       {lines.some((l) => l.fromLoanTerms) && (
         <p className="mt-1 text-xs text-muted-foreground">
@@ -247,6 +257,7 @@ export default function ScheduleLines({
                 )}
                 {state.on_difference === "line" && l.category && !l.category.startsWith("[") && (
                   <DifferenceLineControl
+                    label="Takes the difference"
                     checked={!!l.takesDifference}
                     onChange={(checked) => onChange({
                       ...state,
@@ -292,17 +303,30 @@ export default function ScheduleLines({
         </tbody>
       </table>
       <div className="mt-2 flex flex-wrap items-center gap-2">
-        <Button variant="ghost" onClick={() => setLines([...lines, { category: "", amount: "", memo: "" }])}>
-          Add line
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setLines([...lines, { category: "", amount: "", memo: "" }])}
+        >
+          Add a line
         </Button>
-        <Button variant="ghost" onClick={() => setPicking((p) => !p)}>
-          Use a transaction's lines…
+        <Button type="button" variant="outline" size="sm" onClick={() => setPicking((p) => !p)}>
+          Use a transaction's split…
         </Button>
-        {lines.length > 0 && (
-          <Button variant="ghost" onClick={() => setLines([])}>
-            Remove all lines
-          </Button>
-        )}
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            setLines([]);
+            setPicking(false);
+            removed.current = true;
+            setOpen(false);
+          }}
+        >
+          Remove split
+        </Button>
       </div>
       {picking && (
         <div className="mt-2">
@@ -370,8 +394,8 @@ export default function ScheduleLines({
           )}
           {state.on_difference === "ask" && (
             <p className="text-xs text-muted-foreground">
-              Nothing is split on its own when the amount differs: the row gets a split card with
-              these lines and the difference, to accept or edit.
+              Nothing is split on its own when the amount differs: you get a card with these lines and
+              the difference, to accept or edit.
             </p>
           )}
         </div>

@@ -44,7 +44,8 @@ RESYNC_OVERLAP_DAYS = importer.RESYNC_OVERLAP_DAYS
 # fetches; anything older is logged as uncovered rather than silently lost.
 SYNC_GAP_WINDOWS_MAX = 8  # 45-day pages (#490): the same reach as four 90-day ones
 
-# Historical backfill (issue #126): page ≤90-day windows backward from the
+# Historical backfill (issue #126): page windows of up to 45 days
+# (``simplefin.BRIDGE_PAGE_DAYS``, #490) backward from the
 # first sync's start, one RawFetch per window (shares the daily fetch budget).
 BACKFILL_RESERVE_FETCHES = 2  # headroom left for the scheduled sync + one manual
 BACKFILL_MAX_WINDOWS_PER_RUN = 12  # cap the work (and the budget bite) per call
@@ -639,7 +640,8 @@ def backfill_connection(
     """Page historical windows BACKWARD from the first sync's start (issue #126).
 
     Mirrors ``sync_connection``'s archive-then-import shape but walks toward the
-    past: each window is a ≤90-day range ending one day into already-covered
+    past: each window is a range of up to 45 days
+    (``simplefin.BRIDGE_PAGE_DAYS``) ending one day into already-covered
     territory (1-day overlap; idempotent import eats it), archived verbatim as a
     RawFetch, then imported with ``window_start=None``.
 
@@ -906,8 +908,9 @@ def after_sync(matching_window: ExitStack | None = None) -> None:
     (backdated feed rows dirty ``net_worth_daily``). Each in its own session.
     Matching can take a minute on a large ledger and the model longer, so a
     caller with an answer to give runs this after the answer. Never raises:
-    a failing pass never stops the next."""
-    from purser import categorize, networth, transfers
+    a failing pass never stops the next. Last, the new rows' clearing is
+    settled (``clearing_open``, #1432)."""
+    from purser import categorize, clearing_open, networth, transfers
     from purser.db import get_sessionmaker
     from purser.matching import run_matching_job
 
@@ -931,6 +934,7 @@ def after_sync(matching_window: ExitStack | None = None) -> None:
             session.rollback()
             log.exception("post-sync transfer card sync failed")
     networth.consume_watermark()
+    clearing_open.settle()
 
 
 def start_after_sync(window: ExitStack) -> None:
@@ -1128,7 +1132,7 @@ def discover_accounts(session: Session, connection_id: uuid.UUID) -> list[dict[s
                 "drift_basis_learned": comp.learned_basis if comp else None,
                 # A provider that states the account number's last characters
                 # apart from the name (Plaid, #961); the route keeps it for an
-                # administrator's own browser sign-in. A SimpleFIN account has
+                # administrator's own sign-in. A SimpleFIN account has
                 # none, and its row is unchanged.
                 **({"mask": sf_account[envelope.MASK]} if sf_account.get(envelope.MASK) else {}),
             }

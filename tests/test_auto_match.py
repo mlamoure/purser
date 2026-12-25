@@ -31,7 +31,6 @@ import purser.config
 from purser.core import matching as core
 from tests.conftest import TEST_ENCRYPTION_KEY
 from tests.test_amount_match import (
-    PAYEE,
     _bank,
     _due,
     _match_row,
@@ -116,12 +115,6 @@ class TestTheOption:
 # --------------------------------------------------------------------------
 
 
-def _scored(**overrides: Any) -> core.Scored:
-    from tests.test_amount_match import _scored as scored
-
-    return scored(**overrides)
-
-
 class TestExact:
     @given(
         expected=st.decimals(min_value=-10000, max_value=10000, places=2),
@@ -137,14 +130,6 @@ class TestExact:
             assert core.within_tolerance(within, expected, variance)
             assert core.within_tolerance(core.AmountMatch(mode="any"), expected, variance)
 
-    def test_exact_confirms_only_a_sure_exact_pair(self) -> None:
-        rule = core.AmountMatch(mode="exact", days=3)
-        assert core.certain(_scored(variance=Decimal(0)), rule, rule)
-        assert not core.certain(_scored(variance=Decimal("0.01")), rule, rule)
-        assert not core.certain(_scored(variance=Decimal(0), ambiguous=True), rule, rule)
-        assert not core.certain(_scored(variance=Decimal(0), payee=0.79), rule, rule)
-        assert not core.certain(_scored(variance=Decimal(0), date_gap=4), rule, rule)
-
 
 # --------------------------------------------------------------------------
 # Scheduled bills and hand entries
@@ -152,14 +137,15 @@ class TestExact:
 
 
 class TestBills:
-    def test_an_exact_amount_settles_on_its_own_and_is_listed(
+    def test_an_exact_amount_settles_on_its_own_and_is_not_listed(
         self,
         seeded: None,  # noqa: F811
         client: TestClient,
         migrated_engine: Engine,
     ) -> None:
         """What was "ask" is "exact": an estimated occurrence whose bank row
-        has exactly its amount is confirmed on its own, in Done for you."""
+        has exactly its amount is confirmed on its own. "Confirmed
+        automatically" lists only matches at another amount."""
         schedule = _schedule(client)
         assert schedule["amount_match"] == "exact"
         due = _due(client, schedule["id"])
@@ -167,11 +153,10 @@ class TestBills:
 
         stats = _run(client)
 
-        assert (stats["rule_confirmed"], stats["proposed"]) == (1, 0), stats
+        assert (stats["auto_matched"], stats["proposed"]) == (1, 0), stats
         match = _match_row(migrated_engine, posted)
         assert (match.state, match.auto_rule) == ("confirmed", "exact")
-        (item,) = client.get("/matching/auto-confirmed").json()
-        assert (item["match_id"], item["rule"], item["label"]) == (match.id, "exact", PAYEE)
+        assert client.get("/matching/auto-confirmed").json() == []
 
     def test_a_different_amount_still_waits(
         self,
@@ -534,10 +519,10 @@ class TestSwitchingBack:
         schedule = _schedule(client)
         due = _due(client, schedule["id"])
         posted = _bank(client, migrated_engine, "-180.00", due)
-        assert _run(client)["rule_confirmed"] == 1
+        assert _run(client)["auto_matched"] == 1
         match = _match_row(migrated_engine, posted)
         assert client.post(f"/matching/{match.id}/review").status_code == 200
-        assert _run(client)["rule_confirmed"] == 0
+        assert _run(client)["auto_matched"] == 0
         assert _match_row(migrated_engine, posted).review_reason == "returned"
 
 

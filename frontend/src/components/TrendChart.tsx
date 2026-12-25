@@ -26,12 +26,6 @@ const PAD = { t: 20, r: 12, b: 26, l: 12 };
 /** Below this width the range switch always sits on a row of its own. */
 const NARROW = 520;
 
-/** Below this many pixels per day the scheduled days' rings would merge
- * into a fringe on the line: none drawn there (the row of marks under the
- * axis still has them). 2 px a day keeps them on the default 3M + 30d window
- * down to a phone's width (#1442). */
-const DOTS_MIN_DAY_PX = 2;
-
 /** The row of scheduled days under the date axis (#1442): its height, the
  * width of each day's target (the pointer snaps within half of it,
  * SNAP_PX) and how far below the plot's baseline it starts. */
@@ -96,11 +90,12 @@ function axisDate(iso: string, spanDays: number): string {
 /** The balance chart's drawing, reusable (#594, #818): one line over a soft
  * gradient fill in the primary token, gridlines at the window's high and low
  * (and, with `valueSteps`, fainter ones at round values between them), zero
- * when the series crosses it, optional reference lines, marks, event
- * dots and an estimate band, today's dot, month ticks on the date axis, and a
- * crosshair that follows the pointer or the arrow keys. From `dashFrom` on the
- * line is dashed steps with no fill (#1143): not happened yet, and a balance
- * moves only on the day something lands.
+ * when the series crosses it, optional reference lines, marks and an
+ * estimate band, today's dot, month ticks on the date axis, a row of marks
+ * under it for the scheduled days, and a crosshair that follows the pointer
+ * or the arrow keys. From `dashFrom` on the line is dashed steps with no fill
+ * (#1143): not happened yet, and a balance moves only on the day something
+ * lands.
  *
  * The draw-in (#594, #1152) is one left-to-right reveal at one pace: the
  * line, its fill, the dashed part, the band, the shortfall shade, the Today
@@ -183,13 +178,13 @@ export function TrendChart<R extends string = string>({
   marks?: TrendMark[];
   references?: TrendReference[];
   /** Indexes of the scheduled days (a forecast's days with scheduled
-   * transactions, #1442). Given, even empty, the chart marks scheduled days:
-   * an 8 px ring on the line at each (none on the line below 2 px a day,
-   * and none under a mark's ring), a row under the date axis with a target at
-   * least 24 px wide per day, the pointer snapping to a day within 12 px,
-   * `[` and `]` jumping to the previous or next one, and a click (or Enter)
-   * on a day with a card pinning it until Esc or a click elsewhere (never a
-   * tap: the card already stays after a touch). */
+   * transactions, #1442). Given, even empty, the chart marks scheduled days
+   * once, under the plot and never on the line (decision 425): a row under
+   * the date axis with a target at least 24 px wide per day, the pointer
+   * snapping to a day within 12 px, `[` and `]` jumping to the previous or
+   * next one, and a click (or Enter) on a day with a card pinning it until
+   * Esc or a click elsewhere (never a tap: the card already stays after a
+   * touch). */
   scheduled?: number[];
   /** The active day's card as words for a screen reader, spoken by the
    * live row (the card itself is visual only). */
@@ -333,8 +328,6 @@ export function TrendChart<R extends string = string>({
       const tickLeft = tick.anchor === "start" ? tick.x : tick.anchor === "end" ? tick.x - tickWidth : tick.x - tickWidth / 2;
       if (tickLeft - (PAD.l + text.length * AXIS_CHAR) >= 8) startLabel = text;
     }
-    const dayPx = (width - PAD.l - PAD.r) / Math.max(1, dayNumber(last) - dayNumber(first));
-    const shownDots = dayPx < DOTS_MIN_DAY_PX ? [] : scheduledDays.filter((i) => i !== now);
     const lines = additionalLines.map((other) => {
       const positions = other.points.map((p): [number, number] => [geometry.x(p.date), geometry.y(p.balance)]);
       return {
@@ -353,7 +346,7 @@ export function TrendChart<R extends string = string>({
     // of scheduled days below them.
     const axisY = geometry.baseline + PAD.b - 8;
     const rowY = geometry.baseline + ROW_TOP;
-    return { points, geometry, line, lines, area, projected, shortfall, below, crossesZero, first, last, span, bandPath, now, ticks, startLabel, shownDots, scheduledDays, svgHeight, axisY, rowY, row: row > 0, targets, targetXY, steps };
+    return { points, geometry, line, lines, area, projected, shortfall, below, crossesZero, first, last, span, bandPath, now, ticks, startLabel, scheduledDays, svgHeight, axisY, rowY, row: row > 0, targets, targetXY, steps };
   }, [points, references, band, dashFrom, nowIndex, spanDays, scheduled, width, height, additionalLines, valueSteps]);
 
   // A click (or Enter) pins the active day's card on a chart that marks
@@ -793,26 +786,8 @@ export function TrendChart<R extends string = string>({
               );
             })()}
 
-            {/* A scheduled day's ring, 8 px across (#1442); a mark's ring
-                says it instead where one is drawn. */}
-            {view.shownDots
-              .filter((index) => !marks.some((m) => m.index === index))
-              .map((index) => (
-                <circle
-                  key={index}
-                  data-testid="chart-dot"
-                  className="chart-pop"
-                  cx={view.geometry.xy[index][0]}
-                  cy={view.geometry.xy[index][1]}
-                  r={4}
-                  fill="var(--color-card)"
-                  stroke="var(--color-primary)"
-                  strokeWidth={1.75}
-                />
-              ))}
-
             {/* Marks' rings on any point but today's, which has its own dot;
-                they pop, like the event dots, when the reveal ends. */}
+                they pop when the reveal ends. */}
             {marks.map(({ index, label: markLabel, warning }) => {
               if (index < 0 || index >= view.points.length || index === view.now) return null;
               const [cx, cy] = view.geometry.xy[index];

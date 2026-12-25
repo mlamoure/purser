@@ -2,10 +2,9 @@
 
 ``amount_match`` (exact | within | any) is the one option for both kinds: a
 fixed amount starts at ``exact``, an estimated one (and a card payment sized
-from its statement) at ``any``. A pair is certain when it is not ambiguous,
-its amount passes the option, and who and when are certain by the auto tier
-or by the schedule's path (an expected row no schedule made matches by exact
-amount instead, decision 222). A
+from its statement) at ``any``. The amount is one of the three criteria a bank
+row must meet to match on its own (decision 456; an expected row no schedule
+made matches by exact amount instead, decision 222). A
 pair that fails only the amount is a card saying the amount changed; on a
 fixed schedule accepting it offers the new amount. "If the amount changes"
 (``on_price_change``), its settings and the price-change card are gone.
@@ -26,13 +25,10 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from hypothesis import given
-from hypothesis import strategies as st
 from sqlalchemy import Engine, text
 
 import purser.config
 from purser import crypto
-from purser.core import matching as core
 from tests.conftest import TEST_ENCRYPTION_KEY, today
 from tests.test_matching import _imported
 from tests.test_mcp import LiveServer, _mcp_call
@@ -103,66 +99,6 @@ def _events(engine: Engine, type_: str) -> int:
             conn.execute(
                 text("SELECT count(*) FROM events WHERE type = :t"), {"t": type_}
             ).scalar_one()
-        )
-
-
-# --------------------------------------------------------------------------
-# "Certain" (pure)
-# --------------------------------------------------------------------------
-
-OPTIONS = st.one_of(
-    st.just(core.AmountMatch(mode="exact")),
-    st.just(core.AmountMatch(mode="any")),
-    st.builds(
-        lambda amount, percent: core.AmountMatch(mode="within", amount=amount, percent=percent),
-        st.one_of(st.none(), st.decimals(min_value=0, max_value=50, places=2)),
-        st.one_of(st.none(), st.decimals(min_value=1, max_value=50, places=2)),
-    ),
-)
-
-
-@st.composite
-def _scored(draw: st.DrawFn) -> core.Scored:
-    expected = draw(st.decimals(min_value=-500, max_value=-1, places=2))
-    variance = draw(st.decimals(min_value=-100, max_value=100, places=2))
-    return core.Scored(
-        expected_id=draw(st.uuids()),
-        candidate_id=draw(st.uuids()),
-        score=draw(st.floats(min_value=0, max_value=1)),
-        variance=variance,
-        tier=draw(st.sampled_from(list(core.Tier))),
-        payee=draw(st.floats(min_value=0, max_value=1)),
-        date_gap=draw(st.integers(min_value=0, max_value=5)),
-        expected_amount=expected,
-        estimated=draw(st.booleans()),
-        ambiguous=draw(st.booleans()),
-    )
-
-
-class TestCertain:
-    @given(scored=_scored(), option=OPTIONS, with_rule=st.booleans())
-    def test_a_certain_pair_always_passes_the_option(
-        self, scored: core.Scored, option: core.AmountMatch, with_rule: bool
-    ) -> None:
-        rule = option if with_rule else None
-        if core.certain(scored, option, rule):
-            assert core.within_tolerance(option, scored.expected_amount, scored.variance)
-
-    @given(scored=_scored(), with_rule=st.booleans())
-    def test_exact_with_a_difference_is_never_certain(
-        self, scored: core.Scored, with_rule: bool
-    ) -> None:
-        exact = core.AmountMatch(mode="exact")
-        if scored.variance != 0:
-            assert not core.certain(scored, exact, exact if with_rule else None)
-
-    @given(scored=_scored())
-    def test_on_any_it_is_the_auto_tier_or_the_schedule_path(self, scored: core.Scored) -> None:
-        """On ``any`` nothing changes: today's auto tier, or the schedule's
-        rule confirming (payee, days, one candidate)."""
-        any_ = core.AmountMatch(mode="any")
-        assert core.certain(scored, any_, any_) == (
-            scored.tier is core.Tier.AUTO or core.who_and_when(any_, scored)
         )
 
 

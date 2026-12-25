@@ -59,7 +59,7 @@ To calculate the principal and interest lines each time a split payment
 enters, mark both lines **From the loan's terms** in
 [Bills & income](../../how-to/schedules-and-bills/#loan-payment-lines-from-terms).
 Their amounts together set your payment toward the loan. The amounts
-saved at entry are applied when the occurrence settles against a bank row.
+saved at entry are applied when the occurrence matches a bank row.
 
 Try an extra payment amount each period or a dated one-time payment in
 **What-if**. **Recast after it** works out a lower required payment over

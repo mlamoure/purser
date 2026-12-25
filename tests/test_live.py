@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -23,6 +24,7 @@ from purser.live.topics import CLOCK, OPENAPI_KEY
 from purser.models import ApiToken, AuditLog
 from tests import test_lots_api, test_prices
 from tests.conftest import today
+from tests.people import add_person
 from tests.test_agent_requests import create_request
 from tests.test_agent_ui_live import _bearer, _browser, _token
 
@@ -48,6 +50,13 @@ def quick_bursts(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(live_hub, "COALESCE_SECONDS", 0.05)
 
 
+@pytest.fixture
+def no_clock_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the hub's 30-second clock tick out of a test that names the topics
+    of a burst. Request it before ``live_client``, whose app starts the clock."""
+    monkeypatch.setattr(live_hub, "CLOCK_SECONDS", 3600.0)
+
+
 def _ready(socket: Any) -> dict[str, Any]:
     frame = socket.receive_json()
     assert frame["type"] == "ready", frame
@@ -68,6 +77,34 @@ def _subscribe(socket: Any, sub_id: str, path: str, query: dict[str, Any] | None
     # The first answer is a snapshot, or a burst's update from a later run.
     frame = _frame(socket, sub_id, "snapshot", "update")
     return frame["body"]
+
+
+def _settle(hub: live_hub.Hub, session: Session) -> None:
+    """Wait until the hub has answered the notices of the writes so far. One
+    that arrives as a test subscribes re-runs the read beside its first answer:
+    right for a client, but not what a test counting reads or waiting for the
+    next write's update means. Notices arrive in commit order, so one of the
+    test's own comes last."""
+    arrived = threading.Event()
+    mark = str(uuid4())
+    original = hub.note
+
+    def note(topics: frozenset[str], notice: Any = None) -> None:
+        original(topics, notice)
+        if notice is not None and notice.get("mark") == mark:
+            arrived.set()
+
+    hub.note = note  # type: ignore[method-assign]
+    try:
+        publish(session, {"type": "tokens", "mark": mark})
+        session.commit()
+        assert arrived.wait(30), "the notice never reached the hub"
+    finally:
+        hub.note = original  # type: ignore[method-assign]
+    deadline = time.monotonic() + 30
+    while not (hub._flusher is None or hub._flusher.done()):
+        assert time.monotonic() < deadline, "the hub is still answering"
+        time.sleep(0.01)
 
 
 def _seed(client: TestClient) -> dict[str, str]:
@@ -152,7 +189,7 @@ def test_read_authorization_is_the_routes_own(
     admin_client: TestClient, live_client: TestClient
 ) -> None:
     credentials = {"email": "reader@example.com", "password": "example-reader-passphrase"}
-    assert admin_client.post("/users", json=credentials).status_code == 201
+    add_person(**credentials)
     with TestClient(create_app()) as member:
         assert member.post("/auth/login", json=credentials).is_success
         refused = member.get("/users")
@@ -264,10 +301,18 @@ def test_a_write_in_each_topic_updates_its_subscribers(
 
 
 def test_each_route_reruns_on_exactly_its_declared_topics(
-    admin_client: TestClient, live_client: TestClient, db_session: Session
+    admin_client: TestClient,
+    no_clock_tick: None,
+    live_client: TestClient,
+    db_session: Session,
 ) -> None:
     """Wiring for every route at once: a notice in topic T re-runs exactly
-    the subscriptions whose routes declared T."""
+    the subscriptions whose routes declared T.
+
+    A notice that arrives while a burst is running joins the next one. On a
+    slow runner this test outlasts the clock's 30 seconds, and a tick during
+    one topic's burst made the next burst {clock, T}: every route re-ran, but
+    never in a burst of T alone."""
     spec = live_client.app.openapi()  # type: ignore[attr-defined]
     declared = {
         path: set(ops["get"][OPENAPI_KEY]["topics"])
@@ -307,7 +352,8 @@ def test_each_route_reruns_on_exactly_its_declared_topics(
             def reruns(topic: str = topic) -> list[str]:
                 return sorted(path for topics, path in pushed if topics == {topic})
 
-            deadline = time.monotonic() + 20
+            # The burst before this one finishes first: 30 routes, 4 at a time.
+            deadline = time.monotonic() + 60
             while reruns() != expected and time.monotonic() < deadline:
                 time.sleep(0.05)
             time.sleep(0.2)
@@ -488,6 +534,7 @@ def test_pushes_neither_extend_the_session_nor_record_unsent_reads(
 
     with live_client.websocket_connect("/live", headers=_browser(admin_client)) as socket:
         _ready(socket)
+        _settle(live_client.app.state.live_hub, db_session)  # type: ignore[attr-defined]
         _subscribe(socket, "a", "/accounts")
         time.sleep(0.3)
         seen, reads = session_seen(), socket_reads()
@@ -585,8 +632,8 @@ def test_a_refreshed_token_row_needs_the_new_token_on_the_socket(
     while the device that sends the new one keeps its subscriptions."""
     from purser.admin import security
 
-    monkeypatch.setattr(live_hub, "REAUTH_SECONDS", 1.0)
     monkeypatch.setattr(live_routes, "_AUTH_INTERVAL_SECONDS", 0.0)
+    hub: live_hub.Hub = live_client.app.state.live_hub  # type: ignore[attr-defined]
     token = _token(admin_client, "Example Device")
     refreshed = "synthetic-refreshed-access-token"
     with (
@@ -621,6 +668,12 @@ def test_a_refreshed_token_row_needs_the_new_token_on_the_socket(
         device.send_json({"type": "auth", "token": refreshed})
         while device.receive_json()["type"] != "ready":
             pass
+        # The device had the whole grace to answer in, however slow the runner.
+        # Only now does the other socket's grace end; the next burst rechecks it.
+        (waiting,) = [c for c in hub.connections if c.reauth_by is not None]
+        waiting.reauth_by = datetime.now(UTC)
+        publish(db_session, {"type": "tokens"})
+        db_session.commit()
         with pytest.raises(WebSocketDisconnect) as closed:
             while True:
                 leaked.receive_json()
@@ -816,10 +869,8 @@ def test_a_re_run_reading_when_the_process_stops_closes_its_session(
 
 
 def test_a_slow_first_answer_never_replaces_a_newer_update(
-    admin_client: TestClient, live_client: TestClient
+    admin_client: TestClient, live_client: TestClient, db_session: Session
 ) -> None:
-    import threading
-
     _seed(admin_client)
     writer = _token(admin_client, "Example Writer", ["read", "write"])
     hub: live_hub.Hub = live_client.app.state.live_hub  # type: ignore[attr-defined]
@@ -839,6 +890,7 @@ def test_a_slow_first_answer_never_replaces_a_newer_update(
     hub.run = slow_first_answer  # type: ignore[method-assign]
     with live_client.websocket_connect("/live", headers=_browser(admin_client)) as socket:
         _ready(socket)
+        _settle(hub, db_session)
         socket.send_json({"type": "subscribe", "id": "a", "path": "/accounts"})
         time.sleep(0.3)
         created = live_client.post(

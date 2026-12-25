@@ -27,6 +27,7 @@ export const accountOut = (over: Partial<Schemas["AccountOut"]> = {}): Schemas["
   credit_limit: null,
   closed_at: null,
   hidden_at: null,
+  favorite_at: null,
   created_at: "2026-01-05T12:00:00Z",
   secured_loan_ids: [],
   ...over,
@@ -837,13 +838,13 @@ const ATTENTION_TYPES: [string, string, Schemas["AttentionTypeOut"]["level"], st
   ["category_rules", "Category rules", "recommended", "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.", ["split", "transfer_link", "trade_rule"], ["split", "transfer_link", "trade_rule"]],
   ["uncategorized_other", "Other uncategorized transactions", "recommended", "Transactions with no category that need no review, such as imported history. Categorize them for complete reports.", [], []],
   ["stale_prices", "Stale prices", "recommended", "Holdings still valued at an old price, so the account's value and net worth may be off. Record a newer price.", [], []],
-  ["confirmed_automatically", "Confirmed automatically", "done", "Settled by a schedule's rule, or attached to its split line, in the last 7 days. Nothing to decide.", [], ["auto_confirmed"]],
+  ["confirmed_automatically", "Confirmed automatically", "done", "Matched by a schedule's rule, or to a split entry, in the last 7 days. Nothing to decide.", [], ["auto_confirmed"]],
 ];
 const ATTENTION_LEVELS: [Schemas["AttentionLevelOut"]["key"], string, string][] = [
   ["problem", "Problems", "Something may be wrong. Check these first."],
   ["decide", "To decide", "Waiting for your decision. These count toward the total."],
   ["recommended", "Recommendations", "Optional. Things Purser could do for you from now on."],
-  ["done", "Done for you", "Settled for you. Nothing to decide; send one to review if it looks wrong."],
+  ["done", "Done for you", "Matched for you. Nothing to decide; send one to review if it looks wrong."],
 ];
 
 /** The summary with these counts: `counts` for the types that hold no

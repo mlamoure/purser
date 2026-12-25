@@ -134,9 +134,7 @@ def test_refetch_posted_id_survives_when_sync_later_links_pending(
     assert by_pending_id.status_code == 200, by_pending_id.text
     assert by_pending_id.json()["status"] == "posted"
     assert by_pending_id.json()["id"] == successor["id"]
-    voided = harness.client.post(
-        f"/transactions/{successor['id']}/void", json={"reason": "information_only"}
-    )
+    voided = harness.client.post(f"/transactions/{successor['id']}/void")
     assert voided.status_code == 200, voided.text
     restore_credential = harness.client.post(
         "/tokens", json={"name": "Example writer", "scopes": ["read", "write"]}
@@ -305,9 +303,7 @@ def test_void_and_restore_use_a_single_id(
     migrated_engine: Engine,
 ) -> None:
     stable = _imported(client, migrated_engine, CHECKING, "-17.00", today(), payee="Example charge")
-    void = client.post(
-        f"/transactions/{stable}/void", json={"reason": "other", "note": "Example correction"}
-    )
+    void = client.post(f"/transactions/{stable}/void", json={"note": "Example correction"})
     assert void.status_code == 200, void.text
     assert void.json()["id"] == void.json()["voided_id"] == stable
     restore = client.post(f"/transactions/{stable}/restore")
@@ -323,7 +319,7 @@ def test_public_event_and_webhook_use_the_same_id_for_revisions(
 ) -> None:
     stable = _imported(client, migrated_engine, CHECKING, "-17.00", today(), payee="Example charge")
     for path, body in [
-        ("/void", {"reason": "other", "note": "Example correction"}),
+        ("/void", {"note": "Example correction"}),
         ("/restore", None),
     ]:
         result = client.post(f"/transactions/{stable}{path}", json=body)
@@ -471,7 +467,7 @@ def test_sweep_sees_stable_ids_in_openapi_agents_events_and_webhooks(
     )["id"]
     row_path = f"/transactions/{stable}"
     rest("PATCH", row_path, json={"amount": "-24.00"})
-    rest("POST", f"{row_path}/void", json={"reason": "information_only"})
+    rest("POST", f"{row_path}/void")
     rest("POST", f"{row_path}/restore")
     rest("POST", f"{row_path}/restore", status=422)
     rest(

@@ -51,7 +51,7 @@ able to take over a local account.
 | Is not linked to SSO | It links to this identity on first sign-in (audited `user.link_oidc`). |
 | Is linked through another provider | It relinks to this identity (audited `user.link_oidc`, with the previous issuer). This is how you move to a new provider. |
 | Is linked to another subject of this provider | Refused with `403` "this account is linked to a different SSO identity; ask an administrator to unlink it", and audited `user.link_oidc_refused`. Nothing changes. |
-| Does not exist | Refused with "account not provisioned" by default. Pre-create the user in the Purser UI (matching the verified email), or set `PURSER_OIDC_AUTO_PROVISION` (also runtime-editable) to auto-create member accounts, again only for verified emails. |
+| Does not exist | Refused with "account not provisioned" by default. Add the user first under **Settings -> Users** (matching the verified email; they do not need the one-time code it shows; over the API, `"sso_only": true` adds them without a password or a code), or set `PURSER_OIDC_AUTO_PROVISION` (also runtime-editable) to auto-create member accounts, again only for verified emails. |
 
 `email_verified` must be the JSON boolean `true`; a string `"true"` counts as
 unverified. An account stays linked to its identity: a later change of email

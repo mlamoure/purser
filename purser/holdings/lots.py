@@ -1,4 +1,5 @@
-"""Lots of a hand-tracked position: reads, the void and the basis correction
+"""Lots of a position, on a hand-tracked account or one whose holdings come
+from the feed (decision 327): reads, the void and the basis correction
 (DESIGN section 8, issue #393, decision 107).
 
 The correction paths, all audited, all under the account lock:

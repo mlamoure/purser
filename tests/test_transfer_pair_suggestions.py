@@ -1863,7 +1863,7 @@ class TestRejectedAbsorbs:
     ) -> None:
         """Round 2, item 6: the machine path never makes the transfer the
         absorb would need — ``convert_to_transfer`` refuses the answer
-        itself, for a caller that did not ask ``machine_answer_refused``."""
+        itself, for a caller that did not ask ``machine_answer_refusal``."""
         from purser import matching, transfers
 
         out_id, in_id = _pair(client, migrated_engine, "500.00", 3, 2, to=SAVINGS)

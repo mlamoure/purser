@@ -65,8 +65,9 @@ export function fromUnits(units: bigint): string {
 const isAccountLine = (category: string) => /^\[.+\]$/.test(category);
 
 export function DifferenceLineControl({
-  checked, onChange,
+  label = "Takes any difference", checked, onChange,
 }: {
+  label?: string;
   checked: boolean;
   onChange: (checked: boolean) => void;
 }) {
@@ -77,7 +78,7 @@ export function DifferenceLineControl({
         checked={checked}
         onChange={(event) => onChange(event.target.checked)}
       />
-      Takes any difference
+      {label}
     </label>
   );
 }
@@ -123,7 +124,7 @@ function BackingCandidates({
   return (
     <fieldset className="mt-1 rounded-md border border-border p-2 text-xs">
       <legend className="px-1 text-muted-foreground">
-        Bank rows on this account that settle this split entry (counted once)
+        Bank rows on this account that match this split entry (counted once)
       </legend>
       {candidates.isPending && <p role="status">Loading bank rows…</p>}
       {candidates.error && <ErrorText>{candidates.error.message}</ErrorText>}
@@ -149,7 +150,7 @@ function BackingCandidates({
               <span>{formatDate(c.date)}</span>
               <span>{formatMoney(c.amount, { currency })}</span>
               <span className="max-w-48 truncate">{c.payee ?? c.description ?? ""}</span>
-              <span className="text-muted-foreground">{c.backing ? "settling it" : c.status}</span>
+              <span className="text-muted-foreground">{c.backing ? "matched to it" : c.status}</span>
             </label>
           </li>
         ))}
@@ -251,13 +252,13 @@ export function LineState({
               className="underline"
               to={`/needs-attention?type=possible_transfers&card=${saved.suggestion_id}`}
             >
-              A row may settle it
+              A row may match it
             </Link>
           )}
         </>
       ) : auto ? (
         <>
-          <span>Settled by a bank row on {pathName(account)}, matched automatically on {formatDate(auto.at.slice(0, 10))}.</span>
+          <span>Matched to a bank row on {pathName(account)}, automatically on {formatDate(auto.at.slice(0, 10))}.</span>
           <Hint text="The row comes back as it was and is never matched to this entry again automatically">
             <Button size="sm" variant="ghost" disabled={detach.isPending} onClick={() => detach.mutate()}>
               Detach
@@ -268,7 +269,7 @@ export function LineState({
         <>
           <Hint focusable text={saved.merge_id && `Merge ${saved.merge_id}`}>
             <span>
-              Settled by {count <= 1 ? "a bank row" : `${count} bank rows`} on {pathName(account)}.
+              Matched to {count <= 1 ? "a bank row" : `${count} bank rows`} on {pathName(account)}.
             </span>
           </Hint>
           {unmergeButton}

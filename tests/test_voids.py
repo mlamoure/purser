@@ -5,7 +5,7 @@ The feed tests drive the REST surface over a mock bank: a duplicate the bank
 delivered a second time is voided, every balance counts it once, no sync,
 backfill or refetch brings it back, a purge with --include-corrections plus
 a replay applies the void again, and restore undoes it exactly. The service
-tests cover the guards with their remedies, the reasons, a voided pending's
+tests cover the guards with their remedies, the note, a voided pending's
 restore and every pool the zero row stays out of. The property tests are in
 ``tests/test_void_properties.py``. All data is synthetic.
 """
@@ -133,7 +133,6 @@ class _Duplicate:
         self.again_id = _by_description(items, "STREAMCO 0423")["id"]
 
     def void(self, **body: Any) -> dict:
-        body = body or {"reason": "duplicate", "duplicate_of": self.first_id}
         resp = self.harness.client.post(f"/transactions/{self.again_id}/void", json=body)
         assert resp.status_code == 200, resp.text
         return resp.json()
@@ -149,11 +148,11 @@ class TestVoidADuplicateFeedRow:
         before_balance = _balance(client, dup.account)
         before_networth = _networth(client)
 
-        voided = dup.void()
+        voided = dup.void(note="the bank sent it twice")
         assert voided["voided_id"] == dup.again_id
         assert voided["amount"] == "0.0000"
-        assert voided["void"]["reason"] == "duplicate"
-        assert voided["void"]["duplicate_of"] == dup.first_id
+        assert voided["void"]["note"] == "the bank sent it twice"
+        assert not {"reason", "duplicate_of"} & voided["void"].keys()
         assert voided["void"]["amount"] == "-12.9900"
         assert voided["description"] == "STREAMCO 0423 (voided)"
         assert "reconciliation_affected" not in voided
@@ -173,7 +172,7 @@ class TestVoidADuplicateFeedRow:
         assert Decimal(items[0]["balance"]) == _balance(client, dup.account)
         shown = _items(client, dup.account, include_voided=True)
         (zero,) = [i for i in shown if i["id"] == voided["voided_id"]]
-        assert zero["void"]["reason"] == "duplicate" and zero["amount"] == "0.0000"
+        assert zero["void"]["note"] == "the bank sent it twice" and zero["amount"] == "0.0000"
         # The original and its reversal stay in the ledger, linked.
         history = client.get(f"/transactions/{dup.again_id}/history").json()
         (change,) = history["changes"]
@@ -203,7 +202,7 @@ class TestVoidADuplicateFeedRow:
 
     def test_purge_keeps_the_void_and_replay_applies_it_again(self, harness: FeedHarness) -> None:
         dup = _Duplicate(harness)
-        voided = dup.void()
+        voided = dup.void(note="the bank sent it twice")
         client = harness.client
         balance = _balance(client, dup.account)
         with db.get_sessionmaker()() as session:
@@ -225,7 +224,7 @@ class TestVoidADuplicateFeedRow:
         with db.get_sessionmaker()() as session:
             record = session.execute(select(TransactionVoid)).scalar_one()
             assert record.original_id is None and record.head_id is None
-            assert record.duplicate_of is None and record.content_hash
+            assert record.note == "the bank sent it twice" and record.content_hash
             _c, fetch_ids = feed_repair.replay_plan(session, dup.cid, None)
             totals = feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
         assert totals["voids_reapplied"] == 1
@@ -234,6 +233,7 @@ class TestVoidADuplicateFeedRow:
         items = _items(client, dup.account, include_voided=True)
         zero = next(i for i in items if i["void"] is not None)
         assert zero["description"] == "STREAMCO 0423 (voided)"
+        assert zero["void"]["note"] == "the bank sent it twice"
         # A second replay is a no-op; restore still works afterwards.
         with db.get_sessionmaker()() as session:
             totals = feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
@@ -263,7 +263,7 @@ class TestVoidADuplicateFeedRow:
         # Voiding again writes a second record.
         resp = client.post(
             f"/transactions/{restored['id']}/void",
-            json={"reason": "other", "note": "the bank confirmed one charge"},
+            json={"note": "the bank confirmed one charge"},
         )
         assert resp.status_code == 200, resp.text
         with db.get_sessionmaker()() as session:
@@ -286,12 +286,8 @@ class TestVoidADuplicateFeedRow:
         starting = _starting_amount(account)
         assert starting is not None
         items = _items(client, account)
-        first_id = _by_description(items, "STREAMCO")["id"]
         again_id = _by_description(items, "STREAMCO 0423")["id"]
-        resp = client.post(
-            f"/transactions/{again_id}/void",
-            json={"reason": "duplicate", "duplicate_of": first_id},
-        )
+        resp = client.post(f"/transactions/{again_id}/void")
         assert resp.status_code == 200, resp.text
         # Still agrees with the bank: the starting balance gave it up.
         assert _difference(client, account) == 0
@@ -313,7 +309,6 @@ class TestVoidedPending:
         client = harness.client
         account = _account_id_by_path(client, "assets.checking")
         (row,) = [i for i in _items(client, account) if i["status"] == "pending"]
-        # A pending takes no reason.
         resp = client.post(f"/transactions/{row['id']}/void")
         assert resp.status_code == 200, resp.text
         assert resp.json()["status"] == "void" and resp.json()["void_id"]
@@ -435,81 +430,49 @@ class _Book:
         return ledger.account_balances(self.session, [target.id]).get(target.id, Decimal(0))
 
 
-def _void(session: Session, tx: Transaction, token: ApiToken, **kw: Any) -> voids.VoidOutcome:
-    kw.setdefault("reason", "other")
-    if kw["reason"] == "other":
-        kw.setdefault("note", "synthetic test row")
-    return voids.void(session, tx_id=tx.id, token=token, **kw)
+def _void(session: Session, tx: Transaction, token: ApiToken) -> voids.VoidOutcome:
+    return voids.void(session, tx_id=tx.id, token=token, note="synthetic test row")
 
 
-class TestReasons:
-    def test_a_posted_row_needs_a_reason(self, db_session: Session, token: ApiToken) -> None:
+class TestNote:
+    def test_a_void_takes_an_optional_note(self, db_session: Session, token: ApiToken) -> None:
         book = _Book(db_session)
-        tx = book.bank("-12.99")
-        with pytest.raises(LedgerError, match="needs a reason"):
-            voids.void(db_session, tx_id=tx.id, token=token)
-        with pytest.raises(LedgerError, match="needs a note"):
-            voids.void(db_session, tx_id=tx.id, token=token, reason="other")
-        with pytest.raises(LedgerError, match="needs duplicate_of"):
-            voids.void(db_session, tx_id=tx.id, token=token, reason="duplicate")
-        with pytest.raises(LedgerError, match="goes with reason=duplicate"):
-            voids.void(
-                db_session,
-                tx_id=tx.id,
-                token=token,
-                reason="information_only",
-                duplicate_of=tx.id,
-            )
-        outcome = voids.void(db_session, tx_id=tx.id, token=token, reason="information_only")
-        assert outcome.reason == "information_only" and outcome.voided_id is not None
+        for given, kept in (
+            (None, None),
+            ("  ", None),
+            (" twice at the till ", "twice at the till"),
+        ):
+            row = book.bank("-12.99")
+            outcome = voids.void(db_session, tx_id=row.id, token=token, note=given)
+            assert outcome.voided_id is not None
+            assert voids.describe(db_session, [row.id])[row.id].note == kept
+        row = book.bank("-12.99")
+        with pytest.raises(LedgerError, match="at most 500 characters"):
+            voids.void(db_session, tx_id=row.id, token=token, note="x" * 501)
 
-    def test_duplicate_of_is_a_live_row_on_the_same_account_for_the_same_amount(
-        self, db_session: Session, token: ApiToken
-    ) -> None:
-        book = _Book(db_session)
-        first = book.bank("-12.99", days_ago=6)
-        again = book.bank("-12.99", days_ago=5)
-        other_amount = book.bank("-13.99", days_ago=5)
-        far = book.bank("-12.99", days_ago=20)
-        on_card = book.bank("-12.99", days_ago=5, account=book.card)
+    @pytest.mark.parametrize("reason", ["duplicate", "information_only", "other"])
+    def test_an_older_clients_reason_is_ignored(self, harness: FeedHarness, reason: str) -> None:
+        """The released Linux client sends `reason` and `duplicate_of`
+        (decisions 312 and 427, #1578): the void goes through and keeps neither."""
+        from purser.models import AuditLog, Event
 
-        def refused(target: Transaction, match: str) -> None:
-            with pytest.raises(LedgerError, match=match):
-                voids.void(
-                    db_session,
-                    tx_id=again.id,
-                    token=token,
-                    reason="duplicate",
-                    duplicate_of=target.id,
-                )
+        dup = _Duplicate(harness)
+        voided = dup.void(reason=reason, duplicate_of=dup.first_id, dry_run=False)
+        assert voided["amount"] == "0.0000" and voided["void"]["note"] is None
+        assert not {"reason", "duplicate_of"} & (voided.keys() | voided["void"].keys())
+        with db.get_sessionmaker()() as session:
+            (recorded,) = session.execute(
+                select(AuditLog).where(AuditLog.action == "transaction.void_recorded")
+            ).scalars()
+            (event,) = session.execute(
+                select(Event).where(Event.type == "transaction.voided")
+            ).scalars()
+            for kept in ((recorded.before_after or {})["after"], event.payload):
+                assert not {"reason", "duplicate_of"} & kept.keys()
 
-        refused(again, "names the row itself")
-        refused(other_amount, "same account for the same amount")
-        refused(on_card, "same account for the same amount")
-        refused(far, "more than 7 days")
-        # A corrected row is no live row: name the row that stands now.
-        replacement = ledger.update_transaction(
-            db_session, tx_id=first.id, token=token, description="Streamco renamed"
-        )
-        refused(first, "not a live row")
-        outcome = voids.void(
-            db_session,
-            tx_id=again.id,
-            token=token,
-            reason="duplicate",
-            duplicate_of=replacement.id,
-        )
-        # The voided row is no duplicate_of target for another void.
-        third = book.bank("-12.99", days_ago=4)
-        assert outcome.voided_id is not None
-        with pytest.raises(LedgerError, match=r"not a live row|itself voided"):
-            voids.void(
-                db_session,
-                tx_id=third.id,
-                token=token,
-                reason="duplicate",
-                duplicate_of=outcome.voided_id,
-            )
+    def test_any_other_field_is_refused(self, admin_client: TestClient) -> None:
+        resp = admin_client.post(f"/transactions/{uuid.uuid4()}/void", json={"why": "duplicate"})
+        assert resp.status_code == 422 and "extra_forbidden" in resp.text
 
 
 class TestGuards:
@@ -682,7 +645,7 @@ class TestPools:
         # An uncategorized bank row: it needs review until it is voided.
         row = book.bank("-12.99", uncategorized=True)
         assert row.id in review.review_reasons(db_session, [row.id])
-        outcome = _void(db_session, row, token, reason="information_only")
+        outcome = _void(db_session, row, token)
         zero = outcome.voided_id
         assert zero is not None
         ids = [row.id, zero]
@@ -765,7 +728,7 @@ class TestPendingAndExpected:
         assert clone is not None and clone.status == "pending"
         assert book.balance() == before
 
-    def test_an_expected_row_is_skipped_with_no_reason(
+    def test_an_expected_row_is_skipped_with_no_note(
         self, db_session: Session, token: ApiToken
     ) -> None:
         book = _Book(db_session)
@@ -779,7 +742,7 @@ class TestPendingAndExpected:
             token=token,
         )
         with pytest.raises(LedgerError, match="skipped, not voided"):
-            voids.void(db_session, tx_id=expected.id, token=token, reason="information_only")
+            voids.void(db_session, tx_id=expected.id, token=token, note="not this one")
         outcome = voids.void(db_session, tx_id=expected.id, token=token)
         assert outcome.void_id is None and outcome.prior_status == "expected"
         assert db_session.get(Transaction, expected.id).status == "void"  # type: ignore[union-attr]
@@ -967,14 +930,12 @@ class TestStartingBalanceFollowsTheBankLine:
     line's first row, and a restore puts back exactly what was taken."""
 
     def test_categorized_then_voided(self, harness: FeedHarness) -> None:
-        _cid, account, first_id, again_id = _first_sync_duplicate(harness)
+        _cid, account, _first_id, again_id = _first_sync_duplicate(harness)
         client = harness.client
         starting = _starting_amount(account)
         head = _categorize(client, again_id)
         assert _difference(client, account) == 0
-        resp = client.post(
-            f"/transactions/{head}/void", json={"reason": "duplicate", "duplicate_of": first_id}
-        )
+        resp = client.post(f"/transactions/{head}/void")
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
         assert _starting_amount(account) == starting - Decimal("12.99")
@@ -983,24 +944,21 @@ class TestStartingBalanceFollowsTheBankLine:
         assert _starting_amount(account) == starting
 
     def test_void_restore_void(self, harness: FeedHarness) -> None:
-        _cid, account, first_id, again_id = _first_sync_duplicate(harness)
+        _cid, account, _first_id, again_id = _first_sync_duplicate(harness)
         client = harness.client
-        body = {"reason": "duplicate", "duplicate_of": first_id}
-        assert client.post(f"/transactions/{again_id}/void", json=body).status_code == 200
+        assert client.post(f"/transactions/{again_id}/void").status_code == 200
         assert _difference(client, account) == 0
         resp = client.post(f"/transactions/{again_id}/restore")
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
         restored = resp.json()["id"]
-        assert client.post(f"/transactions/{restored}/void", json=body).status_code == 200
+        assert client.post(f"/transactions/{restored}/void").status_code == 200
         assert _difference(client, account) == 0
 
     def test_void_purge_replay_restore(self, harness: FeedHarness) -> None:
-        cid, account, first_id, again_id = _first_sync_duplicate(harness)
+        cid, account, _first_id, again_id = _first_sync_duplicate(harness)
         client = harness.client
-        resp = client.post(
-            f"/transactions/{again_id}/void", json={"reason": "duplicate", "duplicate_of": first_id}
-        )
+        resp = client.post(f"/transactions/{again_id}/void")
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
         with db.get_sessionmaker()() as session:
@@ -1024,12 +982,10 @@ class TestBankRowInEveryPool:
     line's import row in no pool that reads import rows."""
 
     def test_categorized_then_voided_is_not_unmatched(self, harness: FeedHarness) -> None:
-        _cid, _account, first_id, again_id = _first_sync_duplicate(harness)
+        _cid, _account, _first_id, again_id = _first_sync_duplicate(harness)
         client = harness.client
         head = _categorize(client, again_id)
-        resp = client.post(
-            f"/transactions/{head}/void", json={"reason": "duplicate", "duplicate_of": first_id}
-        )
+        resp = client.post(f"/transactions/{head}/void")
         assert resp.status_code == 200, resp.text
         with db.get_sessionmaker()() as session:
             unmatched = matching.list_unmatched(session, direction="posted")
@@ -1053,32 +1009,6 @@ class TestBankRowInEveryPool:
         assert lineage.open_pending_successors(db_session, [pending.id]) == {}
         unmatched = matching.list_unmatched(db_session, direction="posted")
         assert row.id not in {r["transaction_id"] for r in unmatched}
-
-
-class TestDuplicateOfAPending:
-    """Finding 3: a posted row is never voided as a duplicate of a pending
-    (usually that charge posting), so the charge cannot count zero times."""
-
-    def test_refused_and_the_next_sync_pairs_them(self, harness: FeedHarness) -> None:
-        pending = _row(3, "-40.00", "FUEL STOP", pending=True)
-        posted = _row(2, "-40.00", "FUEL STOP #12")
-        harness.use_payload(payload_of([pending, posted]))
-        cid = harness.connect()
-        harness.map_new(cid, "Demo Checking", "assets.checking")
-        harness.sync(cid)
-        client = harness.client
-        account = _account_id_by_path(client, "assets.checking")
-        items = _items(client, account)
-        p = next(i for i in items if i["status"] == "pending")
-        r = next(i for i in items if i["status"] == "posted")
-        resp = client.post(
-            f"/transactions/{r['id']}/void", json={"reason": "duplicate", "duplicate_of": p["id"]}
-        )
-        assert resp.status_code == 422 and "pending" in resp.text
-        harness.use_payload(payload_of([posted]))
-        harness.sync(cid)
-        live = _items(client, account)
-        assert sum(Decimal(i["amount"]) for i in live) == Decimal("-40.00")
 
 
 class TestPayeeMemory:
@@ -1177,9 +1107,7 @@ class TestRestoreAPostedPending:
         client = harness.client
         account = _account_id_by_path(client, "assets.checking")
         (p,) = _items(client, account)
-        resp = client.post(
-            f"/transactions/{p['id']}/void", json={"reason": "other", "note": "not mine"}
-        )
+        resp = client.post(f"/transactions/{p['id']}/void", json={"note": "not mine"})
         assert resp.status_code == 200, resp.text
         stats = harness.sync(cid)  # the bank still lists it pending
         assert (stats["imported"], stats["skipped_voided"]) == (0, 1)
@@ -1226,27 +1154,6 @@ class TestRestoreAPostedPending:
             )
 
 
-class TestNamedAsDuplicateOf:
-    """Finding 6: the row a live void names as its duplicate_of is not
-    voided too (neither would count)."""
-
-    def test_refused_until_the_other_is_restored(
-        self, db_session: Session, token: ApiToken
-    ) -> None:
-        book = _Book(db_session)
-        first = book.bank("-12.99", days_ago=6)
-        again = book.bank("-12.99", days_ago=5)
-        voids.void(
-            db_session, tx_id=again.id, token=token, reason="duplicate", duplicate_of=first.id
-        )
-        with pytest.raises(LedgerError, match="leave neither counted"):
-            voids.void(db_session, tx_id=first.id, token=token, reason="information_only")
-        voids.restore(db_session, tx_id=again.id, token=token)
-        assert voids.void(
-            db_session, tx_id=first.id, token=token, reason="information_only"
-        ).voided_id
-
-
 class TestSignChangeOfAVoidedLine:
     """#638 (decision 165) meets the void (decision 174): a bank line a person
     voided whose copy the bank re-sends with its sign flipped never lands as
@@ -1269,9 +1176,7 @@ class TestSignChangeOfAVoidedLine:
         client = harness.client
         account = _account_id_by_path(client, "assets.checking")
         (held,) = _items(client, account)
-        voided = client.post(
-            f"/transactions/{held['id']}/void", json={"reason": "information_only"}
-        ).json()
+        voided = client.post(f"/transactions/{held['id']}/void").json()
         before = len(_items(client, account, include_voided=True))
         result = sync(harness, cid, [flipped(original, "b")])
         assert (result["imported"], result["sign_changed"], result["skipped_sign_changed"]) == (
@@ -1328,7 +1233,7 @@ class TestSignChangeOfAVoidedLine:
         client = harness.client
         account = _account_id_by_path(client, "assets.checking")
         (held,) = _items(client, account)
-        resp = client.post(f"/transactions/{held['id']}/void", json={"reason": "information_only"})
+        resp = client.post(f"/transactions/{held['id']}/void")
         assert resp.status_code == 200, resp.text
         assert sync(harness, cid, [flipped(original, "b")])["skipped_sign_changed"] == 1
         with db.get_sessionmaker()() as session:
@@ -1414,11 +1319,9 @@ class TestWhatTheStartingBalanceCounted:
     def test_a_row_a_late_fetch_brought_before_it_was_set(
         self, harness: FeedHarness, how: str
     ) -> None:
-        account, first_id, again_id = _sb_after_late_fetch(harness, how)
+        account, _first_id, again_id = _sb_after_late_fetch(harness, how)
         client = harness.client
-        resp = client.post(
-            f"/transactions/{again_id}/void", json={"reason": "duplicate", "duplicate_of": first_id}
-        )
+        resp = client.post(f"/transactions/{again_id}/void")
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
 
@@ -1430,7 +1333,7 @@ class TestWhatTheStartingBalanceCounted:
         assert resp.status_code == 200, resp.text
         head = resp.json()["id"]
         assert _difference(client, account) == Decimal("-2.01")
-        resp = client.post(f"/transactions/{head}/void", json={"reason": "information_only"})
+        resp = client.post(f"/transactions/{head}/void")
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
         assert _starting_amount(account) == starting - Decimal("12.99")
@@ -1458,9 +1361,7 @@ class TestWhatTheStartingBalanceCounted:
         harness.sync(cid)
         (row,) = [i for i in _items(client, account) if i["description"] == "FUEL STOP"]
         assert row["status"] == "posted"
-        resp = client.post(
-            f"/transactions/{row['id']}/void", json={"reason": "other", "note": "test charge"}
-        )
+        resp = client.post(f"/transactions/{row['id']}/void", json={"note": "test charge"})
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
 
@@ -1470,7 +1371,7 @@ class TestWhatTheStartingBalanceCounted:
         """Known limit: after a purge and a replay, a line the starting
         balance counted is refused until the starting balance is set again
         in place, ONE call (reset), which the refusal names."""
-        cid, account, first_id, again_id = _first_sync_duplicate(harness)
+        cid, account, _first_id, again_id = _first_sync_duplicate(harness)
         client = harness.client
         with db.get_sessionmaker()() as session:
             target = feed_repair.resolve_purge_account(session, "assets.checking")
@@ -1480,10 +1381,8 @@ class TestWhatTheStartingBalanceCounted:
             _c, fetch_ids = feed_repair.replay_plan(session, cid, None)
             feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)
         items = _items(client, account)
-        first_id = _by_description(items, "STREAMCO")["id"]
         again_id = _by_description(items, "STREAMCO 0423")["id"]
-        body = {"reason": "duplicate", "duplicate_of": first_id}
-        resp = client.post(f"/transactions/{again_id}/void", json=body)
+        resp = client.post(f"/transactions/{again_id}/void")
         assert resp.status_code == 422
         assert "cannot tell what this account's starting balance counted" in resp.text
         assert "with reset true" in resp.text
@@ -1491,7 +1390,7 @@ class TestWhatTheStartingBalanceCounted:
         resp = client.post(f"/accounts/{account}/starting-balance", json={"reset": True})
         assert resp.status_code == 200, resp.text
         assert _starting_amount(account) == starting  # the same ledger: the same figure
-        resp = client.post(f"/transactions/{again_id}/void", json=body)
+        resp = client.post(f"/transactions/{again_id}/void")
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
 
@@ -1511,40 +1410,8 @@ class TestWhatTheStartingBalanceCounted:
         harness.sync(cid)
         (now_posted,) = [i for i in _items(client, account) if i["description"] == "FUEL STOP"]
         assert now_posted["status"] == "posted"
-        resp = client.post(
-            f"/transactions/{now_posted['id']}/void", json={"reason": "information_only"}
-        )
+        resp = client.post(f"/transactions/{now_posted['id']}/void")
         assert resp.status_code == 422 and "pending amount was edited" in resp.text
-
-
-class TestKeptCopyAfterAReplay:
-    """Round 2, item 5: the refusal to void the copy a void kept survives a
-    purge and a replay (the record keeps the kept copy's bank hash)."""
-
-    def test_the_kept_copy_stays_unvoidable(self, harness: FeedHarness) -> None:
-        cid, account, first_id, again_id = _first_sync_duplicate(harness)
-        client = harness.client
-        resp = client.post(
-            f"/transactions/{again_id}/void", json={"reason": "duplicate", "duplicate_of": first_id}
-        )
-        assert resp.status_code == 200, resp.text
-        with db.get_sessionmaker()() as session:
-            target = feed_repair.resolve_purge_account(session, "assets.checking")
-            feed_repair.execute_purge(
-                session, target, since=None, actor_token_id=None, include_corrections=True
-            )
-            session.commit()
-        with db.get_sessionmaker()() as session:
-            _c, fetch_ids = feed_repair.replay_plan(session, cid, None)
-            assert (
-                feed_repair.execute_replay(session, fetch_ids, actor_token_id=None)[
-                    "voids_reapplied"
-                ]
-                == 1
-            )
-        kept = _by_description(_items(client, account), "STREAMCO")["id"]
-        resp = client.post(f"/transactions/{kept}/void", json={"reason": "information_only"})
-        assert resp.status_code == 422 and "leave neither counted" in resp.text
 
 
 # --------------------------------------------------------------------------
@@ -1553,7 +1420,7 @@ class TestKeptCopyAfterAReplay:
 
 
 class TestAVoidedPendingNeverHoldsBackItsPosting:
-    """Round 3, item 1: two pendings of one charge, one voided as a duplicate
+    """Round 3, item 1: two pendings of one charge, one voided as a copy
     of the other; whichever identity the bank posts under, exactly one live
     -40.00 is left."""
 
@@ -1573,10 +1440,8 @@ class TestAVoidedPendingNeverHoldsBackItsPosting:
         client = harness.client
         account = _account_id_by_path(client, "assets.checking")
         items = _items(client, account)
-        kept = next(d for d in rows if d != voided)
         resp = client.post(
             f"/transactions/{_by_description(items, voided)['id']}/void",
-            json={"reason": "duplicate", "duplicate_of": _by_description(items, kept)["id"]},
         )
         assert resp.status_code == 200, resp.text
         posted = {k: v for k, v in rows[posts_as].items() if k != "pending"}
@@ -1684,25 +1549,6 @@ class TestTheOneCallRemedy:
         items = _items(client, account)
         resp = client.post(
             f"/transactions/{_by_description(items, 'STREAMCO 0423')['id']}/void",
-            json={
-                "reason": "duplicate",
-                "duplicate_of": _by_description(items, "STREAMCO")["id"],
-            },
         )
         assert resp.status_code == 200, resp.text
         assert _difference(client, account) == 0
-
-
-class TestRefusalsNameNoAmount:
-    """A refusal is not scrubbed by a call's withhold (minimal disclosure),
-    so the duplicate_of refusal names rows, never an amount."""
-
-    def test_the_wrong_amount_refusal(self, db_session: Session, token: ApiToken) -> None:
-        book = _Book(db_session)
-        row = book.bank("-12.99", days_ago=5)
-        other = book.bank("-13.99", days_ago=5)
-        with pytest.raises(LedgerError) as caught:
-            voids.void(
-                db_session, tx_id=row.id, token=token, reason="duplicate", duplicate_of=other.id
-            )
-        assert "12.99" not in str(caught.value) and "13.99" not in str(caught.value)

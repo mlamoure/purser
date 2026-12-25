@@ -679,7 +679,7 @@ def update_slot(
     if tx is not None:
         if not due_entries.is_plan(tx):
             raise LedgerError(
-                f"slot {slot} is settled or skipped (transaction {tx.id}); "
+                f"slot {slot} is no longer planned (transaction {tx.id}); "
                 "read it with its transaction_id"
             )
         for dimension, evidence, current in (

@@ -27,8 +27,9 @@ category it had before, unless a person or an agent changed its lines since.
 """
 
 import uuid
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Collection, Sequence
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -39,13 +40,13 @@ from sqlalchemy.orm import Session, object_session
 from purser import audit, hand_entries
 from purser import ledger as ledger_service
 from purser.core import ledger as core
+from purser.db import id_in
 from purser.ledger import LedgerError
 from purser.models import (
     Account,
     ApiToken,
     AuditLog,
     LoanTerms,
-    Payee,
     Posting,
     Schedule,
     ScheduleLine,
@@ -399,14 +400,16 @@ def capture_amounts(session: Session, schedule: Schedule, entry: Transaction) ->
 class Placement:
     """The lines to write for a bank amount: ``lines`` (target, amount,
     memo), the ``difference`` from the schedule's lines, the index of the
-    line that took it (None: no line, or none left), and whether the row is
-    to be asked about instead (``ask``)."""
+    line that took it (None: no line, or none left), whether that line was
+    ``added`` for it, and whether the row is to be asked about instead
+    (``ask``)."""
 
     lines: list[tuple[str, Decimal, str | None]]
     difference: Decimal
     took: int | None
     ask: bool
     marked: int | None = None
+    added: bool = False
 
 
 def place(
@@ -419,7 +422,7 @@ def place(
     currency: str,
     own_account_id: uuid.UUID,
     explicit: bool = False,
-    remainder: Account | None = None,
+    remainder: str | None = None,
 ) -> Placement:
     """Where a schedule's ``lines`` and the bank ``amount``'s difference go
     under ``rule``. A line that can no longer be written (its target
@@ -462,7 +465,7 @@ def place(
             or (rule != "category" and not categories)
         )
     ):
-        out.append((target_of(remainder), difference, None))
+        out.append((remainder, difference, None))
         took = len(out) - 1
         ask = broken
     elif difference != 0 and rule == "category" and (categories or remainder is not None):
@@ -495,6 +498,7 @@ def place(
         took=kept.index(took) if took is not None and took in kept else None,
         ask=ask,
         marked=kept.index(marked) if marked is not None and marked in kept else None,
+        added=took is not None and took >= len(usable),
     )
 
 
@@ -531,20 +535,41 @@ def _destinations_free(
     return len(got) == len(ids)
 
 
-def entry_lines(session: Session, entry: Transaction) -> list[Line]:
-    """The logical lines of a split, including any leg now held in clearing."""
+def entry_lines_many(
+    session: Session,
+    entries: Collection[Transaction],
+    described: dict[uuid.UUID, list[dict[str, Any]]] | None = None,
+) -> dict[uuid.UUID, list[Line]]:
+    """The logical lines of each split, including any leg now held in
+    clearing (none for a row that is no split). ``described``: their
+    ``splits.describe_lines_many``, when the caller read it."""
     from purser import splits
 
-    return [
-        Line(
-            ledger_service.resolve_account(session, str(line["target"]).strip("[]")),
-            line["amount"],
-            line["memo"],
-            line["takes_difference"],
-            line.get("merge_kind") == "feed_rows",
-        )
-        for line in splits.describe_lines(session, entry)
-    ]
+    if described is None:
+        described = splits.describe_lines_many(session, list(entries))
+    lines = {entry.id: described.get(entry.id, []) for entry in entries}
+    paths = {str(line["target"]).strip("[]") for found in lines.values() for line in found}
+    accounts = (
+        {
+            str(account.path): account
+            for account in session.scalars(select(Account).where(Account.path.in_(paths)))
+        }
+        if paths
+        else {}
+    )
+    return {
+        entry_id: [
+            Line(
+                accounts[str(line["target"]).strip("[]")],
+                line["amount"],
+                line["memo"],
+                line["takes_difference"],
+                line.get("merge_kind") == "feed_rows",
+            )
+            for line in found
+        ]
+        for entry_id, found in lines.items()
+    }
 
 
 def _template_lines(session: Session, terms: dict[str, Any]) -> list[ScheduleLine]:
@@ -578,8 +603,8 @@ def _remainder_category(
     amount: Decimal,
     rule: str,
     difference_account_id: uuid.UUID | None,
-) -> Account:
-    """Where a split entry's difference goes when the split itself cannot
+) -> str:
+    """The category a split entry's difference goes to when the split itself cannot
     take it (decision 308): no category line is written, the rule is ``ask``,
     or a ``category`` target cannot be used. Under ``line`` and ``category``
     an entered occurrence's captured template still decides, as ``line``
@@ -587,8 +612,9 @@ def _remainder_category(
     entry because it was zero included): the marked line, else the named
     one, else the largest in the row's direction. Otherwise, and for a
     manual split, the uncategorized placeholder of the row's direction,
-    which the review predicate flags on a bank row."""
-    from purser.feed.importer import _uncategorized
+    which the review predicate flags on a bank row. Its path only: a preview
+    reads this too, so ``settle`` creates a missing placeholder."""
+    from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
 
     if rule != "ask" and entry.entry_terms is not None:
         categories = [
@@ -608,8 +634,8 @@ def _remainder_category(
             same = [line for line in categories if (line.amount > 0) == (amount > 0)]
             chosen = max(same or categories, key=lambda line: abs(line.amount))
         if chosen is not None and chosen.account is not None:
-            return chosen.account
-    return _uncategorized(session, income=amount > 0)
+            return target_of(chosen.account)
+    return UNCATEGORIZED_INCOME if amount > 0 else UNCATEGORIZED_EXPENSE
 
 
 def entry_split(session: Session, *, tx: Transaction, token: ApiToken | None) -> Transaction | None:
@@ -649,7 +675,7 @@ def entry_split(session: Session, *, tx: Transaction, token: ApiToken | None) ->
         amount=amount - dropped,
         currency=real.currency,
         own_account_id=real.account_id,
-        remainder=category.account,
+        remainder=target_of(category.account),
     )
     if dropped != 0:
         from purser.feed.importer import _uncategorized
@@ -723,31 +749,33 @@ def _recategorize_entry(
     return tx
 
 
-def settle(
-    session: Session,
-    *,
-    entry: Transaction,
-    bank_row: Transaction,
-    token: ApiToken | None,
-    provenance: dict[str, Any],
-    payee: str | None = None,
-) -> Transaction | Account | None:
-    """Apply the matched entry's lines to the bank row.
+@dataclass
+class _Settlement:
+    """What ``entry``'s lines make of a bank row: ``placement``, or the one
+    ``category`` left of them."""
 
-    An entry that is already a split (an entered occurrence, decision 308,
-    or a manual split, decision 248) keeps its account lines as written: a
-    difference goes where the rule says, and when the rule would ask it goes
-    on one added line (``_remainder_category``). A planned occurrence's
-    template splits the bank row, pending or posted, and can ask.
-    """
-    from purser import lineage, merges, splits
+    schedule: Schedule | None
+    explicit: list[Line]
+    source_lines: Sequence[ScheduleLine | Line]
+    own: Posting
+    amount: Decimal
+    placement: Placement
+    category: Account | None
+
+
+def _settlement(
+    session: Session, *, entry: Transaction, bank_row: Transaction, explicit: list[Line]
+) -> _Settlement | None:
+    """The decision ``settle`` writes and ``preview`` shows (decision 426):
+    a pure read, no lock. ``explicit``: the entry's own lines, when it is a
+    split. None when it has no lines."""
+    from purser import splits
 
     schedule = (
         session.get(Schedule, entry.schedule_id)
         if entry.schedule_id and entry.entry_terms is None
         else None
     )
-    explicit = entry_lines(session, entry)
     template = schedule.lines if schedule is not None else []
     source_lines: Sequence[ScheduleLine | Line] = explicit or template
     if not source_lines:
@@ -771,10 +799,124 @@ def settle(
             else None
         ),
     )
+    if not explicit and len(placement.lines) > splits.MAX_LINES:
+        placement.ask = True  # the line added for the difference is one too many
+    category = None
     if len(placement.lines) == 1 and not placement.ask and (not explicit or rule == "line"):
         target = placement.lines[0][0]
         if core.parse_transfer_target(target) is None:
-            return ledger_service.resolve_account(session, target)
+            category = ledger_service.resolve_account(session, target)
+    return _Settlement(schedule, explicit, source_lines, own, amount, placement, category)
+
+
+def preview(
+    session: Session, items: Collection[tuple[Transaction, Transaction, list[Line]]]
+) -> list[Placement | Account | None]:
+    """What ``settle`` would make now of each (entry, bank row, the entry's
+    own lines) (decision 426), writing and locking nothing: the lines it
+    writes, the one category left of them, or with ``ask`` the lines the row's
+    split card would propose. None: the entry's lines change nothing (it has
+    none, or the row's card was already decided)."""
+    from purser import lineage
+    from purser import suggestions as suggestions_service
+
+    # Held in the session until the end, so ``place`` finds them there.
+    named = _named_accounts(session, [entry for entry, _, _ in items])
+    found = [
+        (entry, bank_row, _settlement(session, entry=entry, bank_row=bank_row, explicit=lines))
+        for entry, bank_row, lines in items
+    ]
+    asking = {row.id for _, row, made in found if made is not None and made.placement.ask}
+    decided: set[uuid.UUID] = set()
+    if asking:
+        cards = {
+            suggestions_service.split_fingerprint(root): row_id
+            for row_id, root in lineage.correction_roots(session, asking).items()
+        }
+        decided = {
+            cards[fingerprint]
+            for fingerprint in session.scalars(
+                select(Suggestion.fingerprint).where(
+                    Suggestion.fingerprint.in_(cards),
+                    Suggestion.status != suggestions_service.STATUS_OPEN,
+                )
+            )
+        }
+
+    def made_of(
+        entry: Transaction, bank_row: Transaction, made: _Settlement | None
+    ) -> Placement | Account | None:
+        if made is None:
+            return None
+        if made.category is not None:
+            return made.category
+        if not made.placement.ask:
+            return made.placement
+        if bank_row.id in decided:
+            return None  # ``_ask`` leaves a decided card decided
+        asked = _asked_placement(
+            session,
+            entry=entry,
+            schedule=made.schedule,
+            lines=made.source_lines,
+            amount=made.amount,
+            own_account=made.own.account,
+        )
+        return replace(asked, ask=True) if asked.lines else None
+
+    out = [made_of(*item) for item in found]
+    del named
+    return out
+
+
+def _named_accounts(session: Session, entries: Collection[Transaction]) -> list[Account]:
+    """The accounts the entries' difference settings and captured lines name
+    by id, read at once."""
+    ids: set[uuid.UUID] = set()
+    for entry in entries:
+        schedule = (
+            session.get(Schedule, entry.schedule_id)
+            if entry.schedule_id and entry.entry_terms is None
+            else None
+        )
+        _, target = _difference_settings(entry, schedule)
+        if target is not None:
+            ids.add(target)
+        for line in (entry.entry_terms or {}).get("lines", []):
+            if line["account_id"]:
+                ids.add(uuid.UUID(line["account_id"]))
+    return list(session.scalars(select(Account).where(id_in(Account.id, ids)))) if ids else []
+
+
+def settle(
+    session: Session,
+    *,
+    entry: Transaction,
+    bank_row: Transaction,
+    lines: list[Line],
+    token: ApiToken | None,
+    provenance: dict[str, Any],
+    payee: str | None = None,
+) -> Transaction | Account | None:
+    """Apply the matched entry's lines to the bank row (``lines``: the
+    entry's own, when it is a split).
+
+    An entry that is already a split (an entered occurrence, decision 308,
+    or a manual split, decision 248) keeps its account lines as written: a
+    difference goes where the rule says, and when the rule would ask it goes
+    on one added line (``_remainder_category``). A planned occurrence's
+    template splits the bank row, pending or posted, and can ask.
+    """
+    from purser import lineage, merges, splits
+    from purser.categorize import UNCATEGORIZED_PATHS
+
+    found = _settlement(session, entry=entry, bank_row=bank_row, explicit=lines)
+    if found is None:
+        return None
+    if found.category is not None:
+        return found.category
+    schedule, explicit, source_lines = found.schedule, found.explicit, found.source_lines
+    own, amount, placement = found.own, found.amount, found.placement
     if not explicit and not placement.ask:
         placement.ask = not _destinations_free(session, placement.lines, own.account_id)
     if placement.ask:
@@ -788,6 +930,12 @@ def settle(
             entry=entry,
         )
         return None
+    if placement.added and placement.took is not None:
+        added = placement.lines[placement.took][0]
+        if added in UNCATEGORIZED_PATHS:
+            from purser.feed.importer import UNCATEGORIZED_INCOME, _uncategorized
+
+            _uncategorized(session, income=added == UNCATEGORIZED_INCOME)
     line_extra: dict[int, dict[str, Any]] = {}
     extra = {**provenance, "lines_total": str(sum(line.amount for line in source_lines))}
     if explicit and "source_held" not in extra:
@@ -848,6 +996,29 @@ def settle(
     return head
 
 
+def _asked_placement(
+    session: Session,
+    *,
+    entry: Transaction,
+    schedule: Schedule | None,
+    lines: Sequence[ScheduleLine | Line],
+    amount: Decimal,
+    own_account: Account,
+) -> Placement:
+    """The lines a split card proposes: the difference placed as the ``line``
+    rule places it."""
+    rule, difference_account_id = _difference_settings(entry, schedule)
+    return place(
+        session,
+        lines=lines,
+        rule="line",
+        difference_account_id=difference_account_id if rule == "line" else None,
+        amount=amount,
+        currency=own_account.currency,
+        own_account_id=own_account.id,
+    )
+
+
 def _ask(
     session: Session,
     *,
@@ -855,8 +1026,8 @@ def _ask(
     bank_row: Transaction,
     own_account: Account,
     amount: Decimal,
-    lines: Sequence[ScheduleLine | Line] | None = None,
-    entry: Transaction | None = None,
+    lines: Sequence[ScheduleLine | Line],
+    entry: Transaction,
 ) -> None:
     """The ``split`` card for the row, with the schedule's lines and the
     difference placed as the ``line`` rule places it. An open card for the
@@ -865,28 +1036,26 @@ def _ask(
     from purser import lineage
     from purser import suggestions as suggestions_service
 
-    difference_rule, difference_account_id = _difference_settings(entry, schedule)
-    placement = place(
+    placement = _asked_placement(
         session,
-        lines=(schedule.lines if schedule is not None else []) if lines is None else lines,
-        rule="line",
-        difference_account_id=difference_account_id if difference_rule == "line" else None,
+        entry=entry,
+        schedule=schedule,
+        lines=lines,
         amount=amount,
-        currency=own_account.currency,
-        own_account_id=own_account.id,
+        own_account=own_account,
     )
     if not placement.lines:
         return
     root = lineage.correction_roots(session, [bank_row.id])[bank_row.id]
-    schedule_id = schedule.id if schedule is not None else entry.schedule_id if entry else None
+    schedule_id = schedule.id if schedule is not None else entry.schedule_id
     draft = suggestions_service.SplitDraft.model_validate(
         {
             "transaction_id": str(bank_row.id),
             "schedule_id": str(schedule_id) if schedule_id is not None else None,
             "schedule": schedule.name
             if schedule is not None
-            else (entry.description if entry is not None and schedule_id is not None else None),
-            "template_id": str(entry.id) if entry is not None and schedule_id is None else None,
+            else (entry.description if schedule_id is not None else None),
+            "template_id": str(entry.id) if schedule_id is None else None,
             "account": str(own_account.path),
             "date": bank_row.date.isoformat(),
             "amount": str(amount),
@@ -940,8 +1109,30 @@ def _line_changes(session: Session, head: Transaction) -> Select[AuditLog]:
 
 
 def _latest_lines_change(session: Session, head: Transaction) -> AuditLog | None:
-    """The latest split or unsplit on the correction chain."""
-    return session.scalar(_line_changes(session, head).limit(1))
+    """The latest change of the lines on ``head``'s bank line: a split, an
+    unsplit, or a reviewed edit that wrote other lines or line memos (one of
+    the payee alone leaves them as they were)."""
+
+    def lines(row_id: uuid.UUID | None) -> Counter[tuple[Any, ...]]:
+        # From the rows: the audit's shape has no memos.
+        return Counter(
+            session.execute(
+                select(
+                    Posting.account_id, Posting.amount, Posting.memo, Posting.takes_difference
+                ).where(Posting.transaction_id == row_id)
+            )
+            .tuples()
+            .all()
+        )
+
+    for entry in hand_entries.line_history(session, head, also=("transaction.split",)):
+        if entry.action in ("transaction.split", "transaction.unsplit"):
+            return entry
+        if entry.action == "transaction.historical_correction" and lines(entry.entity_id) != lines(
+            entry.replacement_id
+        ):
+            return entry
+    return None
 
 
 def source_held_for_match(
@@ -977,6 +1168,7 @@ def give_back(
     head: Transaction,
     match: "Match",
     actor_token_id: uuid.UUID | None,
+    payee: str | None = None,
     reopened: Transaction | None = None,
 ) -> Transaction | None:
     """Undo of ``match``: when its schedule split is still the row's latest
@@ -984,8 +1176,9 @@ def give_back(
     other account's bank row is unmatched again and gets its category back),
     then remove the split, back to the category the row had before, recorded
     with its earlier source (or ``match_undone``). Lines a person
-    or an agent wrote since stay. Returns the row, or None when nothing was
-    given back."""
+    or an agent wrote since stay. ``payee`` is the payee given back with the
+    lines (``replacement.undo``). Returns the row, or None when the lines were
+    not given back."""
     from purser import hand_entries, lineage, merges, split_backing, splits
 
     given = split_by(session, head, match)
@@ -1026,14 +1219,19 @@ def give_back(
     else:
         for merge_id in {record.id for _, record in held}:
             merges.unmerge(
-                session, merge_id=merge_id, token=token, reason="match.unmatch", remember=False
+                session,
+                merge_id=merge_id,
+                token=token,
+                reason=merges.REASON_MATCH_UNDONE,
+                remember=False,
             )
             split_backing.forget_unmerge(
-                session, merges.get_merge(session, merge_id), token=token, reason="match.unmatch"
+                session,
+                merges.get_merge(session, merge_id),
+                token=token,
+                reason=merges.REASON_MATCH_UNDONE,
             )
     head_id = lineage.current_rows(session, [head.id])[head.id]
-    previous_payee_id = given.get("previous_payee_id")
-    previous_payee = session.get(Payee, uuid.UUID(previous_payee_id)) if previous_payee_id else None
     result = splits.unsplit_transaction(
         session,
         tx_id=head_id,
@@ -1041,9 +1239,7 @@ def give_back(
         category_ref=str(previous.id),
         origin=core.Origin.RULE,
         released_expected_id=match.expected_id,
-        payee=(previous_payee.name if previous_payee else "")
-        if "previous_payee_id" in given
-        else None,
+        payee=payee,
     )
     row = session.get(Transaction, uuid.UUID(result["transaction_id"]))
     assert row is not None

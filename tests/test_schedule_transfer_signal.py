@@ -279,7 +279,9 @@ class TestScheduleSignal:
         [
             # Exact amount and date alone score 0.55: the matcher PROPOSES.
             ("College fund", "out", "proposed"),
-            # Explicitly confirmed before the counterpart: the decision carries.
+            # The schedule's payee is the bank's text: certain, so the first
+            # leg settles it before the counterpart (decision 422), and the
+            # decision carries.
             ("FID BKG SVC LLC MONEYLINE", "out", "confirmed"),
             # The receiving bank is the quicker one: the savings leg is held.
             ("College fund", "in", "proposed"),
@@ -296,7 +298,8 @@ class TestScheduleSignal:
     ) -> None:
         harness.use_payload(two_account_payload([], []))
         connection_id = harness.connect_and_map_both()
-        schedule_id = _transfer_schedule(client, name=schedule_name)
+        named = {"payee": schedule_name} if day1_state == "confirmed" else {}
+        schedule_id = _transfer_schedule(client, name=schedule_name, **named)
         instance_id = _june_instance(schedule_id)
         # Another occurrence of the same schedule is due four days later.
         # Once the payment settles the earlier slot it cannot pay this one too.
@@ -314,10 +317,7 @@ class TestScheduleSignal:
         harness.sync(connection_id)
         _nightly()
         ((first_match, state, held_row),) = _matches(migrated_engine, instance_id)
-        assert state == "proposed"  # automatic settlement waits for both sides
-        if day1_state == "confirmed":
-            response = client.post(f"/matching/{first_match}/confirm")
-            assert response.status_code == 200, response.text
+        assert state == day1_state
         assert client.get("/matching/transfer-candidates").json() == []
 
         # Day 2: the other leg posts a day later.
@@ -683,12 +683,114 @@ def test_widened_declared_pair_links_a_held_leg_and_counts_it(
     assert _confirmed_events_for(migrated_engine, instance_id) == 1
 
 
+@pytest.mark.parametrize(("option", "links"), [("any", True), ("within", False)])
+def test_an_estimate_vouches_for_what_its_amount_option_accepts(
+    harness: Harness, client: TestClient, migrated_engine: Engine, option: str, links: bool
+) -> None:
+    """An estimated transfer of 250.00 and a bank pair of 275.00 whose texts
+    say nothing: under "Any amount" the pair links and settles it; within
+    10.00 it does not."""
+    harness.use_payload(two_account_payload([], []))
+    connection_id = harness.connect_and_map_both()
+    tolerance = {"within_amount": "10.00"} if option == "within" else {}
+    schedule_id = _transfer_schedule(
+        client,
+        name="College fund",
+        amount="-250.00",
+        amount_type="estimated",
+        estimate_basis="last",
+        amount_match=option,
+        **tolerance,
+    )
+    instance_id = _june_instance(schedule_id)
+    harness.use_payload(two_account_payload([OUT_ROW], [IN_ROW]))
+    harness.sync(connection_id)
+    _nightly()
+
+    if not links:
+        assert _auto_links(migrated_engine) == []
+        assert _matches(migrated_engine, instance_id) == []
+        return
+    (link,) = _auto_links(migrated_engine)
+    assert link["signal"] == f"schedule:{schedule_id}"
+    merged = live_revision_id(_transfer_row(client)["id"])
+    assert [(s, p) for _, s, p in _matches(migrated_engine, instance_id)] == [("confirmed", merged)]
+
+
+def test_the_two_sides_of_one_transfer_are_no_rivals(
+    harness: Harness, client: TestClient, migrated_engine: Engine
+) -> None:
+    """Under Recommend nothing links, so both bank rows meet the transfer's
+    criteria, each on its own account: a recommendation, not a question."""
+    assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+    harness.use_payload(two_account_payload([], []))
+    connection_id = harness.connect_and_map_both()
+    schedule_id = _transfer_schedule(
+        client,
+        name="College fund",
+        payee_match="contains",
+        payee_match_texts=[{"text": "moneyline"}, {"text": "money line"}],
+    )
+    instance_id = _june_instance(schedule_id)
+    harness.use_payload(two_account_payload([OUT_ROW], [IN_ROW]))
+    harness.sync(connection_id)
+    _nightly()
+    ((match_id, state, _),) = _matches(migrated_engine, instance_id)
+    with migrated_engine.connect() as conn:
+        reason = conn.execute(
+            text("SELECT review_reason FROM matches WHERE id = :m"), {"m": match_id}
+        ).scalar_one()
+    assert (state, reason) == ("proposed", "recommend")
+
+
+def test_an_undone_match_with_a_linked_transfer_is_not_made_again(
+    harness: Harness, client: TestClient, migrated_engine: Engine
+) -> None:
+    harness.use_payload(two_account_payload([], []))
+    connection_id = harness.connect_and_map_both()
+    schedule_id = _transfer_schedule(client, name="College fund")
+    instance_id = _june_instance(schedule_id)
+    harness.use_payload(two_account_payload([OUT_ROW], [IN_ROW]))
+    harness.sync(connection_id)
+    _nightly()
+    ((match_id, state, _),) = _matches(migrated_engine, instance_id)
+    assert state == "confirmed"
+    undone = client.post(f"/matching/{match_id}/unmatch")
+    assert undone.status_code == 200, undone.text
+    reopened = undone.json()["recreated_expected_id"]
+
+    def _live() -> list[tuple[str, str, str]]:
+        return [m for m in _matches(migrated_engine, reopened) if m[1] != "rejected"]
+
+    for _ in range(2):
+        _nightly()
+        assert _live() == []
+    # Unlinked and paired again, the two bank rows are still not this one's.
+    merged = _transfer_row(client)["id"]
+    unlinked = client.post(f"/transactions/{merged}/unlink-transfer")
+    assert unlinked.status_code == 200, unlinked.text
+    outgoing, incoming = unlinked.json()["resurrected_ids"]
+    # Nor is either of them alone.
+    _nightly()
+    assert _live() == []
+    again = client.post(
+        "/matching/confirm-transfer", json={"outgoing_id": outgoing, "incoming_id": incoming}
+    )
+    if again.status_code != 200:
+        again = client.post(
+            "/matching/confirm-transfer", json={"outgoing_id": incoming, "incoming_id": outgoing}
+        )
+    assert again.status_code == 200, again.text
+    _nightly()
+    assert _live() == []
+
+
 @pytest.mark.parametrize("override", [False, True])
 def test_an_override_to_the_bank_amount_makes_the_instance_vouch(
     harness: Harness, client: TestClient, migrated_engine: Engine, override: bool
 ) -> None:
-    """#350 + decision 65: an instance vouches only for exactly its amount, so
-    an estimate that is off links nothing — and overriding the instance to
+    """#350 + decision 65: a fixed instance vouches only for exactly its
+    amount, so one that is off links nothing — and overriding the instance to
     the amount the statement says (the leg of the schedule account, both legs
     moving) is what lets the bank pair link with ``schedule:<id>`` and
     settle it."""
@@ -738,7 +840,8 @@ def test_a_held_leg_skips_categorization_and_links_through_a_description_edit(
 
     harness.use_payload(two_account_payload([], []))
     connection_id = harness.connect_and_map_both()
-    schedule_id = _transfer_schedule(client, name=schedule_name)
+    named = {"payee": schedule_name} if day1_state == "confirmed" else {}
+    schedule_id = _transfer_schedule(client, name=schedule_name, **named)
     instance_id = _june_instance(schedule_id)
 
     # Day 1: the first leg lands uncategorized; the nightly job holds it.
@@ -746,10 +849,8 @@ def test_a_held_leg_skips_categorization_and_links_through_a_description_edit(
     harness.sync(connection_id)
     _nightly()
     ((first_match, state, held_row),) = _matches(migrated_engine, instance_id)
-    assert state == "proposed"
-    if day1_state == "confirmed":
-        response = client.post(f"/matching/{first_match}/confirm")
-        assert response.status_code == 200, response.text
+    # A certain first leg settles on its own (decision 422).
+    assert state == day1_state
     correction = client.patch(f"/transactions/{held_row}", json={"payee": "Revised description"})
     assert correction.status_code == 200, correction.text
 

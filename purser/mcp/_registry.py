@@ -90,8 +90,8 @@ def _require(check: Any, needed: str) -> Principal:
 
 # Keep the legacy error code for an unapproved device grant.
 BROWSER_ONLY = (
-    "browser_sign_in_required: do this in Purser's web app, signed in from a browser: "
-    "this device cannot administer Purser, create API tokens or sign in another device"
+    "browser_sign_in_required: this device is not approved for administrative actions. "
+    "Sign in again to approve your role on this device, or use Purser's web app in a browser"
 )
 
 
@@ -109,6 +109,15 @@ def _token_row(session: Session, principal: Principal) -> Any:
 
 def _amount(value: Decimal | None) -> str | None:
     return str(value) if value is not None else None
+
+
+def _bank_text_out(token: Any, outcome: dict[str, Any] | None) -> dict[str, Any]:
+    """What a match answers about the bank's text (#1622): the text to offer
+    when the schedule does not look for it, nothing when there is none. It is
+    the ledger's text, so a token that cannot read does not get it."""
+    if outcome is None or outcome["offer"] is None or not security.can_read(token.scopes):
+        return {}
+    return {"bank_text": {"schedule_id": str(outcome["schedule_id"]), "offer": outcome["offer"]}}
 
 
 def _database_refusal(exc: Exception) -> str:

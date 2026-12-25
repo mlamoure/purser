@@ -6,8 +6,9 @@ append-only ``share_movements`` table: its kind (``buy``, ``sell``,
 quantity, the price, the provider's cash amount and its fees as separate
 evidence (the Sandbox spike saw a trade's amount without its fee), both dates
 and the security. They are facts, not ``position_events`` (decision 88), and
-nothing in this slice reads them for a balance: the rebuilt history of slice 3
-does.
+no balance or share count reads them. Investment performance reads the
+transfers in and out, and the cancellations, to count shares that moved with
+no cash as money added or withdrawn (``investments.series``, decision 343).
 
 Identity is the keyed hash of ``plaid-movement|<Plaid's row id>``, UNIQUE, so
 a re-import, a repeated full-window pull or an archive replay adds nothing.
@@ -135,7 +136,8 @@ def cash_row_id(session: Session, movement: ShareMovement) -> uuid.UUID | None:
     bank line Plaid's id gives (followed through corrections, a void's
     successor and a purge and replay, which re-land the line under the same
     identity), or None when no cash row was imported (none carried cash, it
-    waits) or the line is voided. What slice 3 reads."""
+    waits) or the line is voided. Nothing outside the tests
+    reads it."""
     from purser import lineage, voids
     from purser.models import Transaction
 

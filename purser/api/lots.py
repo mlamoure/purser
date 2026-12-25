@@ -1294,7 +1294,7 @@ class LotImportBody(BaseModel):
         default=None,
         description="The order of slashed dates; YYYY-MM-DD always reads. Default: read "
         "from the file, where a part above 12 is the day; a file whose dates do not "
-        "settle it is a 422 asking for date_format.",
+        "show it is a 422 asking for date_format.",
     )
     symbol: str | None = Field(
         default=None,

@@ -200,7 +200,7 @@ describe("Settings, Rules: grouped, transfer rules as sentences (decision 241)",
     await rowAction(user, await screen.findByRole("listitem", { name: /Link transfers between/ }), "Show its links");
     const rows = await screen.findAllByRole("row");
     expect(rows[1]).toHaveTextContent("Linked as a transfer");
-    expect(rows[2]).toHaveTextContent("Settled a split entry");
+    expect(rows[2]).toHaveTextContent("Matched to a split entry");
     await user.click(within(rows[1]).getByRole("button", { name: "Unlink" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/unlink-transfer", {
       params: { path: { tx_id: "t-2" } },

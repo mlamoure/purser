@@ -262,6 +262,38 @@ describe("AccountHeader (#824)", () => {
     });
   });
 
+  it("adds and removes a favorite with the star beside the name (#1580)", async () => {
+    mockApi({ "PATCH /accounts/{account_id}": ok(accountOut()) });
+    const { user, unmount } = renderWithProviders(<AccountHeader account={accountOut({ name: "Everyday" })} />);
+    const add = screen.getByRole("button", { name: "Add to favorites" });
+    expect(add).toHaveAttribute("aria-pressed", "false");
+    expect(add.querySelector("svg")).toHaveAttribute("fill", "none");
+    expect((await hoverTip(add)).textContent).toBe("Add to favorites");
+    // Beside the heading, not in it.
+    expect(screen.getByRole("heading", { level: 1 })).not.toContainElement(add);
+    expect(screen.getByRole("heading", { level: 1 })).toHaveTextContent(/^Everyday$/);
+    await user.click(add);
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
+      params: { path: { account_id: "a-1" } },
+      body: { favorite: true },
+    });
+    unmount();
+    // A closed account has one too.
+    const view = renderWithProviders(
+      <AccountHeader
+        account={accountOut({ favorite_at: "2026-12-24T12:00:00Z", closed_at: "2026-12-01T00:00:00Z" })}
+      />,
+    );
+    const remove = screen.getByRole("button", { name: "Remove from favorites" });
+    expect(remove).toHaveAttribute("aria-pressed", "true");
+    expect(remove.querySelector("svg")).toHaveAttribute("fill", "currentColor");
+    await view.user.click(remove);
+    expect(apiMock.PATCH).toHaveBeenLastCalledWith("/accounts/{account_id}", {
+      params: { path: { account_id: "a-1" } },
+      body: { favorite: false },
+    });
+  });
+
   it("closes with a balancing category, from the Close… panel", async () => {
     mockApi({
       "GET /categories": ok([]),

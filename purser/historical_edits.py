@@ -408,7 +408,7 @@ def _inspect(session: Session, anchor: UID, edit: HistoricalEditIn) -> Impact:
                 or len(held_ids) != 1
                 or held_ids & result.remove.keys()
             ):
-                raise ledger.LedgerError("a new backing ID can settle only one line")
+                raise ledger.LedgerError("a new backing ID can match only one line")
     return result
 
 
@@ -487,6 +487,10 @@ def _correct(
         if edit and not (edit.lines or edit.category or edit.amount is not None)
         else None,
         action="transaction.historical_correction",
+        audit_extra={
+            "category_selected": bool(edit and edit.category),
+            **({"payee_selected": True} if edit and edit.payee is not None else {}),
+        },
     )
     # The linked bank originals follow the corrected transfer/split, so the
     # existing unlink operation can still restore them on their bank dates.
@@ -811,7 +815,6 @@ def _apply_changes(
                 head_id=edited.id,
                 account_id=own.account_id,
                 prior_status="posted",
-                reason="other",
                 note="Absorbed into a corrected transaction",
                 content_hash=voids._bank_hash(session, row),
                 created_by=token.id,
@@ -1280,6 +1283,9 @@ def _undo(session: Session, edit_id: UID, token: ApiToken) -> dict[str, Any]:
                     restoring="void_id" in step,
                     origin=core.Origin(old.origin),
                     action="transaction.undo_historical_correction",
+                    # The row whose state this gives back: how its category
+                    # was chosen is read there, not on the edit undone.
+                    audit_extra={"original_id": str(old.id)},
                 )
                 head.entered_on = old.entered_on
                 for child in children:
@@ -1418,7 +1424,7 @@ def edit_settled_split(
     impact = _inspect(session, tx.id, edit)
     if impact.remove:
         raise splits.SplitError(
-            f"this change affects a settlement: unmerge it first, or review and "
+            f"this change affects a match: unmerge it first, or review and "
             f"save it atomically with POST /transactions/{tx.id}/edit-preview"
         )
     own = splits.own_leg(tx)

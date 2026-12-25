@@ -133,13 +133,13 @@ able to explain, and leaves it off the rest to stay inside its budget.
 An estimated amount is a point taken from history, and history varies. So an
 event whose amount a schedule estimates — a rolling average, the last
 amount, or a card payment's current balance — also carries a `range`: the
-lowest and highest of the schedule's six newest settled amounts together
+lowest and highest of the schedule's six newest matched amounts together
 with the event's own amount, so the point always sits inside. A card
 payment's range is its past payments together with the card's current
 balance (not the balance's swing from zero to its peak over a cycle). A
 later month of a card payment sized from its statement cycle ranges over the
 past statements it averages. It
-needs at least two settled amounts that differ; a fixed amount, an amount
+needs at least two matched amounts that differ; a fixed amount, an amount
 you overrode, and a recorded card statement have no range, because nothing
 about them is uncertain.
 
@@ -206,28 +206,26 @@ a dashed line that steps on the days money moves. Today's point is the
 starting balance the account header shows, so the line is continuous; the
 events due today or overdue are the step at Today.
 
-Each day with scheduled transactions has a mark in a row under the dates
-and, unless the window is too long for the days to stand apart (under 2 px
-a day, as with a year of forecast), a ring on the forecast line. A vertical
-guide line follows the pointer, and the pointer snaps to a scheduled day
-when it comes within about 12 px of one, so you need not land on the exact
-day. The day's card lists its scheduled transactions by payee, with the
-description under the payee when it says something else, the amount signed
-as the register shows it, and the balance after them. Click a day that has
-a card (or press Enter on it) to keep the card open while you move away;
-Esc or a click anywhere else closes it. On a touch screen the card stays
-after you lift your finger, and dragging moves it along the line. With the
-chart focused, the arrow keys move a day at a time and `[` and `]` jump to
-the previous or next scheduled day; a screen reader hears the card's text.
+Each day with scheduled transactions has a mark in a row under the dates. A
+vertical guide line follows the pointer, and the pointer snaps to a
+scheduled day when it comes within about 12 px of one, so you need not land
+on the exact day. The day's card lists its scheduled transactions by payee,
+with the description under the payee when it says something else, the amount
+signed as the register shows it, and the balance after them. Click a day
+that has a card (or press Enter on it) to keep the card open while you move
+away; Esc or a click anywhere else closes it. On a touch screen the card
+stays after you lift your finger, and dragging moves it along the line. With
+the chart focused, the arrow keys move a day at a time and `[` and `]` jump
+to the previous or next scheduled day; a screen reader hears the card's
+text.
 
 A legend under the chart names what it draws, and each key explains itself
 when you hover or focus it: **Balance** (or **Amount owed**), **Forecast**
 with how many scheduled transactions it follows (**No scheduled
-transactions** when there are none and the line is flat), **Estimate
-range** when estimated amounts shade a band, and, when a bill's match waits
-for you, **1 match to confirm**, which opens Needs attention. When estimates
-at the edge of their range could take the balance under its minimum (or
-zero), a warning line says **Could dip to ... on ...**.
+transactions** when there are none and the line is flat), and **Estimate
+range** when estimated amounts shade a band. When estimates at the edge of
+their range could take the balance under its minimum (or zero), a warning
+line says **Could dip to ... on ...**.
 
 Two ranges are chosen separately: **History** (1M, 3M, 6M, YTD, 1Y, 5Y,
 10Y, All; only the windows the account's history covers) is how far back to

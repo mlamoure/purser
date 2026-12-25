@@ -545,10 +545,10 @@ class TestMcpServer:
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
     ) -> None:
         """#353: an agent can rename a real account. Only the display name,
-        description and hidden flag change; the path, which outside
+        description, hidden and favorite (#1580) flags change; the path, which outside
         integrations map accounts by, stays exactly where it was."""
         (account,) = [a for a in client.get("/accounts").json() if a["path"] == "assets.checking"]
-        renamed, listing, shown = _mcp_call(
+        renamed, favored, listing, shown, described, plain = _mcp_call(
             live_server.url,
             seeded_tokens["operator"],
             [
@@ -561,8 +561,11 @@ class TestMcpServer:
                         "hidden": True,
                     },
                 ),
+                ("update_account", {"account": "assets.checking", "favorite": True}),
                 ("list_accounts", {"include_balances": False}),
                 ("update_account", {"account": account["id"], "hidden": False}),
+                ("describe", {}),
+                ("update_account", {"account": account["id"], "favorite": False}),
             ],
         )
         assert renamed == {
@@ -571,16 +574,24 @@ class TestMcpServer:
             "name": "Everyday Checking",
             "type": "checking",
             "hidden": True,
+            "favorite": False,
             "min_balance": None,
         }
+        assert favored == {**renamed, "favorite": True}
         (listed,) = [a for a in listing["result"] if a["id"] == account["id"]]
-        assert (listed["path"], listed["name"], listed["hidden"]) == (
+        assert (listed["path"], listed["name"], listed["hidden"], listed["favorite"]) == (
             "assets.checking",
             "Everyday Checking",
             True,
+            True,
         )
+        assert {a["path"]: a["favorite"] for a in listing["result"] if a["favorite"]} == {
+            "assets.checking": True
+        }
         # A UUID reference works too, and only the field sent changes.
-        assert shown == {**renamed, "hidden": False}
+        assert shown == {**favored, "hidden": False}
+        assert [a["path"] for a in described["accounts"] if a["favorite"]] == ["assets.checking"]
+        assert plain == {**shown, "favorite": False}
         stored = client.get(f"/accounts/{account['id']}").json()
         assert (stored["path"], stored["name"], stored["description"]) == (
             "assets.checking",
@@ -589,7 +600,11 @@ class TestMcpServer:
         )
         # Audited twice, like every MCP write: the change row and the call row.
         changes = client.get("/audit", params={"action": "account.update"}).json()["items"]
-        first = next(c for c in changes if c["before_after"]["after"]["hidden_at"] is not None)
+        # Newest first: the favorite was set in the change after the first.
+        first, starred = changes[-1], changes[-2]
+        assert first["before_after"]["after"]["hidden_at"] is not None
+        assert first["before_after"]["before"]["favorite_at"] is None
+        assert starred["before_after"]["after"]["favorite_at"] is not None
         assert first["before_after"]["before"]["name"] == "Checking"
         assert first["before_after"]["after"]["name"] == "Everyday Checking"
         calls = client.get("/audit", params={"action": "mcp.update_account"}).json()["items"]

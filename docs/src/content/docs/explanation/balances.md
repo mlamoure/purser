@@ -101,7 +101,8 @@ proposes the kind from the same words of the bank's name that propose the type
 They describe the account and group it on screen: when your investment
 accounts sit in more than one group, the sidebar, the Accounts page and the
 Overview list them under **Brokerage**, **Retirement** and **Other**, each with
-its subtotal, and the **Investments** page groups them the same way. None of
+its subtotal and its [favorites](../../explanation/api-first/#favorite-accounts)
+first, and the **Investments** page groups them the same way. None of
 them changes a balance, a holding's value or net worth.
 
 ## Two bases, deliberately different
@@ -172,7 +173,7 @@ Reconciling an account posts one adjustment for the difference between a
 statement balance and the register on that date, and records it. It compares
 against the same chain-head rows the running balance uses, on a basis you
 choose: posted rows only, or posted plus pending. Nothing re-checks it
-afterwards (decision 215): a later write moves the balance like any other, and
+afterwards: a later write moves the balance like any other, and
 voiding the adjustment undoes the reconciliation. Manual brokerage accounts
 require `component: "cash"` and reconcile only cash, excluding securities and
 unvested awards; share price changes never move cash. See

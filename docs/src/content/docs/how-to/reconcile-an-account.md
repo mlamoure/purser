@@ -210,10 +210,9 @@ Voiding keeps the history cleaner.
 
 ### Undo a reconciliation
 
-To take a reconciliation back, void its adjustment (reason `other`, with a
-note). The balance on its date moves back by the adjustment, and the
-reconciliation no longer counts for `last_reconciled_on`. Restore undoes the
-void. Reconciling the same date again afterwards posts whatever difference
+To take a reconciliation back, void its adjustment. The balance on
+its date moves back by the adjustment, and the reconciliation no longer
+counts for `last_reconciled_on`. Restore undoes the void. Reconciling the same date again afterwards posts whatever difference
 remains. A reconciliation that posted nothing has nothing to undo.
 
 A house's or a loan's adjustment is a change in its value: undo it with
@@ -282,4 +281,4 @@ of an amount owed. Here too, never flip the sign yourself.
 
 The design and its trade-offs are in
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-section 3.7 and decisions 61, 215 and 393.
+section 3.7.

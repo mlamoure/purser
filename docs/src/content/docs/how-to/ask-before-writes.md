@@ -21,7 +21,7 @@ token you no longer trust.
 ## Turn it on
 
 1. Sign in to Purser as an administrator and open **Settings -> Agents & API
-   -> Ask me before**, the last tab.
+   -> Ask me before**.
 2. Under **Ask me before**, choose:
    - **Off** (the default): Purser never asks; agents work as they always
      have.

@@ -1973,6 +1973,55 @@ describe("Account register: adding a transaction by hand (#824)", () => {
     expect(screen.queryByRole("form", { name: "Add transaction" })).not.toBeInTheDocument();
   });
 
+  describe("a payee taken from the list (#1591, decision 435)", () => {
+    const listed = (payee: string, category: string | null) =>
+      ({ payee, count: 4, last_used: "2026-11-02", category });
+    const PAYEES = { "GET /payees": ok({ items: [listed("Book Shop", "expenses.groceries"), listed("Book Fair", null)] }) };
+    async function openForm() {
+      const { user } = register(accountOut({ connection_id: "conn-9" }), [], undefined, PAYEES);
+      await user.click(await screen.findByRole("button", { name: "Add transaction" }));
+      const form = within(screen.getByRole("form", { name: "Add transaction" }));
+      await form.findByRole("option", { name: "Groceries" });
+      const payee = form.getByLabelText("Payee (optional)");
+      const take = async (name: string) => {
+        await user.clear(payee);
+        await user.type(payee, "book");
+        await user.click(await screen.findByRole("option", { name }));
+      };
+      return { user, form, payee, take, category: form.getByLabelText("Category or account") };
+    }
+
+    it("fills the category it was last given, which saves with it", async () => {
+      const { user, form, take, category } = await openForm();
+      await take("Book Shop");
+      expect(category).toHaveValue("expenses.groceries");
+      await user.type(form.getByLabelText("Amount"), "12.00");
+      await user.click(form.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(apiMock.POST).toHaveBeenCalledWith("/transactions", {
+          body: expect.objectContaining({ payee: "Book Shop", category: "expenses.groceries" }),
+        }),
+      );
+    });
+
+    it("never replaces a category the person chose", async () => {
+      const { user, take, category } = await openForm();
+      await user.selectOptions(category, "Transfer to Wallet");
+      await take("Book Shop");
+      expect(category).toHaveValue("[assets.wallet]");
+    });
+
+    it("takes the filled category back once the field names another payee", async () => {
+      const { user, take, payee, category } = await openForm();
+      await take("Book Shop");
+      await take("Book Fair");
+      expect(category).toHaveValue("");
+      await take("Book Shop");
+      await user.type(payee, " annex");
+      expect(category).toHaveValue("");
+    });
+  });
+
   it("reads a save's transfer candidates as the register's list entries (#1229)", () => {
     const [entry] = savedCandidates(
       {
@@ -2543,7 +2592,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     expect(within(transfer).queryByText("waiting for its bank row")).not.toBeInTheDocument();
     // A waiting split entry is tagged by its own state.
     const split = document.getElementById("transaction-tx-split")!;
-    expect(within(split).getByText("waiting for its bank row")).toHaveTextContent(/settles the entry/);
+    expect(within(split).getByText("waiting for its bank row")).toHaveTextContent(/matches it to the entry/);
   });
 
   it("keeps each row's actions in Upcoming", async () => {
@@ -2584,6 +2633,36 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     // The register reads again, and the confirmation closes.
     await waitFor(() => expect(pageQueries().length).toBeGreaterThan(before));
     expect(screen.queryByRole("group", { name: "Mark Example Allowance paid" })).not.toBeInTheDocument();
+  });
+
+  it("finds the bank row of a transfer whose other account has a feed, and never posts it (#1609)", async () => {
+    const savings = accountOut({ id: "a-2", name: "Savings", path: "assets.savings", type: "savings", connection_id: "conn-1" });
+    const transfer = row({
+      id: "tx-move", payee: null, schedule_id: "s-1", origin: "rule", account_path: "assets.wallet",
+      is_transfer: true, transfer_account_path: savings.path, category_path: null,
+    });
+    const { user } = register(CASH, [transfer], "/accounts/a-3?status=upcoming", {
+      "GET /accounts": ok([CASH, savings]),
+      "GET /expected/{transaction_id}/candidates": ok({
+        transaction_id: "tx-move", days: 10, automatic_days: 10, wider_days: 30, truncated: false,
+        rows: [{
+          transaction_id: "tx-bank", account_id: savings.id, account_name: savings.name, date: "2026-11-05",
+          amount: "55.0000", payee: "Example Deposit", description: null, status: "posted",
+          days_apart: 0, amount_difference: "0.0000", in_automatic_window: true,
+        }],
+      }),
+      "POST /expected/{transaction_id}/link": ok({}),
+    });
+    await screen.findByText(`Transfer to ${savings.name}`, { selector: "span" });
+    await user.click(screen.getByRole("button", { name: /^More actions for/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "Mark paid" }));
+    await user.click(await screen.findByRole("button", { name: /Example Deposit/ }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/expected/{transaction_id}/link", {
+        params: { path: { transaction_id: "tx-move" } },
+        body: { posted_id: "tx-bank" },
+      }),
+    );
   });
 
   it("still asks which bank row paid on an account with a feed", async () => {
@@ -2677,8 +2756,6 @@ describe("Void and restore (#637, decision 174)", () => {
       void: {
         void_id: "v-1",
         original_id: "tx-dup",
-        reason: "duplicate",
-        duplicate_of: "tx-first",
         note: null,
         amount: "-12.9900",
         prior_status: "posted",
@@ -2688,41 +2765,23 @@ describe("Void and restore (#637, decision 174)", () => {
       ...over,
     });
 
-  it("voids a duplicate naming the row it repeats", async () => {
-    const original = bankRow({ id: "tx-first", date: "2026-11-04", description: "STREAMCO" });
+  it("voids with a plain confirm, no reason and no note needed (#1574)", async () => {
     mockApi({
       "GET /categories": ok([]),
       "GET /accounts": ok([]),
-      "GET /transactions": ok({
-        items: [original, bankRow(), bankRow({ id: "tx-other", amount: "-13.9900" })],
-        total: 3,
-        limit: 50,
-        offset: 0,
-      }),
       "POST /transactions/{tx_id}/void": ok({}),
     });
     const { user } = renderRow(bankRow());
     await chooseRowAction(user, "Streamco", "Void…");
     const form = screen.getByRole("form", { name: "Void this transaction" });
-    const submit = within(form).getByRole("button", { name: "Void" });
-    expect(submit).toBeDisabled(); // a duplicate names its row first
-    const picker = within(form).getByRole("combobox", { name: "The row it duplicates" });
-    // Only the same amount, never the row itself.
-    await waitFor(() => expect(within(picker).getAllByRole("option")).toHaveLength(2));
-    await user.selectOptions(picker, "tx-first");
-    await user.click(submit);
+    expect(within(form).queryByRole("combobox")).not.toBeInTheDocument();
+    await user.click(within(form).getByRole("button", { name: "Void" }));
     await waitFor(() =>
       expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/void", {
         params: { path: { tx_id: "tx-dup" } },
-        body: { reason: "duplicate", dry_run: false, duplicate_of: "tx-first" },
+        body: { dry_run: false },
       }),
     );
-    const search = apiMock.GET.mock.calls.find(([path]) => path === "/transactions");
-    expect(search?.[1]?.params?.query).toMatchObject({
-      account: "assets.checking",
-      start: "2026-10-29",
-      end: "2026-11-12",
-    });
   });
 
   it("offers Void… right after Split… in the row's menu", async () => {
@@ -2733,25 +2792,21 @@ describe("Void and restore (#637, decision 174)", () => {
     expect(items.map((i) => i.textContent)).toEqual(["Edit transaction…", "Find transfer…", "Split…", "Void…"]);
   });
 
-  it("needs a note for another reason, and shows the server's refusal", async () => {
+  it("sends an optional note, and shows the server's refusal", async () => {
     mockApi({
       "GET /categories": ok([]),
       "GET /accounts": ok([]),
-      "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
-      "POST /transactions/{tx_id}/void": fail(422, "this row settles expected e-1: reject proposal m-1 first, then void it"),
+      "POST /transactions/{tx_id}/void": fail(422, "this row is matched to e-1: reject proposal m-1 first, then void it"),
     });
     const { user } = renderRow(bankRow());
     await chooseRowAction(user, "Streamco", "Void…");
     const form = screen.getByRole("form", { name: "Void this transaction" });
-    await user.selectOptions(within(form).getByRole("combobox", { name: "Why it should not count" }), "other");
-    const submit = within(form).getByRole("button", { name: "Void" });
-    expect(submit).toBeDisabled();
-    await user.type(within(form).getByRole("textbox", { name: "Why (required)" }), "test charge");
-    await user.click(submit);
+    await user.type(within(form).getByRole("textbox", { name: "Note (optional)" }), "test charge");
+    await user.click(within(form).getByRole("button", { name: "Void" }));
     expect(await screen.findByText(/reject proposal m-1 first/)).toBeInTheDocument();
     expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/void", {
       params: { path: { tx_id: "tx-dup" } },
-      body: { reason: "other", dry_run: false, note: "test charge" },
+      body: { dry_run: false, note: "test charge" },
     });
   });
 
@@ -2783,7 +2838,7 @@ describe("Void and restore (#637, decision 174)", () => {
     });
     const { user } = renderRow(voidedRow());
     expect(screen.getByText("VOID")).toBeInTheDocument();
-    expect(screen.getByText("Voided: duplicate")).toBeInTheDocument();
+    expect(screen.getByText("Voided")).toBeInTheDocument();
     expect(screen.getByText(/was/)).toHaveTextContent("12.99");
     expect(screen.queryByRole("combobox")).not.toBeInTheDocument(); // no category to pick
     await user.click(screen.getByRole("button", { name: "More actions for Streamco" }));
@@ -2795,14 +2850,12 @@ describe("Void and restore (#637, decision 174)", () => {
     });
   });
 
-  it("shows a voided row's note with its reason", () => {
+  it("shows a voided row's note in the tooltip of its Voided tag", async () => {
     mockApi({ "GET /categories": ok([]), "GET /accounts": ok([]) });
-    renderRow(
-      voidedRow({
-        void: { ...voidedRow().void!, reason: "other", duplicate_of: null, note: "test charge" },
-      }),
-    );
-    expect(screen.getByText("Voided: test charge")).toBeInTheDocument();
+    const { user } = renderRow(voidedRow({ void: { ...voidedRow().void!, note: "test charge" } }));
+    expect(screen.queryByText("test charge")).not.toBeInTheDocument();
+    await user.hover(screen.getByText("Voided"));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("test charge");
   });
 
   it("offers Restore on a voided pending, which is a void row (#637 review)", async () => {
@@ -2818,8 +2871,6 @@ describe("Void and restore (#637, decision 174)", () => {
         void: {
           void_id: "v-2",
           original_id: "tx-pend",
-          reason: null,
-          duplicate_of: null,
           note: null,
           amount: "-40.0000",
           prior_status: "pending",

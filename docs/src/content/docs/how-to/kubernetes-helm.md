@@ -67,8 +67,8 @@ start until the admin account exists (the same code in each):
 kubectl logs deploy/purser-api | grep setup_code
 ```
 
-Once setup is complete, [choose a Purser app](../clients/). To try the
-Linux early preview, make sure your desktop can reach the server over
+Once setup is complete, [choose a Purser app](../clients/). To use
+Purser for Linux, make sure your desktop can reach the server over
 HTTPS. The port-forward above provides browser access only.
 
 ## Postgres: external or bundled

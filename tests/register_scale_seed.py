@@ -40,6 +40,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
 
+import pytest
 from sqlalchemy import insert, text
 from sqlalchemy.orm import Session
 
@@ -468,6 +469,7 @@ def seed(
     others: int = 20,
     small: int = 1_500,
     fetches_per_day: int = FETCHES_PER_DAY,
+    payee_names: int = 200,
 ) -> Seeded:
     start = today() - timedelta(days=DAYS)
     feed_start = today() - timedelta(days=FEED_DAYS)
@@ -501,7 +503,7 @@ def seed(
     spending = _category(session, "expenses.bench_spending", "category_expense")
     pay = _category(session, "income.bench_pay", "category_income")
     uncategorized = _category(session, UNCATEGORIZED_EXPENSE, "category_expense")
-    payees = [resolve_payee(session, f"Synthetic Merchant {i}").id for i in range(200)]
+    payees = [resolve_payee(session, f"Synthetic Merchant {i}").id for i in range(payee_names)]
     session.flush()
 
     # A fifth of each checking account is file history; the transfers and
@@ -600,18 +602,29 @@ def add_splits(client: Any, account: Account, *, every: int = 8, account_line: s
             .order_by(Transaction.date.desc(), Transaction.id)
         ).all()
     made = 0
-    for i, (stable_id, amount) in enumerate(rows[::every]):
-        amount = Decimal(amount)
-        half = (amount / 2).quantize(Decimal("0.01"))
-        second = f"[{account_line}]" if i % 3 == 0 else "expenses.bench_spending"
-        response = client.put(
-            f"/transactions/{stable_id}/split",
-            json={
-                "lines": [
-                    {"category": "expenses.bench_spending", "amount": str(half)},
-                    {"category": second, "amount": str(amount - half)},
-                ]
-            },
-        )
-        made += response.status_code == 200
+    # Each split's commit would recompute a year of every account's running
+    # balances: nine tenths of the seeding time. The dirty cursor keeps the
+    # earliest date instead, and one recompute at the end stores the same rows.
+    with pytest.MonkeyPatch.context() as held:
+        held.setattr(balances, "recompute_running", lambda session: None)
+        for i, (stable_id, amount) in enumerate(rows[::every]):
+            made += _split(client, stable_id, Decimal(amount), account_line if i % 3 == 0 else None)
+    with db.get_sessionmaker()() as session:
+        balances.recompute_running(session)
+        session.commit()
     return made
+
+
+def _split(client: Any, stable_id: uuid.UUID, amount: Decimal, account_line: str | None) -> bool:
+    half = (amount / 2).quantize(Decimal("0.01"))
+    second = f"[{account_line}]" if account_line else "expenses.bench_spending"
+    response = client.put(
+        f"/transactions/{stable_id}/split",
+        json={
+            "lines": [
+                {"category": "expenses.bench_spending", "amount": str(half)},
+                {"category": second, "amount": str(amount - half)},
+            ]
+        },
+    )
+    return bool(response.status_code == 200)

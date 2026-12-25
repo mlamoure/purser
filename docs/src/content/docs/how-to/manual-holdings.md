@@ -61,8 +61,9 @@ curl -X POST https://purser.example.com/accounts \
   there (all of them, for a feed that sends only cash). The sync result counts
   what it ended (`manual_period_tombstones`), and the audit log records it as
   `account.manual_period_end`. The history entered in Purser before stays, and so
-  do your positions and their events, read-only, until the account is
-  switched to manual again. Unmapping or closing the account before that sync
+  do your positions and their events. Until the account is switched to manual
+  again Purser records no purchase, sale, count or transfer there; you can
+  still record a stock split and import or edit lots. Unmapping or closing the account before that sync
   ends the period the same day; remapping it onto another feed account does
   not (that mapping's first sync ends it). If no sync of the account arrives
   for the price staleness threshold (7 days by default), the daily price job
@@ -355,8 +356,8 @@ does not dip. A link takes only the row that holds exactly
 this sale's cash: its net proceeds to the cent (so give the price, and the
 fees that produced the bank's figure), dated from the trade to five days after
 the next business day (`settle_on` does not widen a link's window), and matched
-to no bill. Any other row is refused (422). When the row's bank line settles a
-bill, the refusal names the match: reject it if it is a proposal, unmatch it if
+to no bill. Any other row is refused (422). When the row's bank line has a match
+with a bill, the refusal names it: reject it if it is a proposal, unmatch it if
 it is confirmed, then link.
 
 If the row is a different payment that merely has the same amount, record the
@@ -564,7 +565,7 @@ shares (from a week before each position's first day, so a weekend start
 gets the Friday close) that the provider has not answered yet, including
 positions you have closed, and later only what is new. It also fetches, for
 performance, every ticker a SimpleFIN account holds (over the dates it held
-it) and the benchmarks; it asks for these after the symbols that value your
+it), the benchmarks and the class ETFs a target mix needs; it asks for these after the symbols that value your
 holdings today, so a provider's daily or hourly limit only ever delays them.
 Besides the close, Purser keeps each day's total return as the provider
 states it (from its split- and dividend-adjusted close), which performance
@@ -863,7 +864,8 @@ Purser estimates no tax: your broker's 1099-B is the record to file from.
 
 A brokerage account's own page opens on the same **Holdings** tab, scoped to
 that account, under its value chart: its securities, total gain and cash,
-then the table, in any of the three column sets, with **As of**. Its value
+then the table, in any of the column sets ([your own](#choose-your-columns)
+included), with **As of**. Its value
 chart also draws the dashed **Starting value plus money added**, the gap
 labelled with the gain. **Performance** is the Investments Performance tab
 for that account, broken down by holding with a **Cash and other** row, or
@@ -880,8 +882,8 @@ benchmark's) or **My value** over the period, with a ring on each day you
 bought or sold, and shows the security's return, the benchmark's and how far
 ahead or behind the security is, your gain on it (after what you put in;
 point at it for what it paid out to cash) and your return since you first
-held it. A holding entered in Purser also lists its lots, each with its
-unrealized gain, its total return and the benchmark's over the same days,
+held it. The page also lists the holding's lots (for a holding from the
+feed, once its lots are imported), each with its unrealized gain, its total return and the benchmark's over the same days,
 and, with equity awards, its vest schedule.
 
 ### Choose your columns

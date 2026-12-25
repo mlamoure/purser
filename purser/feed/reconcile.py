@@ -345,8 +345,8 @@ def reconcile_vanished_pendings(
     found, else flagged with a ``pending.vanished`` event.
 
     ``masked_pending_ids`` identifies receipts that the bank still lists as
-    pending with masked references. A transfer receipt in that set stays in
-    the register and waits for the bank to post it.
+    pending with masked references. A receipt in that set stays in the
+    register and waits for the bank to post it.
 
     Before the account's feed start (decision 40, amended by 207) a pending
     is never voided as vanished: rows dated then are not the feed's, so its
@@ -384,11 +384,7 @@ def reconcile_vanished_pendings(
     vanished = [
         tx
         for tx in (*db_pendings, *receipts, *manually_posted.values())
-        if tx.content_hash not in still_pending_hashes
-        and (
-            tx.id not in masked_pending_ids
-            or (tx.id not in linked and not transfers.is_transfer_shaped(tx))
-        )
+        if tx.content_hash not in still_pending_hashes and tx.id not in masked_pending_ids
     ]
     converted = [tx for tx in vanished if transfers.is_transfer_shaped(tx)]
     # A transfer appears in both registers. Only its originating bank can

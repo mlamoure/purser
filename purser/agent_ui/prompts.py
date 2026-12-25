@@ -26,7 +26,8 @@ def starting_questions() -> dict[str, StartingQuestions]:
     a ``- `` line per question. A kind without the file offers none.
     ``<kind>.<variant>.questions.md`` serves one variant of a kind under
     that key (#1341 2c): a chart by its ``chart``, ``lot.not_in_a_lot`` for
-    a holding's shares in no lot; the popover falls back to the kind's.
+    a holding's shares in no lot and ``lot.over_count`` for lots that hold
+    more than the feed's count; the popover falls back to the kind's.
     ``_many.questions.md`` serves, as ``many``, the questions for a request
     about more than one item."""
     found: dict[str, StartingQuestions] = {}

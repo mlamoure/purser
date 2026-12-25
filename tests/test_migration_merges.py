@@ -54,6 +54,7 @@ NEWER_COLUMNS = (
     ("accounts", "investment_group", "TEXT"),
     ("accounts", "tax_treatment", "TEXT"),
     ("accounts", "lot_method", "TEXT NOT NULL DEFAULT 'fifo'"),  # migration 0131
+    ("accounts", "favorite_at", "TIMESTAMPTZ"),  # migration 0145
 )
 
 

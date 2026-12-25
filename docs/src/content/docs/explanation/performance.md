@@ -9,8 +9,8 @@ the ledger, for all your investment accounts, an account group (Brokerage,
 Retirement, Other), a tax type, one account, a holding or a lot, over any
 period. The `investment_performance` tool and
 `GET /investments/performance` return the same figures, so an agent never does
-the arithmetic. The design is in [DESIGN.md](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-(decisions 322 to 325, 342 to 346 and 374).
+the arithmetic. The design is in
+[DESIGN.md section 8](https://github.com/mlamoure/purser/blob/main/DESIGN.md).
 
 ## The figures
 

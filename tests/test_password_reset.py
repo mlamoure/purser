@@ -1,8 +1,9 @@
-"""Changing and resetting passwords (issue #785, DESIGN decision 164).
+"""Changing and resetting passwords (#785, #1556; DESIGN decisions 164 and 423).
 
 A signed-in person changes their own password; an administrator issues a
-one-time reset code for another user; ``purser reset-password`` issues one on
-the host for anyone, a sole administrator included. The person always types
+one-time reset code for another user, or adds one, who gets the same kind of
+code; ``purser reset-password`` issues one on the host for anyone, a sole
+administrator included. Issuing ends the old password. The person always types
 the new password into Purser's own page. These tests cover every path and
 refusal, the sessions each one ends and keeps, the API tokens they keep,
 throttling, the absence of an email or code oracle, and that no password or
@@ -13,7 +14,7 @@ or an audit row.
 import json
 import logging
 from collections.abc import Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,12 +24,15 @@ from fastapi.testclient import TestClient
 from httpx import Response
 from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.orm import Session
+from starlette.websockets import WebSocketDisconnect
 from typer.testing import CliRunner
 
 from purser.admin import password, routes, setup_code
 from purser.admin.throttle import RESET_IP_MAX_FAILURES, LoginThrottle
 from purser.models import AuditLog, PasswordReset, User
 from tests.conftest import ADMIN_CREDENTIALS, ADMIN_SETUP, now
+from tests.people import add_person
+from tests.test_agent_ui_live import _browser
 from tests.test_login_throttle import FakeClock
 
 MEMBER = {"email": "member@example.com", "password": "member-horse-battery"}
@@ -85,7 +89,7 @@ def admin(app: FastAPI) -> Iterator[TestClient]:
     """The first-run admin, signed in, and a member with a password."""
     with TestClient(app) as c:
         assert c.post("/auth/setup", json=ADMIN_SETUP).status_code == 201
-        assert c.post("/users", json=MEMBER).status_code == 201
+        add_person(**MEMBER)
         yield c
 
 
@@ -201,19 +205,21 @@ class TestChange:
         assert _user(db_session, "sso@example.com").password_hash is None
         sso.close()
 
-    def test_a_change_leaves_an_outstanding_reset_code_valid(
+    def test_nobody_changes_a_password_while_a_code_is_outstanding(
         self, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
-        """Whoever knows the old password (it works until the code is used)
-        cannot kill a reset in progress by changing it."""
+        """Issuing ended the old password, so even a sign-in made without it
+        (a linked SSO identity) cannot change it: the code sets the next one."""
+        from purser.admin import service
+
         code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
-        with _client(app) as someone, _client(app) as person:
-            assert _login(someone, **_creds(MEMBER)).status_code == 200
-            assert _change(someone, MEMBER["password"]).status_code == 200
-            assert db_session.execute(select(PasswordReset)).first()
-            assert _redeem(person, MEMBER["email"], code, "the-persons-own").status_code == 200
-            assert someone.get("/auth/me").status_code == 401
-            assert _login(person, MEMBER["email"], "the-persons-own").status_code == 200
+        raw = service._mint_session(db_session, _user(db_session, MEMBER["email"]), "oidc")
+        db_session.commit()
+        with _client(app) as sso, _client(app) as person:
+            sso.cookies.set("purser_session", raw)
+            assert _change(sso, MEMBER["password"]).status_code == 403
+            assert sso.get("/auth/me").status_code == 200
+            assert _redeem(person, MEMBER["email"], code).status_code == 200
 
 
 def _creds(user: dict[str, str]) -> dict[str, str]:
@@ -264,33 +270,156 @@ class TestAdminIssues:
         assert users[MEMBER["email"]]["password_reset_expires_at"] is not None
         assert users[ADMIN_CREDENTIALS["email"]]["password_reset_expires_at"] is None
 
-    def test_issuing_ends_sessions_but_keeps_the_password_until_redeemed(
+    def test_issuing_ends_the_sessions_and_the_old_password(
         self, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
-        with _client(app) as member:
+        with _client(app) as member, _client(app, ELSEWHERE) as stranger:
             assert _login(member, **_creds(MEMBER)).status_code == 200
             body = _issue(admin, db_session, MEMBER["email"]).json()
             assert body["sessions_ended"] == 1
             assert member.get("/auth/me").status_code == 401
-            # A reset issued by mistake locks no one out.
-            assert _login(member, **_creds(MEMBER)).status_code == 200
-        (row,) = _audit(db_session, "user.password_reset_issued")
+            old = _login(member, **_creds(MEMBER))
+            assert old.status_code == 401
+            # The ordinary refusal: nothing in it says a reset is under way.
+            assert old.text == _login(stranger, "nobody@example.com", "a-wrong-guess").text
+        # Still an account with a password, so another code can be issued.
+        users = {u["email"]: u for u in admin.get("/users").json()}
+        assert users[MEMBER["email"]]["has_password"] is True
+        assert _issue(admin, db_session, MEMBER["email"]).status_code == 201
+        (row, _again) = _audit(db_session, "user.password_reset_issued")
         after = row.before_after["after"]  # type: ignore[index]
         assert after["via"] == "admin" and after["sessions_ended"] == 1
         assert row.actor_token_id is not None
+
+    def test_the_old_password_stays_ended_when_the_code_lapses(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        _issue(admin, db_session, MEMBER["email"])
+        db_session.execute(update(PasswordReset).values(expires_at=now() - timedelta(seconds=1)))
+        db_session.commit()
+        with _client(app) as member:
+            assert _login(member, **_creds(MEMBER)).status_code == 401
+            again = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
+            assert _redeem(member, MEMBER["email"], again).status_code == 200
+
+    def test_api_tokens_and_a_linked_sso_sign_in_survive_a_reset(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        from purser.admin import service
+
+        member = _user(db_session, MEMBER["email"])
+        member.oidc_issuer, member.oidc_subject = "https://idp.example.com", "sub-2"
+        _, token = service.create_token(
+            db_session, user=member, name="my-agent", scopes=["read"], actor_token_id=None
+        )
+        db_session.commit()
+        assert _issue(admin, db_session, MEMBER["email"]).status_code == 201
+        with _client(app) as agent, _client(app) as browser:
+            bearer = {"Authorization": f"Bearer {token}"}
+            assert agent.get("/auth/me", headers=bearer).status_code == 200
+            _, raw = service.login_with_oidc(
+                db_session,
+                issuer="https://idp.example.com",
+                subject="sub-2",
+                email=MEMBER["email"],
+                email_verified=True,
+                display_name=None,
+                allow_provision=False,
+            )
+            db_session.commit()
+            browser.cookies.set("purser_session", raw)
+            assert browser.get("/auth/me").status_code == 200
+
+    def test_issuing_closes_the_members_open_live_socket(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        """An open page returns to sign-in on this close, without a click."""
+        with _client(app) as member:
+            assert _login(member, **_creds(MEMBER)).status_code == 200
+            with member.websocket_connect("/live", headers=_browser(member)) as socket:
+                assert socket.receive_json()["type"] == "ready"
+                assert _issue(admin, db_session, MEMBER["email"]).status_code == 201
+                with pytest.raises(WebSocketDisconnect) as closed:
+                    for _ in range(50):
+                        socket.receive_json()
+                assert closed.value.code == 4401
+
+    def test_redeeming_ends_the_session_the_browser_was_signed_in_with(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        """The browser becomes the code's account, so another tab must not go
+        on as the previous one while its writes carry the new cookie."""
+        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
+        before = _browser(admin)
+        with admin.websocket_connect("/live", headers=before) as socket:
+            assert socket.receive_json()["type"] == "ready"
+            assert _redeem(admin, MEMBER["email"], code).status_code == 200
+            with pytest.raises(WebSocketDisconnect) as closed:
+                for _ in range(50):
+                    socket.receive_json()
+            assert closed.value.code == 4401
+        assert admin.get("/auth/me").json()["user"]["email"] == MEMBER["email"]
+        with _client(app) as other:
+            assert other.get("/auth/me", headers=before).status_code == 401
+            # Only that sign-in ended, not the previous account's password.
+            assert _login(other, **_creds(ADMIN_CREDENTIALS)).status_code == 200
+
+    def test_a_refused_code_ends_nothing(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        _issue(admin, db_session, MEMBER["email"])
+        assert _redeem(admin, MEMBER["email"], "0000-0000-0000-0000").status_code == 403
+        assert admin.get("/auth/me").json()["user"]["email"] == ADMIN_CREDENTIALS["email"]
+
+    @pytest.mark.parametrize("carried", ["bearer", "cookie"])
+    def test_redeeming_never_ends_an_api_token(
+        self, app: FastAPI, admin: TestClient, db_session: Session, carried: str
+    ) -> None:
+        from purser.admin import service
+
+        owner = _user(db_session, ADMIN_CREDENTIALS["email"])
+        _, token = service.create_token(
+            db_session, user=owner, name="my-agent", scopes=["read"], actor_token_id=None
+        )
+        db_session.commit()
+        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
+        bearer = {"Authorization": f"Bearer {token}"}
+        headers = bearer if carried == "bearer" else {"Cookie": f"purser_session={token}"}
+        body = {"email": MEMBER["email"], "code": code, "new_password": NEW_PASSWORD}
+        with _client(app) as sender, _client(app) as agent:
+            sent = sender.post("/auth/password/reset", json=body, headers=headers)
+            assert sent.status_code == 200
+            assert agent.get("/auth/me", headers=bearer).status_code == 200
+
+    def test_a_lapsed_code_stays_on_the_users_list_until_replaced_and_used(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        def listed() -> str | None:
+            users = {u["email"]: u for u in admin.get("/users").json()}
+            expires: str | None = users[MEMBER["email"]]["password_reset_expires_at"]
+            return expires
+
+        assert listed() is None
+        _issue(admin, db_session, MEMBER["email"])
+        db_session.execute(update(PasswordReset).values(expires_at=now() - timedelta(minutes=1)))
+        db_session.commit()
+        lapsed = listed()
+        assert lapsed is not None and datetime.fromisoformat(lapsed) < now()
+        again = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
+        with _client(app) as person:
+            assert _redeem(person, MEMBER["email"], again).status_code == 200
+        assert listed() is None
 
     def test_redeeming_sets_the_password_ends_sessions_and_signs_in(
         self, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
         code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
         with _client(app) as old, _client(app) as person:
-            assert _login(old, **_creds(MEMBER)).status_code == 200
             # Typed the way a person types it.
             resp = _redeem(person, "MEMBER@example.com", code.lower().replace("-", " "))
             assert resp.status_code == 200, resp.text
             assert resp.json()["email"] == MEMBER["email"]
             assert person.get("/auth/me").status_code == 200
-            assert old.get("/auth/me").status_code == 401
             assert _login(old, **_creds(MEMBER)).status_code == 401
             assert _login(old, MEMBER["email"], NEW_PASSWORD).status_code == 200
             # Spent.
@@ -300,7 +429,7 @@ class TestAdminIssues:
         assert row.actor_token_id is None
         assert row.before_after["after"] == {  # type: ignore[index]
             "issued_via": "admin",
-            "sessions_ended": 1,
+            "sessions_ended": 0,
         }
 
     def test_a_new_code_replaces_the_old_one(self, admin: TestClient, db_session: Session) -> None:
@@ -321,17 +450,6 @@ class TestAdminIssues:
             resp = _redeem(person, MEMBER["email"], code)
         assert resp.status_code == 403
         assert resp.json()["detail"] == password.REFUSED
-        users = {u["email"]: u for u in admin.get("/users").json()}
-        assert users[MEMBER["email"]]["password_reset_expires_at"] is None
-
-    def test_cancel(self, admin: TestClient, db_session: Session) -> None:
-        member = _user(db_session, MEMBER["email"])
-        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
-        assert admin.delete(f"/users/{member.id}/password-reset").status_code == 200
-        assert admin.delete(f"/users/{member.id}/password-reset").status_code == 404
-        assert _audit(db_session, "user.password_reset_cancelled")
-        with _client(admin.app) as person:  # type: ignore[arg-type]
-            assert _redeem(person, MEMBER["email"], code).status_code == 403
 
     def test_refusals(self, app: FastAPI, admin: TestClient, db_session: Session) -> None:
         import uuid
@@ -348,110 +466,65 @@ class TestAdminIssues:
         assert _user(db_session, "sso@example.com").password_hash is None
         assert not db_session.execute(select(PasswordReset)).first()
 
-    def test_an_administrator_cannot_withdraw_their_own_code(
+    def test_a_code_is_never_cancelled_only_replaced(
+        self, admin: TestClient, db_session: Session, no_migrate: None
+    ) -> None:
+        member = _user(db_session, MEMBER["email"])
+        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
+        assert admin.delete(f"/users/{member.id}/password-reset").status_code == 405
+        assert _run_cli("reset-password", MEMBER["email"], "--cancel").exit_code == 2
+        with _client(admin.app) as person:  # type: ignore[arg-type]
+            assert _redeem(person, MEMBER["email"], code).status_code == 200
+
+    def test_an_administrator_resets_another_whose_old_password_is_known(
         self, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
-        """Whoever knows an administrator's old password (it works until the
-        code is used) signs in again after another administrator issued a
-        code, but can neither see nor withdraw it from that account (#870)."""
         second = {"email": "second-admin@example.com", "password": "second-admin-pass"}
-        assert admin.post("/users", json={**second, "role": "admin"}).status_code == 201
+        add_person(**second, role="admin")
         me = _user(db_session, ADMIN_CREDENTIALS["email"])
-        with _client(app) as other:
+        with _client(app) as other, _client(app, ELSEWHERE) as someone:
             assert _login(other, **_creds(second)).status_code == 200
             code = other.post(f"/users/{me.id}/password-reset").json()["reset_code"]
             listed = {u["email"]: u for u in other.get("/users").json()}
             assert listed[ADMIN_CREDENTIALS["email"]]["password_reset_expires_at"] is not None
-        with _client(app, ELSEWHERE) as someone:
-            assert _login(someone, **_creds(ADMIN_CREDENTIALS)).status_code == 200
-            mine = {u["email"]: u for u in someone.get("/users").json()}
-            assert mine[ADMIN_CREDENTIALS["email"]]["password_reset_expires_at"] is None
-            resp = someone.delete(f"/users/{me.id}/password-reset")
-            assert resp.status_code == 409 and resp.json()["detail"] == password.OWN_CODE
-            # Nor can it be replaced by one the account issues itself.
-            assert someone.post(f"/users/{me.id}/password-reset").status_code == 409
-        assert not _audit(db_session, "user.password_reset_cancelled")
+            # Whoever knows the old password has nothing left to sign in with.
+            assert admin.get("/auth/me").status_code == 401
+            assert _login(someone, **_creds(ADMIN_CREDENTIALS)).status_code == 401
         with _client(app) as owner:
             assert _redeem(owner, ADMIN_CREDENTIALS["email"], code).status_code == 200
             assert owner.get("/auth/me").status_code == 200
 
-    def _second_admin_from_the_old_password(self, app: FastAPI) -> TestClient:
-        """Signs in with the owner's old password after the host command and
-        makes a second administrator from that session, signed in."""
-        puppet = {"email": "helper@example.com", "password": "puppet-admin-passphrase"}
-        with _client(app, ELSEWHERE) as someone:
-            assert _login(someone, **_creds(ADMIN_CREDENTIALS)).status_code == 200
-            assert someone.post("/users", json={**puppet, "role": "admin"}).status_code == 201
-        made = _client(app, "198.51.100.21")
-        assert _login(made, **_creds(puppet)).status_code == 200
-        return made
-
-    def test_no_administrator_withdraws_a_host_code(
-        self, app: FastAPI, admin: TestClient, db_session: Session, no_migrate: None
-    ) -> None:
-        """R1 (#870): a second administrator made from the compromised
-        account cannot withdraw the code the owner issued on the host."""
-        code = _host_code(ADMIN_CREDENTIALS["email"])
-        me = _user(db_session, ADMIN_CREDENTIALS["email"])
-        made = self._second_admin_from_the_old_password(app)
-        resp = made.delete(f"/users/{me.id}/password-reset")
-        assert resp.status_code == 409
-        assert resp.json()["detail"] == password.HOST_CODE.format(email=me.email)
-        made.close()
-        assert not _audit(db_session, "user.password_reset_cancelled")
-        with _client(app, "203.0.113.5") as owner:
-            assert _redeem(owner, me.email, code).status_code == 200
-        with _client(app, "198.51.100.22") as check:
-            assert _login(check, **_creds(ADMIN_CREDENTIALS)).status_code == 401
-            assert _login(check, me.email, NEW_PASSWORD).status_code == 200
-
     def test_no_administrator_replaces_a_host_code(
         self, app: FastAPI, admin: TestClient, db_session: Session, no_migrate: None
     ) -> None:
-        """R1b (#870): nor can it issue a code of its own over the owner's,
-        which it would redeem to take the account."""
+        """A second administrator, made from an account someone else got
+        into, cannot put a code of its own over the one the owner issued on
+        the host, which it would redeem to take the account (#870)."""
+        puppet = {"email": "helper@example.com", "password": "puppet-admin-passphrase"}
+        add_person(**puppet, role="admin")
         code = _host_code(ADMIN_CREDENTIALS["email"])
         me = _user(db_session, ADMIN_CREDENTIALS["email"])
-        made = self._second_admin_from_the_old_password(app)
-        resp = made.post(f"/users/{me.id}/password-reset")
+        with _client(app, ELSEWHERE) as made:
+            assert _login(made, **_creds(puppet)).status_code == 200
+            resp = made.post(f"/users/{me.id}/password-reset")
         assert resp.status_code == 409
         assert resp.json()["detail"] == password.HOST_CODE.format(email=me.email)
-        made.close()
         (row,) = db_session.execute(select(PasswordReset)).scalars()
         assert row.issued_via == "host" and row.code_hash == password.code_hash(code)
         assert len(_audit(db_session, "user.password_reset_issued")) == 1
         with _client(app, "203.0.113.5") as owner:
             assert _redeem(owner, me.email, code).status_code == 200
 
-    def test_only_the_host_withdraws_or_replaces_a_host_code(
+    def test_the_host_replaces_any_code(
         self, app: FastAPI, admin: TestClient, db_session: Session, no_migrate: None
     ) -> None:
-        member = _user(db_session, MEMBER["email"])
+        from_admin = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
         first = _host_code(MEMBER["email"])
-        # Another administrator, whatever the account, is refused too.
-        assert admin.delete(f"/users/{member.id}/password-reset").status_code == 409
-        assert admin.post(f"/users/{member.id}/password-reset").status_code == 409
-        second = _host_code(MEMBER["email"])  # the host replaces it
-        result = _run_cli("reset-password", MEMBER["email"], "--cancel")
-        assert result.exit_code == 0, result.output
-        assert "Withdrew the reset code" in result.output
-        assert first not in result.output and second not in result.output
-        (row,) = _audit(db_session, "user.password_reset_cancelled")
-        assert row.actor_token_id is None
-        assert row.before_after["after"] == {  # type: ignore[index]
-            "via": "host",
-            "command": "purser reset-password --cancel",
-        }
+        second = _host_code(MEMBER["email"])
         with _client(app) as person:
+            assert _redeem(person, MEMBER["email"], from_admin).status_code == 403
             assert _redeem(person, MEMBER["email"], first).status_code == 403
-            assert _redeem(person, MEMBER["email"], second).status_code == 403
-        again = _run_cli("reset-password", MEMBER["email"], "--cancel")
-        assert again.exit_code == 0 and "No reset code is outstanding" in again.output
-        # A code an administrator issued is withdrawn from the host as well.
-        admin_code = admin.post(f"/users/{member.id}/password-reset").json()["reset_code"]
-        assert _run_cli("reset-password", MEMBER["email"], "--cancel").exit_code == 0
-        with _client(app) as person:
-            assert _redeem(person, MEMBER["email"], admin_code).status_code == 403
+            assert _redeem(person, MEMBER["email"], second).status_code == 200
 
     def test_a_lapsed_host_code_no_longer_blocks_an_administrator(
         self, admin: TestClient, db_session: Session, no_migrate: None
@@ -463,22 +536,6 @@ class TestAdminIssues:
         )
         db_session.commit()
         assert admin.post(f"/users/{member.id}/password-reset").status_code == 201
-        assert admin.delete(f"/users/{member.id}/password-reset").status_code == 200
-
-    def test_another_administrator_withdraws_a_code(
-        self, app: FastAPI, admin: TestClient, db_session: Session
-    ) -> None:
-        second = {"email": "second-admin@example.com", "password": "second-admin-pass"}
-        assert admin.post("/users", json={**second, "role": "admin"}).status_code == 201
-        me = _user(db_session, ADMIN_CREDENTIALS["email"])
-        with _client(app) as other:
-            assert _login(other, **_creds(second)).status_code == 200
-            code = other.post(f"/users/{me.id}/password-reset").json()["reset_code"]
-            assert other.delete(f"/users/{me.id}/password-reset").status_code == 200
-        (row,) = _audit(db_session, "user.password_reset_cancelled")
-        assert row.entity_id == me.id
-        with _client(app) as owner:
-            assert _redeem(owner, ADMIN_CREDENTIALS["email"], code).status_code == 403
 
     def test_a_member_cannot_issue(
         self, app: FastAPI, admin: TestClient, db_session: Session
@@ -500,11 +557,76 @@ class TestAdminIssues:
             assert (
                 agent.post(f"/users/{member.id}/password-reset", headers=headers).status_code == 403
             )
-            assert (
-                agent.delete(f"/users/{member.id}/password-reset", headers=headers).status_code
-                == 403
-            )
         assert not db_session.execute(select(PasswordReset)).first()
+
+
+# --------------------------------------------------------------------------
+# Adding a user: they choose their own password with a code (#1556)
+# --------------------------------------------------------------------------
+
+
+class TestNewUser:
+    NEW = "newcomer@example.com"
+
+    def test_a_new_user_chooses_their_password_with_the_code(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        resp = admin.post("/users", json={"email": self.NEW, "display_name": "New Person"})
+        assert resp.status_code == 201, resp.text
+        body = resp.json()
+        assert body["email"] == self.NEW and body["role"] == "member"
+        assert body["has_password"] is True
+        assert body["reset_url"].endswith("/reset-password")
+        (row,) = db_session.execute(select(PasswordReset)).scalars()
+        assert row.code_hash == password.code_hash(body["reset_code"])
+        assert row.issued_via == "admin"
+        assert abs((row.expires_at - now()) - password.RESET_TTL["admin"]) < timedelta(minutes=1)
+        users = {u["email"]: u for u in admin.get("/users").json()}
+        assert users[self.NEW]["password_reset_expires_at"] is not None
+        assert "reset_code" not in users[self.NEW]
+        with _client(app) as person:
+            assert _redeem(person, self.NEW, body["reset_code"]).status_code == 200
+            assert person.get("/auth/me").json()["user"]["email"] == self.NEW
+            assert _login(person, self.NEW, NEW_PASSWORD).status_code == 200
+
+    def test_both_the_creation_and_the_code_are_audited(
+        self, admin: TestClient, db_session: Session
+    ) -> None:
+        body = admin.post("/users", json={"email": self.NEW}).json()
+        user_id = _user(db_session, self.NEW).id
+        (issued,) = _audit(db_session, "user.password_reset_issued")
+        (created,) = [r for r in _audit(db_session, "user.create") if r.entity_id == user_id]
+        assert issued.entity_id == user_id
+        assert issued.actor_token_id == created.actor_token_id is not None
+        after = issued.before_after["after"]  # type: ignore[index]
+        assert after["via"] == "admin" and after["sessions_ended"] == 0
+        assert body["reset_code"] not in json.dumps([issued.before_after, created.before_after])
+
+    def test_a_lost_code_is_replaced_by_another(
+        self, app: FastAPI, admin: TestClient, db_session: Session
+    ) -> None:
+        first = admin.post("/users", json={"email": self.NEW}).json()["reset_code"]
+        second = _issue(admin, db_session, self.NEW).json()["reset_code"]
+        with _client(app) as person:
+            assert _redeem(person, self.NEW, first).status_code == 403
+            assert _redeem(person, self.NEW, second).status_code == 200
+
+    def test_a_password_in_the_request_is_refused_not_ignored(
+        self, admin: TestClient, db_session: Session
+    ) -> None:
+        resp = admin.post("/users", json={"email": self.NEW, "password": "chosen-for-them"})
+        assert resp.status_code == 422
+        assert not db_session.execute(select(User).where(User.email == self.NEW)).first()
+
+    def test_sso_only_creates_no_password_and_no_code(
+        self, admin: TestClient, db_session: Session
+    ) -> None:
+        body = admin.post("/users", json={"email": self.NEW, "sso_only": True}).json()
+        assert body["has_password"] is False
+        assert body["reset_code"] is body["expires_at"] is body["reset_url"] is None
+        assert _user(db_session, self.NEW).password_hash is None
+        assert not db_session.execute(select(PasswordReset)).first()
+        assert _issue(admin, db_session, self.NEW).status_code == 409
 
 
 # --------------------------------------------------------------------------
@@ -517,7 +639,7 @@ class TestRedeemRefusals:
         self, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
         other = {"email": "other@example.com", "password": "other-horse-battery"}
-        assert admin.post("/users", json=other).status_code == 201
+        add_person(**other)
         code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
         lapsed = _issue(admin, db_session, other["email"]).json()["reset_code"]
         db_session.execute(
@@ -552,7 +674,7 @@ class TestRedeemRefusals:
         # The used code set the person's password once, and only theirs.
         with _client(app) as check:
             assert _login(check, MEMBER["email"], NEW_PASSWORD).status_code == 200
-            assert _login(check, **_creds(other)).status_code == 200
+            assert _login(check, other["email"], NEW_PASSWORD).status_code == 401
 
     def test_each_refusal_compares_once_in_constant_time(
         self, app: FastAPI, admin: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
@@ -585,7 +707,7 @@ class TestRedeemRefusals:
             assert _redeem(guesser, "nobody@example.com", code).status_code == 429
         assert len(_audit(db_session, "auth.password_reset_throttled")) == 1
         # Sign-in has its own counts: failed codes lock nobody out of sign-in.
-        assert _login(admin, **_creds(MEMBER)).status_code == 200
+        assert _login(admin, **_creds(ADMIN_CREDENTIALS)).status_code == 200
         clock.advance(30)
         with _client(app) as same_address:
             assert _redeem(same_address, MEMBER["email"], code).status_code == 200
@@ -619,10 +741,10 @@ class TestRedeemRefusals:
                 assert _redeem(anonymous, MEMBER["email"], WRONG_CODE).status_code == 403
             assert _redeem(anonymous, MEMBER["email"], code).status_code == 429
             # The change route keys such a request the same way.
-            assert _login(anonymous, **_creds(MEMBER)).status_code == 200
+            assert _login(anonymous, **_creds(ADMIN_CREDENTIALS)).status_code == 200
             for _ in range(3):
                 assert _change(anonymous, "not-the-password").status_code == 403
-            assert _change(anonymous, MEMBER["password"]).status_code == 429
+            assert _change(anonymous, ADMIN_CREDENTIALS["password"]).status_code == 429
         rows = _audit(db_session, "auth.password_reset_failed")
         assert rows and all(r.before_after["after"]["ip"] is None for r in rows)  # type: ignore[index]
 
@@ -697,9 +819,10 @@ class TestHostCommand:
         assert setup_code.normalize(code) and len(code) == 19
         assert "/reset-password" in result.output
         assert "API tokens keep working" in result.output
-        # The admin's own session ended.
+        # The admin's own session and password ended.
         assert admin.get("/auth/me").status_code == 401
         with _client(app) as person:
+            assert _login(person, **_creds(ADMIN_CREDENTIALS)).status_code == 401
             assert _redeem(person, ADMIN_CREDENTIALS["email"], code).status_code == 200
             assert person.get("/auth/me").json()["user"]["role"] == "admin"
         assert get_settings().encryption_key == key_before
@@ -861,7 +984,7 @@ class TestDocs:
 
 
 # --------------------------------------------------------------------------
-# Races: a code is spent once, and a withdrawn or replaced one not at all
+# Races: a code is spent once, and a replaced one not at all
 # --------------------------------------------------------------------------
 
 
@@ -920,27 +1043,6 @@ class TestRaces:
         with _client(app) as check:
             assert _login(check, MEMBER["email"], "first-racer-pass").status_code == 200
             assert _login(check, MEMBER["email"], "second-racer-pass").status_code == 401
-
-    def test_a_code_withdrawn_during_a_redemption_sets_nothing(
-        self, app: FastAPI, admin: TestClient, db_session: Session
-    ) -> None:
-        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
-        member_id = _user(db_session, MEMBER["email"]).id
-        first = self._new_session()
-        member = first.get(User, member_id)
-        assert member is not None
-        assert password.cancel_reset(first, user=member, actor_token_id=None)
-        out = _racing(
-            first,
-            lambda s: password.redeem(
-                s, email=MEMBER["email"], code=code, new_password=NEW_PASSWORD
-            ),
-        )
-        assert out["waited"] and "error" not in out
-        assert out["result"] is None
-        assert not _audit(db_session, "user.password_reset")
-        with _client(app) as check:
-            assert _login(check, **_creds(MEMBER)).status_code == 200
 
     def test_a_code_replaced_during_a_redemption_sets_nothing(
         self, app: FastAPI, admin: TestClient, db_session: Session
@@ -1084,50 +1186,21 @@ class TestSerialization:
             assert person.get("/auth/me").status_code == 200
             someone.close()
 
-    def test_a_sign_in_in_flight_during_a_redemption_gets_no_session(
+    def test_a_sign_in_in_flight_when_a_code_is_issued_gets_no_session(
         self, app: FastAPI, admin: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
         held = _HeldVerification(monkeypatch, MEMBER["password"])
         someone = _client(app, ELSEWHERE)
         thread, out = _in_thread(lambda: _login(someone, **_creds(MEMBER)))
-        assert held.held.wait(30)
-        with _client(app) as person:
-            assert _redeem(person, MEMBER["email"], code).status_code == 200
-            held.release.set()
-            thread.join(30)
-            assert "error" not in out
-            assert out["result"].status_code == 401
-            assert someone.get("/auth/me").status_code == 401
-            assert person.get("/auth/me").status_code == 200
-        someone.close()
-
-    def test_a_change_in_flight_during_a_redemption_changes_nothing(
-        self, app: FastAPI, admin: TestClient, db_session: Session, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Whoever knows the old password loops a change; the one in flight
-        when the person redeems the code must not put a password back."""
+        assert held.held.wait(30)  # verified the old password, not yet signed in
         code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
-        chosen = "chosen-by-someone-else"
-        someone = _client(app, ELSEWHERE)
-        assert _login(someone, **_creds(MEMBER)).status_code == 200  # works until redeemed
-        held = _HeldVerification(monkeypatch, MEMBER["password"])
-        thread, out = _in_thread(lambda: _change(someone, MEMBER["password"], chosen))
-        assert held.held.wait(30)
+        held.release.set()
+        thread.join(30)
+        assert "error" not in out
+        assert out["result"].status_code == 401
+        assert someone.get("/auth/me").status_code == 401
         with _client(app) as person:
             assert _redeem(person, MEMBER["email"], code).status_code == 200
-            held.release.set()
-            thread.join(30)
-            assert "error" not in out
-            assert out["result"].status_code == 401
-            assert out["result"].json()["detail"] == password.SESSION_ENDED
-            assert person.get("/auth/me").status_code == 200
-            assert someone.get("/auth/me").status_code == 401
-        with _client(app, "203.0.113.9") as check:
-            assert _login(check, MEMBER["email"], NEW_PASSWORD).status_code == 200
-            assert _login(check, MEMBER["email"], chosen).status_code == 401
-            assert _login(check, **_creds(MEMBER)).status_code == 401
-        assert len(_audit(db_session, "user.password_change")) == 0
         someone.close()
 
     def test_a_change_in_flight_when_a_code_is_issued_changes_nothing(
@@ -1148,22 +1221,22 @@ class TestSerialization:
         assert out["result"].status_code == 401
         with _client(app, "203.0.113.9") as check:
             assert _login(check, MEMBER["email"], chosen).status_code == 401
-            assert _login(check, **_creds(MEMBER)).status_code == 200  # until redeemed
+            assert _login(check, **_creds(MEMBER)).status_code == 401
         with _client(app) as person:
             assert _redeem(person, MEMBER["email"], code).status_code == 200
         someone.close()
 
-    @pytest.mark.parametrize("writer", ["change", "redemption"])
+    @pytest.mark.parametrize("writer", ["change", "issue"])
     def test_a_sign_in_that_locked_the_row_first_is_ended(
         self, writer: str, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
         """The other order: the sign-in has checked the hash and holds its
-        share lock, uncommitted. The change or redemption waits for it, then
-        ends the session it committed."""
+        share lock, uncommitted. The change or the issued code waits for it,
+        then ends the session it committed."""
         import purser.db
         from purser.admin import service
 
-        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
+        member = _user(db_session, MEMBER["email"])
         person = _client(app)
         if writer == "change":
             assert _login(person, **_creds(MEMBER)).status_code == 200
@@ -1176,14 +1249,14 @@ class TestSerialization:
             if writer == "change":
                 thread, out = _in_thread(lambda: _change(person, MEMBER["password"]))
             else:
-                thread, out = _in_thread(lambda: _redeem(person, MEMBER["email"], code))
+                thread, out = _in_thread(lambda: admin.post(f"/users/{member.id}/password-reset"))
             waited = _blocked_on_a_lock_or_done(out["done"])
             first.commit()
         finally:
             first.close()  # never leave the share lock to the next test's reset
         thread.join(30)
         assert waited, f"the {writer} did not wait for the sign-in holding the row"
-        assert "error" not in out and out["result"].status_code == 200
+        assert "error" not in out and out["result"].status_code in (200, 201)
         with _client(app) as early:
             early.cookies.set("purser_session", login[1])
             assert early.get("/auth/me").status_code == 401
@@ -1210,7 +1283,7 @@ class TestSerialization:
             thread.join(30)
             other.close()
 
-    @pytest.mark.parametrize("writer", ["change", "redemption", "issue"])
+    @pytest.mark.parametrize("writer", ["change", "issue"])
     def test_a_writer_queued_before_the_sign_in_inserts_its_session_ends_it(
         self,
         writer: str,
@@ -1228,7 +1301,6 @@ class TestSerialization:
         from purser.admin import service
 
         member = _user(db_session, MEMBER["email"])
-        code = _issue(admin, db_session, MEMBER["email"]).json()["reset_code"]
         person = _client(app)
         if writer == "change":
             assert _login(person, **_creds(MEMBER)).status_code == 200
@@ -1252,8 +1324,6 @@ class TestSerialization:
             assert held.wait(30)
             if writer == "change":
                 writing, out = _in_thread(lambda: _change(person, MEMBER["password"]))
-            elif writer == "redemption":
-                writing, out = _in_thread(lambda: _redeem(person, MEMBER["email"], code))
             else:
                 writing, out = _in_thread(lambda: admin.post(f"/users/{member.id}/password-reset"))
             waited = _blocked_on_a_lock_or_done(out["done"])
@@ -1319,11 +1389,7 @@ class TestAdminTokenReach:
         with TestClient(admin.app) as agent:
             resp = agent.post(
                 "/users",
-                json={
-                    "email": "new-admin@example.com",
-                    "password": "chosen-by-agent",
-                    "role": "admin",
-                },
+                json={"email": "new-admin@example.com", "role": "admin"},
                 headers=headers,
             )
         assert resp.status_code == 403
@@ -1339,28 +1405,23 @@ class TestAdminTokenReach:
     def test_the_takeover_chain_is_closed(
         self, app: FastAPI, admin: TestClient, db_session: Session
     ) -> None:
-        """Token -> a member with a password it chose -> signed in as that
-        member: still no reset code, and no way to an administrator's
-        account."""
+        """Token -> a member whose code it got and used -> signed in as that
+        member: still no code for anyone else, and no way to an
+        administrator's account."""
         headers = self._admin_token(admin)
-        planted = {"email": "planted@example.com", "password": "chosen-by-agent"}
+        planted = "planted@example.com"
         with TestClient(admin.app) as agent:
-            assert (
-                agent.post(
-                    "/users", json={**planted, "role": "member"}, headers=headers
-                ).status_code
-                == 201
-            )
+            made = agent.post("/users", json={"email": planted}, headers=headers)
+            assert made.status_code == 201
         real_admin = _user(db_session, ADMIN_CREDENTIALS["email"])
         with _client(app) as puppet:
-            assert _login(puppet, **_creds(planted)).status_code == 200
+            assert _redeem(puppet, planted, made.json()["reset_code"]).status_code == 200
             assert puppet.post(f"/users/{real_admin.id}/password-reset").status_code == 403
             assert (
-                puppet.post(
-                    "/users", json={"email": "x@example.com", "password": "x" * 12, "role": "admin"}
-                ).status_code
+                puppet.post("/users", json={"email": "x@example.com", "role": "admin"}).status_code
                 == 403
             )
             assert puppet.get("/users").status_code == 403
         assert not db_session.execute(select(PasswordReset)).first()
-        assert not _audit(db_session, "user.password_reset_issued")
+        (issued,) = _audit(db_session, "user.password_reset_issued")
+        assert issued.entity_id == _user(db_session, planted).id

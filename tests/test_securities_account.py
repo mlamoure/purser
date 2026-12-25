@@ -186,6 +186,18 @@ class TestNothingChosenBooksToIt:
             )
             assert resp.status_code == 422 and "system account" in resp.text
 
+    def test_split_clearing_is_refused_for_what_it_holds(
+        self, trade: dict[str, str], db_session: Session
+    ) -> None:
+        """The refusal says what books to ``equity.split_clearing``: matched
+        split entries, never a securities trade (#1599)."""
+        clearing = ledger.split_clearing_account(db_session)
+        with pytest.raises(LedgerError, match="matched split entry") as caught:
+            ledger.refuse_system_account(clearing)
+        assert "securities" not in str(caught.value)
+        with pytest.raises(LedgerError, match="securities trades book their cash"):
+            ledger.refuse_system_account(ledger.securities_account(db_session))
+
     def test_rules_cannot_target_it(self, trade: dict[str, str], admin_client: TestClient) -> None:
         resp = admin_client.post(
             "/rules",

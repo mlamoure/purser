@@ -2,11 +2,11 @@
 
 import uuid
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Self
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from fastapi.responses import RedirectResponse
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import func, or_, select, text
 
 from purser import appsettings, audit, crypto, network
@@ -66,13 +66,13 @@ class UserOut(BaseModel):
     # legacy link whose next sign-in records it (#429).
     oidc_issuer: str | None = None
     created_at: datetime
-    # When the user's outstanding password reset code lapses (#785); null
-    # when none is outstanding, and always on the caller's own row (#870).
+    # When the user's unused one-time code lapses, or lapsed (#785, #1556);
+    # null when they have none, and always on the caller's own row (#870).
     # Filled by GET /users only.
     password_reset_expires_at: datetime | None = None
 
     @classmethod
-    def from_model(cls, u: User) -> "UserOut":
+    def from_model(cls, u: User) -> Self:
         return cls(
             id=u.id,
             email=u.email,
@@ -86,10 +86,35 @@ class UserOut(BaseModel):
 
 
 class UserCreate(BaseModel):
+    # No password: the person chooses it with the code (#1556). A request that
+    # still sends one is refused, never answered as if it had been set.
+    model_config = ConfigDict(extra="forbid")
+
     email: EmailStr
-    password: str | None = Field(default=None, min_length=password.MIN_LENGTH)
     display_name: str | None = None
     role: str = "member"
+    sso_only: bool = Field(
+        default=False,
+        description="Create an account with no Purser password and no code, for someone who "
+        "signs in only through SSO.",
+    )
+
+
+class UserCreated(UserOut):
+    reset_code: str | None = Field(
+        default=None,
+        description="The one-time code the new person sets their password with, shown only in "
+        "this response. Give it to them with `reset_url`; Purser keeps only a digest of it. "
+        "Null with `sso_only`.",
+    )
+    expires_at: datetime | None = Field(
+        default=None, description="When the code lapses. Null with `sso_only`."
+    )
+    reset_url: str | None = Field(
+        default=None,
+        description="Where the person enters their email, the code and a password of their "
+        "choice. Null with `sso_only`.",
+    )
 
 
 class PasswordChange(BaseModel):
@@ -427,8 +452,7 @@ def change_password(
     Needs the current password, checked under sign-in's throttle for your
     email and address (decision 59: 429 + `Retry-After` before any check). A
     wrong one is 403 (`auth.password_change_failed`). On success every
-    sign-in ends. A browser receives a fresh cookie. Outstanding reset
-    codes stay valid and API tokens keep working.
+    sign-in ends. A browser receives a fresh cookie. API tokens keep working.
     Audited as `user.password_change`, without either password. An API token
     gets 403 whatever its scopes; an SSO-only account gets 409.
 
@@ -501,9 +525,10 @@ _PASSWORD_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
 def redeem_password_reset(
     body: PasswordResetRedeem, request: Request, session: DbSession, response: Response
 ) -> UserOut:
-    """Choose a new password with a one-time reset code (no credential;
-    DESIGN decision 164). The code comes from an administrator (Settings,
-    Users) or from `purser reset-password` on the host.
+    """Choose a password with a one-time code (no credential; DESIGN decisions
+    164 and 423). The code comes from an administrator, who added the person or
+    reset their password (Settings, Users), or from `purser reset-password` on
+    the host.
 
     Throttled per client address with sign-in's backoff, apart from
     sign-in's own counts: 429 + `Retry-After` before the code is compared.
@@ -514,8 +539,10 @@ def redeem_password_reset(
     as `auth.password_reset_failed` (the first refusal of each lockout as
     `auth.password_reset_throttled`), with the email as entered, never the
     code. The right code sets the password, ends every sign-in of the user,
-    spends the code (`user.password_reset`) and signs this browser in. API
-    tokens keep working."""
+    spends the code (`user.password_reset`) and signs this browser in. A
+    session cookie the request carried ends too, whoever's it was
+    (`token.revoke`): the browser is now this account's. API tokens keep
+    working."""
     throttle: LoginThrottle = request.app.state.reset_throttle
     ip = request.client.host if request.client else None
     try:
@@ -533,7 +560,11 @@ def redeem_password_reset(
             session.commit()
         raise _too_many("wrong reset codes", exc.retry_after) from None
     user = password.redeem(
-        session, email=body.email, code=body.code, new_password=body.new_password
+        session,
+        email=body.email,
+        code=body.code,
+        new_password=body.new_password,
+        browser_cookie=request.cookies.get(SESSION_COOKIE),
     )
     if user is None:
         session.rollback()
@@ -692,12 +723,14 @@ def oidc_callback(
 @live(TOKENS)
 def list_users(token: AdminToken, session: DbSession) -> list[UserOut]:
     """Every user (admin scope). `password_reset_expires_at` says when a
-    user's outstanding reset code lapses; it is always null on the caller's
-    own row (DESIGN decision 164): only the person redeeming a code, another
-    administrator or the host acts on it, and whoever signs in with an
-    account's old password is not told that a reset is under way."""
+    user's unused one-time code lapses. In the past, the code expired unused:
+    someone who cannot sign in needs a new one, while someone who uses SSO, or
+    whose code was issued before #1556, may be signing in without it. It is
+    null once they have used a code, and always null on the caller's own row
+    (DESIGN decision 164): an administrator issues no code for themselves, so
+    there is nothing for them to act on."""
     users = session.execute(select(User).order_by(User.created_at)).scalars()
-    pending = password.pending_resets(session)
+    pending = password.unused_resets(session)
     out = []
     for u in users:
         row = UserOut.from_model(u)
@@ -708,7 +741,7 @@ def list_users(token: AdminToken, session: DbSession) -> list[UserOut]:
 
 
 ADMIN_NEEDS_SESSION = (
-    "making someone an administrator needs an administrator signed in to Purser's web app; "
+    "making someone an administrator needs an administrator's own sign-in; "
     "an API token can create members only"
 )
 
@@ -720,18 +753,29 @@ ADMIN_NEEDS_SESSION = (
         status.HTTP_403_FORBIDDEN: {
             "description": "Not admin scope, or an API token asked for `role: admin` "
             "(only an administrator's own sign-in makes someone an administrator)."
-        }
+        },
+        status.HTTP_409_CONFLICT: {"description": "A user has this email already."},
     },
 )
-def create_user(body: UserCreate, admin: AdminToken, session: DbSession) -> UserOut:
+def create_user(body: UserCreate, admin: AdminToken, session: DbSession) -> UserCreated:
     """Create a user (admin scope; audited as `user.create`).
+
+    The person chooses their own password: the response carries a one-time
+    code (`reset_code`, in this response only, audited without it as
+    `user.password_reset_issued`) that works once, for 24 hours, at
+    `reset_url`. Until then no password signs in to the account. An expired
+    or lost code is replaced with `POST /users/{user_id}/password-reset`,
+    which takes an administrator's own sign-in: an API token, which may add a
+    member here, gets 403 there. A request with a `password` is refused
+    (422). `sso_only: true` creates an account without a password, for
+    someone who signs in only through SSO, and
+    no code.
 
     Any admin-scoped credential may create a member. Making someone an
     administrator needs an administrator's own sign-in (DESIGN
     decision 164): an API token of any scope gets 403 for `role: admin`.
-    Otherwise an admin token could create an administrator with a password
-    it chose, sign in as that person and take over any account through a
-    reset code."""
+    Otherwise an admin token could create an administrator, use its code to
+    sign in as that person and take over any account through a reset code."""
     if body.role not in ("member", "admin"):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "role must be member|admin")
     if body.role == "admin" and admin.kind != "session":
@@ -739,16 +783,30 @@ def create_user(body: UserCreate, admin: AdminToken, session: DbSession) -> User
     # Emails are unique regardless of case (#429, D4).
     if service.find_user_by_email(session, body.email) is not None:
         raise HTTPException(status.HTTP_409_CONFLICT, "email already exists")
-    user = service.create_user(
+    if body.sso_only:
+        user = service.create_user(
+            session,
+            email=body.email,
+            password=None,
+            display_name=body.display_name,
+            role=body.role,
+            actor_token_id=admin.id,
+        )
+        session.commit()
+        return UserCreated.from_model(user)
+    user, issued = password.create_user(
         session,
         email=body.email,
-        password=body.password,
         display_name=body.display_name,
         role=body.role,
         actor_token_id=admin.id,
     )
     session.commit()
-    return UserOut.from_model(user)
+    created = UserCreated.from_model(user)
+    created.reset_code = issued.code
+    created.expires_at = issued.expires_at
+    created.reset_url = network.reset_page_url(get_settings().public_url)
+    return created
 
 
 @users_router.delete("/{user_id}/oidc")
@@ -780,7 +838,7 @@ _ISSUE_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
     status.HTTP_409_CONFLICT: {
         "description": "The user signs in only through SSO, or is the caller (who uses "
         "`POST /auth/password` instead), or a code `purser reset-password` issued is "
-        "outstanding for the user (only the host replaces or withdraws it)."
+        "outstanding for the user (only the host replaces it)."
     },
 }
 
@@ -793,17 +851,17 @@ _ISSUE_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
 def issue_password_reset(
     user_id: uuid.UUID, admin: AdminSessionToken, session: DbSession
 ) -> PasswordResetIssued:
-    """Issue a one-time password reset code for another user (an
-    administrator's own sign-in only; DESIGN decision 164).
+    """Reset another user's password: end it and issue a one-time code to
+    choose a new one with (an administrator's own sign-in only; DESIGN
+    decisions 164 and 423).
 
-    The code is in this response only; give it to the person with
-    `reset_url`, where they choose a new password that you never see. It
-    works once, for 24 hours, and replaces any earlier code, except one that
-    `purser reset-password` issued on the host and that is still outstanding
-    (409: only the host replaces or withdraws it). The user's browser
-    sign-ins end now; their current password keeps working until the code is
-    used, and their API tokens keep working. Audited as
-    `user.password_reset_issued`, without the code."""
+    The user's sign-ins and their old password end now, for good; a linked
+    SSO sign-in and their API tokens keep working. The code is in this
+    response only; give it to the person with `reset_url`, where they choose a
+    new password that you never see. It works once, for 24 hours, and replaces
+    any earlier code, except one that `purser reset-password` issued on the
+    host and that is still outstanding (409: only the host replaces it).
+    Audited as `user.password_reset_issued`, without the code."""
     user = session.get(User, user_id)
     if user is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "user not found")
@@ -820,44 +878,6 @@ def issue_password_reset(
         reset_url=network.reset_page_url(get_settings().public_url),
         sessions_ended=issued.sessions_ended,
     )
-
-
-_CANCEL_RESET_RESPONSES: dict[int | str, dict[str, Any]] = {
-    status.HTTP_403_FORBIDDEN: _ISSUE_RESET_RESPONSES[status.HTTP_403_FORBIDDEN],
-    status.HTTP_404_NOT_FOUND: {"description": "No such user, or no code is outstanding."},
-    status.HTTP_409_CONFLICT: {
-        "description": "The user is the caller (a code for your own account is withdrawn by "
-        "another administrator, or lapses), or the code was issued by `purser reset-password` "
-        "on the host, which alone withdraws it before it lapses."
-    },
-}
-
-
-@users_router.delete("/{user_id}/password-reset", responses=_CANCEL_RESET_RESPONSES)
-def cancel_password_reset(
-    user_id: uuid.UUID, admin: AdminSessionToken, session: DbSession
-) -> dict[str, str]:
-    """Withdraw another user's outstanding reset code (an administrator's own
-    sign-in; audited as `user.password_reset_cancelled`). 404 for an unknown
-    user or when no code is outstanding; 409 for your own account, as when
-    issuing: your current password keeps working until a code is redeemed, so
-    whoever knows it must not be able to withdraw a code an administrator or
-    the host command issued for you (DESIGN decision 164). Also 409 for a
-    code `purser reset-password` issued that is still outstanding, whoever
-    asks: only the host withdraws it (`purser reset-password EMAIL --cancel`)."""
-    if user_id == admin.user_id:
-        raise HTTPException(status.HTTP_409_CONFLICT, password.OWN_CODE)
-    user = session.get(User, user_id)
-    try:
-        cancelled = user is not None and password.cancel_reset(
-            session, user=user, actor_token_id=admin.id
-        )
-    except password.HostCodeOutstanding as exc:
-        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
-    if not cancelled:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "no outstanding reset code")
-    session.commit()
-    return {"status": "cancelled"}
 
 
 # --------------------------------------------------------------------------

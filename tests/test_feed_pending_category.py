@@ -70,9 +70,18 @@ def _redescribed(pending: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _masked(pending: dict[str, Any]) -> dict[str, Any]:
+    """The bank posts the row as it was with its reference masked, which the
+    importer reads as the same bank line (#1595, decision 44); a row
+    without one posts as it was."""
+    masked = str(pending["description"]).replace("0042", "XX42")
+    return {**_same_identity(pending), "description": masked}
+
+
 POSTED_FORMS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "same identity": _same_identity,
     "re-described": _redescribed,
+    "masked reference": _masked,
 }
 
 
@@ -745,7 +754,10 @@ class TestPendingTransfers:
 
 
 class TestPendingSplits:
-    def test_a_bank_pending_keeps_its_split_when_it_posts(self, feed: Feed, posted_as) -> None:
+    @pytest.mark.parametrize("dropped_first", [False, True])
+    def test_a_bank_pending_keeps_its_split_when_it_posts(
+        self, feed: Feed, posted_as, dropped_first: bool
+    ) -> None:
         pending = _pending()
         feed.sync([pending])
         pending_id = feed.pending_id()
@@ -759,6 +771,10 @@ class TestPendingSplits:
             },
         )
         assert resp.status_code == 200, resp.text
+        if dropped_first:
+            if posted_as is _redescribed:
+                pytest.skip("another identity: nothing ties the row to the dropped pending")
+            feed.sync([])  # voided as vanished; the bank posts it later (#1595)
         feed.sync([posted_as(pending)])
         row = feed.only_row()
         assert row["status"] == "posted" and row["split_lines"] == 2

@@ -373,7 +373,7 @@ class PositionEventCreate(BaseModel):
         "`equity.securities` through the reversal-pair correction. It must hold exactly the "
         "trade's cash (its net, to the cent, so the trade needs its `price`), dated from the "
         "trade to five days after the next business day (`settle_on` does not widen it), "
-        "and no row of its correction chain may settle a bill; any other row is a 422.",
+        "and no row of its correction chain may match a bill; any other row is a 422.",
     )
     force_cash: bool | None = Field(
         default=None,

@@ -277,7 +277,7 @@ def test_every_narrowed_read_is_the_whole_history_s_pairs(
         entry = _occurrence_of(
             client,
             {
-                "name": name,
+                "payee": name,
                 "account": ACCOUNTS[source],
                 "counterparty_account": ACCOUNTS[(source + step) % 3],
                 "amount": f"-{amount}",
@@ -327,7 +327,7 @@ def test_every_narrowed_read_is_the_whole_history_s_pairs(
         _occurrence_of(
             client,
             {
-                "name": name,
+                "payee": name,
                 "account": ACCOUNTS[source],
                 "counterparty_account": ACCOUNTS[(source + step) % 3],
                 "amount": f"-{amount}",
@@ -359,13 +359,13 @@ def test_an_estimated_entry_takes_a_row_of_another_amount_in_every_read(
     admin_client: TestClient, migrated_engine: Engine, competitor: bool
 ) -> None:
     """An entered transfer of an estimated amount takes its first bank
-    receipt by score, not by amount (``_takes_first_receipt``): its -120.00
+    receipt by its schedule's criteria (``_takes_first_receipt``): its -120.00
     side takes the bank's -117.35. A narrowed read must still offer that
     join, and the row it takes must still leave the band, where a +117.35
     row on the card six days earlier would otherwise take it."""
     _connect(CHECKING, SAVINGS)
     entry = _occurrence(admin_client, enter=True)
-    receipt = _transfer_receipt(CHECKING, "-117.35")
+    receipt = _transfer_receipt(CHECKING, "-117.35", description="Transfer to Reserve")
     if competitor:
         _imported(admin_client, migrated_engine, CARD, "117.35", _ago(6), payee="EXAMPLE CREDIT")
     with get_sessionmaker()() as session:

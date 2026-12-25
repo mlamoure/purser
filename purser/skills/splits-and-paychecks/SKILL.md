@@ -4,7 +4,7 @@ description: >-
   Split one bank transaction across several categories and accounts in
   Purser, Quicken style: a paycheck's gross pay, taxes, benefits and 401(k)
   deferral, or a store run that was half groceries and half household. Covers
-  settling an account line with that account's own bank row so nothing counts
+  matching an account line to that account's own bank row so nothing counts
   twice, merging one contribution row with several paychecks' lines, undoing
   a split, "split like last time" suggestions, and the income categories for
   an employer's match and for gifts. Use when the user asks to split a
@@ -30,7 +30,7 @@ Splitting needs the `write` scope. A split is never a transfer.
    waiting `[account]` line the result lists exact-amount rows on that
    account. When the account's feed already has the contribution, pass that
    row's id as the line's `backing_ids`: the line and the row are merged, so
-   it is not counted twice (several rows may settle one line, a feed that
+   it is not counted twice (several rows may match one line, a feed that
    sends one row per fund; their total is the line's amount with the sign
    flipped).
 4. Show the human the lines, then call `split_transaction(transaction_id,
@@ -39,7 +39,7 @@ Splitting needs the `write` scope. A split is never a transfer.
 
 `get_transaction(transaction_id)` shows a split's lines in the same shape;
 `unsplit_transaction(transaction_id)` removes it (refused while a merge
-settles one of its lines: `unmerge` first). A manual transaction can have
+covers one of its lines: `unmerge` first). A manual transaction can have
 account lines while it waits for its bank row. A pending split carries when
 Purser links its posted row. Set `takes_difference: true` on one category
 line to give it any amount difference, or leave it unset to use the largest
@@ -50,7 +50,7 @@ amounts and clearing state.
 
 An `[account]` line is a **split entry**: the account counts it at once, and
 `get_transaction` marks it `unbacked: true` until that account's own bank row
-settles it. Then the row is the record in that account's register, on the
+matches it. Then the row is the record in that account's register, on the
 bank's date, listing the entries it covers (`merge` on the row), and the
 entry has a `merge_id`.
 
@@ -107,7 +107,7 @@ relative's deposit into a child's education account, for instance) is
 
 ## A paycheck every month: lines on its schedule
 
-A schedule can carry the lines, so each paycheck it settles is split on its
+A schedule can carry the lines, so each paycheck it matches is split on its
 own. In one call: `update_schedule(schedule_id, lines=[...])` (the same line
 shape, no `backing_ids`), or `update_schedule(schedule_id,
 lines_from=<transaction id>)` to copy a paycheck the human already split. When

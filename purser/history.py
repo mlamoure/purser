@@ -964,11 +964,6 @@ def _creation_group(session: Session, original_id: uuid.UUID) -> Any:
 
 _UNCATEGORIZED = frozenset({"expenses.uncategorized", "income.uncategorized"})
 _CATEGORY_SOURCES = frozenset({"rule", "ai", "deterministic", "hand_entry", "person", "schedule"})
-_VOID_REASONS = {
-    "duplicate": "Duplicate",
-    "information_only": "Information only",
-    "other": "Other",
-}
 # Actions with a fixed meaning: (action, label). The ones that need the
 # payload (a categorization, an edit, a status change, a match) are decided
 # in ``_describe``; anything else is ``other`` with a readable label.
@@ -982,12 +977,14 @@ _FIXED: dict[str, tuple[HistoryAction, str]] = {
     "transaction.split_detach": ("other", "Bank row detached from a split line"),
     # A merge (#1042): the split's account line settled by the account's
     # bank row, the row becoming the record, and both undone.
-    "merge.split_entry": ("other", "Account line settled by a bank row"),
+    "merge.split_entry": ("other", "Account line matched to a bank row"),
     "merge.split_entry_back": ("other", "Account line waiting again (merge undone)"),
-    "merge.record": ("other", "Settles a split's account line (merged)"),
+    "merge.record": ("other", "Matched to a split's account line (merged)"),
     "merge.record_back": ("other", "Merge undone: category given back"),
     "transaction.relink": ("other", "Moved to another account"),
     "transaction.import_override": ("edited", "Changed by an import's override"),
+    # The match that gave the payee was undone (#1596).
+    "transaction.restore_payee": ("edited", "Payee given back"),
     # Remind me tomorrow on a late row (#1188): the alert only.
     "transaction.remind": ("other", "Reminder set for the next day"),
     # A person's or an agent's cleared mark (#1455): the clearing mark only.
@@ -1260,14 +1257,9 @@ def _describe(
             return "other", "Now backs a split line", None, None
         return "voided", "Voided", None, None
     if action == "transaction.void_recorded":
-        reason = _VOID_REASONS.get(str(after.get("reason")))
         note = after.get("note")
-        parts = []
-        if reason:
-            parts.append(reason)
-        if isinstance(note, str) and note:
-            parts.append(ctx.narrative(note, "note withheld"))
-        return "voided", "Voided", ": ".join(parts) or None, None
+        detail = ctx.narrative(note, "note withheld") if isinstance(note, str) and note else None
+        return "voided", "Voided", detail, None
     if action == "transaction.split":
         old, new = _sides(look, row, before, after)
         lines = len(new.postings) - 1 if new is not None else None
@@ -1305,15 +1297,15 @@ def _describe(
         detail = None
         if match is not None:
             if match.expected_id in chain.ids:
-                detail = "Settled by a bank row"
+                detail = "Matched to a bank row"
             else:
                 expected = look.rows.get(match.expected_id)
                 if expected is not None and expected.schedule_id is not None:
-                    detail = "Settled a scheduled bill"
+                    detail = "Matched a scheduled bill"
                 elif expected is not None and expected.origin in ("human", "agent"):
-                    detail = "Settled a manual entry"
+                    detail = "Matched a manual entry"
                 else:
-                    detail = "Settled an expected row"
+                    detail = "Matched an expected row"
         return "matched", label, detail, None
     if action == _RECONCILE_ACCEPT:
         note = after.get("note")

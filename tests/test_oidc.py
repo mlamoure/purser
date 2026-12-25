@@ -1181,7 +1181,7 @@ class TestUnlinkRoute:
     """The admin-only "Unlink SSO" action (D2)."""
 
     def _linked_member(self, admin_client: TestClient, engine: Engine) -> str:
-        resp = admin_client.post("/users", json={"email": "linked@example.com"})
+        resp = admin_client.post("/users", json={"email": "linked@example.com", "sso_only": True})
         assert resp.status_code == 201
         with engine.begin() as conn:
             conn.execute(

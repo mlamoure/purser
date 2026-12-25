@@ -66,8 +66,7 @@ LOAN_PAYEE = "Loan balance"
 LIABILITY_TYPES = frozenset({"credit_card", "loan"})
 
 # The one place adjustments land, so "how much did reconciling plug this
-# year" is a category rollup. Auto-created on first use, like close's
-# expenses.adjustments.
+# year" is a category rollup. Auto-created on first use.
 CATEGORY_PATH = ledger.BALANCE_ADJUSTMENTS_PATH
 CATEGORY_NAME = "Reconciliation Adjustments"
 CATEGORY_DESCRIPTION = (

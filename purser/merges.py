@@ -73,7 +73,9 @@ from purser.ledger import LedgerError
 from purser.logging import get_logger
 from purser.models import (
     Account,
+    AccountStartingBalance,
     ApiToken,
+    Connection,
     Merge,
     MergeEntry,
     MergeRow,
@@ -104,12 +106,16 @@ MAX_ROWS = 50
 EVENT_CREATED = "merge.created"
 EVENT_REMOVED = "merge.removed"
 
-# Why a merge ended (``merges.unmerge_reason``).
+# Why a merge ended (``merges.unmerge_reason``): every value written there. A
+# merge a replay made again adds ``:remade:<merge id>`` to ``REASON_PURGE``.
 REASON_PERSON = "unmerge"
 REASON_UNDO = "undo"
 REASON_TRANSFER_COUNTERPART = "transfer_counterpart"
 REASON_PENDING_CHANGED = "pending_changed"
 REASON_PURGE = "purge"
+REASON_SPLIT = "transaction.split"
+REASON_UNSPLIT = "transaction.unsplit"
+REASON_MATCH_UNDONE = "match.unmatch"
 
 USER_ORIGINS = (core.Origin.HUMAN.value, core.Origin.AGENT.value)
 
@@ -460,90 +466,111 @@ class Coverage:
     covered_through: date | None  # the last day the figure covers
 
 
-# ``first_feed_row`` not given: ``feed_reach`` reads it.
-_UNREAD: Any = object()
+def coverage(session: Session, account: Account) -> Coverage:
+    """The day the account's feed coverage starts (``coverages``)."""
+    return coverages(session, [account])[account.id]
 
 
-def coverage(session: Session, account: Account, *, first_feed_row: Any = _UNREAD) -> Coverage:
-    """The day the account's feed coverage starts (#1042 A3/A6): the
+def coverages(session: Session, accounts: Collection[Account]) -> dict[uuid.UUID, Coverage]:
+    """``{account: the day its feed coverage starts}`` (#1042 A3/A6): the
     starting balance's horizon (rows before it are what the starting balance
     stands for, decision 123) or its ``feed_start``, whichever is later; on
-    an account with neither, the feed's own reach (``feed_reach``).
-    ``first_feed_row``: the account's entry of ``first_feed_rows`` when the
-    caller read many accounts' at once."""
-    from purser import starting_balance
-
-    days: list[date] = []
-    covered_by: str | None = None
-    through: date | None = None
-    held = starting_balance.get(session, account.id)
-    if held is not None:
-        days.append(held.horizon)
-        covered_by, through = "starting_balance", core.days_before(held.horizon)
-    if account.feed_start is not None:
-        days.append(account.feed_start)
-    if days:
-        return Coverage(start=max(days), covered_by=covered_by, covered_through=through)
+    an account with neither, the feed's own reach (``feed_reaches``). In a
+    fixed number of reads: a register page's rows touch many accounts
+    (#1434)."""
+    if not accounts:
+        return {}
+    held = {
+        row.account_id: row
+        for row in session.scalars(
+            select(AccountStartingBalance).where(
+                id_in(AccountStartingBalance.account_id, [account.id for account in accounts])
+            )
+        )
+    }
+    out: dict[uuid.UUID, Coverage] = {}
+    unfigured: list[Account] = []
+    for account in accounts:
+        figure = held.get(account.id)
+        days = [
+            day
+            for day in (figure.horizon if figure else None, account.feed_start)
+            if day is not None
+        ]
+        if not days:
+            unfigured.append(account)
+            continue
+        out[account.id] = Coverage(
+            start=max(days),
+            covered_by="starting_balance" if figure else None,
+            covered_through=core.days_before(figure.horizon) if figure else None,
+        )
     # No starting figure (a SimpleFIN feed-holdings account has none, §7.5):
     # the feed's own reach. An entry dated before it is history the feed
     # never delivers (the true-up corrects it); one dated after it waits.
-    return Coverage(
-        start=feed_reach(session, account, first_feed_row=first_feed_row),
-        covered_by=None,
-        covered_through=None,
-    )
+    reach = feed_reaches(session, unfigured)
+    for account in unfigured:
+        out[account.id] = Coverage(start=reach[account.id], covered_by=None, covered_through=None)
+    return out
 
 
-def first_feed_rows(session: Session, account_ids: Collection[uuid.UUID]) -> dict[uuid.UUID, date]:
-    """``{account: the date of its first imported feed row}`` for the
-    accounts that have one, in one read (#1434: a register page's rows touch
-    many accounts)."""
-    if not account_ids:
-        return {}
-    return dict(
+def _first_window(session: Session, connection: Connection) -> date:
+    """The earliest day the connection's first fetch reached (the first sync
+    reaches ``FIRST_SYNC_DAYS`` behind it), or would reach before any fetch."""
+    from purser.feed import service as feed_service
+
+    window = feed_service._first_fetch_window_start(session, connection.id)
+    if window is not None:
+        return window
+    return connection.created_at.date() - timedelta(days=feed_service.FIRST_SYNC_DAYS)
+
+
+def feed_reach(session: Session, account: Account) -> date | None:
+    """The earliest day the account's feed has reached (``feed_reaches``)."""
+    return feed_reaches(session, [account])[account.id]
+
+
+def feed_reaches(session: Session, accounts: Collection[Account]) -> dict[uuid.UUID, date | None]:
+    """``{account: the earliest day its feed has reached}``: the earliest of
+    its first imported feed row, its connection's first window
+    (``_first_window``) and how far a backfill went (``backfill_cursor``).
+    None for an account without a feed.
+
+    A first row dated in or after the first window never moves the answer,
+    so only the rows before the latest of the windows are read, not the
+    accounts' whole histories (#1432)."""
+    fed = {
+        account.id: account.connection_id
+        for account in accounts
+        if account.connection_id is not None
+    }
+    out: dict[uuid.UUID, date | None] = {account.id: None for account in accounts}
+    if not fed:
+        return out
+    known = {
+        connection.id: (_first_window(session, connection), connection.backfill_cursor)
+        for connection in session.scalars(
+            select(Connection).where(id_in(Connection.id, set(fed.values())))
+        )
+    }
+    first_rows = dict(
         session.execute(
             select(Posting.account_id, func.min(Transaction.date))
             .join(Transaction, Transaction.id == Posting.transaction_id)
             .where(
-                id_in(Posting.account_id, account_ids),
+                id_in(Posting.account_id, fed),
                 Transaction.origin == core.Origin.IMPORT.value,
                 Transaction.source_fetch_id.is_not(None),
+                Transaction.date < max(window for window, _ in known.values()),
             )
             .group_by(Posting.account_id)
         ).all()
     )
-
-
-def feed_reach(session: Session, account: Account, *, first_feed_row: Any = _UNREAD) -> date | None:
-    """The earliest day the account's feed has reached: the earliest of its
-    first imported feed row, its connection's first fetch window (the first
-    sync reaches ``FIRST_SYNC_DAYS`` behind it, a backfill further,
-    ``backfill_cursor``) and, before any fetch, the connection's creation
-    day less that window. None for an account without a feed."""
-    from purser.feed import service as feed_service
-    from purser.models import Connection
-
-    if account.connection_id is None:
-        return None
-    candidates: list[date] = []
-    first_row = (
-        first_feed_rows(session, [account.id]).get(account.id)
-        if first_feed_row is _UNREAD
-        else first_feed_row
-    )
-    if first_row is not None:
-        candidates.append(first_row)
-    window = feed_service._first_fetch_window_start(session, account.connection_id)
-    connection = session.get(Connection, account.connection_id)
-    if window is not None:
-        candidates.append(window)
-    elif connection is not None:
-        candidates.append(
-            connection.created_at.date() - timedelta(days=feed_service.FIRST_SYNC_DAYS)
-        )
-    if connection is not None and connection.backfill_cursor is not None:
-        candidates.append(connection.backfill_cursor)
-    return min(candidates) if candidates else None
+    for account_id, connection_id in fed.items():
+        window, cursor = known[connection_id]
+        days = (first_rows.get(account_id), window, cursor)
+        out[account_id] = min(day for day in days if day is not None)
+    return out
 
 
 def feed_connected(account: Account) -> bool:
@@ -771,17 +798,29 @@ def correction_heads(session: Session, ids: list[uuid.UUID]) -> dict[uuid.UUID, 
 
 
 def record_rows(session: Session, merge: Merge) -> list[Transaction]:
-    """A live merge's rows as they stand now (the heads of their correction
-    chains), in position order; a row a purge removed is absent. A pending
-    record the bank dropped is the void pending until the carry decides."""
-    roots = [r.row_root for r in merge.rows if r.row_root is not None]
-    current = correction_heads(session, roots)
+    """:func:`record_rows_many` for one merge."""
+    return record_rows_many(session, [merge])[merge.id]
+
+
+def record_rows_many(
+    session: Session, merges: Collection[Merge]
+) -> dict[uuid.UUID, list[Transaction]]:
+    """Each live merge's rows as they stand now (the heads of their
+    correction chains), in position order; a row a purge removed is absent. A
+    pending record the bank dropped is the void pending until the carry
+    decides."""
+    if len(merges) > 1:  # one read of their rows, not one per merge
+        ids = [m.id for m in merges]
+        session.scalars(
+            select(Merge).options(selectinload(Merge.rows)).where(Merge.id.in_(ids))
+        ).all()
+    roots = {m.id: [r.row_root for r in m.rows if r.row_root is not None] for m in merges}
+    current = correction_heads(session, [root for found in roots.values() for root in found])
     rows = {t.id: t for t in _load(session, set(current.values()))}
-    return [
-        rows[current[r.row_root]]
-        for r in merge.rows
-        if r.row_root in current and current[r.row_root] in rows
-    ]
+    return {
+        merge_id: [rows[current[root]] for root in found if current[root] in rows]
+        for merge_id, found in roots.items()
+    }
 
 
 def describe(session: Session, merge: Merge) -> dict[str, Any]:
@@ -896,15 +935,14 @@ def _resolve_entries(
             )
         if entry.legacy:
             raise MergeError(
-                f"line {entry.line} of split {head.id} is settled the old way: its bank rows "
+                f"line {entry.line} of split {head.id} was matched the old way: its bank rows "
                 "were folded into the split before merges, and the upgrade kept it as it is. "
                 "To merge it instead, save the split without those rows (or remove the split): "
                 "they come back as they were, and the line then waits for them"
             )
         if entry.settled:
             raise MergeError(
-                f"line {entry.line} of split {head.id} is already settled by a merge; "
-                "unmerge it first"
+                f"line {entry.line} of split {head.id} is already in a merge; unmerge it first"
             )
         if entry.key in seen:
             raise MergeError(f"line {entry.line} of split {head.id} is named twice")
@@ -920,13 +958,13 @@ def row_refusal(session: Session, row: Transaction, account: Account) -> str | N
     another merge's record, not voided, with a nonzero leg, its bank line
     settling no bill."""
     if row.status not in matching.MATCHABLE_STATUSES or row.superseded_by is not None:
-        return f"is {row.status}: only a live pending or posted row settles a split entry"
+        return f"is {row.status}: only a live pending or posted row matches a split entry"
     if session.execute(select(exists().where(Transaction.reverses_id == row.id))).scalar_one():
         return "was corrected; name its replacement"
     if voids.voided_refusal(session, row) is not None:
         return "is voided"
     if row.split_account_id is not None:
-        return "is a split; a settling row is a single bank row"
+        return "is a split; a merge takes single bank rows"
     real = [p for p in row.postings if not p.account.is_virtual]
     virtual = [p for p in row.postings if p.account.is_virtual]
     if len(real) != 1 or len(virtual) != 1:
@@ -940,9 +978,9 @@ def row_refusal(session: Session, row: Transaction, account: Account) -> str | N
     if core.quantize(Decimal(real[0].amount)) == 0:
         return "is zero"
     if not matching.bank_line_ids(session, [row]):
-        return "is not a bank row: a settling row is one the bank (or an import) delivered"
+        return "is not a bank row: a merge takes rows the bank (or an import) delivered"
     if matching.rows_holding_a_match(session, [row]):
-        return "settles a scheduled transaction; unmatch it first"
+        return "has a match with a scheduled transaction; unmatch it first"
     return None
 
 
@@ -1194,7 +1232,7 @@ def _plan(
         if not found:
             raise MergeError(
                 "no entry names a waiting [Account] line (a category line, or one already "
-                "settled or kept)"
+                "matched or kept)"
             )
         account_id = next(iter(found))
     account = _lock_account(session, account_id, skip_locked=skip_locked)
@@ -1678,7 +1716,7 @@ def unmerge(
         head = heads_by_id.get(current[root])
         if not _is_live_head(session, head):
             raise MergeError(
-                f"the split this merge settles ({current[root]}) is no longer live; read it again"
+                f"the split this merge covers ({current[root]}) is no longer live; read it again"
             )
     out = describe(session, record)
     if dry_run:
@@ -1842,7 +1880,7 @@ def refusal_for(session: Session, tx: Transaction, what: str) -> str | None:
     if held:
         merge_id = held[0].id
         return (
-            f"a line of this split is settled by a merge ({merge_id}), so {what} is refused: "
+            f"a line of this split is in a merge ({merge_id}), so {what} is refused: "
             + UNMERGE_REMEDY.format(merge_id=merge_id)
         )
     if tx.split_account_id is None and ledger_service.has_clearing_leg(tx.postings):

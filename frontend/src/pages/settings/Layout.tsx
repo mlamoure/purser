@@ -11,11 +11,12 @@ export type SettingsTab = { path: string; label: string; adminOnly: boolean };
 
 /** The groups Settings' sections are listed in (#827). "admin" holds the
  * admin-only sections, so a member sees neither them nor the group. */
-export type SettingsGroupKey = "finances" | "agents" | "admin";
+export type SettingsGroupKey = "finances" | "agents" | "you" | "admin";
 
 export const SETTINGS_GROUPS: { key: SettingsGroupKey; label: string }[] = [
   { key: "finances", label: "Your finances" },
   { key: "agents", label: "Agents" },
+  { key: "you", label: "You" },
   { key: "admin", label: "Administration" },
 ];
 
@@ -95,6 +96,13 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
       { path: "ask-before", label: "Ask me before", adminOnly: true },
       { path: "ui-integration", label: "Agent Purser UI integration", adminOnly: false },
     ],
+  },
+  {
+    path: "account",
+    label: "Your account",
+    description: "Your own sign-in to Purser: change your password.",
+    group: "you",
+    adminOnly: false,
   },
   {
     path: "general",

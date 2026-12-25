@@ -5,6 +5,7 @@ import { api, errorDetail } from "../lib/api";
 import { ATTENTION_KEY } from "../lib/attention";
 import { formatMoney } from "../lib/money";
 import { accountNamesQuery, useAccountNames } from "../lib/names";
+import BankTextOffer, { type BankTextAnswer } from "./BankTextOffer";
 import { EstimatedAmount } from "./EstimatedAmount";
 import MatchEvidence, { comparisonDate } from "./MatchEvidence";
 import { matchDifference, type MatchDraft } from "./SuggestionCard";
@@ -36,7 +37,7 @@ export default function CompetingMatches({
   const accountName = useAccountNames();
   const [selected, setSelected] = useState<[string, string]>(["", ""]);
   const [showIndividual, setShowIndividual] = useState(false);
-  const [accepted, setAccepted] = useState<string[] | null>(null);
+  const [accepted, setAccepted] = useState<{ id: string; expected_id: string; bank_text?: BankTextAnswer }[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const drafts = choices.map((choice) => choice.draft);
   const [first, second] = drafts;
@@ -64,10 +65,10 @@ export default function CompetingMatches({
         },
       });
       if (error) throw new Error(errorDetail(error));
-      return data!.map((m) => m.id);
+      return data!;
     },
-    onSuccess: (ids) => {
-      setAccepted(ids);
+    onSuccess: (matches) => {
+      setAccepted(matches);
       setError(null);
       onConfirmed();
       refresh();
@@ -97,11 +98,24 @@ export default function CompetingMatches({
         {!accepted && <Badge variant="amber">2 possible pairings</Badge>}
       </header>
       {accepted ? (
-        <div className="mt-3 flex items-center gap-2">
+        <div className="mt-3 flex flex-wrap items-center gap-2">
           <span role="status">Both matches confirmed.</span>
-          <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => undo.mutate(accepted)}>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={() => undo.mutate(accepted.map((m) => m.id))}
+          >
             Undo
           </Button>
+          {drafts.map((d) => (
+            <BankTextOffer
+              key={d.expected_id}
+              answer={accepted.find((m) => m.expected_id === d.expected_id)?.bank_text}
+              label={label(d)}
+            />
+          ))}
         </div>
       ) : (
         <>

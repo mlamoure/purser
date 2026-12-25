@@ -75,7 +75,7 @@ const GROUPS: { type: RuleKind; path: string; title: string; help: string }[] = 
     type: "transfer_link",
     path: "transfers",
     title: "Transfers",
-    help: "Pairs of transactions on two of your accounts that Purser links as one transfer, or a split's account line and the row that settles it. Made when you tick \"Link these automatically from now on\" as you link two transactions.",
+    help: "Pairs of transactions on two of your accounts that Purser links as one transfer, or a split's account line and the bank row that matches it. Made when you tick \"Link these automatically from now on\" as you link two transactions.",
   },
   {
     type: "categorize",
@@ -364,7 +364,7 @@ function RuleLinks({ rule }: { rule: Rule }) {
         {links.data.map((link) => (
           <tr key={`${link.transaction_id}-${link.merge_id}-${link.linked_at}`}>
             <Td>{link.date ? formatDate(link.date) : ""}</Td>
-            <Td>{link.kind === "split" ? "Settled a split entry" : "Linked as a transfer"}</Td>
+            <Td>{link.kind === "split" ? "Matched to a split entry" : "Linked as a transfer"}</Td>
             <Td className="text-right tabular-nums">{link.amount ? formatMoney(link.amount) : ""}</Td>
             <Td className="text-right">
               <Button size="sm" variant="ghost" disabled={unlink.isPending} onClick={() => unlink.mutate(link)}>

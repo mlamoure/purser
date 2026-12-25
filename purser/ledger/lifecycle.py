@@ -27,9 +27,10 @@ from purser.models import Account, ApiToken, Posting, Schedule, Transaction
 def _resolve_adjustment_category(
     session: Session, ref: str, *, actor_token_id: uuid.UUID | None
 ) -> Account:
-    """A UUID resolves to an existing category; anything else is treated as an
-    ltree path and auto-created if absent (the close flow's default is
-    ``expenses.adjustments``)."""
+    """The category the caller named for the closing adjustment: a UUID
+    resolves to an existing category; anything else is an ltree path, created
+    if absent. There is no default: ``close_account`` refuses a close that
+    needs a category and names none."""
     try:
         uuid.UUID(ref)
     except ValueError:

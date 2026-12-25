@@ -214,8 +214,10 @@ def compare(
     pinned: bool = False,
     learned_basis: str | None = None,
 ) -> DriftComparison:
-    """Dual-basis comparison: banks differ on whether their reported balance
-    includes pendings, so the account is clean iff EITHER basis matches exactly
+    """The fallback of ``compare_with_history`` for a caller without the
+    bank-side sums (``bank_posted``, ``bank_pending``): every check Purser runs
+    passes them and compares the account's own basis only. Here the account is
+    clean when EITHER basis matches exactly
     (exact Decimal numeric equality — 950.00 == 950.0000). Otherwise the drift
     is the delta on the account's ``basis`` (``choose_basis``, or the pin)."""
     delta_posted, delta_pending = basis_deltas(reported=reported, posted=posted, pending=pending)

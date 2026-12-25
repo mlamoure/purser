@@ -28,8 +28,10 @@ def _member(context: Any, admin: Any, url: str) -> None:
     """A member (read and write, no admin) signed in on ``context``."""
     users = admin.request.get(url + "/users").json()
     if not any(u["email"] == MEMBER for u in users):
-        body = {"email": MEMBER, "password": PASSWORD, "role": "member"}
-        resp = admin.request.post(url + "/users", data=body)
+        resp = admin.request.post(url + "/users", data={"email": MEMBER, "role": "member"})
+        assert resp.ok, resp.text()
+        body = {"email": MEMBER, "code": resp.json()["reset_code"], "new_password": PASSWORD}
+        resp = context.request.post(url + "/auth/password/reset", data=body)
         assert resp.ok, resp.text()
     resp = context.request.post(url + "/auth/login", data={"email": MEMBER, "password": PASSWORD})
     assert resp.ok, resp.text()

@@ -454,12 +454,8 @@ class TestLifecycle:
         posted = client.post(f"/transactions/{created['id']}/post").json()
         assert posted["status"] == "posted"
         # Bare posted->void erases balance effect with no lineage (DESIGN §4):
-        # a posted row is voided only as a correction to zero, which needs a
-        # reason (decision 174), and the status funnel still refuses it.
-        resp = client.post(f"/transactions/{created['id']}/void")
-        assert resp.status_code == 422
-        assert "needs a reason" in resp.json()["detail"]
-        assert client.get(f"/transactions/{created['id']}").json()["status"] == "posted"
+        # a posted row is voided only as a correction to zero (decision 174,
+        # tests/test_voids.py), and the status funnel refuses it.
         import uuid as _uuid
 
         from purser import db, ledger

@@ -834,48 +834,6 @@ class TestLiveAttention:
         )
 
 
-def test_a_previously_confirmed_descriptor_keeps_a_price_change_in_review(
-    seeded: dict[str, str], client: TestClient, migrated_engine: Engine
-) -> None:
-    schedule = client.post(
-        "/schedules",
-        json={
-            "account": "assets.checking",
-            "category": "expenses.utilities",
-            "rrule": "FREQ=WEEKLY",
-            "dtstart": today().isoformat(),
-            "amount_type": "fixed",
-            "amount": "-100.00",
-            "payee": "Camberly",
-        },
-    ).json()
-    first, second = client.get(f"/schedules/{schedule['id']}").json()["instances"][:2]
-    prior = _imported(
-        client,
-        migrated_engine,
-        "assets.checking",
-        "-100.00",
-        date.fromisoformat(first["date"]),
-        payee="Old Camber Cafe",
-    )
-    paid = client.post(
-        "/matching/match", json={"expected_id": first["transaction_id"], "posted_id": prior}
-    )
-    assert paid.status_code == 200, paid.text
-    current = _imported(
-        client,
-        migrated_engine,
-        "assets.checking",
-        "-120.00",
-        date.fromisoformat(second["date"]),
-        payee="OLD CAMBER CAFE",
-    )
-    assert client.post("/matching/run").json()["proposed"] == 1
-    card = _only_card(client)
-    assert card["status"] == "open"
-    assert card["draft"]["posted_id"] == current
-
-
 def test_weak_fixed_bill_pair_is_withdrawn_and_manual_match_still_works(
     seeded: dict[str, str], client: TestClient, migrated_engine: Engine
 ) -> None:
@@ -891,7 +849,7 @@ def test_weak_fixed_bill_pair_is_withdrawn_and_manual_match_still_works(
     assert client.post("/matching/run").json()["proposed"] == 0
     assert _cards(client) == []
 
-    # Simulate a proposal persisted under the previous scoring policy.
+    # Simulate a proposal an earlier matcher persisted.
     from purser import matching
 
     with purser.db.get_sessionmaker()() as session, session.begin():

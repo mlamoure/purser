@@ -41,6 +41,7 @@ import AskBefore from "./pages/settings/AskBefore";
 import Events from "./pages/settings/Events";
 import SignedInDevices from "./pages/settings/SignedInDevices";
 import Security from "./pages/settings/Security";
+import YourAccount from "./pages/settings/YourAccount";
 import Users from "./pages/settings/Users";
 import AuditLog from "./pages/settings/AuditLog";
 
@@ -134,11 +135,11 @@ export default function App() {
       ? null
       : setup.data?.setup_needed
         ? "Setup"
-        : !me.data
-          ? location.pathname === "/reset-password"
-            ? "Reset password"
-            : "Sign in"
-          : pageTitle(location.pathname),
+        : location.pathname === "/reset-password"
+          ? "Set your password"
+          : !me.data
+            ? "Sign in"
+            : pageTitle(location.pathname),
   );
 
   if (setup.isLoading) return <div className="p-10 text-muted-foreground">Loading…</div>;
@@ -151,17 +152,18 @@ export default function App() {
     );
   }
   if (me.isLoading) return <div className="p-10 text-muted-foreground">Loading…</div>;
-  if (!me.data) {
+  // The page a one-time code is used on (#1556) opens in any browser, signed
+  // in or not: whoever opens the address they were given must see the form.
+  const resetting = location.pathname === "/reset-password";
+  if (!me.data || resetting) {
     // The sign-in page fills the viewport; the footer sits in its empty bottom.
     return (
       <div className="relative">
-        <Routes>
-          <Route
-            path="/reset-password"
-            element={<ResetPassword onReset={() => me.refetch()} />}
-          />
-          <Route path="*" element={<Login onLogin={() => me.refetch()} />} />
-        </Routes>
+        {resetting ? (
+          <ResetPassword signedInAs={(me.data as { user?: { email?: string } } | null)?.user?.email} />
+        ) : (
+          <Login onLogin={() => me.refetch()} />
+        )}
         <SourceFooter className="absolute inset-x-0 bottom-0" />
       </div>
     );
@@ -216,6 +218,7 @@ export default function App() {
             <Route path="ask-before" element={<AskBefore />} />
             <Route path="ui-integration" element={<AgentUiIntegration />} />
           </Route>
+          <Route path="account" element={<YourAccount />} />
           <Route path="security" element={<Security />} />
           <Route path="users" element={<Users />} />
           <Route path="audit" element={<AuditLog />} />

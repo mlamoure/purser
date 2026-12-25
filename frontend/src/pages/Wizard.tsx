@@ -96,14 +96,14 @@ export default function Wizard() {
           <aside aria-labelledby="desktop-app" className="mb-4 rounded-lg border bg-muted/50 p-4 text-sm">
             <h2 id="desktop-app" className="font-semibold">Using Linux?</h2>
             <p className="mt-1">
-              We recommend trying the{" "}
+              We recommend{" "}
               <a
                 href="https://mlamoure.github.io/purser/how-to/clients/"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-medium underline underline-offset-4"
               >
-                Purser for Linux early preview
+                Purser for Linux
               </a>{" "}
               for quick access from your desktop. After setup, open Settings → Agents &amp; API
               → Signed-in devices → Connect a device. You can also keep using Purser in this browser.

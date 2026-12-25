@@ -5,7 +5,7 @@ description: "One image, multiple roles: purser serve, worker and migrate, plus 
 
 The `purser` command is the single entrypoint for every role. `purser
 --version` prints the version, the commit the build was made from and when
-(`purser 2026.12.7 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
+(`purser 2026.12.8 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
 `unknown` for a build that was not stamped, such as a plain `docker build` or
 a source checkout); `GET /healthz` reports the same of a running instance. All role
 commands **fail fast without a valid `PURSER_ENCRYPTION_KEY`** (or
@@ -103,7 +103,6 @@ and writes a `seed.force` audit row.
 
 ```bash
 docker compose exec purser purser reset-password you@example.com
-docker compose exec purser purser reset-password you@example.com --cancel
 kubectl exec deploy/purser-api -- purser reset-password you@example.com   # Helm
 ```
 
@@ -114,14 +113,11 @@ page's **Forgot your password?**). The command takes no password, so none
 reaches shell history; it prints the code to its own output only, never to
 Purser's log or the audit log, and Purser stores only a SHA-256 digest of it.
 
+- The account's password and every sign-in of it end now, for good; only the
+  code sets a new password. API tokens keep working.
 - The code works once, for one hour. Running the command again replaces it.
-- `--cancel` withdraws the account's outstanding code, whoever issued it,
-  without issuing a new one (audited as `user.password_reset_cancelled` with
-  `via: host`). While a code from this command is outstanding, Purser's web
-  app and API can neither withdraw nor replace it, whoever asks: only this
-  command, or the hour running out, ends it.
-- Every browser session of the account ends now. The current password works
-  until the code is used. API tokens keep working.
+  While a code from this command is outstanding, Purser's web app and API
+  cannot replace it, whoever asks.
 - Audited as `user.password_reset_issued` with `via: host`; redeeming it as
   `user.password_reset`.
 - It refuses, and changes nothing, for an account that signs in only through
@@ -404,7 +400,7 @@ purser admin purge-retired-rows --all-accounts                                 #
 purser admin purge-retired-rows <path-or-uuid> --batch <created_at>            # dry-run report
 purser admin purge-retired-rows --all-accounts --batch <created_at> \
     --include-corrections --unlink --apply                                      # retire a whole import
-purser admin purge-retired-rows <path-or-uuid> --row <transaction-id>          # a hand-entered row
+purser admin purge-retired-rows <path-or-uuid> --row <transaction-id>          # a manual transaction
 ```
 
 Remove rows that **no feed can rebuild**, together with everything derived
@@ -483,7 +479,7 @@ backing a removed split the old way, comes back as a live row on its own account
 its status and identity, so that account's balance does not move; the dry run
 names each and, for an imported row, the batch it belongs to (name that
 batch too, with `--all-accounts`, to remove both sides). A bill a removed row
-settled is expected again; a proposed match is rejected.
+matched is expected again; a proposed match is rejected.
 
 **An import's own entries on equity go with it:** the opening balances a file
 import booked on `equity.opening_balances`, and the investment half's cash

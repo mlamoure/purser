@@ -1,18 +1,20 @@
-"""Pure matching logic: scoring, tiers, variance (DESIGN §5).
+"""Pure matching logic: agreement, resemblance, variance (DESIGN §5).
 
-A schedule's occurrence is scored: amount is weighted SOFTLY by design —
-payee + date agreement with a different amount is still a confident match;
-the difference is recorded as variance, which is signal (estimates improve,
-threshold alerts fire). An expected row no schedule made (a hand entry, an
-uncleared imported row) is not scored (decision 222): it fits a bank row of
-exactly its signed amount inside the household's entry match window, and
-the only fit both ways is certain (``entry_fits``, ``entry_match``).
+A schedule's occurrence is judged by the schedule's three criteria, the bank's
+text, the amount and the date (``core.criteria``, #1622): a bank row that
+meets all three may match on its own, and one that misses some may still be
+suggested. The score here says only how alike two rows are. It orders
+suggestions and is recorded on the match; it never decides one. An expected
+row no schedule made (a hand entry, an uncleared imported row) has no criteria
+(decision 222): it fits a bank row of exactly its signed amount inside the
+household's entry match window, and the only fit both ways is certain
+(``entry_fits``, ``entry_match``).
 """
 
 from bisect import bisect_left
 from collections import Counter
 from collections.abc import Callable, Collection, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date as date_type
 from datetime import timedelta
 from decimal import Decimal
@@ -29,8 +31,6 @@ DATE_WINDOW_DAYS = 5
 # ENTRY_MATCH_MAX_DAYS); the service layer reads it and passes it in.
 ENTRY_MATCH_DEFAULT_DAYS = 5
 ENTRY_MATCH_MAX_DAYS = 14
-AUTO_THRESHOLD = 0.80
-PROPOSE_THRESHOLD = 0.55
 
 WEIGHT_PAYEE = Decimal("0.45")
 WEIGHT_DATE = Decimal("0.35")
@@ -39,21 +39,17 @@ WEIGHT_AMOUNT = Decimal("0.20")
 # |variance| / |expected| above this emits a variance.threshold event.
 VARIANCE_EVENT_THRESHOLD = Decimal("0.25")
 
-# Two viable candidates this close make the best one ambiguous (#512): it is
-# proposed for review, never auto-matched.
+# Two suggestions this close are one question (#512): the better is proposed as
+# ``ambiguous``, and neither replaces the other (decision 213).
 AMBIGUITY_MARGIN = 0.10
 
-# A schedule's amount match (#705, decisions 142 and 186) makes a bank row
-# certain only when "who" agrees at least this well: the payee term of the
-# score, 1.0 for a shared counterparty account. The amount and the date are
-# the rule's to judge.
-RULE_PAYEE_MIN = 0.8
-
 AMOUNT_MATCH_MODES = ("exact", "within", "any")
-# A schedule's bank payee rule (decision 224): ``automatic`` scores the payee
-# by similarity; ``equals`` and ``contains`` name the bank's text, and a bank
-# row that fails the rule is no candidate for the schedule's occurrences.
+# A schedule's bank-text rule (decision 224): ``automatic`` looks for the
+# payee's words; ``equals`` and ``contains`` name the bank's text.
 PAYEE_MATCH_MODES = ("automatic", "equals", "contains")
+# A text looked for inside longer words needs this many letters or digits
+# (#1622): a shorter one would agree with nearly every bank row.
+ANYWHERE_MIN_CHARACTERS = 4
 # Why a pair was proposed rather than confirmed (matches.review_reason).
 # ``recommend``: certain, but the household option says every match waits for
 # approval (decision 186).
@@ -61,9 +57,25 @@ REVIEW_REASONS = ("estimate", "ambiguous", "payee", "difference", "returned", "r
 
 
 class Tier(StrEnum):
+    """What a pair is worth: ``auto`` may match on its own, ``proposed`` is
+    suggested for a person to confirm."""
+
     AUTO = "auto"
     PROPOSED = "proposed"
     NONE = "none"
+
+
+@dataclass(frozen=True)
+class Agreement:
+    """Which of a schedule's three criteria a bank row meets."""
+
+    bank_text: bool
+    amount: bool
+    date: bool
+
+    @property
+    def matches(self) -> bool:
+        return self.bank_text and self.amount and self.date
 
 
 @dataclass(frozen=True)
@@ -91,14 +103,9 @@ class MatchInput:
     # None = unconstrained.
     pair_account_id: UUID | None = None
     provisional_schedule_hold: bool = False
-    # Expected side only (#512, decision 108): the occurrence's amount / date
-    # is an estimate, so agreeing with it is evidence for a proposal but can
-    # never be what makes a match certain (the auto tier).
     currency: str = "USD"
-    amount_estimated: bool = False
-    date_estimated: bool = False
-    # Candidate side only (decision 224): the bank row passed its schedule's
-    # payee rule, so it agrees on "who" (payee term 1.0) whatever its text.
+    # Candidate side only: the bank row's text agrees with its schedule's, so
+    # it scores as the same payee (payee term 1.0) whatever its wording.
     payee_agreed: bool = False
 
 
@@ -108,17 +115,19 @@ class Scored:
     candidate_id: UUID
     score: float
     variance: Decimal  # posted - expected: the posted amount wins
-    tier: Tier
-    # The parts a schedule's amount match and the review card read
-    # (#705): the payee term (1.0 for a shared counterparty), the days between
-    # the two dates, the expected amount the variance is measured against,
-    # whether the estimate made the amount or the date uncertain, and whether
-    # another candidate scored within AMBIGUITY_MARGIN.
-    payee: float = 0.0
-    date_gap: int = 0
+    tier: Tier = Tier.NONE
+    # The expected amount the variance is measured against, the criteria an
+    # occurrence's row meets (None for a row no schedule made), and whether
+    # something else competes for the pair (DESIGN §5.6).
     expected_amount: Decimal = Decimal(0)
-    estimated: bool = False
+    agreement: Agreement | None = None
     ambiguous: bool = False
+
+    @property
+    def rank(self) -> tuple[bool, float]:
+        """A row that meets every criterion before any that does not, then
+        by resemblance."""
+        return self.tier is Tier.AUTO, self.score
 
 
 def payee_similarity(a: str, b: str) -> float:
@@ -200,70 +209,33 @@ def search_rank(
 
 
 def score(expected: MatchInput, candidate: MatchInput) -> Scored:
+    """How alike the two rows are, from 0 to 1: the payee, the date and the
+    amount, weighted. 0 for rows that cannot be one payment or are more than
+    ``DATE_WINDOW_DAYS`` apart. It decides nothing (``tier`` stays none)."""
     d = date_score(expected.date, candidate.date)
-    incompatible = not compatible(expected, candidate)
-    p = 0.0
-    if d == 0.0 or incompatible:
-        tier_score = certain_score = 0.0
-    else:
+    total = 0.0
+    if d > 0.0 and compatible(expected, candidate):
         if candidate.payee_agreed or (
             expected.counterparty_account_id is not None
             and expected.counterparty_account_id == candidate.counterparty_account_id
         ):
-            # The same counterparty account is the same "who" (issue #232),
-            # and so is a row that passed the schedule's payee rule.
+            # The same counterparty account is the same "who" (issue #232).
             p = 1.0
         else:
             p = payee_similarity(expected.normalized_payee, candidate.normalized_payee)
         a = amount_score(expected.amount, candidate.amount)
-        payee_term = WEIGHT_PAYEE * Decimal(str(p))
-        date_term = WEIGHT_DATE * Decimal(str(d))
-        amount_term = WEIGHT_AMOUNT * Decimal(str(a))
-        tier_score = float(payee_term + date_term + amount_term)
-        # The certain part (#512): what is left once the estimated terms are
-        # taken out. Only that may reach the auto tier.
-        certain_score = float(
-            payee_term
-            + (Decimal(0) if expected.date_estimated else date_term)
-            + (Decimal(0) if expected.amount_estimated else amount_term)
+        total = float(
+            WEIGHT_PAYEE * Decimal(str(p))
+            + WEIGHT_DATE * Decimal(str(d))
+            + WEIGHT_AMOUNT * Decimal(str(a))
         )
-    if certain_score >= AUTO_THRESHOLD and not (
-        expected.amount_estimated or expected.date_estimated
-    ):
-        tier = Tier.AUTO
-    elif tier_score >= PROPOSE_THRESHOLD:
-        tier = Tier.PROPOSED
-    else:
-        tier = Tier.NONE
     return Scored(
         expected_id=expected.id,
         candidate_id=candidate.id,
-        score=round(tier_score, 4),
+        score=round(total, 4),
         variance=candidate.amount - expected.amount,
-        tier=tier,
-        payee=p,
-        date_gap=abs((candidate.date - expected.date).days),
         expected_amount=expected.amount,
-        estimated=expected.amount_estimated or expected.date_estimated,
     )
-
-
-def best_match(expected: MatchInput, candidates: list[MatchInput]) -> Scored | None:
-    """The best viable candidate. An auto-tier best is AMBIGUOUS when another
-    viable candidate scores within ``AMBIGUITY_MARGIN`` of it (#512): two
-    similar deposits near a reimbursement's date are a question for review,
-    so the best is proposed instead of settled."""
-    scored = [score(expected, c) for c in candidates]
-    viable = [s for s in scored if s.tier is not Tier.NONE]
-    if not viable:
-        return None
-    best = max(viable, key=lambda s: s.score)
-    if any(
-        s.candidate_id != best.candidate_id and s.score >= best.score - AMBIGUITY_MARGIN
-        for s in viable
-    ):
-        return replace(best, tier=Tier.PROPOSED, ambiguous=True)
-    return best
 
 
 def entry_fits(entry: MatchInput, row: MatchInput, *, days: int) -> bool:
@@ -295,14 +267,14 @@ def entry_fits(entry: MatchInput, row: MatchInput, *, days: int) -> bool:
 
 def entry_match(entry: MatchInput, fits: Sequence[MatchInput], *, contested: bool) -> Scored | None:
     """A one-off entry's decision over the bank rows that fit it
-    (:func:`entry_fits`), in the shape the scored path answers in (decision
+    (:func:`entry_fits`), in the shape an occurrence's row is answered in (decision
     222). No fit: None. **The only fit both ways** is certain (the auto
     tier): one fitting row, and no other open expected row could claim it
     (``contested``, the caller's reading of the other rows). Anything else
     is a question for review: the nearest-dated fit (then the lowest id) at
     the proposed tier, ``ambiguous``. A fit carries no variance (a two-leg
     entry's fit may be seen through either of its accounts), and its score
-    and payee term are 1.0: nothing was weighed."""
+    is 1.0: nothing was weighed."""
     by_id = {row.id: row for row in fits}
     if not by_id:
         return None
@@ -314,43 +286,71 @@ def entry_match(entry: MatchInput, fits: Sequence[MatchInput], *, contested: boo
         score=1.0,
         variance=Decimal(0),
         tier=Tier.AUTO if sole else Tier.PROPOSED,
-        payee=1.0,
-        date_gap=abs((chosen.date - entry.date).days),
         expected_amount=entry.amount,
         ambiguous=not sole,
     )
 
 
-def payee_rule_passes(mode: str, text: str, *, payee: str | None, description: str | None) -> bool:
-    """Whether a bank row passes a schedule's payee rule (decision 224).
-    Both sides are normalized (``normalize_payee``); ``equals`` = the rule
-    text is the row's payee name or its description, ``contains`` = it is a
-    whole-word run in either (``rules.text_matches``: ``ridge`` never
-    matches inside ``bridge toll``). ``automatic`` names no text and passes
-    every row; an empty rule text passes none."""
-    if mode == "automatic":
-        return True
-    needle = ledger.normalize_payee(text)
-    how = rules.MatchMode.EQUALS if mode == "equals" else rules.MatchMode.CONTAINS
+@dataclass(frozen=True)
+class BankText:
+    """One text a schedule's bank-text rule looks for (#1622). ``anywhere``
+    also finds it inside a longer word, and then it needs at least
+    ``ANYWHERE_MIN_CHARACTERS`` letters or digits (``bank_text_size``)."""
+
+    text: str
+    anywhere: bool = False
+
+
+@dataclass(frozen=True)
+class PayeeRule:
+    """A schedule's bank-text rule: ``equals`` with one text, or ``contains``
+    with a list, where any text that agrees is enough. ``automatic`` names no
+    text and has no rule (None where a rule is read)."""
+
+    mode: str
+    texts: tuple[BankText, ...]
+
+
+def bank_text_size(text: str) -> int:
+    """How many letters and digits a rule's text has once normalized."""
+    return len(ledger.normalize_payee(text).replace(" ", ""))
+
+
+def _text_agrees(mode: str, wanted: BankText, side: str) -> bool:
+    haystack, needle = ledger.normalize_payee(side), ledger.normalize_payee(wanted.text)
+    if mode == "equals":
+        return rules.text_matches(haystack, needle, rules.MatchMode.EQUALS)
+    if wanted.anywhere and bank_text_size(wanted.text) >= ANYWHERE_MIN_CHARACTERS:
+        return needle in haystack
+    return rules.text_matches(haystack, needle, rules.MatchMode.CONTAINS)
+
+
+def payee_rule_passes(rule: PayeeRule, *, payee: str | None, description: str | None) -> bool:
+    """Whether a bank row passes a schedule's bank-text rule (decision 224).
+    Both sides are normalized (``normalize_payee``); ``equals`` = the text is
+    the row's payee name or its description, ``contains`` = one of the texts
+    is in either, as a run of whole words (``rules.text_matches``: ``ridge``
+    never matches inside ``bridge toll``) or, marked ``anywhere``, inside a
+    word too. A text that normalizes to nothing passes no row."""
     return any(
-        rules.text_matches(ledger.normalize_payee(side), needle, how)
+        _text_agrees(rule.mode, wanted, side)
+        for wanted in rule.texts
         for side in (payee, description)
         if side
     )
 
 
 def review_reason(scored: Scored) -> str:
-    """Why a viable pair is proposed rather than confirmed (#705), the first
-    that applies: another candidate is as likely (``ambiguous``), the payee
-    does not agree (``payee``), the occurrence is an estimate (``estimate``),
-    else the amount or the date is too far off (``difference``)."""
-    if scored.ambiguous:
+    """Why a pair is proposed rather than confirmed (#705), the first that
+    applies: something competes for it (``ambiguous``), the bank's text does
+    not agree (``payee``), the amount does not (``price_changed``), else the
+    date does not (``difference``)."""
+    agreement = scored.agreement
+    if scored.ambiguous or agreement is None:
         return "ambiguous"
-    if scored.payee < RULE_PAYEE_MIN:
+    if not agreement.bank_text:
         return "payee"
-    if scored.estimated:
-        return "estimate"
-    return "difference"
+    return "difference" if agreement.amount else "price_changed"
 
 
 @dataclass(frozen=True)
@@ -385,31 +385,9 @@ def within_tolerance(rule: AmountMatch, expected_amount: Decimal, variance: Deci
     )
 
 
-def who_and_when(rule: AmountMatch, scored: Scored) -> bool:
-    """The schedule's path to "who and when are certain" (decisions 142,
-    197): a viable pair, one candidate only, the payee agreeing and the
-    dates at most the rule's days apart. Account, direction and currency
-    already agree, or the pair would not be viable. The amount is the
-    option's (``within_tolerance``), judged beside it."""
-    return (
-        scored.tier is not Tier.NONE
-        and not scored.ambiguous
-        and scored.payee >= RULE_PAYEE_MIN
-        and scored.date_gap <= rule.days
-    )
-
-
-def certain(scored: Scored, option: AmountMatch, rule: AmountMatch | None) -> bool:
-    """Whether a pair is certain (decision 197): not ambiguous, the amount
-    passes the ``option`` (a schedule's amount match; ``exact`` for a row no
-    schedule made), and who and when are certain by the auto tier or by the
-    schedule's path (``rule``, None for a row no schedule made or a slot a
-    person took over, #705). A row no schedule made reaches the auto tier
-    only as the only fit both ways (``entry_match``, decision 222). Whether
-    a certain pair settles on its own is the household option's (decision
-    186), not this test's."""
-    who = scored.tier is Tier.AUTO or (rule is not None and who_and_when(rule, scored))
-    return who and within_tolerance(option, scored.expected_amount, scored.variance)
+def dates_agree(rule: AmountMatch, gap_days: int) -> bool:
+    """Whether two dates ``gap_days`` apart are inside the schedule's days."""
+    return abs(gap_days) <= rule.days
 
 
 def variance_ratio(expected_amount: Decimal, variance: Decimal) -> Decimal | None:
@@ -525,6 +503,26 @@ def mentions_counterparty(text: str, counterparty_name: str, *, loose: bool = Fa
     return identifying is not None and identifying in tokens
 
 
+@dataclass(frozen=True)
+class TransferSide:
+    """The side of a scheduled transfer a bank row is on: the other account's
+    name, and whether the money arrives here."""
+
+    other_account: str
+    receiving: bool
+
+
+def names_transfer(text: str, side: TransferSide) -> bool:
+    """Whether a bank text names the scheduled transfer it may be a side of
+    (decision 422). Where the money arrives a transfer word or the other
+    account's name does (a credit on a card carrying "PAYMENT" is a payment
+    to it); where it leaves only the name does: a checking account carries
+    "PAYMENT" debits for every biller."""
+    if side.receiving:
+        return has_transfer_signal(text=text, counterparty_name=side.other_account)
+    return mentions_counterparty(text, side.other_account)
+
+
 def _may_pair(out: MatchInput, inc: MatchInput) -> bool:
     """The structural pairing constraints, before amount and window: never
     the same account (issue #173), and a held leg (``pair_account_id``,
@@ -563,8 +561,8 @@ def detect_transfer_pairs(
     does every caller that rules a pair out — a pair a human unlinked or
     rejected — which must happen here, inside the greedy loop, for the same
     reason as the account checks. The greedy order is the same either way:
-    outgoing rows by date, each taking the earliest-dated incoming row that
-    fits.
+    outgoing rows by date, each taking the incoming row nearest its own date
+    that fits (decision 205).
 
     Only an incoming row of exactly the opposite amount can fit, so each
     outgoing row looks only at those (incoming rows bucketed by amount, each

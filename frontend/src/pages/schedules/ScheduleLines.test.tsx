@@ -59,9 +59,22 @@ describe("ScheduleLines", () => {
     names();
     const user = userEvent.setup();
     renderWithProviders(<Harness initial={{ lines: [], on_difference: "line", difference_target: "" }} />);
-    await user.click(screen.getByRole("button", { name: "Split into lines…" }));
+    await user.click(screen.getByRole("button", { name: "Split…" }));
     expect(screen.getAllByRole("textbox", { name: /amount/ })).toHaveLength(2);
     expect(screen.getByText("Each line needs a category or account and an amount.")).toBeInTheDocument();
+  });
+
+  it("closes the box and drops the lines with Remove split", async () => {
+    names();
+    const user = userEvent.setup();
+    renderWithProviders(<Harness initial={PAYCHECK} />);
+    expect(screen.getByRole("group", { name: "Split" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add a line" }));
+    expect(screen.getAllByRole("textbox", { name: /amount/ })).toHaveLength(4);
+    await user.click(screen.getByRole("button", { name: "Remove split" }));
+    expect(screen.queryByRole("group", { name: "Split" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Split…" })).toHaveFocus();
+    expect(body().lines).toEqual([]);
   });
 
   it("shows the lines, their total beside the schedule's amount, and the difference rule", async () => {
@@ -80,7 +93,7 @@ describe("ScheduleLines", () => {
     names();
     const user = userEvent.setup();
     renderWithProviders(<Harness initial={PAYCHECK} />);
-    const controls = screen.getAllByRole("checkbox", { name: "Takes any difference" });
+    const controls = screen.getAllByRole("checkbox", { name: "Takes the difference" });
     expect(controls).toHaveLength(2);
     await user.click(controls[1]);
     expect(body().lines[1]).toMatchObject({
@@ -132,7 +145,7 @@ describe("ScheduleLines", () => {
     });
     const user = userEvent.setup();
     renderWithProviders(<Harness initial={PAYCHECK} />);
-    await user.click(screen.getByRole("button", { name: "Use a transaction's lines…" }));
+    await user.click(screen.getByRole("button", { name: "Use a transaction's split…" }));
     const pick = await screen.findByRole("button", { name: /2 lines/ });
     expect(screen.queryByRole("button", { name: /0 lines/ })).not.toBeInTheDocument();
     await user.click(pick);

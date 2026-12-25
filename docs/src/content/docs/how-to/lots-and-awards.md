@@ -20,8 +20,7 @@ Lots and awards are a sub-ledger:
 - Unvested award units are never counted in net worth, balances or holdings.
 
 The design and every rule are in
-[DESIGN.md section 8](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
-(decisions 107 and 167).
+[DESIGN.md section 8](https://github.com/mlamoure/purser/blob/main/DESIGN.md).
 
 ## Load a broker's lot list
 
@@ -161,7 +160,7 @@ add, close and update, and what it refuses, with the reason. Choose
   them; the columns Purser found are already chosen. The browser remembers
   your choices for the account. A download of one holding with no symbol
   column asks for the symbol.
-- The date order is read from the file. When the file does not settle
+- The date order is read from the file. When the file does not show
   whether the day or the month comes first, Purser asks: pick `MM/DD/YYYY`
   or `DD/MM/YYYY` under **Dates**.
 - A file larger than 5,000,000 characters cannot be imported at once: split
@@ -185,7 +184,7 @@ with the file's text as `content`:
 - Dates read as `YYYY-MM-DD`, `DD-Mon-YYYY` (`04-Mar-2024`), or slashed in
   `date_format` order (`mdy` or `dmy`). Without `date_format` the order is
   read from the file, where a part above 12 is the day; a file whose dates
-  do not settle it is a 422 `date_order_unknown`.
+  do not show it is a 422 `date_order_unknown`.
 - Amounts may carry a currency sign or code (`$`, `€`, `£`, `USD`),
   separators and parentheses for negatives; market value and gain columns
   are ignored.
@@ -203,6 +202,9 @@ with the file's text as `content`:
   the first import's. When the first commit skipped a symbol for its
   conflicts (`skip_conflicts`), the same file imported again is planned
   again, so that symbol can apply once its conflict is gone.
+- That holds after you void a lot the file recorded: the same file does not
+  record it again. Send the list as a new capture instead, with a new
+  `captured_at`.
 
 ```json
 {

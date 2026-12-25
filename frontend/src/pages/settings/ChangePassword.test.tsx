@@ -15,6 +15,9 @@ describe("ChangePassword", () => {
     mockApi({ "POST /auth/password": ok({ sessions_ended: 2 }) });
     const { user } = renderWithProviders(<ChangePassword />);
     expect(screen.getByText(/keep working/)).toBeInTheDocument();
+    // For someone added under Users who signs in with SSO, too (#1556).
+    expect(screen.getByText(/Never chose a password, or forgot it\? An administrator can give you/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "one-time code" })).toHaveAttribute("href", "/reset-password");
     await fill(user);
     await user.click(screen.getByRole("button", { name: "Change password" }));
 

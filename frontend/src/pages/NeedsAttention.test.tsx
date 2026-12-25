@@ -450,7 +450,11 @@ describe("Needs attention page — types", () => {
             : ok({ suggestion_id: expense.id, match_id: "match-expense", source_match_id: "match-pay", draft: expense.draft }),
         "POST /matching/confirm-proposals": () => {
           confirmed = true;
-          return ok([{ id: "confirmed-expense" }, { id: "confirmed-pay" }]);
+          return ok([
+            { id: "confirmed-expense", expected_id: "e-expense", bank_text: null },
+            { id: "confirmed-pay", expected_id: "e-pay",
+              bank_text: { schedule_id: "sch-pay", accepted: false, offer: "PAYROLL" } },
+          ]);
         },
         "POST /matching/undo-proposals": () => {
           confirmed = false;
@@ -478,6 +482,8 @@ describe("Needs attention page — types", () => {
     expect(card.getByText(/Paycheck · \$2.00 less/)).toBeInTheDocument();
     await user.click(confirm);
     expect(await card.findByText("Both matches confirmed.")).toBeInTheDocument();
+    // The one whose bank text its schedule does not look for (#1622).
+    expect(card.getAllByLabelText("Also match this bank text next time")).toHaveLength(1);
     await waitFor(() => expect(apiMock.GET.mock.calls.filter(([path]) => path === "/suggestions").length).toBeGreaterThan(1));
     expect(apiMock.POST).toHaveBeenCalledWith("/matching/confirm-proposals", {
       body: { suggestion_ids: [expense.id, pay.id], match_ids: ["match-expense", "match-pay"], swapped: true },
