@@ -41,10 +41,10 @@ add up to it. A category line books its share to the category; an account
 line books it as a leg on that account. The row still sums to zero, and it is
 never a transfer, whatever its legs look like. An account line is a **split
 entry**: it counts on that account at once, until the account's own
-downloaded row settles it. Then the row is the record there, on the bank's
+downloaded row matches it. Then the row is the record there, on the bank's
 date, and the line's leg moves to a system clearing account that holds the
 money only between the two dates (net worth counts it, so history never
-dips), so the money is counted once. One row may settle several lines (a
+dips), so the money is counted once. One row may match several lines (a
 paycheck and a bonus check paid the same day) when you merge them. The flat view shows a split with no single
 `category_path`, a `split_lines` count and `split_account_path`; the detail
 lists its lines. See [Split a transaction](../../how-to/split-transactions/).
@@ -57,7 +57,8 @@ Every transaction moves through `expected -> pending -> posted -> void`:
   the rows a [QIF or CSV file](../../how-to/import-qif-csv/) marks uncleared.
   The matcher and forecaster can see them.
 - **pending** — due [manual transactions](../../explanation/matching/#manual-transactions),
-  due single-account schedule occurrences and rows a bank reports as pending. These entries
+  due scheduled occurrences (bills, paychecks, transfers and split schedules,
+  when the schedule enters on its due date) and rows a bank reports as pending. These entries
   have balanced postings and count in the register and reports. A
   manual pending transaction can be posted (**Post**) or voided (**Void…**)
   from its **More actions** menu in the register, whoever entered it; a
@@ -68,14 +69,18 @@ Every transaction moves through `expected -> pending -> posted -> void`:
   forensic history. The database allows exactly one mutation of a posted
   row: voiding it with a lineage link in the same statement.
 - **void** — dead rows kept for lineage: superseded expecteds, merged
-  transfer halves, vanished pendings, reversal legs, and pendings you voided.
+  transfer halves, vanished pendings, and pendings you voided.
+
+The last arrow is not where a posted row normally ends. A posted row is
+corrected by a reversal and a replacement and stays posted; it becomes void
+only when a match, a merge or an unlink puts another row in its place.
 
 A posted row that should not count at all (a duplicate the bank delivered
 twice, an information-only row) is never deleted or bare-voided. Voiding it is
 a **correction to zero**: the standard reversal plus a replacement whose legs
 are both zero, so the original stays in the ledger with its bank identity and
-the pair nets to zero in every balance. The reason is kept beside the row, so
-an archive repair keeps the void, and restoring it is one more correction
+the pair nets to zero in every balance. The void is recorded beside the row,
+so an archive repair keeps it, and restoring it is one more correction
 back to the original amount.
 
 Corrections to posted transactions are recorded as ledger events with an

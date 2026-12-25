@@ -89,6 +89,8 @@ export function actionWords(action: string, name: PathName): string {
   let m: RegExpExecArray | null;
   if ((m = /^-> payee "(.*)"$/.exec(action))) return `rename the payee to "${m[1]}"`;
   if ((m = /^-> \[(.+)\]$/.exec(action))) return `transfer to ${name(m[1])}`;
+  // A deleted rule whose category was deleted since (#1609).
+  if (action === "-> a deleted category") return "a deleted category";
   if ((m = /^-> (.+)$/.exec(action))) return `category ${name(m[1])}`;
   if ((m = /^link (.+) <-> (.+)$/.exec(action)))
     return `link transfers between ${name(m[1])} and ${name(m[2])}`;

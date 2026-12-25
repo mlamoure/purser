@@ -1,12 +1,12 @@
-"""Tracking budgets: the service REST uses now and MCP later (issue #706,
-DESIGN §3.8, decision 143).
+"""Tracking budgets: the service behind the REST routes and the MCP budget
+tools (issue #706, DESIGN §3.8, decision 143).
 
 A budget is a set of targets on existing categories, measured against the
 ledger; it never assigns money, holds a balance or writes to the ledger. The
 maths lives in ``purser.core.budgets``; this module loads versions and
 category totals, writes the two tables with an audit row per mutation, and
 returns plain payloads (dicts with ``Decimal`` money, rounded to cents) that
-REST serializes and an MCP tool can fit to a response budget without
+REST serializes and the MCP tools fit to a response budget without
 re-querying: ``budget_status`` returns every row plus exact totals.
 
 Actuals come from ``ledger.reporting.category_legs``, the same conditions as

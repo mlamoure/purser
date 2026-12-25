@@ -4,15 +4,16 @@ DESIGN §7.7 and §9).
 The status read and the keys (set, test, remove) take admin scope, from an
 administrator's sign-in or an admin API token (decision 206): an
 administrator may script them. Every link route (start, read, poll, remove)
-needs an **administrator's own browser sign-in**, never an API token of any
-scope: a new link can use one of a Trial plan's Items for good, and a hosted
-link URL is a bearer value shown only to the person who started it. An agent
-reads how links stand through ``feed_status`` and Needs attention, and tells
-the person; it never links, repairs or removes.
+needs an **administrator's own sign-in**, in the browser or on a device
+approved for that role (decision 420), never an API token of any scope: a
+new link can use one of a Trial plan's Items for good, and a hosted link URL
+works for whoever holds it. An agent reads how links stand through
+``feed_status`` and Needs attention, and tells the person; it never links,
+repairs or removes.
 
 Nothing here ever returns the client id, the secret, an access token, a
-public token or a link token. A session's hosted URL is returned only to the
-sign-in that started it, while it waits.
+public token or a link token. A session's hosted URL is returned only to an
+administrator's own sign-in, while the session waits.
 """
 
 import uuid
@@ -93,8 +94,9 @@ class PlaidItemOut(BaseModel):
 class PlaidSessionOut(BaseModel):
     """One Hosted Link session. ``state``: waiting, linked, repaired, exited,
     expired, duplicate (the same login as a link Purser holds; not
-    exchanged) or failed. ``url`` is the Hosted Link address, only for the
-    sign-in that started the session and only while it waits."""
+    exchanged) or failed. ``url`` is the Hosted Link address, only for an
+    administrator's own sign-in and only while the session waits; the list in
+    the Plaid status never carries it."""
 
     id: uuid.UUID
     purpose: Literal["new", "repair"]
@@ -212,8 +214,9 @@ def start_plaid_link(
     body: PlaidLinkIn, token: AdminSessionToken, session: DbSession
 ) -> PlaidSessionOut:
     """Start a Hosted Link session: a new link (`confirm` required) or a
-    repair of an existing one (Plaid's update mode, no new Item). Returns the
-    hosted URL to open in the administrator's own browser."""
+    repair of an existing one (Plaid's update mode, no new Item). Takes an
+    administrator's own sign-in, never an API token. Returns the hosted URL
+    to open in the administrator's own browser."""
     try:
         link_session, url = plaid_link.start_link(
             session,

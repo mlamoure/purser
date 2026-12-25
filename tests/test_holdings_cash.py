@@ -857,7 +857,7 @@ class TestDoubleCountGuardAndLink:
             "after the window": "more than five days after",
             "no price": "needs a price",
             "pending": "is pending",
-            "settles a bill": "settles expected",
+            "settles a bill": "has a match with expected",
         }[problem]
         with pytest.raises(LedgerError, match=reason):
             service.record_event(

@@ -92,6 +92,7 @@ _ENTITY_SEGMENTS = {
     "import": "import",
     "matching": "match",
     "networth": "networth",
+    "payees": "payee",
     "position-events": "position",
     "positions": "position",
     "prices": "price",

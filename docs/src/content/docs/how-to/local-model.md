@@ -95,12 +95,13 @@ stored key was left out. The audit log records the host each check reached.
 
 ## What Test connection checks
 
-It makes at most two requests:
+It makes two requests:
 
 1. It asks the server for its model list. This shows whether the server is
    reachable and whether it accepts the key (or needs one).
 2. It sends one short prompt to the chosen model and checks that the answer
-   is the JSON Purser asks for.
+   is the JSON Purser asks for. Purser asks for temperature 0; the first time
+   a model refuses that, it sends the prompt once more without it.
 
 It reports how long the model took and where the server's address is: this
 machine, your private network or the public internet. A local provider whose

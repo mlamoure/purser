@@ -346,16 +346,16 @@ not reported as `not_connected`.
 
 A sync started by hand has the same outcome as a scheduled one. It answers
 as soon as the new bank rows are in. Then, without anyone asking, the
-matching pass settles bills, paychecks and transfers against those rows, and
+matching pass matches bills, paychecks and transfers to those rows, and
 the categorization pass (rules, payee memory, then the configured model)
 files them. On a ledger with years of history matching can take a minute,
 so neither holds the page or the agent waiting. After a sync that brought
 something new, the page reads its data again 30 seconds, 2 minutes and 5
-minutes later, so settled bills and new categories appear without a
+minutes later, so matched bills and new categories appear without a
 reload.
 
-- **On an account page**, **Sync now** sits beside the "synced … ago" line of
-  an open account a live connection feeds. It syncs the account's
+- **On an account page**, **Sync now** sits beside **Last synced** in the
+  header of an open account a live connection feeds. It syncs the account's
   connection, every account the connection delivers, and a hint says which.
 - **On the Accounts page and the Overview**, one **Sync now** syncs every live
   connection, with one request.
@@ -444,16 +444,16 @@ fetch reaches back to the oldest such pending (and a week before it), up to
 never stretch the fetch: some investment feeds list every purchase as pending
 indefinitely, and those accounts are valued by holdings or moved to the
 reported balance anyway.
-They are still settled whenever the fetch covers their dates.
+They are still resolved whenever the fetch covers their dates.
 
 - A split on a pending row carries only when Purser links the posted row to it.
 - When the bank posts it, the posted row replaces the pending, whether it
-  arrives with a new description or date or with the very same ones. The
-  posted row keeps a category you or the AI gave the pending, ahead of your
-  rules and payee memory. To keep the category a rule or payee memory suggested,
+  arrives with a new description or date, with the very same ones, or with
+  digits of its reference masked. The posted row keeps a category you or the AI
+  gave the pending, ahead of your rules and payee memory. To keep the category a rule or payee memory suggested,
   open the pending row’s **More actions** menu and choose **Confirm category**.
   Editing the description leaves the suggestion open. A
-  pending matched to a bill or to an entry you typed in is settled through
+  pending matched to a bill or to an entry you typed in is handled through
   that match instead.
 - If you set a pending withdrawal or deposit to **Transfer** and choose the
   other account, an unambiguous posting for the same amount keeps that
@@ -474,7 +474,11 @@ They are still settled whenever the fetch covers their dates.
   another amount (a tip added) is a new row, categorized as any new row is.
 - A pending the bank dropped with no posted row is voided and emits a
   `pending.vanished` event. The `whats_new` digest counts these and lists the
-  ones above its materiality threshold. A dropped refund is worth chasing.
+  ones above its materiality threshold. A dropped refund is worth chasing. If
+  the bank posts the same charge in a later sync, the posted row is imported and
+  keeps the category, payee, split and memo you gave the pending. A bank that
+  masks the reference of a row that already posted adds nothing: Purser counts
+  each posted row once against the copies the bank lists.
 
 A pending older than 44 days no longer widens the fetch and stays as it is
 unless a backfill or refetch covers its date. Void it yourself if your bank no longer shows it.
@@ -498,7 +502,7 @@ Two identical rows in one fetch are kept as two rows: two equal charges on one
 day are usually real. A copy the bank delivers again on another day, or with a
 store number added to its description, is not caught by the re-described and
 masked-reference checks either, because they need the same date. When you know
-a row is such a copy, void it as a duplicate (see
+a row is such a copy, void it (see
 [Void a duplicate or information-only row](../../how-to/review-new-transactions/#void-a-duplicate-or-information-only-row)).
 The original keeps its place in the bank's identity, so no later sync,
 backfill or refetch brings it back, and the account's drift clears.
@@ -593,7 +597,7 @@ original on that date.
   That includes a row Purser has since linked into a transfer or merged into
   a split: its money is still there, in the transfer or split, which the
   report then points to.
-- A copy of a **pending** row imports as usual (the pending is then settled
+- A copy of a **pending** row imports as usual (the pending is then handled
   as any pending the bank stopped listing), so the only copy is never lost.
 - A row that arrives **pending** is never treated as a copy: a pending is
   dated by when it was made, so a pending refund can fall on the date of the

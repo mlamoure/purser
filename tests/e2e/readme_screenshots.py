@@ -733,7 +733,10 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     # Holdings tab it opens on (#1343).
     broker = next(a["id"] for a in accounts if a["path"] == "assets.brokerage")
     settle(page, f"/accounts/{broker}")
-    expect(page.get_by_role("region", name="Holdings").get_by_text("Total gain")).to_be_visible()
+    # The tile: the table below it has "Total gain" column headers too (#1625).
+    expect(
+        page.get_by_role("region", name="Holdings").get_by_text("Total gain", exact=True).first
+    ).to_be_visible()
     page.wait_for_timeout(2600)
     bottom = page.get_by_role("region", name="Holdings").bounding_box()
     assert bottom is not None
@@ -804,7 +807,7 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     expect(page.get_by_text("Budget Assistant", exact=True)).to_be_visible()
     tabs = page.get_by_role("navigation", name="Agents & API").get_by_role("link")
     expect(tabs).to_have_text(
-        ["Tokens", "Sign-ins", "Events", "Ask me before", "Agent Purser UI integration"]
+        ["Tokens", "Signed-in devices", "Events", "Ask me before", "Agent Purser UI integration"]
     )
     expect(page.get_by_text("127.0.0.1")).to_have_count(0)
     # The section's five tabs, where agents connect (#771), the create form
@@ -1228,6 +1231,8 @@ def check(page: Page) -> list[str]:
     problems: list[str] = []
     for route in (f"/accounts/{checking}", "/transactions"):
         settle(page, route)
+        # A change of hash alone is "networkidle" at once: wait for the rows.
+        expect(page.locator("table tbody tr").first).to_be_visible()
         clipped = page.evaluate(CLIPPED_BADGES)
         if clipped:
             problems.append(f"{route}: tags cut off at the table's edge: {clipped}")

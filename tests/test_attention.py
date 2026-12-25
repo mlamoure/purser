@@ -1205,8 +1205,9 @@ class TestSummaryRoute:
         # Plus one for the brokerage accounts with a stale price (#1457; no
         # holdings summary is built), and one for the occurrences schedules
         # entered that may still wait for their bank row (#1453): each is
-        # loaded only once it is late.
-        assert statements() == before <= 13
+        # loaded only once it is late. Plus one for the late pending manual
+        # transfers (#1609), loaded the same way.
+        assert statements() == before <= 14
         assert statements(account_ref=CARD) <= before + 2
 
 

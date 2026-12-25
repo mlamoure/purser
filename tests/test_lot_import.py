@@ -3,6 +3,7 @@ and closed lots becomes the capture an agent would send. Synthetic files
 only (made-up symbols, dates and amounts; no broker's own layout)."""
 
 import uuid
+from dataclasses import replace
 from datetime import timedelta
 from decimal import Decimal
 
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from purser import db
 from purser.core import lot_csv
-from purser.holdings import captures, lot_import, service
+from purser.holdings import captures, lot_import, lots, service
 from purser.ledger import LedgerError
 from purser.models import HoldingsCapture, Lot, LotDisposition, PositionEvent, RawFetch
 from tests.conftest import now, today
@@ -331,6 +332,37 @@ class TestCapture:
         planned, applied = _import(db_session, account, _unrealized(symbol), as_of=today())
         assert planned.already_applied is not None and applied is not None and applied.retry
         assert _counts(db_session) == before
+
+    def test_a_voided_lot_comes_back_with_a_new_capture_not_the_same_file(
+        self, db_session: Session
+    ) -> None:
+        """#1609, as designed: the file is its own retry key, so importing it
+        again after voiding a lot it recorded writes nothing. The remedy is
+        the same list as a new capture (a new ``captured_at``)."""
+        account = _account(db_session)
+        symbol = _symbol()
+        _feed(db_session, account, today() - 10 * D, {symbol: "100"})
+        planned, applied = _import(db_session, account, _unrealized(symbol))
+        assert applied is not None
+        wrong = applied.created_lots[0]
+        lots.void_lot(db_session, lot_id=wrong, note=None, token=None)
+        before = _counts(db_session)
+        _, again = _import(db_session, account, _unrealized(symbol))
+        assert again is not None and again.retry and again.capture.id == applied.capture.id
+        assert _counts(db_session) == before
+
+        later = planned.capture.captured_at + timedelta(minutes=1)
+        fresh = replace(planned.capture, captured_at=later)
+        plan = captures.preview(db_session, fresh, now=later)
+        assert plan.already_applied is None and not plan.conflicts
+        recorded = captures.commit(
+            db_session, fresh, expect_hash=plan.plan_hash, token=None, now=later
+        )
+        assert not recorded.retry
+        (lot_id,) = recorded.created_lots
+        voided, lot = db_session.get_one(Lot, wrong), db_session.get_one(Lot, lot_id)
+        assert voided.voided_at is not None and lot.voided_at is None
+        assert (lot.acquired_on, lot.quantity) == (voided.acquired_on, voided.quantity)
 
     def test_the_same_file_saved_with_a_bom_and_crlf_is_a_retry(self, db_session: Session) -> None:
         account = _account(db_session)

@@ -53,6 +53,17 @@ function renderTokens(admin = true) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Tokens: create", () => {
+  it("says an admin token can create other tokens", async () => {
+    mockApi({ "GET /tokens": ok([]) });
+    const { container } = renderTokens();
+    await screen.findByText("No API tokens yet.");
+    const text = container.textContent?.replace(/\s+/g, " ");
+    expect(text).toContain(
+      "A token with the admin scope can create other tokens, so give admin only to something you trust with everything.",
+    );
+    expect(text).not.toMatch(/can never create|only the purser ui/i);
+  });
+
   it("mints a read + write token by default and shows the secret once", async () => {
     mockApi({
       "GET /tokens": ok([]),

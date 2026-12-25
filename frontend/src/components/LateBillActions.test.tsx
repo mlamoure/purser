@@ -38,9 +38,10 @@ const LAYOUTS = [
 ];
 
 /** Routes for a world of `bills`: the lists, each row's GET /expected and
- * what `over` adds. A successful action takes its row off the list, as the
+ * what `over` adds; a link also answers `linked`. A successful action takes its row off the list, as the
  * server would. */
-function world(bills: Bill[], over: Record<string, Route> = {}, detail: Partial<Schemas["ExpectedOut"]> = {}) {
+function world(bills: Bill[], over: Record<string, Route> = {}, detail: Partial<Schemas["ExpectedOut"]> = {},
+  linked: Partial<Schemas["ActionOut"]> = {}) {
   const listed = [...bills];
   const gone = (init: CallInit) => {
     const id = init.params?.path?.transaction_id;
@@ -60,7 +61,7 @@ function world(bills: Bill[], over: Record<string, Route> = {}, detail: Partial<
         const bill = bills.find((b) => b.transaction_id === init.params?.path?.transaction_id) ?? bills[0];
         return ok(expectedOut(bill, detail));
       },
-      "POST /expected/{transaction_id}/link": acted(),
+      "POST /expected/{transaction_id}/link": acted(linked),
       "POST /expected/{transaction_id}/settle": acted({ status: "posted" }),
       "POST /expected/{transaction_id}/reschedule": acted({ status: "expected" }),
       "POST /expected/{transaction_id}/skip": acted(),
@@ -141,7 +142,8 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
         init.params?.query?.days === 30
           ? ok(candidatesOut([far, near], { days: 30, wider_days: 90 }))
           : ok(candidatesOut([near])),
-    });
+      "PATCH /schedules/{schedule_id}": ok({}),
+    }, {}, { bank_text: { schedule_id: "sch-1", accepted: false, offer: "CTY PWR" } });
     const { user } = show();
     await user.click(await screen.findByRole("button", { name: "Find payment: Example Bill 1" }));
 
@@ -189,6 +191,15 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
     await waitFor(() => expect(screen.queryByRole("link", { name: "Example Bill 1" })).not.toBeInTheDocument());
     expect(screen.queryByRole("region", { name: "Find payment: Example Bill 1" })).not.toBeInTheDocument();
     expect(screen.getByText("Example Bill 1 is linked to its bank transaction.")).toBeInTheDocument();
+
+    // The bank's words, for next time (#1622).
+    expect(screen.getByLabelText("Also match this bank text next time")).toHaveValue("CTY PWR");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/schedules/{schedule_id}", {
+      params: { path: { schedule_id: "sch-1" } },
+      body: { add_payee_match_text: "CTY PWR" },
+    });
+    expect(await screen.findByText(/Example Bill 1 now also matches the bank text/)).toHaveTextContent("CTY PWR");
   });
 
   it("compares amounts from the receiving account when its bank reports a transfer", async () => {

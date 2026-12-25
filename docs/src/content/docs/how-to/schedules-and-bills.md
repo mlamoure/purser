@@ -29,7 +29,8 @@ already has a schedule for that payee or counterparty.
   "amount": "-60.00", "category": "expenses.personal.fitness" }
 ```
 
-A schedule has a **payee** (who you pay or who pays you) and an optional
+A schedule has a **payee** (who you pay or who pays you;
+[completed as you type](../search-transactions/#enter-a-payee)) and an optional
 **memo**. A flat schedule needs a payee unless it has a memo; a transfer needs
 neither, since the other account says who it is with. The schedule's `name`
 is derived, not entered: the memo, else the payee, else the transfer's other
@@ -50,7 +51,7 @@ Amounts are decimal strings; negative is money out. `amount_type` defaults to
 `fixed` for a bill that is the same every period; `estimated` schedules take
 their amount from confirmed matches (`estimate_basis`: `last`, `rolling_avg_3`,
 `rolling_avg_12`) with `amount` as the fallback before any history exists.
-Once two settled amounts differ, the forecast shows an estimated occurrence
+Once two matched amounts differ, the forecast shows an estimated occurrence
 with its range — the lowest and highest of the last six together with the
 estimate (see [Estimate range](../../explanation/forecasting/#estimate-range)).
 The Purser UI marks an estimated amount `≈ −$95.00`, muted, with its basis in
@@ -87,7 +88,7 @@ split lines work as for any schedule. A rule with `COUNT=1` reads as once, and
 the table shows "once on Jan 2, 2027".
 
 When a schedule has nothing left to come (its end passed, its one occurrence
-settled or was skipped) and no instance is still waiting for its bank row, it
+was matched, paid or skipped) and no instance is still waiting for its bank row, it
 is **finished**: it takes the status `ended`, keeps its history, stops
 materializing and leaves the active list. Like an ended schedule it cannot be
 edited or resumed; create a new one to start again.
@@ -115,7 +116,7 @@ Its instances are two-leg expected transfers — the schedule account's leg is
 `amount` (negative = money leaves it), the counterparty's leg the opposite —
 so they show up in both accounts' forecasts, and when the bank rows on both
 sides arrive and link into one transfer, the [matcher](../../explanation/matching/)
-settles the expectation against that merged row (no double count). The
+matches the expectation to that merged row (no double count). The
 schedule is itself what links those rows when their descriptors say nothing
 about a transfer, and the two sides may post on different days — see
 [Scheduled transfers](../../how-to/transfers/#scheduled-transfers). An
@@ -243,7 +244,7 @@ Instances are yours to edit; the rule never overrides what you touched:
   sign would reverse the transfer is refused. A card's statement balance has
   its own path, which keeps the statement on the instance (see
   [Card statement balances](#card-statement-balances)).
-- **Relabel** an occurrence — a different description or payee. A label is not
+- **Relabel** an occurrence with a different payee. A label is not
   an override: the instance stays un-pinned and keeps following the estimate.
 - **Reset** an overridden occurrence (`POST /transactions/{id}/reset-instance`,
   MCP `reset_instance`, write scope; **Reset** in a pinned occurrence's **⋯** menu on
@@ -258,7 +259,10 @@ Instances are yours to edit; the rule never overrides what you touched:
   pair, this confirms the proposal — the unmatched report (`GET
   /matching/unmatched`, MCP `list_unmatched`) names the proposed bank row as
   `proposed_posted_id` — and a row proposed for a different bill is refused,
-  with the error naming that bill.
+  with the error naming that bill. On an account with no bank feed there is no
+  bank row to match, so **Mark paid** posts the occurrence itself (`POST
+  /expected/{transaction_id}/settle`, MCP `settle_expected`, with the amount
+  and date actually paid when they differ).
 
 The rule side: an `estimated` schedule refreshes its live, un-pinned instances
 whenever a new confirmed match moves the estimate (audited as
@@ -269,7 +273,7 @@ editing back re-fills the released slots. **Renaming** a schedule (or changing
 its payee) relabels its live instances, pinned ones too: every instance whose
 description is still the old name takes the new one, and so does a payee that
 is still the old one — a schedule without a payee uses its name as its
-instances' payee. A description or payee you set yourself is kept. **Pause** stops expecting (live
+instances' payee. A payee you set yourself is kept. **Pause** stops expecting (live
 un-pinned instances are dropped and come back on **resume**); **end** is
 terminal and keeps history (`POST /schedules/{id}/pause`, `/resume`, `/end`;
 MCP `end_schedule` with `action` set to `pause`, `resume` or `end`). `GET /schedules/{id}` lists the live instances with
@@ -329,10 +333,10 @@ category you or an agent chose on the bank row stays. The register tags it
 **schedule**, and rules and the AI leave it alone from then on. A transfer
 schedule changes no category. Matching runs after each scheduled bank sync (and
 once a day), before the AI is asked to categorize what is left, so a bill that
-settles on its own never reaches it. **Undoing the match** (`POST
-/matching/{match_id}/unmatch`) gives the bank row back the category it had
-before, unless someone changed it after the match, and opens the instance
-again.
+is matched on its own never reaches it. **Undoing the match** (`POST
+/matching/{match_id}/unmatch`) gives the bank row back the category and the
+payee it had before, except one you or your agent chose, and opens the
+instance again.
 
 A match to a **pending** row follows that row. When the bank posts it, the
 match moves to the posted row and the bill stays paid (a proposed match is
@@ -360,11 +364,11 @@ A paycheck or a loan payment arrives as one bank row but is several things:
 gross pay, taxes, insurance and a transfer to savings. Give its schedule
 **lines**, and each occurrence is that split: entered, it is split into them
 as if you had split it yourself, and its bank row takes the split when it
-settles. Lines are written as a
+matches. Lines are written as a
 [split](../../how-to/split-transactions/)'s are: a category or an `[Account]`, an
-amount in the schedule's sign, an optional memo. In the schedule form open
-**Split into lines…**, or **Use a transaction's lines…** to copy one of the
-payee's split rows. Over the API it is `lines` on `POST /schedules` and
+amount in the schedule's sign, an optional memo. In the schedule's form open
+**Split…**; there, **Use a transaction's split…** copies one of the payee's
+recent splits. Over the API it is `lines` on `POST /schedules` and
 `PATCH /schedules/{id}` (`lines_from` copies a split transaction, `[]`
 removes the lines); an agent does it in one `update_schedule` call.
 
@@ -382,17 +386,17 @@ bank row on the schedule's account is waiting for does not take the line out
 of the other account's forecast. When the occurrence enters (on its due
 date, with **Enter**, or with **Mark paid**), it becomes the split: the
 savings account's register gets a pending +600.00 that counts in its
-balance, and the savings account's own bank row settles it as it settles any
+balance, and the savings account's own bank row matches it as it does any
 split line. If an account a line names was closed since, entry leaves that
 line out and puts its amount on an uncategorized line, which flags the bank
-row for review once it settles.
+row for review once it matches.
 
 On a fixed schedule sent lines and no amount, the amount becomes their
 total. A planned occurrence matched before entry splits the bank row it
-settles, pending or posted. A row you or an agent already categorized or
+matches, pending or posted. A row you or an agent already categorized or
 split is left as it is. Undoing the match puts an entered occurrence back as
-it was, its account lines and their settlement included; for a planned
-occurrence it removes the split, first undoing any merge that settled one of
+it was, its account lines and their matches included; for a planned
+occurrence it removes the split, first undoing any merge of one of
 its account lines. A split you made from the schedule's card is yours and
 stays.
 
@@ -402,9 +406,9 @@ stays.
 | --- | --- |
 | Add it to a line (`line`, default) | The category line marked **Takes any difference** receives it. By default it goes to the largest category line in the row's direction. |
 | Put it in its own category (`category`) | The lines stay as written and one more line carries the difference to the category `difference_target` names. |
-| Ask me (`ask`) | An entered occurrence: the difference goes on one more uncategorized line, and the row is flagged for review while **Review uncategorized** is on; edit the split to put it where it belongs. A planned occurrence's bank row is not split on its own: it gets a split card with the lines and the difference, to accept or edit. With the exact amount it is split. |
+| Ask me (`ask`) | An entered occurrence: the difference goes on one more uncategorized line, and the row is flagged for review while **Flag bank-sync transactions with no category for review** (**Settings -> Categories**) is on; edit the split to put it where it belongs. A planned occurrence's bank row is not split on its own: it gets a split card with the lines and the difference, to accept or edit. With the exact amount it is split. |
 
-Account lines keep their amounts and their settlement. When an entered
+Account lines keep their amounts and their matches. When an entered
 occurrence's split has no category line to take a difference (a loan's zero
 interest line is not written, for example), the schedule's lines still
 decide: it goes on one more line to the category the line rule would pick
@@ -413,6 +417,27 @@ uncategorized line, flagged for review the same way; a planned occurrence
 with only account lines gets a split card instead. A difference applied on its own shows in the row's history ("3.12 added to
 Salary"). A line whose category or account was deleted, closed or changed
 currency since, also gives the split card instead.
+
+### Preview a match
+
+Before you confirm, point at **Recommended match** in the register, or at
+**Confirm match** under [Needs attention](../../how-to/suggestions/#confirm-matches),
+or reach either with Tab. The preview shows the scheduled amount, the bank's
+amount and the difference, then under **Recorded as** the lines the bank row
+will have, with a total equal to the bank's amount:
+
+- The line that takes the difference is highlighted, with its scheduled
+  amount struck through. For a deposit $5.22 under a $3,200.00 paycheck,
+  Salary reads +$4,994.78, "difference −$5.22" and +$5,000.00 struck through.
+- With **Put it in its own category**, the highlighted line is an **added
+  line** and every scheduled line keeps its amount.
+- **asks you first** marks lines the match does not write on its own: they
+  are what the split card proposes afterwards.
+
+A match with one category shows the category instead of lines. If you already
+chose a category for the bank row, it stays and the preview shows it. Over
+REST, `GET /matching/proposed` returns the same as `recorded_lines` or
+`recorded_category`.
 
 ### Loan payment lines from terms
 
@@ -423,7 +448,7 @@ loan. Keep escrow, insurance and other charges on their own lines.
 
 When the occurrence enters, Purser uses the loan's balance dated that day
 and its terms to divide the combined payment into principal and interest.
-The bank row takes those saved amounts when it settles, with any difference
+The bank row takes those saved amounts when it matches, with any difference
 handled by your existing setting. A planned occurrence matched before
 entry uses the amounts in the schedule. **Mark paid** enters the occurrence
 first, so it captures the same allocation. If a loan's terms are removed or
@@ -435,10 +460,10 @@ Over REST or in `create_schedule` and `update_schedule`, send
 ## How much the amount may differ
 
 When a bank row arrives for an occurrence, Purser matches it on its own when
-the match is **certain**: no other bank row is as likely, the payee and the
-date agree (closely enough on their own, or the payee and dates within
-`match_days`, 0 to 5, default 3), and the amount passes the schedule's **Amount
-may differ** option (`amount_match`):
+the match is **certain**: the bank's text agrees ([Name the bank's
+text](#name-the-banks-text)), the date is within `match_days` (0 to 5, default
+3), the amount passes the schedule's **Amount may differ** option
+(`amount_match`), and nothing else meets the same criteria:
 
 | `amount_match` | The bank row's amount may differ by |
 | --- | --- |
@@ -448,104 +473,152 @@ may differ** option (`amount_match`):
 
 The form shows the option for both kinds, and switching a schedule between
 fixed and estimated (or turning statement sizing on or off) moves it to the new
-kind's default unless you choose another. A bank row whose payee and date are
-certain but whose amount the option does not allow waits as a card in **Needs
+kind's default unless you choose another. A bank row whose text agrees but
+whose amount the option does not allow waits as a card in **Needs
 attention** that says the amount changed (a manual transaction
 has no such option or card: it matches a bank row of exactly its amount, see
 [How a manual transaction finds its bank row](../../explanation/matching/#how-a-manual-transaction-finds-its-bank-row)).
 With **Any amount**, a different charge from the same
-payee that arrives inside the date window before the real one can settle the
+payee that arrives inside the date window before the real one can match the
 bill: for a payee that also sends other amounts (an employer that pays a bonus,
-a shop you also buy from), choose **Within an amount or percent**.
+a shop you also buy from), choose **The amount above, give or take**.
 
 Whether a certain match is confirmed on its own or waits for you is the
 household's choice, not the schedule's: **Settings → General → When a bank row
 arrives for something Purser already recorded** (`auto_match`), "Match on its
 own when certain" (the default) or "Recommend (needs approval)". Under
 Recommend every match waits as a card in **Needs attention**, whatever the
-schedule's setting; a card the matcher would have settled says "A certain
+schedule's setting; a card the matcher would have confirmed says "A certain
 match. Waiting for your approval because matching is set to Recommend.", and
-switching back settles those at the next matching pass. A match that is not
+switching back confirms those at the next matching pass. A match that is not
 certain always waits.
 
-Changing the setting confirms the schedule's waiting cards it now makes certain,
-at once. After you confirm a card of an `exact` schedule with two confirmed
+Changing the setting decides the schedule's waiting cards again at once: one that
+now meets all three criteria is confirmed, and one they no longer support is
+withdrawn. After you confirm a card of an `exact` schedule with two confirmed
 matches, the card offers a tolerance: the smallest of 1, 2, 5, 10 or 25 % its
 last differences fit, or, for an estimated amount, any amount. Over REST it is `amount_match`,
 `within_amount`, `within_percent` and `match_days` on `POST /schedules` and
 `PATCH /schedules/{id}` (a field the API does not know is refused);
 agents pass the same arguments to `create_schedule` and `update_schedule`
-(whose answer counts the cards it settled, `auto_confirmed`). A schedule an
+(whose answer counts the cards it confirmed, `auto_confirmed`). A schedule an
 agent proposes starts at its kind's default.
 
-Everything a rule confirmed in the last 7 days is listed under **Confirmed
-automatically** in Needs attention (`GET /matching/auto-confirmed`), with the
-difference. **Send to review** (`POST /matching/{match_id}/review`) undoes one:
-the bill is open again with the same bank row proposed, and neither the matcher
-nor the rule confirms that occurrence again; it is yours to decide. It stays
+Every match made on its own in the last 7 days at another amount than the
+scheduled one is listed under **Confirmed automatically** in Needs attention
+(`GET /matching/auto-confirmed`), with the difference. **Send to review** (`POST
+/matching/{match_id}/review`) undoes one: the bill is open again with the same
+bank row proposed, and the matcher does not confirm it again; it is yours to
+decide. It stays
 yours when the bank replaces the row: a pending charge that posts, or a row
 merged into a transfer, moves the card to the posted row or the transfer.
 
 ## Name the bank's text
 
-Purser decides who a bank row is from by comparing its payee with the
-schedule's. A bank that prints "ACH DEBIT 0042 XSTRM MEDIA" for the
-subscription you called "Example Streaming" never looks alike, so that bill
-comes back as a card every month. Under **Advanced** in the schedule editor
-(closed until you open it, or the schedule has a rule), **Match the bank's
-payee** names the bank's own text instead: **Automatic**, **Bank payee
-equals** or **Bank payee contains**, with the text, which the last two
-require (`payee_match` and `payee_match_text`). A transfer schedule has the
-same control, and its payee counts like a bill's: an occurrence is compared
-with the schedule's payee even though the register shows a transfer's
-occurrence by its memo or name.
+Purser finds a scheduled transaction's bank transaction with three criteria:
+the bank's text, the amount and the date. They are the last part of the
+schedule's form, **How Purser matches it to a transaction**. The amount is
+[How much the amount may differ](#how-much-the-amount-may-differ), and the date
+is how many days it may be from the due date. This section is about the first.
 
-| `payee_match` | A bank row is this schedule's when |
-| --- | --- |
-| `automatic` | Its payee is similar enough to the schedule's, or its payee or description contains the schedule's payee as whole words ("ACME CLEANING SERVICE BILL PMT 0042" for "Acme Cleaning"), unless the amount match is **any**. The default. |
-| `equals` | The text is the bank row's payee, or its description. |
-| `contains` | The text appears in the payee or the description as whole words: `xstrm media` is in "ACH DEBIT 0042 XSTRM MEDIA", and `ridge` is not in "BRIDGE TOLL". |
+A bank that prints "ACH DEBIT 0042 XSTRM MEDIA" for the subscription you called
+"Example Streaming" never looks alike, so that bill comes back as a card every
+month. **Bank text** says what to look for instead. The payee stays what the
+transaction is called once it is matched.
+
+| Bank text | `payee_match` | The bank's text agrees when |
+| --- | --- | --- |
+| **Looks like the payee** | `automatic` | It contains the schedule's payee as whole words ("ACME CLEANING SERVICE BILL PMT 0042" for "Acme Cleaning"). The default. |
+| **Contains any of** | `contains` | Any text on your list is in it as whole words: `xstrm media` is in "ACH DEBIT 0042 XSTRM MEDIA", and `ridge` is not in "BRIDGE TOLL". |
+| **Is exactly** | `equals` | Your one text is the bank's whole payee, or its whole description. |
+
+A list holds up to 10 texts of up to 200 characters, so a biller that writes its
+name three ways needs one schedule, not three. **Also inside a longer word**
+(`anywhere`) finds a text the bank ran together with others: `wtrutil` in
+"CTYWTRUTIL 8841". It needs at least four letters or digits, because a shorter
+text is inside almost anything.
 
 Upper and lower case, accents and punctuation are ignored on both sides. Once
-you set a rule it is **mandatory**: a bank row that fails it is never matched
-or proposed for this schedule, even one that carries the schedule's exact
-payee, so write the text the bank really prints. A row that passes agrees on
-who, and then the date and the amount decide as above
-(`match_days`, `amount_match`). For a linked transfer, Purser also checks the original bank rows.
+you name a text it **replaces the payee**: a bank transaction without it never
+matches on its own, even one that carries the schedule's exact payee, so write
+the text the bank really prints. One at the scheduled amount and date is still
+suggested, in case the bank changed its wording.
+
+What a person calls one scheduled date does not change what is looked for: it is
+always the schedule's payee or its texts.
+
+A transfer usually has no payee. Purser then looks for the other account's name
+in the bank's text. On the account the money reaches, a word such as "payment"
+or "transfer" is enough too. You can name texts for a transfer the same way; for
+a transfer that is already linked, Purser reads the original bank transactions.
 A transfer without matching text leaves the payment open.
 
-A one-word payee agrees with every bank row that contains that word: "Uber"
-agrees with "UBER EATS". The amount still has to agree (or be within your
-tolerance) for the match to be made on its own, which is why containing the
-payee does not count when the amount match is **any**. To narrow it, set
-**Bank payee equals** or a longer **Bank payee contains** text.
+A one-word payee agrees with every bank transaction that contains that word:
+"Uber" agrees with "UBER EATS". The amount still has to agree for the match to
+be made on its own, but with **any** amount every charge does, so another charge
+from that payee near the due date can match the bill. To narrow it, use **Is
+exactly**, a longer text under **Contains any of**, or a limit on the amount.
 
-For a fixed bill, a different payee and an amount outside your tolerance
-usually leave the bank row out of **Confirm matches**. Purser can still ask
-when the bank used the same wording on a payment you confirmed before,
-or the first word of the merchant name agrees on the due date. You can
-still pick a bank transaction yourself.
+A bank transaction with neither the bank's text nor the scheduled amount is not
+suggested. You can still pick it yourself.
 
-When Purser is not sure of the payee, its card under **Confirm matches**
-asks "Is this Acme Cleaning?". **Remember this bank text** on that card opens
-this schedule's editor with **Bank payee contains** and the first stretch
-of the bank's text with no digits in it (reference and store numbers change
-from one payment to the next), and the list below shows which rows it would
-take before you save.
+### Check it on recent transactions
 
-Under the rule the editor lists the account's bank descriptions from the last
-180 days (the payee, the description when it differs, the last date and how
-many rows carry it), says how many of the rows your rule takes and marks
-those descriptions **matches**, so you can check it before saving
-(`GET /schedules/payee-match-preview?account=...&mode=contains&text=...`
-answers `rows` of `payee`, `description`, `last_date`, `count` and `matches`,
-with `scanned` and `matched` counts). Saving or changing the rule withdraws
-this schedule's waiting cards whose bank row fails it and decides those
-occurrences again at once; a card you sent back to review stays. Over REST the
-two fields are on `POST /schedules` and `PATCH /schedules/{id}`
-(`"payee_match": "automatic"` clears the text); agents pass them to
-`create_schedule` and `update_schedule`, and `list_schedules` shows a rule
-that is set.
+**Recent bank transactions on this account** holds what you typed against the
+last 180 days, before you save. Each line is marked as a match or says which of
+the three differ, with a count of how many match. Each bank transaction is
+compared with the due date nearest to it, as if the schedule had always
+repeated, and an estimated amount with the estimate as it is now. A transaction
+that has the right text, amount and date can still wait for you, when another
+one has them too.
+
+Over REST it is `POST /schedules/match-preview`, which takes the schedule's
+fields and stores nothing:
+
+```json
+{
+  "account": "assets.checking",
+  "rrule": "FREQ=MONTHLY;BYMONTHDAY=15",
+  "payee": "City Water",
+  "amount": "-86.00",
+  "amount_match": "within",
+  "within_percent": "25",
+  "payee_match": "contains",
+  "payee_match_texts": [
+    {"text": "city water"},
+    {"text": "wtrutil", "anywhere": true}
+  ]
+}
+```
+
+It answers `rows` (each with `bank_text_agrees`, `amount_agrees`, `date_agrees`
+and `matches`), `matched` of `scanned`, the `expected_amount` it compared with
+and the `amount_low` and `amount_high` your tolerance accepts.
+
+### Add a text after a match
+
+When you match a bank transaction by hand, or confirm a suggested match, and the
+schedule did not recognize the bank's text, Purser offers **Also match this bank
+text next time**. The text offered is the first stretch of the bank's text with
+no digits in it, since reference and store numbers change from one payment to
+the next. It is a starting point: change it to the words that name the payee, then
+choose **Add**. From "ACH DEBIT 0042 XSTRM MEDIA" the text offered is "ACH DEBIT",
+which is in every direct debit, so you would write "XSTRM MEDIA". Adding it puts it
+on the schedule's list. A schedule on **Looks like
+the payee** moves to **Contains any of** with its payee as the first text (a
+transfer without a payee, the other account's name).
+
+Over REST the answer to the match carries `bank_text` (`schedule_id`, `accepted`
+and `offer`), and `PATCH /schedules/{id}` with `add_payee_match_text` adds it.
+Agents get the same from `match` and `decide_suggestion`, and add it with
+`update_schedule`.
+
+Saving a new payee or new texts decides this schedule's waiting cards again at
+once, and withdraws those the criteria no longer support; a card you sent back to
+review stays. `payee_match` and `payee_match_texts` are on
+`POST /schedules` and `PATCH /schedules/{id}` (`"payee_match": "automatic"`
+clears the list). Agents pass them to `create_schedule` and `update_schedule`,
+and `list_schedules` shows them when they are set.
 
 ## Late bills
 
@@ -555,7 +628,7 @@ the fact, dated on or before the day it was entered, is the exception: the
 bank usually posts it a day or more later, so it is late only once its date
 is more than 7 days back (the entry match window, 5 days unless you changed it,
 plus 2 days for the bank row to reach the feed) and its bank row has still not
-settled it. An
+matched it. An
 entry dated ahead of the day it was entered, such as a one-off bill recorded
 in advance, and a manual import's uncleared rows are late from the day after
 their date, like a schedule's instance. Late bills surface three ways: the event stream (and any
@@ -570,7 +643,8 @@ under **Unmatched entries**, with **Find transaction** and **Edit entry**.
 So is a scheduled transaction entered on its due date (automatic entry)
 that no bank transaction has confirmed after the same wait, on an account a
 bank feeds: it is already in the register, and its bank row is what is
-missing.
+missing. A transfer you recorded as pending is listed there too, from the day
+after its date.
 
 ### Act on a late bill
 
@@ -584,7 +658,7 @@ carries its actions where it is listed:
   agree best. It starts with the dates Purser checks on its own (the
   schedule's match window); **Search more dates** widens it to 30, 90 and
   365 days. Pick one to compare payee, date and amount with the bill, then
-  **Link this payment**: your own link settles the bill however late the
+  **Link this payment**: your own link matches the bill however late the
   transaction is or however different its amount, and records the
   difference. What Purser matches on its own does not change.
 - **Mark paid** (**Mark received**, **Record transfer**), on an account with
@@ -593,6 +667,10 @@ carries its actions where it is listed:
   transaction, both sides of a transfer together. The date is today or
   earlier. An account with a bank feed does not take it: the bank's own
   transaction would count the payment twice, so there you find and link it.
+  A planned occurrence with a proposed match does not take it either:
+  confirm or reject the match first (422 `match_proposed`, with `match_id` and
+  `posted_id`). Posting a planned transaction
+  (`POST /transactions/{id}/post`) follows the same two rules.
 - **Change expected date**: Today, Tomorrow, In one week or a date you
   choose, counted from the ledger day. It changes this payment only: the
   rest of the series keeps its dates, and the forecast and the dates Purser
@@ -604,12 +682,12 @@ carries its actions where it is listed:
   else: its date, the forecast and matching are as before, and it is listed
   again tomorrow if it is still open.
 
-If the bill was settled while the page was open (a sync matched it, or
+If the bill closed while the page was open (a sync matched it, or
 someone else acted first), the action changes nothing and the page says what
-settled it.
+happened to it.
 
 Over REST these are `GET /expected/{transaction_id}` (the row, the next
-date in its series, and what settled it once it is no longer open), `GET
+date in its series, and what happened to it once it is no longer open), `GET
 /expected/{transaction_id}/candidates` (`days` widens the search; the
 answer's `wider_days` is the next value) and `POST
 /expected/{transaction_id}/link`, `/settle`, `/reschedule`, `/skip` and
@@ -676,7 +754,7 @@ fixed schedule's amount is updated to a new price.
 A schedule with a **fixed** amount matches on its own only at that amount
 (`exact`, unless you chose another option). A charge at a new price waits as a
 card under **Confirm matches** that says the amount changed: confirming it
-settles the bill and offers to make the new price the schedule's amount
+matches the bill and offers to make the new price the schedule's amount
 (**Update the schedule**). Updating a fixed amount, there or in the form, emits
 `recurring.price_changed` (`fixed: true`). Agents confirm the card with
 `decide_suggestion` and set the amount with `update_schedule(amount=...)`. A
@@ -696,11 +774,24 @@ property follows the balance its feed reports, so it never waits for a row
 of its own: like an account with no bank feed, it shows the payment at once,
 and the lender's rows never take the payment's place (a row of exactly that
 amount joins it). To such an account the card shows at once; with a feed on
-another kind of account it waits a few days for that account's own row. Once the payment
-was posted on its date and both accounts have a feed, the card is the paying
-account's row: the other bank's rows (a lender's principal and interest, say)
-raise no card of their own. A payment still waiting for the bank keeps its
-first bank row, from either account, until the other arrives.
+another kind of account it waits a few days for that account's own row.
+
+With a feed on both accounts, the **first bank row that fits** a scheduled
+transfer matches it, from either account, whether it arrives before or
+after the payment's date: an autopay the card issuer reports before the
+paying bank is matched at the issuer's amount, and the paying
+bank's row joins it when it arrives, so the payment counts once. "Fits"
+means the schedule's own settings: the amount match, the payee, and
+`match_days`. When the schedule has no payee, the bank text must say it is
+this transfer: on the account the money goes to (the card), a payment or
+transfer word ("AUTOPAY PAYMENT - THANK YOU") or the other account's name;
+on the account the money comes from, the other account's name, because a
+checking account carries "PAYMENT" debits for every bill. Name the card
+account the way your bank does, or set the schedule's bank text rule, to
+let the paying bank's row match it first too. A row outside the amount
+match or the days is a card under **Confirm matches**; a bank pending row,
+or a row whose category you chose yourself, is a card too. Under
+**Recommend** every first row is a card.
 
 The authoritative spec is
 [`DESIGN.md`](https://github.com/mlamoure/purser/blob/main/DESIGN.md)
@@ -728,7 +819,7 @@ estimated date for an approved reimbursement with an uncertain deposit date, or
 a seasonal service whose arrival varies. A pattern Purser detected is only a
 guess while it waits as a suggestion; once you accept it, its schedule's fixed
 amount and date are known, exactly like a schedule you created, and an exact
-match settles on its own.
+match is confirmed on its own.
 
 Use **Update evidence…** in an occurrence's **⋯** menu on Bills & income to change one dimension. The REST
 operation is `PATCH /schedules/instances/{transaction_id}/certainty`; the MCP

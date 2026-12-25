@@ -39,6 +39,8 @@ import { cn, overrideBody } from "../../lib/utils";
 import CategorySelect, { SECURITIES_TRADE_VALUE } from "../CategorySelect";
 import { LinkRuleOptions, type LinkFlags } from "../LinkRule";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
+import { PayeeInput } from "../PayeeInput";
+import type { BankTextAnswer } from "../BankTextOffer";
 import PaidPicker from "../PaidPicker";
 import {
   RecommendedChip,
@@ -58,7 +60,7 @@ import { ClearingIndicator } from "./ClearingIndicator";
 import { MergeRecordCell, SPLIT_ENTRY_STATES } from "./Merge";
 import { RowHistoryButton } from "./RowHistory";
 import { SplitCardPanel } from "./SplitCardPanel";
-import { VoidForm, canVoid, voidReasonLabel } from "./VoidForm";
+import { VoidForm, canVoid } from "./VoidForm";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 type MatchOut = components["schemas"]["MatchOut"];
@@ -380,19 +382,33 @@ export type RegisterRowProps = {
    * will come to pay an expected row, so Mark paid posts it as entered
    * (#1186). */
   noFeed?: boolean;
+  /** A transfer whose other account has a bank feed: a bank row will come
+   * there, so Mark paid finds it instead of posting (#1609). */
+  otherSideFed?: boolean;
   showClearing?: boolean;
   /** Open the row's edit form when it is first shown (a link's `&edit=1`,
    * #1188): only on a row that offers it, a manual transaction or a manual
    * transfer no bank row backs. */
   startEditing?: boolean;
   onEditApplied?: (receipt: EditReceipt) => void;
+  /** A person matched this row: what the answer said about the bank's text,
+   * the bank row it is about, and the schedule's name (#1622). */
+  onMatched?: (match: MatchedText) => void;
+  /** Shown under the row, where the match was made. */
+  notice?: ReactNode;
   /** An AI provider is configured, so the row can be sent to the AI. */
   aiConfigured?: boolean;
   /** The fifth column: the running balance (the register), or the row's
    * account (a list across every account, #825). */
   fifth?: ReactNode;
+  /** A cell before the others: the row's checkbox while selecting (#1590),
+   * null for a row that has none. Omitted, there is no such column. */
+  lead?: ReactNode;
   threadPin?: string;
 };
+
+/** A match a person made in the register. */
+export type MatchedText = { posted_id: string; label: string; answer: BankTextAnswer };
 
 type Panel = "split" | "split-card" | "void" | "override" | "paid" | "find-transfer" | "row-transfers" | "accept" | "edit" | "partners" | "link" | "posted-edit" | null;
 
@@ -403,17 +419,21 @@ export function RegisterRow({
   agentFilters,
   brokerageFeed = false,
   noFeed = false,
+  otherSideFed = false,
   showClearing = false,
   startEditing = false,
   currency,
   savedPairs = [],
   proposed,
   onEditApplied,
+  onMatched,
+  notice,
   aiConfigured = false,
   fifth,
+  lead,
   threadPin,
 }: RegisterRowProps) {
-  const columns = REGISTER_COLUMNS + (showClearing ? 1 : 0);
+  const columns = REGISTER_COLUMNS + (showClearing ? 1 : 0) + (lead !== undefined ? 1 : 0);
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const refresh = () => qc.invalidateQueries();
@@ -570,9 +590,12 @@ export function RegisterRow({
       onError: (e: Error) => setError(e.message),
     });
 
-  const confirmMatch = useAction(() =>
-    api.POST("/matching/{match_id}/confirm", { params: { path: { match_id: match?.id ?? "" } } }),
-  );
+  const confirmMatch = useAction(async () => {
+    const res = await api.POST("/matching/{match_id}/confirm", { params: { path: { match_id: match?.id ?? "" } } });
+    if (!res.error)
+      onMatched?.({ posted_id: t.id, label: match?.expected_payee || match?.schedule_name || name, answer: res.data?.bank_text });
+    return res;
+  });
   const rejectMatch = useAction(() =>
     api.POST("/matching/{match_id}/reject", { params: { path: { match_id: match?.id ?? "" } } }),
   );
@@ -710,7 +733,7 @@ export function RegisterRow({
   });
   const markPaid = useMutation({
     mutationFn: async (postedId: string) => {
-      const { error: err } = panel === "find-transfer"
+      const { data, error: err } = panel === "find-transfer"
         ? await api.POST("/expected/{transaction_id}/link", {
             params: { path: { transaction_id: t.id } },
             body: { posted_id: postedId },
@@ -719,6 +742,7 @@ export function RegisterRow({
             body: { expected_id: t.id, posted_id: postedId },
           });
       if (err) throw new Error(errorDetail(err));
+      onMatched?.({ posted_id: postedId, label: name, answer: data?.bank_text });
     },
     onSuccess: () => {
       setPanel(null);
@@ -814,6 +838,7 @@ export function RegisterRow({
     startedEditing.current = true;
     setPanel("edit");
   }, [startEditing, editOffered]);
+  const openPaid = () => open(noFeed && otherSideFed ? "find-transfer" : "paid");
   // A pending manual transaction that still awaits its bank row uses Mark paid.
   if (t.status === "pending" && !t.waiting_for_bank && (t.origin === "human" || t.origin === "agent"))
     actions.push({ key: "post", label: "Post", disabled: postTx.isPending, onSelect: () => postTx.mutate() });
@@ -863,7 +888,7 @@ export function RegisterRow({
         open("override");
       },
     });
-    actions.push({ key: "paid", label: "Mark paid", onSelect: () => open("paid") });
+    actions.push({ key: "paid", label: "Mark paid", onSelect: openPaid });
     actions.push({
       key: "skip",
       label: "Skip",
@@ -874,13 +899,13 @@ export function RegisterRow({
     });
   }
   if (enteredFlat && t.waiting_for_bank)
-    actions.push({ key: "paid", label: "Mark paid", onSelect: () => open("paid") });
+    actions.push({ key: "paid", label: "Mark paid", onSelect: openPaid });
   // Every expected row no schedule made waits for a bank row: a manual transaction,
   // and a manual import's uncleared row too. Each can be marked paid against
   // the bank's row or deleted; only a manual transaction is edited here.
   if (unscheduled) {
     if (handEntry && !editableTransfer) actions.push({ key: "edit", label: "Edit", onSelect: () => open("edit") });
-    actions.push({ key: "paid", label: "Mark paid", onSelect: () => open("paid") });
+    actions.push({ key: "paid", label: "Mark paid", onSelect: openPaid });
     actions.push({
       key: "delete",
       label: "Delete",
@@ -969,11 +994,13 @@ export function RegisterRow({
   let category: ReactNode;
   if (voided) {
     // A voided row counts zero and refuses edits until it is restored.
-    category = (
-      <span className="text-sm text-muted-foreground">
-        {voidReasonLabel(t.void?.reason)}
-        {t.void?.note ? `: ${t.void.note}` : ""}
-      </span>
+    const label = <span className="text-sm text-muted-foreground">Voided</span>;
+    category = t.void?.note ? (
+      <Explainer focusable name="Note" body={t.void.note}>
+        {label}
+      </Explainer>
+    ) : (
+      label
     );
   } else if (t.merge) {
     // A merge's record (#1042): the bank row that settles split entries.
@@ -1090,12 +1117,13 @@ export function RegisterRow({
         id={`transaction-${t.id}`}
         className={cn("group align-top", (t.status === "void" || voided) && "opacity-50", panel && "bg-background")}
       >
+        {lead !== undefined && <Td className="py-3 pl-4 pr-0 sm:pl-6">{lead}</Td>}
         {showClearing && (
-          <Td className="py-3 pl-4 pr-0 sm:pl-6">
+          <Td className={cn("py-3 pr-0", lead === undefined && "pl-4 sm:pl-6")}>
             <ClearingIndicator t={t} accountId={registerAccountId} />
           </Td>
         )}
-        <Td className={cn("whitespace-nowrap py-3 text-muted-foreground", !showClearing && "pl-4 sm:pl-6")}>
+        <Td className={cn("whitespace-nowrap py-3 text-muted-foreground", !showClearing && lead === undefined && "pl-4 sm:pl-6")}>
           {fields.date}
           <PreviousValue previous={highlight?.previous("date")} current={fields.date} />
           {highlight?.agent && <div className="mt-1"><AgentLiveTag /></div>}
@@ -1133,7 +1161,6 @@ export function RegisterRow({
                     source={splitSource}
                     currency={currency}
                     pathName={pathName}
-                    hint="Click to accept, edit or say no."
                   />
                 }
               />
@@ -1148,7 +1175,6 @@ export function RegisterRow({
                     <RecommendedTransferBody
                       side={transferSide}
                       currency={currency}
-                      hint="Link transfer… links the two rows as one transfer."
                     />
                   }
                 />
@@ -1169,14 +1195,13 @@ export function RegisterRow({
               <div className="flex flex-col items-start gap-1">
                 <RecommendedChip
                   label="Recommended match"
-                  words={matchWords(match, pathName, currency)}
+                  words={matchWords(match, t.amount ?? "0", pathName, currency)}
                   card={
                     <RecommendedMatchBody
                       match={match}
-                      accountPath={t.account_path}
+                      amount={t.amount ?? "0"}
                       currency={currency}
                       pathName={pathName}
-                      hint="Match settles it; Not this one leaves the row as it is."
                     />
                   }
                 />
@@ -1372,7 +1397,6 @@ export function RegisterRow({
         <PanelRow columns={columns}>
           <VoidForm
             t={t}
-            accountPath={accountPath}
             currency={currency}
             onCancel={close}
             onDone={() => {
@@ -1534,6 +1558,7 @@ export function RegisterRow({
           />
         </PanelRow>
       )}
+      {notice && <PanelRow columns={columns}>{notice}</PanelRow>}
       {error && (
         <tr>
           <Td colSpan={columns}>
@@ -1689,7 +1714,7 @@ function EditHandEntry({
       </label>
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
         Payee
-        <Input className="h-8 w-48" value={draft.payee} onChange={(e) => setDraft({ ...draft, payee: e.target.value })} />
+        <PayeeInput className="h-8 w-48" account={accountPath} value={draft.payee} onChange={(payee) => setDraft({ ...draft, payee })} />
       </label>
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
         Memo

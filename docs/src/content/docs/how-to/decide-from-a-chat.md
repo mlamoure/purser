@@ -41,20 +41,20 @@ only when they hold something (`groups` in the answer):
 | `key` | Title | Level | What is in it |
 | --- | --- | --- | --- |
 | `late_bills` | Late bills | `problem` | planned payments, deposits and transfers past their date with nothing recorded for them yet (and no bank transaction proposed for them) |
-| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact, and scheduled transactions entered on their due date on an account a bank feeds, that no bank transaction has matched, past their wait (7 days by default) |
+| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact, and scheduled transactions entered on their due date on an account a bank feeds, that no bank transaction has matched, past their wait (7 days by default); and transfers recorded as pending that no bank transaction has matched, from the day after their date |
 | `reconciliation_adjustments` | Reconciliation adjustments | `problem` | differences a reconcile posted that nobody has explained or accepted |
 | `sign_changes` | Bank sign changes | `problem` | suggestion kind `sign_change`: a bank re-sent transactions Purser already had with the opposite sign, so new ones on that account may be landing backwards. One action, **Acknowledge**; the item carries `pairs` (each date with the sign before and now), `rows`, `skipped`, `advice` and `settings_url` |
 | `bank_connections` | Bank connections | `problem` | a bank login that needs the person: for SimpleFIN, they sign in again at SimpleFIN Bridge; code `con.access` (with `institution` null) means the Bridge refused Purser's own access, which they renew there. Each item carries `institution`, `provider`, the issue's `code` and a `url` to the Needs attention page; no tool signs in for them |
 | `rules_to_closed_accounts` | Rules to closed accounts | `problem` | an active rule whose target account is closed, so it files nothing. Each item carries the rule's condition (`rule`), the `account` and a `message` to show; no actions: the person reopens the account or changes the rule |
 | `payment_variations` | Confirm matches | `decide` | suggestion kind `match` (a bank transaction the matcher thinks paid a scheduled one; `draft.reason` `price_changed` when only its amount differs) |
-| `possible_transfers` | Possible transfers | `decide` | suggestion kinds `transfer_pair` (two bank transactions that may be one transfer) and `split_backing` (a bank transaction, or one day's rows from one sync, that may settle a split entry: an account line of a split still waiting for that account's bank row; accepting merges them) |
+| `possible_transfers` | Possible transfers | `decide` | suggestion kinds `transfer_pair` (two bank transactions that may be one transfer) and `split_backing` (a bank transaction, or one day's rows from one sync, that may match a split entry: an account line of a split still waiting for that account's bank row; accepting merges them) |
 | `split_entries` | Split entries to merge | `decide` | one item per account whose bank rows support a merge of several split entries. Its `combinations` (the first three; `combination_count` when there are more) each hold the evidence for one merge: the unconfirmed bank `row`, the two or more waiting `entries` dated so the row is inside their window (each with `days_from_row`) that sum exactly to it, their `total`, the `difference` (0) and `same_payee`. One action, **Merge** (`merge_split_entries`), which needs the `entries` and the row's id of the combination the person chooses. Purser never merges one by itself |
 | `uncategorized` | Uncategorized transactions | `decide` | bank transactions with no category |
 | `recommended_schedules` | Recommended scheduled transactions | `recommended` | suggestion kind `schedule`: a recurring pattern Purser found, or a schedule an agent proposed |
 | `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
 | `uncategorized_other` | Other uncategorized transactions | `recommended` | transactions with no category that need no review, such as imported history: `count` 1, and one item with `rows`, `oldest_date`, `newest_date` and `q` (the `search_transactions` query that lists them); actions **Snooze 30d** and **Don't show this again** (`dismiss_recommendation`) |
 | `stale_prices` | Stale prices | `recommended` | one item per brokerage account with holdings valued at a price older than `price_stale_days` (7 days by default): `account`, and `holdings` (the first five, each `symbol`, `price_as_of` and `value` at that price; `holding_count` when there are more); `url` opens the account's holdings. One action, **Record price** (`record_price`), which needs the `date` and `close` (and the `symbol` when the item names several): ask the person for the price |
-| `confirmed_automatically` | Confirmed automatically | `done` | what schedules' rules confirmed on their own, and the bank rows merged on their own with the split entry they settle (`kind` `split_backing`), in the last 7 days |
+| `confirmed_automatically` | Confirmed automatically | `done` | the scheduled transactions matched on their own at another amount than the scheduled one (each with its `variance`), and the bank rows merged on their own with the split entry they match (`kind` `split_backing`), in the last 7 days |
 
 A suggestion kind newer than this table is a type of its own: its `key` is
 the kind, its title the kind in words, its level `decide` (so it counts), and
@@ -105,7 +105,7 @@ problems, 4 to decide)." A type that never counts says so: "Category rules
 (recommendations, not counted): 3. Everything together: …".
 
 Each group lists its first items (`limit`, 1 to 10, default 3). The answer is
-kept to 15,000 characters of compact JSON. When a long answer would go past
+kept to 15,700 characters of compact JSON. When a long answer would go past
 that, every type gets its first item before any gets a second, `truncated`
 is `true`, and the counts stay exact. With every type busy at once, the last
 one, Confirmed automatically, may list nothing.
@@ -226,10 +226,11 @@ Every item has a `url` and `actions`, as above.
   the ones to choose from, best first, and its `wider_days` searches more
   dates; show the person payee, date and amount beside the bill's before
   calling `match`), `amount` and `date` (what was actually paid, for **Mark
-  paid** on an account with no bank feed) or `date` (**Change expected
-  date**). Ask the person, add the value to `arguments` and call. A late
-  bill settled since the list was read (a sync matched it, the person acted
-  in Purser) is refused, saying what settled it: read the list again. **Merge** on a split entries item needs
+  paid** on an account with no bank feed), `date` (**Change expected
+  date**) or `date` and `close` (**Record price**, with `symbol` when the item
+  names several). Ask the person, add the value to `arguments` and call. A late
+  bill closed since the list was read (a sync matched it, the person acted
+  in Purser) is refused, saying what happened to it: read the list again. **Merge** on a split entries item needs
   two, both read from the combination the person chooses: `entries` (each
   entry's `transaction_id` and `line`) and `row_ids` (the `row`'s
   `transaction_id`). Show the combination's evidence first, and call

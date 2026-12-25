@@ -171,9 +171,7 @@ def test_payoff_tracks_the_dedicated_category_and_approved_comparisons(
     tx = _category_payment(client, today(), D(5))
     increased = client.get(root + "/payoff").json()
     assert D(increased["interest_paid_ytd"]) == D("27241.71")
-    assert client.post(
-        f"/transactions/{tx}/void", json={"reason": "other", "note": "Removed example"}
-    ).is_success
+    assert client.post(f"/transactions/{tx}/void", json={"note": "Removed example"}).is_success
     assert D(client.get(root + "/payoff").json()["interest_paid_ytd"]) == D("27236.71")
 
 

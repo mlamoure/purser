@@ -704,15 +704,17 @@ def test_a_manual_void_during_a_confirm_releases_the_match(
 def test_a_pass_never_waits_on_an_expected_a_person_is_matching(
     clean_db: None, migrated_engine: Engine
 ) -> None:
-    """Item 4: a person's uncommitted match of E to a low-scoring row X; the
-    pass picks Y for E in the review tier. Before: the proposal's INSERT
+    """Item 4: a person's uncommitted match of E to a row X no criterion
+    takes; the pass would suggest Y for E. Before: the proposal's INSERT
     waited on the unique index (one live match per expected) and failed with
     IntegrityError when the person committed, rolling back the whole pass.
     Now the pass locks E without waiting and skips it."""
+    from tests.test_two_bills_one_row import _bill as _scheduled_bill
+
     bills = Bills()
-    bill = bills.bill()
+    bill = _scheduled_bill(str(AMOUNT), "City Power")
     far = bills.bank(days=10)  # outside the date window: never a candidate
-    near = bills.bank(payee="Northwind Gas")  # the review tier for the bill
+    near = bills.bank(payee="Northwind Gas")  # suggested: the amount and the date
     with _session() as session:
         expected = matching._load_tx(session, bill)
         best = matching._best_for_expected(
@@ -746,8 +748,8 @@ def test_a_carry_to_a_busy_successor_is_settled_by_the_next_pass(
     its posted successor's line. The feed never waits for it: the match is
     released with reason ``successor_busy`` (not ``successor_matched``, which
     says something else). The person's match was a decision, so the next
-    pass settles the reopened bill against the successor — though the pair
-    scores only in the review tier, where the pass would merely propose."""
+    pass settles the reopened bill against the successor as the person's
+    (``carried``), before it decides anything by itself."""
     from purser.feed import reconcile
 
     bills = Bills()
@@ -755,12 +757,6 @@ def test_a_carry_to_a_busy_successor_is_settled_by_the_next_pass(
     pending = bills.bank(payee="Northwind Gas", status="pending")
     successor = bills.bank(payee="Northwind Gas")
     bills.manual_match(bill, pending)
-    with _session() as session:
-        clone_view = matching._load_tx(session, bill)
-        scored = matching.core_matching.score(
-            *matching._shared_perspective(clone_view, matching._load_tx(session, successor))
-        )
-        assert scored.tier is matching.core_matching.Tier.PROPOSED
 
     holder = _session()
     try:
@@ -1235,13 +1231,11 @@ class LockLog:
         return out
 
 
-def _void(
-    token_id: uuid.UUID, tx_id: uuid.UUID, reason: str | None = None
-) -> Callable[[Session], None]:
+def _void(token_id: uuid.UUID, tx_id: uuid.UUID) -> Callable[[Session], None]:
     from purser import voids
 
     def run(session: Session) -> None:
-        voids.void(session, tx_id=tx_id, token=_token(session, token_id), reason=reason)
+        voids.void(session, tx_id=tx_id, token=_token(session, token_id))
 
     return run
 
@@ -1290,7 +1284,6 @@ def test_a_void_and_a_restore_take_their_locks_in_the_stated_order(
             session,
             tx_id=head,
             token=_token(session, bills.token_id),
-            reason="information_only",
         )
         assert out.voided_id is not None
         zero.append(out.voided_id)
@@ -1325,9 +1318,7 @@ def test_a_void_waits_for_a_match_decision_on_the_line_and_is_refused(
             session, expected_id=bill, posted_id=x, token=_token(session, bills.token_id)
         )
 
-    blocked, errors = _race(
-        migrated_engine, person_matches, _void(bills.token_id, head, reason="information_only")
-    )
+    blocked, errors = _race(migrated_engine, person_matches, _void(bills.token_id, head))
     assert blocked
     assert len(errors) == 1 and isinstance(errors[0], LedgerError), errors
     assert "unmatch match" in str(errors[0])
@@ -1348,7 +1339,7 @@ def test_a_match_decision_waits_for_a_void_on_the_line_and_is_refused(
 
     blocked, errors = _race(
         migrated_engine,
-        _void(bills.token_id, head, reason="information_only"),
+        _void(bills.token_id, head),
         _second_matches_by(bills.token_id, bill, x),
     )
     assert blocked

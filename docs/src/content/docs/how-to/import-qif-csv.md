@@ -626,7 +626,7 @@ The file's **cleared flag** decides each remaining row's status:
   [balance-drift check](../../how-to/simplefin/#watch-accounts-converge) comparing
   like with like — appear in the [forecast](../../explanation/forecasting/) (an
   overdue one lands today), raise `bill.late` like any unmatched expectation,
-  and are settled by the [matcher](../../explanation/matching/) when the bank's
+  and the [matcher](../../explanation/matching/) matches them when the bank's
   posted row arrives. They never land `pending`: a feed sync voids any
   imported pending row it no longer lists, wherever that row came from.
 - A transfer lands `expected` only when no leg in the file is cleared; once
@@ -665,8 +665,8 @@ the preview and the result count it `promoted` (once per leg for a transfer,
 which promotes when any of its legs is now marked). Only a mark promotes: an
 account with no marks carries no clearing information, and neither does a CSV
 without a cleared column. Promotion is limited to accounts without a feed — on
-a feed-connected account the [matcher](../../explanation/matching/) settles the row
-against the bank's posted row when it arrives, and posting it from the file as
+a feed-connected account the [matcher](../../explanation/matching/) matches the row
+to the bank's posted row when it arrives, and posting it from the file as
 well would count that charge twice. Schedule instances and feed rows are never
 touched. Anything still expected can be posted by hand
 (`POST /transactions/{id}/post`) or voided.
@@ -808,13 +808,13 @@ the apply prints.
    Each one was computed against the old rows, and the removal leaves them
    (it refuses to delete one, and names it, if you select it). In each
    account's register, void every "Balance reconciliation" row dated in the
-   old import's period (reason `other`, with a note), or have an agent call
+   old import's period, or have an agent call
    `void_transaction` for each. A house's or a loan's value change from a
    reconcile is undone with **Undo** instead. After step 7, reconcile those
    statements again, oldest first (see
    [Reconcile an account](../reconcile-an-account/#reconcile-oldest-first)).
 
-4. **Remove the old opening and hand-entered rows** that stood in for that
+4. **Remove the old opening rows and manual transactions** that stood in for that
    history: an opening balance under `income.opening_balances`, a
    counter-entry, a patch row. Name each by id (the one the register shows
    is fine); a row someone later corrected needs `--include-corrections`:

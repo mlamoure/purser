@@ -71,9 +71,13 @@ function BasisBadge({ instance, currency }: { instance: InstanceOut; currency?: 
 
 export function InstancesPanel({
   scheduleId,
+  scheduleName,
   cardPayment = false,
 }: {
   scheduleId: string;
+  /** What the schedule's row is called (`rowLabels`), never the server's
+   * `name`: that is the memo when the schedule has one. */
+  scheduleName: string;
   /** a payment to a credit card: offers recording its statement balance */
   cardPayment?: boolean;
 }) {
@@ -175,7 +179,6 @@ export function InstancesPanel({
 
   if (detail.data === undefined) return <QueryState query={detail} what="instances" />;
   const currency = detail.data.currency;
-  const scheduleName = detail.data.payee ?? detail.data.name;
   const instances = detail.data.instances ?? [];
   const matched = detail.data.matched_instances ?? [];
   if (instances.length === 0 && matched.length === 0) return <p className="text-sm text-muted-foreground">No live instances.</p>;
@@ -477,9 +480,6 @@ export default function Schedules() {
   // list is read with every status until the form has opened.
   const [params, setParams] = useSearchParams();
   const editParam = params.get("edit");
-  // `&payee_text=` with it: a payee card's "Remember this bank text"
-  // (decision 397), read once with the form it opens.
-  const [bankText, setBankText] = useState<{ id: string; text: string } | null>(null);
   const linkedSchedule = params.get("schedule");
   const linkedOccurrence = params.get("occurrence");
   const [statusFilter, setStatusFilter] = useState<"active" | "paused" | "ended" | "all">(
@@ -487,7 +487,7 @@ export default function Schedules() {
   );
   useAgentPageFilters({ status: statusFilter });
   const [creating, setCreating] = useState(false);
-  const [editing, setEditing] = useState<ScheduleOut | null>(null);
+  const [editing, setEditing] = useState<Pick<Row, "schedule" | "mirror"> | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -532,25 +532,35 @@ export default function Schedules() {
     const found = schedules.data.find((s) => s.id === editParam);
     if (found && found.status !== "ended") {
       setCreating(false);
-      const text = params.get("payee_text");
-      setBankText(text ? { id: found.id, text } : null);
-      setEditing(found);
+      setEditing({ schedule: found, mirror: false });
     }
     setParams(
       (p) => {
         p.delete("edit");
-        p.delete("payee_text");
         return p;
       },
       { replace: true },
     );
-  }, [editParam, params, schedules.data, setParams]);
+  }, [editParam, schedules.data, setParams]);
 
   const categoryName = useCategoryNames();
   const allAccounts = accounts.data ?? [];
   const realAccounts = allAccounts.filter((a) => !a.is_virtual);
   const accountById = new Map(allAccounts.map((a) => [a.id, a]));
   const groups = groupByAccount(schedules.data ?? [], realAccounts);
+  // The form is named as the row it opened from, never by the memo (#1609).
+  const editingName =
+    editing &&
+    rowLabels(
+      {
+        ...editing,
+        other: accountById.get(
+          (editing.mirror ? editing.schedule.account_id : editing.schedule.counterparty_account_id) ?? "",
+        ),
+      },
+      accountById.get(editing.schedule.account_id)?.name ?? "scheduled transaction",
+      categoryName,
+    ).who;
   // A new scheduled transaction starts on the first open account listed.
   const defaultAccount =
     groups.find((g) => !g.account.closed_at)?.account.path || realAccounts.find((a) => !a.closed_at)?.path || "";
@@ -648,21 +658,15 @@ export default function Schedules() {
       )}
       {editing && accounts.data && (
         <ScheduleForm
-          // A second "Remember this bank text" while this schedule's form is
-          // open still prefills: the text is part of the form's identity.
-          key={`${editing.id}:${bankText?.id === editing.id ? bankText.text : ""}`}
+          key={editing.schedule.id}
           accounts={accounts.data}
-          existing={editing}
-          bankPayeeText={bankText?.id === editing.id ? bankText.text : undefined}
+          existing={editing.schedule}
+          name={editingName}
           onDone={() => {
             setEditing(null);
-            setBankText(null);
             refresh();
           }}
-          onCancel={() => {
-            setEditing(null);
-            setBankText(null);
-          }}
+          onCancel={() => setEditing(null)}
         />
       )}
 
@@ -716,7 +720,7 @@ export default function Schedules() {
                       onToggle={() => setExpanded(expanded === key ? null : key)}
                       onEdit={() => {
                         setCreating(false);
-                        setEditing(row.schedule);
+                        setEditing(row);
                         window.scrollTo?.({ top: 0, behavior: "smooth" });
                       }}
                       onAction={(verb) => action.mutate({ id: row.schedule.id, verb })}
@@ -725,15 +729,19 @@ export default function Schedules() {
                 })}
               </ul>
               <div className="hidden lg:block">
-                <Table className="table-fixed">
+                {/* The last four columns never wrap, so each has the width its
+                    text needs. Tight cells fit them all beside the sidebar at
+                    lg; with less room the table scrolls in its card, like the
+                    register, instead of overlapping (#1558). */}
+                <Table className="min-w-[38.75rem] table-fixed [&>*>tr>*]:px-2">
                   <colgroup>
-                    <col className="w-[27%]" />
-                    <col className="w-[15%]" />
-                    <col className="w-[15%]" />
-                    <col className="w-[12%]" />
-                    <col className="w-[13%]" />
-                    <col className="w-[10%]" />
-                    <col className="w-[8%]" />
+                    <col />
+                    <col className="w-[13.5%]" />
+                    <col className="w-[14.5%]" />
+                    <col className="w-29" />
+                    <col className="w-27" />
+                    <col className="w-19.5" />
+                    <col className="w-12" />
                   </colgroup>
                   <thead>
                     <tr>
@@ -765,7 +773,7 @@ export default function Schedules() {
                           onToggle={() => setExpanded(expanded === key ? null : key)}
                           onEdit={() => {
                             setCreating(false);
-                            setEditing(row.schedule);
+                            setEditing(row);
                             window.scrollTo?.({ top: 0, behavior: "smooth" });
                           }}
                           onAction={(verb) => action.mutate({ id: row.schedule.id, verb })}
@@ -939,7 +947,7 @@ function ScheduleItem({ row, accountName, categoryName, cardPayment, expanded, o
       </div>
       {expanded && (
         <div className="mt-2 overflow-x-auto">
-          <InstancesPanel scheduleId={s.id} cardPayment={cardPayment} />
+          <InstancesPanel scheduleId={s.id} scheduleName={who} cardPayment={cardPayment} />
         </div>
       )}
     </li>
@@ -962,7 +970,7 @@ function ScheduleRow({ row, accountName, categoryName, cardPayment, expanded, on
   return (
     <>
       <tr {...pickable.props} {...highlight?.props}>
-        <Td>
+        <Td className="break-words">
           <RowName s={s} who={who} onEdit={onEdit} />
           <PreviousValue previous={highlight?.previous("who")} current={who} />
           {highlight?.agent && <div><AgentLiveTag /></div>}
@@ -993,7 +1001,7 @@ function ScheduleRow({ row, accountName, categoryName, cardPayment, expanded, on
       {expanded && (
         <tr>
           <Td colSpan={7}>
-            <InstancesPanel scheduleId={s.id} cardPayment={cardPayment} />
+            <InstancesPanel scheduleId={s.id} scheduleName={who} cardPayment={cardPayment} />
           </Td>
         </tr>
       )}

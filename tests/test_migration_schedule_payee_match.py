@@ -138,6 +138,6 @@ def test_the_model_reads_the_columns_the_migration_makes(
 
     cfg, engine = scratch_db
     command.upgrade(cfg, "head")
-    wanted = {"payee_match", "payee_match_text_enc"}
+    wanted = {"payee_match", "payee_match_texts_enc"}
     assert wanted <= set(Schedule.__table__.c.keys())
     assert wanted <= _columns(engine)

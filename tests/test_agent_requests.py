@@ -15,6 +15,7 @@ from purser.agent_ui import requests, settings
 from purser.models import AgentRequest, AgentRequestClaim, ApiToken, AuditLog, Event
 from tests import bank_text
 from tests.conftest import now, today
+from tests.people import add_person
 from tests.test_mcp import live_server  # noqa: F401 (fixture)
 
 QUEUE = "/agent-requests"
@@ -679,7 +680,7 @@ def test_budget_year_anchor_and_view(admin_client: TestClient) -> None:
 
 def test_member_can_read_public_url(admin_client: TestClient, client: TestClient) -> None:
     member = {"email": "member@example.com", "password": "example-long-password"}
-    assert admin_client.post("/users", json=member).status_code == 201
+    add_person(**member)
     assert client.post("/auth/login", json=member).status_code == 200
     assert client.get("/config").status_code == 403
     result = client.get("/config/agent-ui")
@@ -861,6 +862,10 @@ def test_complete_flat_edit_undo_and_no_void_hint_for_corrections(admin_client: 
     hints = [row["undo"] for row in data["record"] if row["undo"]]
     void, restore = hints
     assert void["tool"] == "void_transaction"
+    assert void["arguments"] == {
+        "transaction_id": tx_id,
+        "note": "Undo this manual transaction",
+    }
     assert restore["tool"] == "update_transaction"
     assert restore["arguments"]["transaction_id"] == tx_id
     assert restore["arguments"]["category"] == original["path"]

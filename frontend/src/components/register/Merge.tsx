@@ -39,7 +39,7 @@ type EntryIn = components["schemas"]["EntryIn"];
 export const SPLIT_ENTRY_STATES: Record<string, { label: string; why: string }> = {
   waiting: {
     label: "waiting for its bank row",
-    why: "This split's line counts on this account now. When this account's own bank row arrives it settles the entry: Purser matches it when certain, or you merge it.",
+    why: "This split's line counts on this account now. When this account's own bank row arrives, Purser matches it to the entry when certain, or you merge the two.",
   },
   kept: {
     label: "kept",
@@ -47,7 +47,7 @@ export const SPLIT_ENTRY_STATES: Record<string, { label: string; why: string }> 
   },
   covered_by_starting_balance: {
     label: "covered by the starting balance",
-    why: "Dated before the account's starting balance, which already counts it: no bank row will settle it.",
+    why: "Dated before the account's starting balance, which already counts it: no bank row will match it.",
   },
   before_feed: {
     label: "before the bank feed",
@@ -59,7 +59,7 @@ export const SPLIT_ENTRY_STATES: Record<string, { label: string; why: string }> 
   },
   follows_balance: {
     label: "follows the balance",
-    why: "This account follows the balance its bank feed reports: the line counts here and each sync keeps the account on that balance. A bank row of exactly this amount still settles it.",
+    why: "This account follows the balance its bank feed reports: the line counts here and each sync keeps the account on that balance. A bank row of exactly this amount still matches it.",
   },
   imported: {
     label: "imported",
@@ -216,7 +216,7 @@ export function MergePanel({
         Merge split entries{group ? ` on ${group.account_name}` : ""}
       </h3>
       <p className="mt-1 text-xs text-muted-foreground">
-        Tick the split entries and the bank rows that settle them; both sides add up to the same
+        Tick the split entries and the bank rows that match them; both sides add up to the same
         amount. The bank rows become the record on this account, on the bank&apos;s dates, and list
         the entries they cover. Unmerge undoes it.
       </p>
@@ -576,8 +576,8 @@ export function MergeRecordCell({
           name="Merged"
           body={
             record.automatic
-              ? "Purser matched this bank row to the split entry it settles when it arrived (a certain one-to-one match)."
-              : "This bank row settles the split entries it covers: they left this register and the row is their record."
+              ? "Purser matched this bank row to its split entry when it arrived (a certain one-to-one match)."
+              : "This bank row matches the split entries it covers: they left this register and the row is their record."
           }
         >
           <Badge>Merged</Badge>

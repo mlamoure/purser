@@ -74,7 +74,7 @@ class ConfigValues(BaseModel):
     ai_base_url: str
     ai_timeout_seconds: int
     # The AI category floor (#694, decision 141): a guess below it is not
-    # applied. An `[account]` answer needs at least 0.85 as well.
+    # applied.
     ai_min_confidence: float
     # The most transactions the automatic pass sends to the AI provider in
     # one ledger day (#776, decision 161); 0 sends none.
@@ -125,11 +125,15 @@ class ConfigValues(BaseModel):
 class EncryptionStatus(BaseModel):
     """Read-only posture block (issue #123). Field-level Fernet encryption is
     mandatory (startup fails closed without a working key), so this mostly
-    attests rather than warns. Since #137 the narrative layer (payee names,
-    descriptions, memos, schedule names, audit/event payloads) is encrypted
-    too; only the numeric skeleton (amounts, dates, statuses, ltree paths, ids)
-    and the readmodel v2 views over it stay plaintext by design (decision 36).
-    Storage-level encryption remains a deployment concern the app can't attest."""
+    attests rather than warns. `encrypted_scopes` names, in plain words,
+    everything that is encrypted. The rest stays readable in the database:
+    amounts, quantities, prices, dates and statuses; the names of accounts,
+    categories, budgets and securities; the bank's account ids, and a Plaid
+    link's bank name, account names and masks; people's names, email addresses
+    and single sign-on ids; token and device names; webhook addresses;
+    settings that are not secret; and who did what kind of thing, and when.
+    Encrypting the database's own files is up to the deployment, and Purser
+    cannot attest to it."""
 
     field_encryption_active: bool
     canary_ok: bool  # the stored sentinel decrypts under the configured key
@@ -177,8 +181,8 @@ class ConfigUpdate(BaseModel):
         None,
         description="When a bank row arrives for something Purser already recorded (the other "
         "side of a transfer, a scheduled bill, a manual transaction, a split entry): "
-        "recommend = every match waits for approval; when_certain = a certain match settles "
-        "on its own, listed "
+        "recommend = every match waits for approval; when_certain = a certain match is "
+        "automatic, listed "
         "with Undo. DELETE /config/auto_match returns to when_certain.",
     )
     transfer_window_days: (
@@ -217,7 +221,7 @@ class ConfigUpdate(BaseModel):
     )
     split_backing_auto_attach: bool | None = Field(
         None,
-        description="Retired (#1042): a split entry settles as an ordinary match, "
+        description="Retired (#1042): a split entry matches like any other, "
         "automatically when certain. Setting it is refused.",
         deprecated=True,
     )
@@ -243,7 +247,7 @@ class ConfigUpdate(BaseModel):
         ge=0,
         le=1,
         description="An AI category guess below this confidence (0 to 1) is not applied: the "
-        "row stays uncategorized. An [account] answer needs at least 0.85 as well.",
+        "row stays uncategorized.",
     )
     ai_daily_limit: int | None = Field(
         None,
@@ -383,16 +387,107 @@ class ConfigUpdate(BaseModel):
         return v
 
 
+# What the Security page says is encrypted: about a dozen plain phrases, each
+# true of every column under it. Together the columns are exactly
+# ``rotate_key.fernet_columns()`` (#1598): ``tests/test_config_api.py`` fails on
+# an encrypted column that no phrase covers.
+ENCRYPTED_COLUMNS: dict[str, tuple[str, ...]] = {
+    "bank feed answers, imported files and captured holdings, as received": (
+        "raw_fetches.payload_enc",
+    ),
+    "bank connection credentials and waiting Plaid links": (
+        "connections.credential_enc",
+        "plaid_link_sessions.hosted_url_enc",
+        "plaid_link_sessions.link_token_enc",
+    ),
+    "payee names": ("payees.name_enc",),
+    "transaction descriptions, memos and void notes, and the terms a scheduled one "
+    "was entered with": (
+        "merge_entries.memo_enc",
+        "postings.memo_enc",
+        "transaction_memos.memo_enc",
+        "transaction_voids.note_enc",
+        "transactions.description_enc",
+        "transactions.entry_terms_enc",
+    ),
+    "scheduled transactions' names, memos and bank text, and the notes and history "
+    "of their expected amounts and dates": (
+        "instance_certainty.amount_note_enc",
+        "instance_certainty.date_note_enc",
+        "instance_certainty.history_enc",
+        "schedule_lines.memo_enc",
+        "schedules.memo_enc",
+        "schedules.name_enc",
+        "schedules.payee_match_texts_enc",
+        "slot_certainty.amount_note_enc",
+        "slot_certainty.date_note_enc",
+        "slot_certainty.history_enc",
+    ),
+    "rules' text, payees and notes": (
+        "rules.match_text_enc",
+        "rules.note_enc",
+        "rules.payee_name_enc",
+    ),
+    "suggestions with their evidence and notes": (
+        "suggestions.decision_note_enc",
+        "suggestions.draft_enc",
+        "suggestions.evidence_enc",
+    ),
+    "budget notes": ("budgets.notes_enc",),
+    "notes, plan names and references on holdings, tax lots and equity awards, "
+    "asset descriptions and notes on loan rates": (
+        "asset_details.description_enc",
+        "awards.grant_ref_enc",
+        "awards.note_enc",
+        "awards.plan_enc",
+        "holdings_captures.source_note_enc",
+        "loan_rates.note_enc",
+        "lots.external_ref_enc",
+        "lots.note_enc",
+        "lots.plan_enc",
+        "lots.void_note_enc",
+        "position_events.note_enc",
+        "position_events.source_note_enc",
+    ),
+    "saved results of edits to posted transactions and of tax lot and equity award updates": (
+        "historical_edits.result_enc",
+        "holdings_captures.result_enc",
+    ),
+    "Ask your agent requests and answers, with their context and changes": (
+        "agent_request_entries.body_enc",
+        "agent_request_entries.changes_enc",
+        "agent_request_entries.suggested_change_enc",
+        "agent_requests.anchor_context_enc",
+        "agent_requests.prompt_enc",
+    ),
+    "audit log details and event content": (
+        "audit_log.before_after_enc",
+        "audit_log.detail_enc",
+        "events.payload_enc",
+    ),
+    "webhook secrets, authorization headers, filters and delivery options, and the "
+    "addresses, arguments and secrets of agents' event subscriptions": (
+        "event_subscriptions.arguments_enc",
+        "event_subscriptions.previous_secret_enc",
+        "event_subscriptions.secret_enc",
+        "event_subscriptions.url_enc",
+        "webhook_subscriptions.auth_header_value_enc",
+        "webhook_subscriptions.filters_enc",
+        "webhook_subscriptions.openclaw_enc",
+        "webhook_subscriptions.secret_enc",
+    ),
+    "secret settings such as API keys, token authorizations, the setup code, and the "
+    "keys of Purser's certificate authority and hashes": (
+        "api_tokens.authorization_enc",
+        "app_settings.value_enc",
+        "certificate_authority.private_key_enc",
+        "encryption_keys.key_enc",
+        "setup_code.code_enc",
+    ),
+}
+
 ENCRYPTED_SCOPES = [
-    "raw bank envelopes (raw_fetches.payload_enc)",
-    "SimpleFIN access URLs",
-    "webhook secrets",
-    "write-only config secrets",
-    "payee names",
-    "transaction descriptions & posting memos",
-    "schedule names",
-    "audit log payloads (before/after & call detail)",
-    "event payloads",
+    *ENCRYPTED_COLUMNS,
     "transaction content hashes are keyed HMAC (dictionary-attack hardened)",
 ]
 
@@ -691,8 +786,8 @@ def update_config(body: ConfigUpdate, admin: AdminToken, session: DbSession) -> 
     if retired:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
-            f"{', '.join(sorted(retired))} is retired (#1042): a split entry settles as an "
-            "ordinary match, automatically when certain; every automatic match is listed "
+            f"{', '.join(sorted(retired))} is retired (#1042): a split entry matches like "
+            "any other, automatically when certain; every automatic match is listed "
             "under Done for you, with Undo",
         )
     if "price_api_key" in body.model_fields_set:
@@ -948,9 +1043,11 @@ def ai_models(body: AiCheckIn, request: Request, _: AdminToken) -> AiModelsOut:
 @router.post("/ai/test")
 def ai_test(body: AiCheckIn, request: Request, _: AdminToken) -> AiTestOut:
     """Test connection (#640): reachable, authenticated, and the model
-    answers in the JSON shape Purser parses. At most two requests to the
-    provider; messages never contain the key or the provider's reply. The
-    stored key is sent only to the saved provider and base URL (#667)."""
+    answers in the JSON shape Purser parses. Two requests to the provider
+    (its model list, and one short question), or three the first time a model
+    refuses temperature 0 and is asked again without it. Messages never
+    contain the key or the provider's reply. The stored key is sent only to
+    the saved provider and base URL (#667)."""
     check = _ai_check_settings(body, request)
     report = ai_providers.check_connection(check.settings)
     log.info(

@@ -1023,7 +1023,6 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             "void_transaction",
             {
                 "transaction_id": seeded["tx_ids"][6],
-                "reason": "other",
                 "note": f"{DESCRIPTIONS[1]} {PAYEES[0]}",
                 "dry_run": True,
             },
@@ -1032,7 +1031,6 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
             "void_transaction",
             {
                 "transaction_id": seeded["tx_ids"][6],
-                "reason": "other",
                 "note": f"{DESCRIPTIONS[1]} {PAYEES[0]}",
             },
         ),
@@ -1105,9 +1103,7 @@ def quoting(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
     )
     assert resp.status_code == 200, resp.text
     out["edited"] = resp.json()["id"]
-    resp = admin_client.post(
-        f"/transactions/{out.pop('voided')}/void", json={"reason": "other", "note": QUOTING_NOTE}
-    )
+    resp = admin_client.post(f"/transactions/{out.pop('voided')}/void", json={"note": QUOTING_NOTE})
     assert resp.status_code == 200, resp.text
     out["zero"] = resp.json()["voided_id"]
     return out
@@ -1167,7 +1163,7 @@ def history_row(seeded: dict[str, Any], admin_client: TestClient) -> str:
     head = str(resp.json()["id"])
     resp = admin_client.post(
         f"/transactions/{head}/void",
-        json={"reason": "other", "note": f"{HISTORY_TEXTS[2]} {HISTORY_WHOLE[0]} twice"},
+        json={"note": f"{HISTORY_TEXTS[2]} {HISTORY_WHOLE[0]} twice"},
     )
     assert resp.status_code == 200, resp.text
     return head
@@ -1303,7 +1299,7 @@ class TestCanary:
         }
         void_history = histories[str(seeded["tx_ids"][6])]
         assert void_history["changes"][0]["action"] == "voided", void_history
-        assert void_history["changes"][0]["detail"] == "Other: note withheld", void_history
+        assert void_history["changes"][0]["detail"] == "note withheld", void_history
         assert "description" in void_history["withheld"], void_history
         matched = histories[str(seeded["tx_ids"][5])]["changes"]
         assert [c["action"] for c in matched] == ["edited", "matched"], matched

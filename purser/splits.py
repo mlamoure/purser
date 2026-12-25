@@ -346,10 +346,11 @@ def describe_lines_many(
         head: _lines_of_events(found)
         for head, found in _split_events_many(session, [tx.id for tx, _ in work]).items()
     }
-    records: dict[uuid.UUID, list[uuid.UUID]] = {}
-    for live in {m.id: m for _, m in held.values()}.values():
-        if live.kind == merges.KIND_FEED_ROWS:
-            records[live.id] = [r.id for r in merges.record_rows(session, live)]
+    settled = {m.id: m for _, m in held.values() if m.kind == merges.KIND_FEED_ROWS}
+    records = {
+        merge_id: [row.id for row in rows]
+        for merge_id, rows in merges.record_rows_many(session, settled.values()).items()
+    }
     for tx, legs in work:
         out[tx.id] = _describe(tx, legs, held, backers_of[tx.id], recorded_of[tx.id], records)
     return out
@@ -1011,7 +1012,7 @@ def _settle_lines(
             continue
         if len(record.entries) > 1:
             raise SplitError(
-                f"line {index + 1} is settled by a merge of {len(record.entries)} split "
+                f"line {index + 1} is in a merge of {len(record.entries)} split "
                 f"entries ({merge_id}); unmerge it first (DELETE /merges/{merge_id})"
             )
         merges.unmerge(session, merge_id=merge_id, token=token)
@@ -1191,7 +1192,10 @@ def _split(
                 now.get("legacy_backing_ids", [])
             ):
                 merges.unmerge(
-                    session, merge_id=now["merge_id"], token=token, reason="transaction.split"
+                    session,
+                    merge_id=now["merge_id"],
+                    token=token,
+                    reason=merges.REASON_SPLIT,
                 )
         restored = detach_rows(
             session, head=tx, rows=plan.dropped, token=token, reason="transaction.split"
@@ -1212,7 +1216,7 @@ def _split(
     was_split = tx.split_account_id is not None
     # A lines-changing re-split ends what keeps the old lines (#1042 A3).
     for record in merges.kept_of_split(session, tx) if was_split else []:
-        merges.unmerge(session, merge_id=record.id, token=token, reason="transaction.split")
+        merges.unmerge(session, merge_id=record.id, token=token, reason=merges.REASON_SPLIT)
     prior = _prior_statuses(session, tx.id)
     event_lines = [
         {
@@ -1373,7 +1377,7 @@ def unsplit_transaction(
     if dry_run:
         return {"dry_run": True, "transaction_id": str(tx.id), **out}
     for record in merges.kept_of_split(session, tx):
-        merges.unmerge(session, merge_id=record.id, token=token, reason="transaction.unsplit")
+        merges.unmerge(session, merge_id=record.id, token=token, reason=merges.REASON_UNSPLIT)
     prior = _prior_statuses(session, tx.id)
     head = _write(
         session,
@@ -1382,7 +1386,10 @@ def unsplit_transaction(
         split_account_id=None,
         token=token,
         action="transaction.unsplit",
-        audit_extra={"backing_restored": out["backing_restored"]},
+        audit_extra={
+            "backing_restored": out["backing_restored"],
+            **({"category_selected": True} if category_ref else {}),
+        },
         origin=origin,
         payee=payee,
     )

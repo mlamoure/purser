@@ -343,7 +343,6 @@ def _void(feed: _Feed, i: int) -> bool:
             feed.session,
             tx_id=feed.head(i).id,
             token=feed.token,
-            reason="other",
             note="synthetic test row",
         )
     except LedgerError as exc:
@@ -436,9 +435,7 @@ def _apply(feed: _Feed, op: tuple) -> None:
     if kind == "void":
         if i in feed.voided:
             try:
-                voids.void(
-                    session, tx_id=feed.head(i).id, token=feed.token, reason="other", note="x"
-                )
+                voids.void(session, tx_id=feed.head(i).id, token=feed.token, note="x")
             except LedgerError:
                 session.rollback()
                 event("void of a voided row refused")

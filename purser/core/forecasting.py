@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
+from dateutil.relativedelta import relativedelta
 from dateutil.rrule import rrulestr
 
 
@@ -94,6 +95,42 @@ def expand_rrule(
         inc=True,
     )
     return [o.date() for o in occurrences if start <= o.date() <= end]
+
+
+_LONGEST_UNIT = {
+    "DAILY": ("days", 1),
+    "WEEKLY": ("weeks", 7),
+    "MONTHLY": ("months", 31),
+    "YEARLY": ("years", 366),
+}
+
+
+def pattern_dates(
+    rrule: str, *, dtstart: date_type, start: date_type, end: date_type
+) -> list[date_type]:
+    """The rule's occurrences within [start, end] as if it had always run
+    (#1622): its own from ``dtstart`` on, and before that the days the same
+    pattern falls on, so a schedule that starts next month can be compared
+    with last month's bank transactions. A one-time rule has its one day."""
+    own = expand_rrule(rrule, dtstart=dtstart, start=start, end=end)
+    if start >= dtstart or is_once(rrule):
+        return own
+    params = _rrule_params(rrule)
+    unit, longest = _LONGEST_UNIT[params["FREQ"].upper()]
+    interval = int(params.get("INTERVAL") or "1")
+    # Whole intervals back, so the pattern keeps its step, to an anchor on
+    # the same day of the month (a month without a 31st is passed over).
+    steps = max(1, (dtstart - start).days // (interval * longest))
+    while True:
+        anchor = dtstart - relativedelta(**{unit: interval * steps})  # type: ignore[arg-type]
+        if anchor <= start and (unit in ("days", "weeks") or anchor.day == dtstart.day):
+            break
+        steps += 1
+    before = dtstart - timedelta(days=1)
+    earlier = expand_rrule(
+        with_until(rrule, before), dtstart=anchor, start=start, end=min(end, before)
+    )
+    return [*earlier, *(day for day in own if day >= dtstart)]
 
 
 def occurrences_after(rrule: str, *, dtstart: date_type, day: date_type) -> Iterator[date_type]:

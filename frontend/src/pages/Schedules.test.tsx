@@ -54,7 +54,7 @@ const schedule = (instances: InstanceOut[]): ScheduleDetail => ({
 });
 
 async function openOverride() {
-  const view = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+  const view = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
   const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
   await rowAction(view.user, row, "Override…");
   return { ...view, row };
@@ -68,7 +68,7 @@ it("shows the proposed-match notice on the occurrence that stays planned after E
     ])),
     "POST /expected/{transaction_id}/enter": ok({ transaction_id: "tx-1", status: "expected", date: "2026-11-05" }),
   });
-  const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+  const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
   const occurrence = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
   await rowAction(user, occurrence, "Enter");
 
@@ -147,7 +147,7 @@ describe("InstancesPanel reset (#353)", () => {
       ),
       "POST /transactions/{tx_id}/reset-instance": ok({}),
     });
-    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
     const pinnedRow = (await screen.findByText("Nov 3, 2026")).closest("tr")!;
     const freeRow = screen.getAllByText("Dec 5, 2026")[0].closest("tr")!;
     expect(await rowMenuItems(user, freeRow)).toEqual(["Enter", "Override…", "Update evidence…", "Skip"]);
@@ -180,7 +180,7 @@ describe("InstancesPanel card statement (#351)", () => {
       ),
       "POST /schedules/statement-balance": ok({}),
     });
-    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" cardPayment />);
+    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" cardPayment />);
     const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
     const stated = screen.getAllByText("Dec 5, 2026")[0].closest("tr")!;
     expect(within(row).getByText("current balance")).toBeInTheDocument();
@@ -201,7 +201,7 @@ describe("InstancesPanel card statement (#351)", () => {
 
   it("offers Statement only on a card payment", async () => {
     mockApi({ "GET /schedules/{schedule_id}": ok(schedule([instance()])) });
-    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
     const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
     expect(await rowMenuItems(user, row)).toEqual(["Enter", "Override…", "Update evidence…", "Skip"]);
   });
@@ -213,7 +213,7 @@ describe("InstancesPanel ⋯ menu (#1498)", () => {
       "GET /schedules/{schedule_id}": ok(schedule([instance()])),
       "PATCH /schedules/instances/{transaction_id}/certainty": ok({}),
     });
-    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" />);
+    const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
     const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
     // No disclosure in the row: the action is the menu's.
     expect(within(row).queryByText("Update evidence")).toBeNull();
@@ -282,7 +282,12 @@ const acct = (id: string, name: string, path: string, type = "checking") => ({
 
 const listed = (over: Partial<ScheduleDetail>): ScheduleDetail => ({ ...schedule([]), ...over });
 
+const NO_PREVIEW: components["schemas"]["MatchPreview"] = {
+  rows: [], scanned: 0, matched: 0, expected_amount: null, expected_basis: null,
+  amount_low: null, amount_high: null, transfer_text: null,
+};
 const pageRoutes = (schedules: ScheduleDetail[]) => ({
+  "POST /schedules/match-preview": ok(NO_PREVIEW),
   "GET /accounts": ok([
     acct("a-1", "Checking", "assets.checking"),
     acct("a-2", "Example Card", "liabilities.card", "credit_card"),
@@ -379,6 +384,47 @@ describe("Scheduled transactions page (#535)", () => {
     expect(screen.queryByText(/Family plan|Odds and ends/)).not.toBeInTheDocument();
   });
 
+  it("names an occurrence's menu as its schedule's row, never by the memo (#1609)", async () => {
+    const plan = {
+      id: "s-2",
+      name: "Family plan",
+      payee: null,
+      memo: "Family plan",
+      counterparty_account_id: null,
+      category_path: "expenses.fitness",
+      amount_type: "fixed" as const,
+      amount: "-60.0000",
+      estimate_basis: null,
+    };
+    mockApi({
+      ...pageRoutes([listed(plan)]),
+      "GET /schedules/{schedule_id}": ok({ ...schedule([instance()]), ...plan }),
+    });
+    const { user } = renderWithProviders(<Schedules />);
+    const region = await screen.findByRole("region", { name: "Checking" });
+    const table = within(region).getByRole("table");
+    const name = await within(table).findByRole("button", { name: "Fitness" });
+    await rowAction(user, name.closest("tr")!, "Show occurrences");
+    expect(
+      await within(table).findByRole("button", { name: "More actions for Fitness, Nov 5, 2026" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Family plan/ })).not.toBeInTheDocument();
+
+    // Its form is named the same, whether opened from the row or from a link.
+    await user.click(name);
+    expect(await screen.findByText("Edit Fitness")).toBeInTheDocument();
+    expect(screen.queryByText("Edit Family plan")).not.toBeInTheDocument();
+  });
+
+  it("names a transfer's form as the row it was opened from (#1609)", async () => {
+    mockApi(pageRoutes([listed({ name: "Example memo", payee: null, memo: "Example memo" })]));
+    const { user } = renderWithProviders(<Schedules />, { route: "/schedules?edit=s-1" });
+    expect(await screen.findByText("Edit Transfer to Example Card")).toBeInTheDocument();
+    const card = within(await screen.findByRole("region", { name: "Example Card" })).getByRole("table");
+    await user.click(within(card).getByRole("button", { name: "Transfer from Checking" }));
+    expect(await screen.findByText("Edit Transfer from Checking")).toBeInTheDocument();
+  });
+
   it("opens the editor from a row's name, and the occurrences from their own button (#1186)", async () => {
     mockApi({
       ...pageRoutes([
@@ -454,16 +500,6 @@ describe("Scheduled transactions page (#535)", () => {
     // Closed, it stays closed: the parameter was used once.
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByLabelText("Payee")).not.toBeInTheDocument();
-  });
-
-  it("opens the form at the bank text a payee card remembers (&payee_text=, decision 397)", async () => {
-    mockApi({
-      ...pageRoutes([listed({ id: "s-9", name: "Acme Gym", payee: "Acme Gym", memo: null })]),
-      "GET /schedules/payee-match-preview": ok({ rows: [], scanned: 0, matched: 0 }),
-    });
-    renderWithProviders(<Schedules />, { route: "/schedules?edit=s-9&payee_text=ACME%20GYM%20DUES" });
-    expect(await screen.findByLabelText("Match the bank's payee")).toHaveValue("contains");
-    expect(screen.getByLabelText("Bank payee text (required)")).toHaveValue("ACME GYM DUES");
   });
 
   it("opens no form for an ended schedule or one that is not listed (?edit=)", async () => {
@@ -584,8 +620,10 @@ describe("Scheduled transactions page (#535)", () => {
   });
 });
 
-describe("Amount may differ (#705, #1047)", () => {
-  it("sets a tolerance the bank row may differ by, and needs one to save", async () => {
+describe("How a schedule matches (#705, #1047, #1622)", () => {
+  const matching = () => within(screen.getByRole("region", { name: "How Purser matches it to a transaction" }));
+
+  it("sets a tolerance the bank transaction may differ by, and needs one to save", async () => {
     mockApi({
       ...pageRoutes([listed({ amount_type: "estimated", amount: null })]),
       "PATCH /schedules/{schedule_id}": ok(listed({})),
@@ -594,15 +632,15 @@ describe("Amount may differ (#705, #1047)", () => {
 
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
     await rowAction(user, checking, "Edit…");
-    const when = screen.getByLabelText("Amount may differ");
+    const when = matching().getByLabelText("Amount");
     expect(when).toHaveValue("exact");
-    expect(screen.getByLabelText("Dates within (days)")).toHaveValue(3);
+    expect(matching().getByLabelText("Date")).toHaveValue(3);
     await user.selectOptions(when, "within");
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     expect(screen.getByText("Enter an amount or a percent to save.")).toBeInTheDocument();
-    await user.type(screen.getByLabelText("or percent"), "2");
-    await user.clear(screen.getByLabelText("Dates within (days)"));
-    await user.type(screen.getByLabelText("Dates within (days)"), "1");
+    await user.type(screen.getByLabelText("Give or take, as a percent"), "2");
+    await user.clear(matching().getByLabelText("Date"));
+    await user.type(matching().getByLabelText("Date"), "1");
     await user.click(screen.getByRole("button", { name: "Save" }));
 
     const patch = apiMock.PATCH.mock.calls.find(([path]) => path === "/schedules/{schedule_id}");
@@ -621,9 +659,8 @@ describe("Amount may differ (#705, #1047)", () => {
     const { user } = renderWithProviders(<Schedules />);
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
     await rowAction(user, checking, "Edit…");
-    expect(screen.getByLabelText("Amount may differ")).toHaveValue("any");
-    expect(screen.getByLabelText("Dates within (days)")).toHaveValue(2);
-    expect(screen.getByText(/Whether a certain match is confirmed on its own/)).toBeInTheDocument();
+    expect(matching().getByLabelText("Amount")).toHaveValue("any");
+    expect(matching().getByLabelText("Date")).toHaveValue(2);
   });
 
   it("shows the amount option on a fixed-amount schedule too (decision 197)", async () => {
@@ -631,8 +668,8 @@ describe("Amount may differ (#705, #1047)", () => {
     const { user } = renderWithProviders(<Schedules />);
     const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
     await rowAction(user, checking, "Edit…");
-    expect(screen.getByLabelText("Amount may differ")).toHaveValue("exact");
-    expect(screen.getByLabelText("Dates within (days)")).toBeInTheDocument();
+    expect(matching().getByLabelText("Amount")).toHaveValue("exact");
+    expect(matching().getByLabelText("Date")).toBeInTheDocument();
     expect(screen.queryByLabelText("If the amount changes")).not.toBeInTheDocument();
   });
 
@@ -640,9 +677,9 @@ describe("Amount may differ (#705, #1047)", () => {
     mockApi({ ...pageRoutes([]), "POST /schedules": ok({}, 201) });
     const { user } = renderWithProviders(<Schedules />);
     await user.click(await screen.findByRole("button", { name: "New scheduled transaction" }));
-    const option = screen.getByLabelText("Amount may differ");
+    const option = matching().getByLabelText("Amount");
     expect(option).toHaveValue("exact");
-    await user.selectOptions(screen.getByLabelText("Amount"), "estimated");
+    await user.selectOptions(within(screen.getByRole("region", { name: "What it is" })).getByLabelText("Amount"), "estimated");
     expect(option).toHaveValue("any");
   });
 });
@@ -681,7 +718,7 @@ describe("Card payments sized from the statement cycle (#674)", () => {
         ]),
       ),
     });
-    renderWithProviders(<InstancesPanel scheduleId="s-1" cardPayment />);
+    renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" cardPayment />);
     expect(await screen.findByText("closed statement")).toBeInTheDocument();
     expect(screen.getByText("projected statement")).toBeInTheDocument();
   });

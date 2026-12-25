@@ -165,6 +165,16 @@ describe("Dashboard — accounts grouped by kind (#593)", () => {
     expect(within(loans).getAllByText("-$250,000.00")).toHaveLength(2); // subtotal and row
   });
 
+  it("lists a group's favorites first, each with its star (#1580)", async () => {
+    quietDashboard();
+    const accounts = mixed.map((a) => (a.id === "a-sav" ? { ...a, favorite_at: "2026-12-24T12:00:00Z" } : a));
+    mockApi({ "GET /accounts": ok(accounts) });
+    renderWithProviders(<Dashboard />);
+    const banking = await screen.findByRole("rowgroup", { name: "Banking" });
+    expect(within(banking).getAllByRole("link").map((l) => l.textContent)).toEqual(["Savings", "Checking"]);
+    expect(screen.getAllByText("Favorite,")).toHaveLength(1);
+  });
+
   it("shows a secured asset's equity under its name", async () => {
     quietDashboard();
     mockApi({ "GET /accounts": ok(mixed) });

@@ -47,7 +47,12 @@ class EditRemovalOut(BaseModel):
 
 class HistoricalEditPreview(BaseModel):
     preview_token: str
-    affected: list[EditEntryOut]
+    affected: list[EditEntryOut] = Field(
+        description="Every entry the edit reads and protects against a concurrent change, "
+        "including other entries that share a match with the edited one. It is not the "
+        "list of what changes: `deltas` holds the account balance changes and "
+        "`remove_matches` the matches the edit removes."
+    )
     remove_matches: list[EditRemovalOut]
     deltas: list[EditPostingOut]
 

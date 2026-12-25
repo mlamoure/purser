@@ -35,6 +35,7 @@ import {
   SuggestionCard,
   type SuggestionOut,
 } from "./SuggestionCard";
+import type { BankTextAnswer } from "./BankTextOffer";
 import CompetingMatches, { type MatchChoices } from "./CompetingMatches";
 import { Badge, Button, buttonVariants, Card, ErrorText, Input } from "./ui";
 import { attentionCardId, holdingsTabPath, linkedCardClass, useScrollToCard } from "./attentionLink";
@@ -353,8 +354,8 @@ export function LateBillsList({
   );
 }
 
-/** What was done automatically this week: each scheduled payment a
- * schedule's amount match settled on its own (#705, decisions 142 and 186), with its
+/** What was done automatically this week: each scheduled payment
+ * matched on its own at another amount (#705, decisions 142 and 456), with its
  * difference and Send to review, and each bank row attached to the split
  * line it was the other side of (#627, decision 180), with Undo. */
 export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: string | null }) {
@@ -755,11 +756,13 @@ function KindCards({
   });
   // A match card someone just decided leaves the server's list at once; it
   // stays here, decided, so its Undo is still in reach (#705).
-  const [kept, setKept] = useState<Map<string, { card: SuggestionOut; outcome?: MatchOutcome }>>(
+  const [kept, setKept] = useState<
+    Map<string, { card: SuggestionOut; outcome?: MatchOutcome; bankText?: BankTextAnswer }>
+  >(
     () => new Map(),
   );
-  const keep = (card: SuggestionOut, outcome?: MatchOutcome) =>
-    setKept((m) => new Map(m).set(card.id, { card, outcome }));
+  const keep = (card: SuggestionOut, outcome?: MatchOutcome, bankText?: BankTextAnswer) =>
+    setKept((m) => new Map(m).set(card.id, { card, outcome, bankText }));
   const fetched = pages.data?.pages.flat() ?? [];
   const fetchedIds = new Set(fetched.map((c) => c.id));
   const cards = [...[...kept.values()].filter((k) => !fetchedIds.has(k.card.id)).map((k) => k.card), ...fetched];
@@ -811,12 +814,12 @@ function KindCards({
     mutationFn: async (batch: SuggestionOut[]) => {
       const failed: string[] = [];
       for (const card of batch) {
-        const { error } = await api.POST("/suggestions/{suggestion_id}/decide", {
+        const { data, error } = await api.POST("/suggestions/{suggestion_id}/decide", {
           params: { path: { suggestion_id: card.id } },
           body: { decision: "accept", reject_scope: "exact" },
         });
         if (error) failed.push(errorDetail(error));
-        else keep(card, "accepted");
+        else keep(card, "accepted", data?.match?.bank_text);
       }
       return failed;
     },
@@ -867,6 +870,7 @@ function KindCards({
             const card = cards.find((candidate) => candidate.id === choice.suggestionId)
               ?? { ...template, id: choice.suggestionId, draft: choice.draft };
             return <SuggestionCard key={card.id} suggestion={card} outcome={kept.get(card.id)?.outcome}
+              bankText={kept.get(card.id)?.bankText}
               onDecided={(outcome) => keep(card, outcome)} />;
           });
           return (
@@ -900,6 +904,7 @@ function KindCards({
             <SuggestionCard
               suggestion={s}
               outcome={kept.get(s.id)?.outcome}
+              bankText={kept.get(s.id)?.bankText}
               onDecided={kind === "match" ? (outcome) => keep(s, outcome) : undefined}
             />
           </div>

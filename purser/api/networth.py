@@ -302,8 +302,9 @@ class PortfolioLineOut(HoldingsSummaryLineOut):
     short_term_gain: PlainDecimal | None = Field(
         default=None,
         description="Unrealized gain of the line's open lots held a year or less (#1343). "
-        "Null when the line has no open lots (a feed line, a position that tracks none: "
-        "shares outside lots have no term) or one of those lots has no known gain.",
+        "Null when the line has no open lots, when its lots do not hold exactly the shares "
+        "the line does (shares outside lots have no term), or when one of those lots has no "
+        "known gain. A line from the bank feed has lots once a lot capture recorded them.",
     )
     long_term_gain: PlainDecimal | None = Field(
         default=None,

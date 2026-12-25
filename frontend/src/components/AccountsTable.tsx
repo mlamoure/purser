@@ -18,7 +18,7 @@ import { providerName } from "../lib/feedProviders";
 import { cn } from "../lib/utils";
 import { Badge, Table, Td, Th } from "./ui";
 import { LastSynced } from "./AccountFields";
-import { TypeIcon } from "./AccountIcon";
+import { FavoriteMark, TypeIcon } from "./AccountIcon";
 import { connectionsQuery } from "./SyncNow";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -88,12 +88,21 @@ function investmentSubgroups(members: AccountOut[]): AccountSubgroup[] | undefin
   return groups.length > 1 ? groups : undefined;
 }
 
+/** The household's favorites by name, then the rest as they came. */
+function favoritesFirst(rows: AccountOut[]): AccountOut[] {
+  return [
+    ...rows.filter((a) => a.favorite_at).sort((a, b) => a.name.localeCompare(b.name)),
+    ...rows.filter((a) => !a.favorite_at),
+  ];
+}
+
 /** Rows into the Dashboard's groups (#593), in display order, empty groups
- * dropped. Every row lands in exactly one group, keeping the API's order
- * inside it; Investments' rows follow its sub-groups' order when it has
- * them. */
-export function groupAccounts(rows: AccountOut[]): AccountGroup[] {
+ * dropped. Every row lands in exactly one group, favorites first (#1580,
+ * decision 428) and then the API's order inside it; Investments' rows follow
+ * its sub-groups' order when it has them, each with its favorites first. */
+export function groupAccounts(accounts: AccountOut[]): AccountGroup[] {
   const defs = [...ACCOUNT_GROUPS, OTHER_ACCOUNT_GROUP];
+  const rows = favoritesFirst(accounts);
   return defs
     .map((def) => {
       const members = rows.filter((a) => accountGroupOf(a.type) === def.key);
@@ -166,6 +175,7 @@ export function useCollapsedGroups(storageKey: string) {
  *   storage path as a quiet second line (#541), and where the transactions
  *   come from in the two fields the account page uses, Synced through and
  *   Last synced (#1489).
+ * A favorite has a star before its name in both (#1580).
  * The type icon names the type on hover in both (#1489): no Type column. 
  * Each variant remembers its collapsed groups under its own storage key. */
 export function GroupedAccountsTable({
@@ -188,6 +198,7 @@ export function GroupedAccountsTable({
           <span className="flex text-muted-foreground">
             <TypeIcon type={a.type} kind={a.asset?.kind} />
           </span>
+          {a.favorite_at && <FavoriteMark />}
           <Link to={`/accounts/${a.id}`} className="min-w-0 break-words font-semibold hover:underline">
             {a.name}
           </Link>

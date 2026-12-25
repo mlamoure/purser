@@ -8,12 +8,15 @@ projection and never stored.
 
 Nothing calls out to a provider from an ordinary request path: closes arrive
 through the daily job (``fetch_daily``, 06:40 UTC, after the 06:30 sync) or
-an admin's explicit fetch-now, which runs the same body. For each symbol a
-manual position has held (closed positions and closed accounts included)
-the fetch asks for the dates its positions need (each position's held span,
-from a week before its first day held: ``core.needed_ranges``) less the
-date ranges the provider has answered for good (``price_answered``,
-``core.fetch_windows``), newest first. An answer is final for dates at least
+an admin's explicit fetch-now, which runs the same body. The fetch asks
+(``all_needs``) for each symbol a manual position has held (closed positions
+and closed accounts included), each ticker a feed snapshot holds, the
+configured benchmarks and the ETFs of the classes a stored target weights.
+It asks for the dates each needs (a manual position's held span, a feed
+ticker's snapshots, the days a comparison can reach, each from a week before
+its first day: ``core.needed_ranges``) less the date ranges the provider has
+answered for good (``price_answered``, ``core.fetch_windows``), newest first.
+An answer is final for dates at least
 three days old and up to the newest close it returned; an empty answer or a
 not-found for such dates counts as answered too, so a range the provider has
 nothing for (before a listing, a weekend after a sell-out, an unknown
@@ -1625,9 +1628,9 @@ def run_fetch(
 ) -> FetchResult:
     """The daily price job's body, also run by an admin's fetch-now.
 
-    1. Read what each symbol needs (``all_needs``: manual positions and
-       zero-valued feed rows, #680; the answered ranges) and
-       end that transaction. Then, one symbol at a time, ask the provider
+    1. Read what each symbol needs (``all_needs``: manual positions,
+       feed-held tickers, benchmarks and class ETFs; the answered ranges)
+       and end that transaction. Then, one symbol at a time, ask the provider
        through one shared HTTP client with no transaction open, and store
        the answers in that symbol's own short transaction
        (``_commit_symbol``, #404): no connection sits idle in a transaction

@@ -7,6 +7,7 @@ import { readRanges, writeRanges } from "../lib/accountChart";
 import { api, errorDetail } from "../lib/api";
 import { useLedgerToday } from "../lib/clock";
 import { loanPayoffQuery, loanTermsQuery } from "../lib/loanQueries";
+import { keepWhileSorting, nextOrder, orderQuery, readOrder, writeOrder } from "../lib/registerSort";
 import { STATUS_QUERY, statusFromParam, statusToParam, type RegisterStatus } from "../lib/registerViews";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { cn } from "../lib/utils";
@@ -32,6 +33,7 @@ import { AddTransaction } from "../components/register/AddTransaction";
 import { BalanceSummary, NotClearedTotal } from "../components/register/BalanceSummary";
 import { AccountReconciliation, MergePanel, useSplitEntries } from "../components/register/Merge";
 import { RegisterTable } from "../components/register/RegisterTable";
+import { SelectButton, SelectionLine, useRowSelection } from "../components/register/Selection";
 
 // The register's rows and the pieces it is built from live in
 // components/register/ so the Transactions page (#825) shares them.
@@ -100,6 +102,7 @@ function AccountPage() {
   const [start, setStart] = useState(params.get("start") ?? "");
   const [end, setEnd] = useState(params.get("end") ?? "");
   const [offset, setOffset] = useState(0);
+  const order = readOrder(params);
   const [adding, setAdding] = useState(false);
   // The merge panel (#1042): this account's waiting split entries and the
   // bank rows that settle them.
@@ -112,7 +115,7 @@ function AccountPage() {
     const asked = params.get("tab");
     if (asked === "positions" || asked === "register" || asked === "holdings" || asked === "performance"
       || asked === "allocation" || asked === "tax") return asked;
-    return ["transaction", "status", "needs_review", "start", "end"].some((key) => params.has(key))
+    return ["transaction", "status", "needs_review", "start", "end", "sort"].some((key) => params.has(key))
       ? "register" : "holdings";
   });
 
@@ -175,6 +178,7 @@ function AccountPage() {
     ...(searchQ ? { q: searchQ } : {}),
     ...(start ? { start } : {}),
     ...(registerEnd ? { end: registerEnd } : {}),
+    ...orderQuery(order),
   };
   const brokerage = account.data?.type === "brokerage";
   // The Tax tab is on a taxable account only (S8); its year is in the address.
@@ -186,25 +190,34 @@ function AccountPage() {
     : shownTab === "performance" || shownTab === "holdings" || shownTab === "allocation"
     ? performanceFilters({ view: perfView, columns: shownTab === "holdings" ? anchorColumns(holdingsView.columns) : undefined, extra: { tab: shownTab } })
     : { ...agentFilters, ...(offset ? { offset } : {}), ...(shownTab !== "register" ? { tab: shownTab } : {}) });
+  // The rows this view lists, whatever the page: the list, its count and
+  // Select All's total (#1590) all ask for exactly these.
+  const filters = {
+    account: accountId!,
+    status: STATUS_QUERY[status],
+    ...(reviewOnly ? { needs_review: true } : {}),
+    ...(showVoided ? { include_voided: true } : {}),
+    ...(searchQ ? { q: searchQ } : {}),
+    ...(start ? { start } : {}),
+    ...(registerEnd ? { end: registerEnd } : {}),
+  };
+  const selection = useRowSelection(filters);
+  const listKey = ["register", accountId, searchQ, status, start, registerEnd, reviewOnly, showVoided, offset, order];
   const page = useQuery({
-    queryKey: ["register", accountId, searchQ, status, start, registerEnd, offset, reviewOnly, showVoided],
+    queryKey: listKey,
+    placeholderData: keepWhileSorting(listKey),
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
           query: {
-            account: accountId!,
-            status: STATUS_QUERY[status],
+            ...filters,
+            ...orderQuery(order),
             limit: PAGE_SIZE,
             offset,
             // The rows come without the count, which on a long history costs
             // more than the page itself (#1434); `registerTotal` reads it
             // beside them.
             include_total: false,
-            ...(reviewOnly ? { needs_review: true } : {}),
-            ...(showVoided ? { include_voided: true } : {}),
-            ...(searchQ ? { q: searchQ } : {}),
-            ...(start ? { start } : {}),
-            ...(registerEnd ? { end: registerEnd } : {}),
           },
         },
       });
@@ -220,16 +233,7 @@ function AccountPage() {
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
-          query: {
-            account: accountId!,
-            status: STATUS_QUERY[status],
-            limit: 1,
-            ...(reviewOnly ? { needs_review: true } : {}),
-            ...(showVoided ? { include_voided: true } : {}),
-            ...(searchQ ? { q: searchQ } : {}),
-            ...(start ? { start } : {}),
-            ...(registerEnd ? { end: registerEnd } : {}),
-          },
+          query: { ...filters, limit: 1 },
         },
       });
       if (error) throw new Error(errorDetail(error));
@@ -431,7 +435,7 @@ function AccountPage() {
       )}
       {account.data?.type === "property" && <EquityCard key={account.data.id} account={account.data} />}
       {brokerage && (
-        <div className="flex gap-1 border-b border-border" role="tablist" aria-label="Account">
+        <div className="flex flex-wrap gap-1 border-b border-border" role="tablist" aria-label="Account">
           {(
             [
               ["holdings", "Holdings"],
@@ -618,8 +622,9 @@ function AccountPage() {
                 Show voided
               </Button>
             </Explainer>
+            <SelectButton selection={selection} />
             {canMerge && (
-              <Hint text="Settle split entries waiting on this account with its bank rows: the rows become their record">
+              <Hint text="Match split entries waiting on this account to its bank rows: the rows become their record">
                 <Button
                   type="button"
                   variant="outline"
@@ -655,7 +660,7 @@ function AccountPage() {
                 setAdding(false);
                 setSaved(
                   waiting
-                    ? `${transfer ? "Saved. It stays out of the balance until the bank's row settles it." : "Saved. It counts from its date and remains not cleared until it matches."}${
+                    ? `${transfer ? "Saved. It stays out of the balance until it matches the bank's row." : "Saved. It counts from its date and remains not cleared until it matches."}${
                         ahead && view !== "upcoming" ? " Dated ahead, it is listed under Upcoming until its date." : ""
                       }`
                     : "Saved.",
@@ -696,6 +701,7 @@ function AccountPage() {
                 : "In Purser today, not yet seen by the online sync. Each one clears by itself when the bank's row arrives."}
             </p>
           )}
+          {selection.on && <SelectionLine selection={selection} total={total} />}
           {linkedRow && <p className="px-4 pt-3 text-sm text-muted-foreground">Linked transaction</p>}
           <QueryState
             query={page}
@@ -739,6 +745,23 @@ function AccountPage() {
                 currency={currency}
                 brokerageFeed={account.data?.type === "brokerage" && account.data?.holdings_source === "feed"}
                 noFeed={!!account.data && !account.data.connection_id}
+                selection={selection.on ? selection : undefined}
+                outside={linkedRow?.id}
+                sorting={{
+                  order,
+                  loading: page.isPlaceholderData,
+                  by: (sort) => {
+                    setOffset(0);
+                    setParams(
+                      (current) => {
+                        const address = new URLSearchParams(current);
+                        writeOrder(address, nextOrder(order, sort));
+                        return address;
+                      },
+                      { replace: true },
+                    );
+                  },
+                }}
               />
             )}
           </QueryState>

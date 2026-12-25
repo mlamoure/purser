@@ -6,9 +6,11 @@ feed-holdings 401(k) whose one fund is worth 100.00. Rows are dated relative
 to the pinned clock's today.
 """
 
+import ast
 import uuid
 from datetime import timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,6 +19,7 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 import purser.db
+from purser import merges
 from purser.models import AuditLog, Event
 from tests.conftest import now, today
 from tests.test_feed import FeedHarness, account_of, multi_payload_of
@@ -682,7 +685,7 @@ class TestRecords:
         record = made["rows"][0]["transaction_id"]
         a = _head(a)
         for resp in (
-            client.post(f"/transactions/{record}/void", json={"reason": "other", "note": "x"}),
+            client.post(f"/transactions/{record}/void", json={"note": "x"}),
             client.patch(f"/transactions/{record}", json={"category": "income.salary"}),
             client.delete(f"/transactions/{a}/split"),
         ):
@@ -911,3 +914,28 @@ class TestRecheck:
         assert card["draft"]["taken_back"] is True
         assert [r for r in _register(client) if r["merge"]] == []
         assert harness.sync(cid).get("split_backing_attached", 0) == 0
+
+
+def test_every_reason_a_merge_ended_is_a_named_constant() -> None:
+    """``merges`` lists every value written to ``merges.unmerge_reason``, and
+    each caller names its reason from that list (#1599)."""
+    assert (merges.REASON_MATCH_UNDONE, merges.REASON_SPLIT, merges.REASON_UNSPLIT) == (
+        "match.unmatch",
+        "transaction.split",
+        "transaction.unsplit",
+    )
+    literal: list[str] = []
+    for source in sorted(Path(purser.__file__).parent.rglob("*.py")):
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if not isinstance(node, ast.Call):
+                continue
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else None
+            name = node.func.id if isinstance(node.func, ast.Name) else name
+            if name != "unmerge":
+                continue
+            literal += [
+                f"{source.name}:{node.lineno}"
+                for keyword in node.keywords
+                if keyword.arg == "reason" and isinstance(keyword.value, ast.Constant)
+            ]
+    assert literal == []

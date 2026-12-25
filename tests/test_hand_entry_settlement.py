@@ -1147,7 +1147,7 @@ class TestTheLatestCategorizationInOneTransaction:
     def test_the_row_written_last_decides(
         self, seeded: None, client: TestClient, last: str
     ) -> None:
-        from purser import audit, hand_entries, rules
+        from purser import audit, hand_entries
         from purser.models import Transaction
 
         bank = _feed(status="pending", category=UTILITIES)
@@ -1177,7 +1177,7 @@ class TestTheLatestCategorizationInOneTransaction:
             assert row is not None
             by_person = last == "hand_entry"
             assert hand_entries.category_chosen_by_person(session, row) is by_person
-            automated = rules._automation_categorized(session, [row.id])
+            automated = hand_entries.set_by_automation(session, [row])
             assert (row.id in automated) is not by_person
         (listed,) = _register(client)
         assert listed["category_source"] == last
@@ -1312,7 +1312,7 @@ class TestASettledBankRowVoidedAndRestored:
         # The settled row is not voided while the match stands (#803's
         # refusal names the remedy); undoing the match gives the earlier
         # category back, by a correction (decision 189).
-        resp = client.post(f"/transactions/{head['id']}/void", json={"reason": "information_only"})
+        resp = client.post(f"/transactions/{head['id']}/void")
         assert resp.status_code == 422, resp.text
         assert "unmatch match" in resp.json()["detail"]
         with _session() as session:
@@ -1331,7 +1331,7 @@ class TestASettledBankRowVoidedAndRestored:
         assert live != head_revision
         assert _detail(client, live)["category_path"] == UNCATEGORIZED
 
-        resp = client.post(f"/transactions/{live}/void", json={"reason": "information_only"})
+        resp = client.post(f"/transactions/{live}/void")
         assert resp.status_code == 200, resp.text
         zero = resp.json()["voided_id"]
         assert _balances(client)[CHECKING] == Decimal("-42.00")

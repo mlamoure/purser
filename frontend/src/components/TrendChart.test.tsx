@@ -129,7 +129,7 @@ describe("TrendChart (#818)", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
-  it("draws the projected part as dashed steps without fill, a band, one dot per event day (#1143)", () => {
+  it("draws the projected part as dashed steps without fill, a band, one mark per scheduled day under the axis (#1143)", () => {
     render(
       <TrendChart
         points={POINTS}
@@ -161,8 +161,9 @@ describe("TrendChart (#818)", () => {
     const chart = screen.getByRole("img", { name: "Forecast" });
     expect(chart).toHaveTextContent("$190k");
     expect(chart).toHaveTextContent("$140k");
-    // One ring per scheduled day, none under the High mark's own ring.
-    expect(screen.getAllByTestId("chart-dot")).toHaveLength(1);
+    // Each scheduled day is marked in the row, never on the line (#1569).
+    expect(screen.getAllByTestId("chart-scheduled-target")).toHaveLength(2);
+    expect(screen.queryByTestId("chart-dot")).toBeNull();
     // The last point is not today here, so it can carry a mark, in its card.
     fireEvent.keyDown(chart, { key: "End" });
     expect(screen.getByTestId("chart-day-card")).toHaveTextContent("High $182,028.02 · Nov 1, 2026");
@@ -296,30 +297,6 @@ describe("TrendChart (#818)", () => {
     expect(screen.getByTestId("chart-mark-label")).toHaveAttribute("fill", "var(--color-foreground)");
   });
 
-  it("draws no event rings on the line where a day gets under 2 px, but keeps the row (#1442)", () => {
-    // 516 days over 696 px: 1.35 px a day.
-    const long: ChartPoint[] = [
-      { date: "2025-01-01", balance: "10.00" },
-      { date: "2025-09-01", balance: "20.00" },
-      { date: "2026-06-01", balance: "30.00" },
-    ];
-    render(<TrendChart points={long} currency="USD" label="Year" drawKey="y" scheduled={[1]} />);
-    expect(screen.queryByTestId("chart-dot")).toBeNull();
-    expect(screen.getAllByTestId("chart-scheduled-target")).toHaveLength(1);
-  });
-
-  it("rings the scheduled days on the default 3 months back and 30 days ahead (#1442)", () => {
-    // 121 days over 696 px: 5.75 px a day.
-    const window: ChartPoint[] = [
-      { date: "2026-08-03", balance: "10.00" },
-      { date: "2026-11-02", balance: "20.00" },
-      { date: "2026-11-20", balance: "15.00" },
-      { date: "2026-12-02", balance: "30.00" },
-    ];
-    render(<TrendChart points={window} currency="USD" label="Default" drawKey="d" nowIndex={1} dashFrom={1} scheduled={[2, 3]} />);
-    expect(screen.getAllByTestId("chart-dot")).toHaveLength(2);
-  });
-
   it("labels the first date beside a lone month tick, unless they would touch", () => {
     const axis = () => [...screen.getByTestId("chart-axis").querySelectorAll("text")].map((t) => t.textContent);
     // A 30-day forecast, Dec 5 to Jan 4: one month start, near the right.
@@ -450,12 +427,12 @@ describe("TrendChart draw-in: one reveal (#1152)", () => {
     }
     // No second clock: nothing strokes itself in or fades on its own.
     expect(container.querySelector(".chart-draw, .chart-rise, [pathLength]")).toBeNull();
-    // Gridlines, the floor and the axis are not behind it; the dots and
-    // rings pop instead.
+    // Gridlines, the floor and the axis are not behind it; the scheduled
+    // days' marks pop instead.
     for (const id of ["chart-floor", "chart-axis"]) expect(screen.getByTestId(id).closest("[clip-path]"), id).toBeNull();
-    for (const dot of screen.getAllByTestId("chart-dot")) {
-      expect(dot).toHaveClass("chart-pop");
-      expect(dot.closest("[clip-path]")).toBeNull();
+    for (const target of screen.getAllByTestId("chart-scheduled-target")) {
+      expect(target.querySelector("circle")).toHaveClass("chart-pop");
+      expect(target.closest("[clip-path]")).toBeNull();
     }
   });
 
@@ -591,11 +568,12 @@ describe("TrendChart scheduled days (#1442)", () => {
     expect(header()).toHaveTextContent("2026-12-04");
   });
 
-  it("draws 8 px rings, a row of targets at least 24 px wide, and a guide line through the row", () => {
+  it("draws no ring on the line, a row of targets at least 24 px wide, and a guide line through the row (#1569)", () => {
     const svg = chart();
-    const rings = screen.getAllByTestId("chart-dot");
-    expect(rings).toHaveLength(2);
-    for (const ring of rings) expect(ring).toHaveAttribute("r", "4");
+    expect(screen.queryByTestId("chart-dot")).toBeNull();
+    // Above the row only today's dot (and its pulse) is drawn.
+    const row = screen.getByTestId("chart-scheduled-row");
+    expect([...svg.querySelectorAll("circle")].filter((c) => !row.contains(c))).toHaveLength(2);
     const targets = screen.getAllByTestId("chart-scheduled-target");
     expect(targets.map((t) => t.getAttribute("data-date"))).toEqual(["2026-12-11", "2026-12-21"]);
     for (const t of targets) expect(Number(t.querySelector("rect")!.getAttribute("width"))).toBeGreaterThanOrEqual(24);
@@ -607,7 +585,7 @@ describe("TrendChart scheduled days (#1442)", () => {
     fireEvent.pointerMove(svg, { pointerType: "mouse", clientX: x(10) });
     const guide = screen.getByTestId("chart-guide");
     expect(Number(guide.getAttribute("y2"))).toBeGreaterThan(rowY);
-    // The active point grows past a ring, and its row mark fills.
+    // The active point shows on the line, and its row mark fills.
     expect(screen.getByTestId("chart-active-point")).toHaveAttribute("r", "6");
     expect(targets[0]).toHaveAttribute("data-active", "true");
   });

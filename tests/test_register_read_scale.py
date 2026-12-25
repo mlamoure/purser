@@ -68,6 +68,10 @@ def reads(account: str) -> dict[str, str]:
             f"/transactions?account={account}&status=pending&status=posted"
             "&needs_review=true&limit=1"
         ),
+        **{
+            f"sorted by {sort}, 50 rows": f"/transactions?account={account}&limit=50&sort={sort}"
+            for sort in ("amount", "category", "cleared", "payee")
+        },
         "account detail": f"/accounts/{account}",
         "accounts": "/accounts",
         "proposed matches": "/matching/proposed",

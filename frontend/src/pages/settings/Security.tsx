@@ -166,9 +166,10 @@ function RecordKeyAction() {
 function EncryptionCard({ initial }: { initial: ConfigOut }) {
   const enc = initial.encryption;
   const formatTimestamp = useFormatTimestamp();
-  // Plain words first (#541); the storage terms an operator may need —
-  // fingerprint, the exact encrypted scopes, the self-check, the plaintext
-  // reporting views — sit in "Technical detail".
+  const listId = useId();
+  // Plain words first (#541); what an operator may need (the fingerprint, the
+  // self-check, all that is encrypted and all that stays readable, DESIGN
+  // §9.10) sits in "Technical detail".
   return (
     <Card>
       <CardTitle>
@@ -202,14 +203,29 @@ function EncryptionCard({ initial }: { initial: ConfigOut }) {
           self-check (canary) {enc.canary_ok ? "passed" : "failed"}.
         </p>
         {enc.encrypted_scopes.length > 0 && (
-          <p className="mt-2">Encrypted: {enc.encrypted_scopes.join(", ")}.</p>
+          <>
+            <p id={listId} className="mt-2">
+              Encrypted in the database
+            </p>
+            <ul
+              aria-labelledby={listId}
+              className="mt-1 grid list-disc gap-x-8 gap-y-0.5 pl-5 sm:grid-cols-2"
+            >
+              {enc.encrypted_scopes.map((words) => (
+                <li key={words}>{words}</li>
+              ))}
+            </ul>
+          </>
         )}
         <p className="mt-2">
-          Only the numeric skeleton — amounts, dates, statuses, category paths, ids — and the
-          readmodel v2 views over it stay plaintext by design, because that is the
-          direct-SQL/Grafana contract every invariant and aggregate computes on. Encrypting the
-          database files themselves is a storage/deployment concern, not something Purser can
-          attest from in here.
+          The rest stays readable in the database, which adds it up, sorts it and looks things
+          up by it: amounts, quantities, prices, dates and statuses; the names of accounts,
+          categories, budgets and securities; the bank&apos;s account ids, and a Plaid
+          link&apos;s bank name, account names and last digits; people&apos;s names, email
+          addresses and single sign-on ids; the names of tokens and devices; webhook addresses;
+          settings that are not secret; and who did what kind of thing, and when. The reporting
+          views that tools such as Grafana read hold only readable values. Encrypting the
+          database&apos;s own files is up to whoever runs the server; Purser cannot check it.
         </p>
       </details>
     </Card>

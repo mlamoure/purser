@@ -1717,7 +1717,7 @@ async def set_target_mix(
 
 # The most rows investment_performance's by-account or by-holding table
 # returns (DESIGN §10, #738): a short table of computed rows, largest end
-# value first, the rest counted in rows_omitted.
+# value first, the rest folded into one row (``_fold_rows``).
 PERFORMANCE_MAX_ROWS = 12
 # The largest answer that bound allows, in characters of JSON (DESIGN §10):
 # ten accounts' table, or twelve holding rows, with two benchmarks (about
@@ -1810,10 +1810,11 @@ async def investment_performance(
     legs, note); it compares the whole scope only, so rows, a holding and a
     lot have none against it (scope_only), and no_target or
     no_class_benchmark say why it has no figures. by=account, by=holding, by=tax_treatment or
-    by=asset_class adds rows (at most 12, the rest counted in rows_omitted;
-    a holding table ends with "Cash and other" so it adds up; a holding
-    row's gain counts what it paid out to cash, as its return does). By
-    asset class, each holding counts in each class by its mix
+    by=asset_class adds rows (at most 12: the largest, and one row of kind
+    others that sums the rest, with their count and no return; a holding
+    table ends with "Cash and other" so it adds up; a holding row's gain
+    counts what it paid out to cash, as its return does). By asset class,
+    each holding counts in each class by its mix
     (set_symbol_settings mix), in Unclassified without one; Cash holds the
     account cash and everything else the holdings do not carry. A holding
     adds holding: gain_on_it (with what it paid out), paid_out (dividends

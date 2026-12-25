@@ -6,7 +6,9 @@ Adding a job means adding a `register_job` line there (and updating the
 contract test in tests/test_scheduler.py). `purser serve` runs this
 scheduler in-process; `purser worker` runs it alone.
 
-Every job runs on UTC times except one. The SimpleFIN sync job
+Every job runs on UTC times except two that follow the household time zone:
+`transactions.book_due` at the household's midnight (decision 247), and the
+SimpleFIN sync on its daily preset. The sync job
 (`feed.sync_daily` — the id is a stable contract even when the configured
 cadence is sub-daily) takes its cron from the persisted config
 (`appsettings.sync_schedule()`) at build time, and its daily preset reads in
@@ -120,10 +122,10 @@ def _register_builtin_jobs() -> None:
     from purser.holdings.prices import FETCH_HOUR_UTC, FETCH_MINUTE_UTC
     from purser.holdings.prices import fetch_daily as fetch_prices_daily
 
-    # Daily closes for manually tracked positions (#390, decision 89), then a
-    # re-projection of every manual account: after the 06:30 sync (its feed
-    # snapshots feed the feed-implied prices) and well before the 07:30
-    # net-worth materialization.
+    # Daily closes for everything ``prices.all_needs`` lists (#390, decision
+    # 89), then a re-projection of every account with positions: after the
+    # 06:30 sync (its feed snapshots feed the feed-implied prices) and well
+    # before the 07:30 net-worth materialization.
     register_job(
         "prices.fetch_daily",
         {"hour": FETCH_HOUR_UTC, "minute": FETCH_MINUTE_UTC},

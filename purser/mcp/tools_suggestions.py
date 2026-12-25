@@ -13,7 +13,14 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from purser.mcp._registry import _amount, _principal, _run, _token_row, audited_tool
+from purser.mcp._registry import (
+    _amount,
+    _bank_text_out,
+    _principal,
+    _run,
+    _token_row,
+    audited_tool,
+)
 from purser.privacy import Emits
 
 # What a serialized suggestion carries that minimal disclosure governs
@@ -92,7 +99,7 @@ async def list_suggestions(
     pairs: date, was, now as the bank sent them); tell the person, never
     change a setting yourself; accept acknowledges it.
     kind='split_backing': a bank row (or one day's rows from one fetch) that
-    may settle a split entry, a split's waiting account line (draft =
+    may match a split entry, a split's waiting account line (draft =
     split_transaction_id, line_target, line_amount, account, rows); accept
     merges them. Omit kind for all. Each row carries a
     one-line headline naming accounts as people know them (the draft keeps
@@ -141,7 +148,13 @@ async def list_suggestions(
     kind="write",
     entity="suggestion",
     scope="write",
-    emits=Emits(payee=True, narrative=True, rule_text=True, amount=("match.variance",)),
+    emits=Emits(
+        payee=True,
+        narrative=True,
+        rule_text=True,
+        description=("match.bank_text.offer",),
+        amount=("match.variance",),
+    ),
 )
 async def decide_suggestion(
     suggestion_id: str,
@@ -164,10 +177,11 @@ async def decide_suggestion(
     trade (rule.projected_matches is how many live rows it selects); it
     marks nothing until activated, and history only through apply-history
     (dry run first). A match
-    suggestion: accept confirms the proposal (match{id,state,variance} in
-    the result) and reject rejects it for good — the matcher never proposes
-    that pair again; it has nothing to edit, and a proposal already gone
-    withdraws the suggestion with an error. A transfer_pair suggestion:
+    suggestion: accept confirms the proposal (match{id, state, variance, and
+    bank_text as match answers it} in the result) and reject rejects it for
+    good — the matcher never proposes that pair again; it has nothing to
+    edit, and a proposal already gone withdraws the suggestion with an error.
+    A transfer_pair suggestion:
     accept confirms the two rows as one transfer (or joins the bank row to the
     transfer waiting for it), as confirm_transfer does
     (transfer{merged_transaction_id, and its rule or repeats}), and reject
@@ -195,18 +209,24 @@ async def decide_suggestion(
     Nothing auto-accepts."""
 
     def op(session: Session) -> dict[str, Any]:
+        from purser import match_criteria
         from purser import rules as rules_service
         from purser import suggestions as service
         from purser.api.rules import _Accounts, _render_action, _render_predicate
         from purser.models import Match, Rule, Schedule
 
-        principal = _principal()
+        token = _token_row(session, _principal())
+        outcome = (
+            match_criteria.card_text_outcome(session, uuid.UUID(suggestion_id))
+            if decision == "accept"
+            else None
+        )
         try:
             row, created = service.decide(
                 session,
                 suggestion_id=uuid.UUID(suggestion_id),
                 decision=decision,
-                token=_token_row(session, principal),
+                token=token,
                 edits=edits,
                 note=note,
                 reject_scope=reject_scope,
@@ -249,6 +269,7 @@ async def decide_suggestion(
                 "id": str(created.id),
                 "state": created.state,
                 "variance": _amount(created.variance),
+                **_bank_text_out(token, outcome),
             }
         if row.kind == service.KIND_SPLIT and row.result_entity_id is not None:
             out["split"] = {"transaction_id": str(row.result_entity_id)}

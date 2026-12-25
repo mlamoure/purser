@@ -17,6 +17,7 @@ from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
+from purser import match_criteria
 from purser import rules as rules_service
 from purser import suggestions as service
 from purser.admin import security
@@ -28,6 +29,7 @@ from purser.api.matching import (
     LINK_EARLIER_DOC,
     LinkRuleOutcomeOut,
     MatchOut,
+    decided_match,
 )
 from purser.api.rules import RuleOut, _Accounts
 from purser.api.schedules import ScheduleOut
@@ -76,8 +78,8 @@ class SuggestionOut(BaseModel):
             "and only a newly re-sent transaction opens it again). "
             "split_backing: a bank row (or one day's rows from one fetch) that may be the other "
             "side of a split's unbacked [Account] line (draft = the split, the line and the rows; "
-            "accept settles the entry with them, reject remembers they are not its row). A "
-            "certain row is settled on its own, recorded already accepted, source automatic."
+            "accept matches the entry to them, reject remembers they are not its row). A "
+            "certain row is matched on its own, recorded already accepted, source automatic."
         )
     )
     status: str = Field(
@@ -253,7 +255,7 @@ class DecisionOut(BaseModel):
     )
     split_backing: SplitBackingDecisionOut | None = Field(
         default=None,
-        description="split_backing accepts: the split whose entry the rows settled, the rows, "
+        description="split_backing accepts: the split whose entry the rows matched, the rows, "
         "and the rule (create_rule) or whether the pattern repeats",
     )
     price_change_offer: PriceChangeOfferOut | None = Field(
@@ -591,12 +593,17 @@ def decide(
     edited `lines`, edit_then_accept) through PUT /transactions/{id}/split;
     a row that stopped being splittable answers 422. A sign_change
     suggestion's accept (or reject) acknowledges it; nothing else changes. A
-    split_backing suggestion's accept settles the split entry with its rows
+    split_backing suggestion's accept matches the split entry to its rows
     (`split_backing`, with `create_rule` the rule too), reject remembers they
     are not its row (exactly); nothing to edit, and rows that moved on
     withdraw it with a 422. `create_rule`, `link_earlier` and `confirm_links`
     go with accepting a transfer_pair or split_backing card only (decision
     241)."""
+    outcome = (
+        match_criteria.card_text_outcome(session, suggestion_id)
+        if body.decision == "accept" and security.can_read(token.scopes)
+        else None
+    )
     try:
         row, created = service.decide(
             session,
@@ -626,7 +633,7 @@ def decide(
         out.rule = RuleOut.from_model(created, _Accounts(session))
         out.projected_matches = rules_service.project_matches(session, created)
     elif isinstance(created, Match):
-        out.match = MatchOut.from_model(created)
+        out.match = decided_match(created, outcome)
     if row.kind == service.KIND_SPLIT and row.result_entity_id is not None:
         out.split_transaction_id = row.result_entity_id
     if row.kind == service.KIND_SPLIT_BACKING and row.result_entity_id is not None:

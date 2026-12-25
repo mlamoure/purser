@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
 import { api, errorDetail } from "../../lib/api";
 import { useFormatTimestamp } from "../../lib/clock";
 import { useIsAdmin } from "../../lib/useIsAdmin";
@@ -7,7 +8,6 @@ import { QueryState } from "../../components/QueryState";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Table, Td, Th } from "../../components/ui";
 import type { components } from "../../api/schema";
 import ConnectDevice from "../../components/ConnectDevice";
-import ChangePassword from "./ChangePassword";
 
 type Device = components["schemas"]["GrantOut"];
 
@@ -129,9 +129,17 @@ export function DevicesCard() {
       <CardTitle>Signed-in devices</CardTitle>
       <p className="mb-4 text-sm text-muted-foreground">
         Every browser and app signed in to Purser{isAdmin ? ", for every user" : " as you"}.
-        Signing one out ends its access at once; it must sign in again. Apps read and write as
-        you and can sign your own devices out, but managing users, settings and other people's
-        devices, changing your password and creating API tokens happen only here, in a browser.
+        Signing one out ends its access at once; it must sign in again. An app you allow
+        has your account permissions
+        {isAdmin
+          ? ", including changing server settings, managing users and creating API tokens. "
+          : ". "}
+        Older app sign-ins keep their original limits until you sign in again. Your password is
+        on{" "}
+        <Link to="/settings/account" className="underline">
+          Your account
+        </Link>
+        .
       </p>
       <Table>
         <thead>
@@ -176,12 +184,11 @@ export function DevicesCard() {
   );
 }
 
-/** Settings -> Agents & API -> Signed-in devices (#1330): your password,
- * the devices signed in as you, and connecting another one (#1332). */
+/** Settings -> Agents & API -> Signed-in devices (#1330): the devices signed
+ * in as you, and connecting another one (#1332). */
 export default function SignedInDevices() {
   return (
     <div className="space-y-6">
-      <ChangePassword />
       <DevicesCard />
       <ConnectDevice />
     </div>

@@ -43,8 +43,9 @@ class PortfolioLine:
     manual_price: bool
     # The price shown: the line's own, or a feed value's implied price.
     price: Decimal | None
-    # Its open lots' unrealized gain by term; None without lots (a feed
-    # line, a position that tracks none): shares outside lots have no term.
+    # Its open lots' unrealized gain by term, on a feed line too once its lots
+    # were captured; None without lots, or when they do not hold exactly the
+    # line's shares: shares outside lots have no term.
     short_term_gain: Decimal | None = None
     long_term_gain: Decimal | None = None
     # Over the period asked (the Performance columns, #1344): the line's

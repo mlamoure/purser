@@ -289,6 +289,13 @@ export class LiveBridge {
       this.drop(entry);
       return;
     }
+    if (message.status === 401) {
+      // The session this socket opened with ended. The browser may hold a
+      // newer one already (a password change replaces its cookie), so the
+      // answer that counts is the one over HTTP (#1556).
+      this.drop(entry);
+      return;
+    }
     if (typeof message.etag !== "string") return;
     if (message.type === "unchanged") {
       entry.etag = message.etag;
@@ -457,6 +464,14 @@ export class LiveBridge {
       this.overHttp(owners);
       return null;
     });
+  }
+
+  /** For the query function running now, which reads with a request no
+   * subscription carries (a POST that changes nothing): a write refreshes it,
+   * as it does a GET read over HTTP. Call it before the function's first
+   * `await`. */
+  refreshOnChange() {
+    if (this.connected) this.overHttp(this.owners());
   }
 
   private overHttp(owners: string[]) {

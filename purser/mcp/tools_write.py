@@ -24,6 +24,7 @@ from purser.mcp._registry import (
     Principal,
     _acts_as_admin,
     _amount,
+    _bank_text_out,
     _principal,
     _run,
     _token_row,
@@ -261,29 +262,28 @@ async def mark_cleared(
 @audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
 async def void_transaction(
     transaction_id: str,
-    reason: Literal["duplicate", "information_only", "other"] | None = None,
-    duplicate_of: str | None = None,
     note: str | None = None,
     restore: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Void a row that should not count, or restore one (write scope).
 
-    For a posted bank row the bank delivered twice (reason=duplicate,
-    duplicate_of = the live row on the same account, same amount, within 7
-    days), or one it lists only for information and is already counted in
-    another row (reason=information_only, e.g. interest itemized beside a
-    loan payment that includes it), or another reason (reason=other with a
-    note). The row is corrected to zero: it stays in the ledger as history
-    and a sync never brings it back. A pending row may be voided with no
-    reason. An expected entry or one still waiting for its bank row is
-    skipped without a reason (prefer skip_instance for a schedule).
+    For a bank row the bank delivered twice (void one copy), or one it lists
+    only for information and is already counted in another row (e.g. interest
+    itemized beside a loan payment that includes it). A posted row is
+    corrected to zero: it stays in the ledger as history and a sync never
+    brings it back. note is optional and shown on the voided row and in its
+    history. An expected entry, or a pending manual transaction still waiting
+    for its bank row, is skipped and takes no note (prefer skip_instance for
+    a schedule).
 
     Void only a row that should not exist at all. A row in the wrong category
     is recategorized (update_transaction); never void a row to hide a balance
     gap — reconcile_account records that. Refused, with what to do instead,
-    on transfers, splits, trade cash, Purser's own entries, corrected rows
-    and rows a match settles. A reconciliation's adjustment is voided like any
+    on transfers with bank rows behind them (unlink_transfer first), splits,
+    trade cash, Purser's own entries, corrected rows and rows a match holds;
+    a posted transfer that was entered by hand or by a schedule, with no bank
+    row behind it, can be voided. A reconciliation's adjustment is voided like any
     row: that is how a reconciliation is undone (reconciling the date again
     then posts the difference that remains). restore=true undoes a void
     (pass the void's zero row or the row it took out). dry_run=true checks
@@ -296,7 +296,7 @@ async def void_transaction(
         token = _token_row(session, principal)
         supplied = uuid.UUID(transaction_id)
         if restore:
-            if reason is not None or duplicate_of is not None or note is not None:
+            if note is not None:
                 raise ValueError("restore takes only transaction_id (and dry_run)")
             restored = transaction_identity.write(
                 session,
@@ -317,10 +317,6 @@ async def void_transaction(
                 session,
                 tx_id=exact,
                 token=token,
-                reason=reason,
-                duplicate_of=transaction_identity.resolve(session, uuid.UUID(duplicate_of))
-                if duplicate_of
-                else None,
                 note=note,
                 dry_run=dry_run,
                 addressed_as=supplied,
@@ -360,6 +356,27 @@ def _decimal_arg(value: str | None, name: str) -> Decimal | None:
         return Decimal(value)
     except InvalidOperation as exc:
         raise LedgerError(f"{name} must be a decimal string, e.g. 25.00") from exc
+
+
+def _bank_texts_arg(texts: list[dict[str, Any]] | None) -> list[Any] | None:
+    """A schedule's bank texts, ``{text, anywhere?}`` each."""
+    from purser.core.matching import BankText
+    from purser.ledger import LedgerError
+
+    if texts is None:
+        return None
+    out = []
+    for i, given in enumerate(texts):
+        if not isinstance(given, dict) or not isinstance(given.get("text"), str):
+            raise LedgerError(f"bank text {i + 1}: give {{text, anywhere?}}")
+        unknown = set(given) - {"text", "anywhere"}
+        if unknown:
+            raise LedgerError(f"bank text {i + 1}: unknown keys {', '.join(sorted(unknown))}")
+        anywhere = given.get("anywhere", False)
+        if not isinstance(anywhere, bool):
+            raise LedgerError(f"bank text {i + 1}: anywhere is true or false")
+        out.append(BankText(given["text"], anywhere=anywhere))
+    return out
 
 
 def _split_lines_arg(
@@ -491,8 +508,8 @@ async def split_transaction(
     matched manual transaction's lines carry. Set takes_difference=true
     on one category line to assign any difference to it. The default uses
     the largest category line in the transaction's direction. Account lines
-    keep their amounts and clearing state. Edits keep compatible settled lines.
-    Changing a settled leg
+    keep their amounts and clearing state. Edits keep compatible matched lines.
+    Changing a matched leg
     requires a reviewed historical edit through REST, or unmerging first.
     dry_run=true validates and writes nothing. A split is never a transfer;
     unsplit_transaction removes it."""
@@ -527,7 +544,7 @@ async def unsplit_transaction(
 ) -> dict[str, Any]:
     """Remove a split (write scope): the row goes back to a single category —
     category, else the uncategorized placeholder. Refused while a merge
-    settles one of its lines (unmerge first). A posted split becomes a
+    covers one of its lines (unmerge first). A posted split becomes a
     reversal and replacement under the same transaction ID. dry_run=true
     writes nothing."""
 
@@ -651,7 +668,7 @@ async def merge_split_entries(
     link_earlier: bool = False,
     confirm_links: int | None = None,
 ) -> dict[str, Any]:
-    """Merge split entries with the bank rows that settle them (write scope).
+    """Merge split entries with the bank rows that match them (write scope).
     A split entry is a split's [Account] line ([assets.retirement_401k]
     -100.00): it counts on that account at once, until that account's own
     bank row arrives. When ONE row (or one sync's set of rows, a feed that
@@ -671,7 +688,7 @@ async def merge_split_entries(
     nothing. A write-only caller receives a merge receipt. unmerge undoes
     it exactly. For one entry and one row,
     create_rule, link_earlier and confirm_links make the transfer_link rule
-    that settles entries like it on its own, as confirm_transfer does."""
+    that matches entries like it on its own, as confirm_transfer does."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import link_rules
@@ -807,7 +824,7 @@ async def create_schedule(
     once: bool = False,
     ends_on: str | None = None,
     payee_match: str | None = None,
-    payee_match_text: str | None = None,
+    payee_match_texts: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Create a bill/income schedule (e.g. from a parsed statement email).
     It is created active. When you are acting on your own initiative rather
@@ -842,7 +859,7 @@ async def create_schedule(
     itself the signal that links its bank rows (the same two accounts, exactly
     the instance amount, both sides within the household's transfer window
     of the instance — also when
-    the sides post on different days), and the confirmed transfer settles the
+    the sides post on different days), and the confirmed transfer matches the
     instance once.
 
     A payment to a CREDIT CARD that has a statement closing day
@@ -860,9 +877,9 @@ async def create_schedule(
     to be certain: exact = the same amount; within = at most within_amount
     (money) or within_percent of the scheduled amount; any = any amount.
     Unset: exact for a fixed amount, any for an estimated one (utilities,
-    interest, card payments sized from a statement). The payee must agree,
-    no other bank row may be as likely, and the dates must be within
-    match_days (0-5, default 3). A certain match settles on its own unless
+    interest, card payments sized from a statement). The bank's text
+    must agree (payee_match), the dates must be within match_days (0-5,
+    default 3), and nothing else may meet the same criteria. A certain match is automatic unless
     the household's matching option is Recommend; anything else waits as a
     kind='match' suggestion, review_reason price_changed when only the
     amount differs: after accepting it, set the new amount with
@@ -873,13 +890,15 @@ async def create_schedule(
     planned until enter_instance or a bank match.
 
     payee_match names the bank's own text when the payee is not how the bank
-    writes it: equals (payee_match_text is the bank row's payee or its
-    description) or contains (a whole-word run in either); case and
-    punctuation are ignored. Once set it is mandatory: a bank row that fails
-    it is never matched to this schedule, and one that passes agrees on who.
-    Unset: automatic, the payee's similarity.
+    writes it: contains (any of payee_match_texts, 1 to 10 of {text,
+    anywhere?}, is in the bank row's payee or description as whole words;
+    anywhere=true also finds it inside a longer word and needs 4 or more
+    letters or digits) or equals (its one text is the whole payee or
+    description); case and
+    punctuation are ignored. A bank row without it never matches on its own.
+    Unset: automatic, the payee as whole words in the bank's text.
 
-    lines splits each settled bank row, as split_transaction's lines
+    lines splits each matched bank row, as split_transaction's lines
     ({category, amount, memo}; two or more): a paycheck's gross, taxes and
     [401k]. Or lines_from=<transaction id> copies a split on the account.
     A fixed schedule sent lines without amount expects their total.
@@ -938,7 +957,7 @@ async def create_schedule(
             within_percent=_decimal_arg(within_percent, "within_percent"),
             match_days=match_days,
             payee_match=payee_match,
-            payee_match_text=payee_match_text,
+            payee_match_texts=_bank_texts_arg(payee_match_texts),
             once=once,
             ends_on=date_type.fromisoformat(ends_on) if ends_on else None,
             lines=wanted,
@@ -997,7 +1016,8 @@ async def update_schedule(
     once: bool = False,
     ends_on: str | None = None,
     payee_match: str | None = None,
-    payee_match_text: str | None = None,
+    payee_match_texts: list[dict[str, Any]] | None = None,
+    add_payee_match_text: str | None = None,
 ) -> dict[str, Any]:
     """Edit a schedule's rule (write scope); only the fields sent change
     ("" clears payee or memo; a flat schedule keeps at least one).
@@ -1011,15 +1031,19 @@ async def update_schedule(
     transfer. payment_amount, later_estimate and later_window size a card
     payment from the statement cycle (see create_schedule);
     payment_amount=off turns that off. amount_match (exact | within | any, see
-    create_schedule) replaces the tolerance with the one sent beside it, and
-    confirms the schedule's waiting match proposals it now makes certain at
-    once (`auto_confirmed` counts them); an edit that switches the amount
+    create_schedule) replaces the tolerance with the one sent beside it. A new
+    payee, amount_match, match_days or bank text decides the schedule's
+    waiting match proposals again at once: one that now meets all three
+    criteria is matched (`auto_confirmed` counts them), one they no longer
+    support is withdrawn. An edit that switches the amount
     kind (amount_type, or payment_amount on or off) and sends no
     amount_match takes the new kind's default. A new fixed amount emits
-    recurring.price_changed. payee_match and payee_match_text are
-    create_schedule's (automatic clears the text); a change withdraws the
-    schedule's open match proposals whose bank row fails the rule. lines,
-    lines_from, on_difference and
+    recurring.price_changed. payee_match and payee_match_texts are
+    create_schedule's (automatic clears the texts, a list replaces
+    them). add_payee_match_text, sent without those two, adds one
+    whole-word text (such as the bank_text.offer a match answers with) and
+    keeps the payee, or the old text, as the first text: the rule becomes
+    contains. lines, lines_from, on_difference and
     difference_target are create_schedule's: lines replaces the split
     lines (lines=[] clears them), difference_target="" clears the target;
     one call gives a paycheck its lines (lines_from=<its split row>).
@@ -1076,7 +1100,8 @@ async def update_schedule(
             within_percent=_decimal_arg(within_percent, "within_percent"),
             match_days=match_days,
             payee_match=payee_match,
-            payee_match_text=payee_match_text,
+            payee_match_texts=_bank_texts_arg(payee_match_texts),
+            add_payee_match_text=add_payee_match_text,
             once=once,
             ends_on=date_type.fromisoformat(ends_on) if ends_on else None,
             ends_on_set=ends_on is not None,
@@ -1095,6 +1120,7 @@ async def update_schedule(
             "later_estimate": schedule.later_estimate,
             "amount_match": schedule.amount_match,
             "payee_match": schedule.payee_match,
+            "payee_match_texts": len(schedule.payee_match_texts or ()),
             "autopost_policy": schedule.autopost_policy,
             "auto_confirmed": updated.auto_confirmed,
             "rrule": schedule.rrule,
@@ -1363,7 +1389,12 @@ async def record_statement_balance(
     return await _run(op)
 
 
-@audited_tool(kind="write", entity="match", scope="write", emits=Emits(amount=("variance",)))
+@audited_tool(
+    kind="write",
+    entity="match",
+    scope="write",
+    emits=Emits(description=("bank_text.offer",), amount=("variance",)),
+)
 async def match(expected_id: str, posted_id: str) -> dict[str, Any]:
     """Match an expected or due pending transaction to its bank row
     (write scope). Open proposals also wait in list_suggestions
@@ -1374,19 +1405,28 @@ async def match(expected_id: str, posted_id: str) -> dict[str, Any]:
     naming it. An exact amount match applies a manual transaction's split to
     the bank row, and a match at a different amount keeps the bank row's
     category. Scheduled occurrences use the schedule's split rules. For a flat transaction,
-    an existing bank category chosen by a person or agent takes priority."""
+    an existing bank category chosen by a person or agent takes priority.
+    bank_text{schedule_id, offer} is answered when the bank's text is not one
+    the schedule looks for: ask the person whether to match it next time too,
+    then update_schedule(add_payee_match_text=...). The offer is a starting
+    point: trim it to the words that name the payee ("ACH DEBIT" alone is in
+    every direct debit)."""
 
     def op(session: Session) -> dict[str, Any]:
+        from purser import match_criteria
         from purser import matching as service
 
-        principal = _principal()
-        m = service.manual_match(
-            session,
-            expected_id=transaction_identity.resolve(session, uuid.UUID(expected_id)),
-            posted_id=transaction_identity.resolve(session, uuid.UUID(posted_id)),
-            token=_token_row(session, principal),
-        )
-        return {"match_id": str(m.id), "state": m.state, "variance": _amount(m.variance)}
+        token = _token_row(session, _principal())
+        expected = transaction_identity.resolve(session, uuid.UUID(expected_id))
+        posted = transaction_identity.resolve(session, uuid.UUID(posted_id))
+        outcome = match_criteria.text_outcome(session, expected_id=expected, posted_id=posted)
+        m = service.manual_match(session, expected_id=expected, posted_id=posted, token=token)
+        return {
+            "match_id": str(m.id),
+            "state": m.state,
+            "variance": _amount(m.variance),
+            **_bank_text_out(token, outcome),
+        }
 
     return await _run(op)
 
@@ -1469,6 +1509,7 @@ async def update_account(
     name: str | None = None,
     description: str | None = None,
     hidden: bool | None = None,
+    favorite: bool | None = None,
     min_balance: str | None = None,
     credit_limit: str | None = None,
     asset_kind: str | None = None,
@@ -1528,7 +1569,8 @@ async def update_account(
     which bank descriptions link to the account. description="" clears it.
     hidden=true hides the account in the app's account list only: it still
     syncs, counts in net worth, and is listed by list_accounts with
-    hidden=true. min_balance is the account's floor, a decimal string in
+    hidden=true. favorite=true lists it first in its group in the app, for
+    everyone who signs in. min_balance is the account's floor, a decimal string in
     ledger sign: use it when the user says "warn me if checking goes under
     $500" (min_balance="500.00"). Each night Purser projects the next 30 days
     and emits a forecast.shortfall event when the projection drops below the
@@ -1556,6 +1598,7 @@ async def update_account(
             name,
             description,
             hidden,
+            favorite,
             min_balance,
             credit_limit,
             asset_kind,
@@ -1572,8 +1615,8 @@ async def update_account(
         )
         if all(v is None for v in sent):
             raise ValueError(
-                "nothing to change: pass name, description, hidden, min_balance, credit_limit, "
-                "asset_kind, secured_by, revalue_after_days, balance_true_up, "
+                "nothing to change: pass name, description, hidden, favorite, min_balance, "
+                "credit_limit, asset_kind, secured_by, revalue_after_days, balance_true_up, "
                 "statement_close_day, investment_kind, investment_group, tax_treatment, "
                 "feed_cost_basis, lot_method or type"
             )
@@ -1606,6 +1649,7 @@ async def update_account(
             name=name.strip() if name is not None else None,
             description=description,
             hidden=hidden,
+            favorite=favorite,
             min_balance=floor,
             min_balance_set=min_balance is not None,
             credit_limit=_decimal_arg(credit_limit.strip() or None, "credit_limit")
@@ -1631,6 +1675,7 @@ async def update_account(
             "name": updated.name,
             "type": updated.type,
             "hidden": updated.hidden_at is not None,
+            "favorite": updated.favorite_at is not None,
             "min_balance": _amount(updated.min_balance),
         }
         if updated.type == "brokerage":
@@ -2012,7 +2057,7 @@ async def trigger_sync(
     connection_id: str | None = None, account: str | None = None
 ) -> dict[str, Any]:
     """Fetch from the bank feed now (archive-first, then import); bills and
-    transfers settle and rows are categorized shortly after the answer.
+    transfers are matched and rows categorized shortly after the answer.
     account (path or id) syncs the connection that feeds it, with every
     account on it. Omit both to sync every active connection."""
 

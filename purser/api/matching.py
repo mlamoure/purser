@@ -12,8 +12,16 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
-from purser import hand_entries, matching, splits, transaction_identity
+from purser import (
+    hand_entries,
+    match_criteria,
+    matching,
+    replacement,
+    splits,
+    transaction_identity,
+)
 from purser import suggestions as suggestion_service
+from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
 from purser.core import matching as core_matching
@@ -21,7 +29,8 @@ from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
 from purser.live.topics import LEDGER, SCHEDULES, live
-from purser.models import Match, Posting, Schedule, ScheduleLine, Suggestion, Transaction
+from purser.models import Account, Match, Posting, Schedule, ScheduleLine, Suggestion, Transaction
+from purser.schedule_lines import Placement
 
 router = APIRouter(prefix="/matching", tags=["matching"])
 
@@ -29,6 +38,35 @@ router = APIRouter(prefix="/matching", tags=["matching"])
 class MatchLineOut(BaseModel):
     target: str = Field(description="category path, or [account path] for an account line")
     amount: PlainDecimal = Field(description="the line's share of the amount, in its sign")
+
+
+class RecordedLineOut(MatchLineOut):
+    difference: PlainDecimal | None = Field(
+        default=None,
+        description="on the one line that takes the difference from the scheduled lines: how "
+        "much; null on every other line",
+    )
+    scheduled_amount: PlainDecimal | None = Field(
+        default=None,
+        description="on the line that takes the difference: its amount before it; null when the "
+        "line was added for the difference",
+    )
+
+
+class MatchBankTextOut(BaseModel):
+    """Whether the bank's text agreed with the schedule (#1622), and what the
+    schedule could look for next time when it did not."""
+
+    schedule_id: uuid.UUID
+    accepted: bool = Field(description="the schedule's bank-text criterion took the transaction")
+    offer: str | None = Field(
+        default=None,
+        description="not accepted: the bank text to offer, a starting point to trim to the words "
+        "that name the payee. Add it with PATCH "
+        "/schedules/{schedule_id} {add_payee_match_text}. Null when there is nothing to offer: "
+        "the text is all numbers, or the schedule has no occurrence left to match or no room "
+        "for another",
+    )
 
 
 class MatchOut(BaseModel):
@@ -45,7 +83,6 @@ class MatchOut(BaseModel):
     expected_amount: PlainDecimal | None = None
     expected_payee: str | None = None
     expected_description: str | None = None
-    # What confirming gives the bank row (#1486), for the register's preview.
     schedule_name: str | None = Field(
         default=None, description="the schedule whose occurrence this is; null for an entry"
     )
@@ -59,6 +96,34 @@ class MatchOut(BaseModel):
         description="the lines the bank row is split into on a match: the expected split's, "
         "or its schedule's; empty for a one-category row",
     )
+    # What confirming makes of the bank row (decision 426). The expected_*
+    # fields above keep their meaning: released clients read them (312).
+    expected_row_amount: PlainDecimal | None = Field(
+        default=None,
+        description="proposed only: the expected amount on the bank row's account, also where "
+        "expected_amount is null (a transfer, a split with an account line)",
+    )
+    recorded_category: str | None = Field(
+        default=None,
+        description="proposed only: the category path the bank row is recorded in if the match "
+        "is confirmed now; null when it is split (see recorded_lines) and for a transfer",
+    )
+    recorded_lines: list[RecordedLineOut] = Field(
+        default_factory=list,
+        description="proposed only: the lines the bank row is recorded as if the match is "
+        "confirmed now, the difference placed by the schedule's rule; they sum to the bank "
+        "row's amount. Empty for a one-category row",
+    )
+    asks_first: bool = Field(
+        default=False,
+        description="true: confirming does not split the row. It is recorded in "
+        "recorded_category, and recorded_lines are what its split card then proposes",
+    )
+    bank_text: MatchBankTextOut | None = Field(
+        default=None,
+        description="on the answer to a match a person just made or confirmed; null when no "
+        "schedule made the entry, and on every other read",
+    )
 
     @classmethod
     def from_model(
@@ -69,6 +134,9 @@ class MatchOut(BaseModel):
         expected: Transaction | None = None,
         schedule: Any = None,
         split_lines: list[dict[str, Any]] | None = None,
+        row_amount: Decimal | None = None,
+        category: Account | None = None,
+        placement: Placement | None = None,
     ) -> "MatchOut":
         expected_date: date_type | None = None
         expected_payee: str | None = None
@@ -127,7 +195,36 @@ class MatchOut(BaseModel):
             schedule_name=schedule.name if schedule is not None else None,
             expected_category=expected_category,
             expected_lines=lines,
+            expected_row_amount=row_amount,
+            recorded_category=str(category.path) if category is not None else None,
+            recorded_lines=_recorded_lines(placement) if placement is not None else [],
+            asks_first=placement is not None and placement.ask,
         )
+
+
+def decided_match(match: Match, outcome: dict[str, Any] | None) -> MatchOut:
+    """A match just made, with whether the bank's text agreed."""
+    out = MatchOut.from_model(match)
+    out.bank_text = MatchBankTextOut(**outcome) if outcome is not None else None
+    return out
+
+
+def _recorded_lines(placement: Placement) -> list[RecordedLineOut]:
+    out = [RecordedLineOut(target=target, amount=amount) for target, amount, _ in placement.lines]
+    if placement.took is not None:
+        line = out[placement.took]
+        line.difference = placement.difference
+        if not placement.added:
+            line.scheduled_amount = line.amount - placement.difference
+    return out
+
+
+def _amount_on(expected: Transaction, posted: Transaction) -> Decimal | None:
+    """The expected amount on the bank row's account: a split's or a
+    transfer's leg there, not its other account's."""
+    accounts = {p.account_id for p in posted.postings if not p.account.is_virtual}
+    legs = [p for p in expected.postings if p.account_id in accounts]
+    return Decimal(legs[0].amount) if len(legs) == 1 else None
 
 
 class UnmatchedOut(BaseModel):
@@ -169,7 +266,8 @@ class UnmatchedOut(BaseModel):
         description=(
             "the Needs attention type that lists the row today (#1188): `unmatched_entry` "
             "for a late entry a person or an agent recorded after the fact (dated on or "
-            "before the day it was entered), or for an occurrence its schedule entered that "
+            "before the day it was entered), for a transfer recorded as pending from the day "
+            "after its date (#1609), or for an occurrence its schedule entered that "
             "still waits for its bank row past the same wait (#1453), `late_bill` for every "
             "other late row; null "
             "when it is not late, a proposal holds it (its review card lists it) or it "
@@ -303,7 +401,7 @@ class LinkPreviewRequest(BaseModel):
         max_length=51,
         description=(
             "the rows a link would join: two one-sided rows, a bank row and a transfer waiting "
-            "for its other side, or a split and the bank row(s) that settle its entry"
+            "for its other side, or a split and the bank row(s) that match its entry"
         ),
     )
     counts: bool = Field(
@@ -401,8 +499,9 @@ class LinkPreviewOut(BaseModel):
 
 
 class RuleConfirmedOut(BaseModel):
-    """A match a schedule's amount match settled on its own (#705,
-    decisions 142 and 186), from the schedule account's side."""
+    """A scheduled transaction matched on its own at another amount than the
+    scheduled one (#705, decisions 142 and 456), from the schedule account's
+    side."""
 
     match_id: uuid.UUID
     schedule_id: uuid.UUID
@@ -454,7 +553,15 @@ def run_matching(token: WriteToken, session: DbSession) -> dict[str, int]:
                 payee=True,
                 narrative=True,
                 description=("[].expected_description",),
-                amount=("[].expected_amount", "[].variance", "[].expected_lines[].amount"),
+                amount=(
+                    "[].expected_amount",
+                    "[].variance",
+                    "[].expected_lines[].amount",
+                    "[].expected_row_amount",
+                    "[].recorded_lines[].amount",
+                    "[].recorded_lines[].difference",
+                    "[].recorded_lines[].scheduled_amount",
+                ),
             )
         )
     ],
@@ -475,20 +582,25 @@ def list_proposed(token: ReadToken, session: DbSession) -> list[MatchOut]:
             if not eligible
         }
         rows = [row for row in rows if row.id not in stale]
-    expected_by_id: dict[uuid.UUID, Transaction] = {}
-    if rows:
-        expected_by_id = {
+    by_id = (
+        {
             t.id: t
-            for t in session.execute(
+            for t in session.scalars(
                 select(Transaction)
                 .options(
                     selectinload(Transaction.postings).selectinload(Posting.account),
                     selectinload(Transaction.payee),
                 )
-                .where(Transaction.id.in_({m.expected_id for m in rows}))
-            ).scalars()
+                .where(Transaction.id.in_({i for m in rows for i in (m.expected_id, m.posted_id)}))
+            )
         }
-    schedule_ids = {t.schedule_id for t in expected_by_id.values() if t.schedule_id is not None}
+        if rows
+        else {}
+    )
+    schedule_ids = {
+        by_id[m.expected_id].schedule_id for m in rows if by_id[m.expected_id].schedule_id
+    }
+    # Held here, so the preview's reads of each schedule stay in the session.
     schedules = (
         {
             s.id: s
@@ -501,21 +613,24 @@ def list_proposed(token: ReadToken, session: DbSession) -> list[MatchOut]:
         if schedule_ids
         else {}
     )
+    pairs = [(by_id[m.expected_id], by_id[m.posted_id]) for m in rows]
+    described = splits.describe_lines_many(
+        session, [expected for expected, _ in pairs if expected.split_account_id is not None]
+    )
+    previews = replacement.preview(session, pairs, described=described)
     out = []
-    for m in rows:
-        expected = expected_by_id.get(m.expected_id)
-        schedule = (
-            schedules.get(expected.schedule_id)
-            if expected is not None and expected.schedule_id is not None
-            else None
-        )
-        split_lines = (
-            splits.describe_lines(session, expected)
-            if expected is not None and expected.split_account_id is not None
-            else None
-        )
+    for m, (expected, posted), (category, placement) in zip(rows, pairs, previews, strict=True):
+        schedule = schedules.get(expected.schedule_id) if expected.schedule_id else None
         out.append(
-            MatchOut.from_model(m, expected=expected, schedule=schedule, split_lines=split_lines)
+            MatchOut.from_model(
+                m,
+                expected=expected,
+                schedule=schedule,
+                split_lines=described.get(expected.id),
+                row_amount=_amount_on(expected, posted),
+                category=category,
+                placement=placement,
+            )
         )
     return out
 
@@ -783,7 +898,17 @@ def confirm_proposals(
     body: ConfirmProposalsRequest, token: WriteToken, session: DbSession
 ) -> list[MatchOut]:
     """Confirm both competing proposals together, optionally swapping their bank rows."""
+    outcomes: dict[uuid.UUID, dict[str, Any] | None] = {}
     try:
+        if security.can_read(token.scopes):
+            first, second = (matching.get_match(session, m) for m in body.match_ids)
+            posted = [first.posted_id, second.posted_id]
+            for match, posted_id in zip(
+                (first, second), posted[::-1] if body.swapped else posted, strict=True
+            ):
+                outcomes[match.expected_id] = match_criteria.text_outcome(
+                    session, expected_id=match.expected_id, posted_id=posted_id
+                )
         matches = matching.confirm_proposals(
             session,
             suggestion_ids=body.suggestion_ids,
@@ -794,7 +919,7 @@ def confirm_proposals(
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return [MatchOut.from_model(match) for match in matches]
+    return [decided_match(match, outcomes.get(match.expected_id)) for match in matches]
 
 
 @router.post("/undo-proposals", status_code=status.HTTP_204_NO_CONTENT)
@@ -810,11 +935,16 @@ def undo_proposals(body: UndoProposalsRequest, token: WriteToken, session: DbSes
 @router.post("/{match_id}/confirm")
 def confirm_match(match_id: uuid.UUID, token: WriteToken, session: DbSession) -> MatchOut:
     try:
+        outcome = (
+            match_criteria.proposal_text_outcome(session, match_id)
+            if security.can_read(token.scopes)
+            else None
+        )
         match = matching.confirm_match(session, match_id=match_id, token=token)
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return MatchOut.from_model(match)
+    return decided_match(match, outcome)
 
 
 @router.post("/{match_id}/reject")
@@ -834,16 +964,20 @@ def manual_match(body: ManualMatchRequest, token: WriteToken, session: DbSession
     `proposed_posted_id`), the proposal is confirmed in place; a bank row
     proposed for a different expected is refused, naming it (decision 76)."""
     try:
+        expected_id = transaction_identity.resolve(session, body.expected_id)
+        posted_id = transaction_identity.resolve(session, body.posted_id)
+        outcome = (
+            match_criteria.text_outcome(session, expected_id=expected_id, posted_id=posted_id)
+            if security.can_read(token.scopes)
+            else None
+        )
         match = matching.manual_match(
-            session,
-            expected_id=transaction_identity.resolve(session, body.expected_id),
-            posted_id=transaction_identity.resolve(session, body.posted_id),
-            token=token,
+            session, expected_id=expected_id, posted_id=posted_id, token=token
         )
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return MatchOut.from_model(match)
+    return decided_match(match, outcome)
 
 
 @router.get(
@@ -867,10 +1001,10 @@ def list_auto_confirmed(
     ] = matching.RULE_CONFIRMED_DAYS,
     account: Annotated[str | None, Query(description="account id or path")] = None,
 ) -> list[RuleConfirmedOut]:
-    """What a schedule's amount match settled on its own lately (decisions
-    142 and 186),
-    newest first: each scheduled amount against what the bank posted, so a
-    difference nobody reviewed is still in view. POST
+    """The scheduled transactions matched on their own lately at another
+    amount than the scheduled one (decisions 142 and 456), newest first: each
+    scheduled amount against what the bank posted, so a difference nobody
+    reviewed is still in view. A match at the scheduled amount is not listed. POST
     /matching/{match_id}/review sends one back to review."""
     from purser import ledger as ledger_service
 
@@ -889,10 +1023,10 @@ def return_to_review(
     match_id: uuid.UUID, token: WriteToken, session: DbSession
 ) -> ReturnedToReviewOut:
     """Send a confirmed match back to review (write scope, #705): the
-    settlement is released as by unmatch, and the same pair is proposed
+    match is released as by unmatch, and the same pair is proposed
     again with its card open in the suggestions inbox. The matcher leaves a
-    returned pair to the person, and a schedule rule never confirms that
-    occurrence again. 422 when the bank row has moved on (unmatch instead)."""
+    returned pair to the person, and an earlier rejection of it is
+    forgotten. 422 when the bank row has moved on (unmatch instead)."""
     from purser import suggestions as suggestions_service
 
     try:
@@ -916,6 +1050,10 @@ def return_to_review(
 
 @router.post("/{match_id}/unmatch")
 def unmatch(match_id: uuid.UUID, token: WriteToken, session: DbSession) -> dict[str, str]:
+    """Undo a confirmed match (write scope): the entry is open again, and for
+    a scheduled transaction the pair is remembered as rejected, so the matcher
+    does not make or suggest it again. Another bank transaction can still
+    match. To be asked about the same pair, use /matching/{match_id}/review."""
     try:
         clone = matching.unmatch(session, match_id=match_id, token=token)
     except LedgerError as exc:

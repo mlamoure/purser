@@ -517,7 +517,7 @@ class TestIdempotent:
             # A repeat is refused: the row is already voided (decision 174).
             (
                 "void_transaction",
-                {"transaction_id": seeded["tx_ids"][7], "reason": "other", "note": "test row"},
+                {"transaction_id": seeded["tx_ids"][7], "note": "test row"},
             ),
             (
                 "record_split",

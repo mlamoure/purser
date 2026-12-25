@@ -421,17 +421,15 @@ class TestChanges:
 
     def test_a_void_and_its_restore(self, world: dict[str, Any], admin_client: TestClient) -> None:
         tx = _create(admin_client)
-        resp = admin_client.post(
-            f"/transactions/{tx}/void", json={"reason": "other", "note": "entered twice"}
-        )
+        resp = admin_client.post(f"/transactions/{tx}/void", json={"note": "entered twice"})
         assert resp.status_code == 200, resp.text
         zero = resp.json()["voided_id"]
         assert admin_client.post(f"/transactions/{zero}/restore").status_code == 200
         changes = _history(admin_client, tx)["changes"]
         assert [c["action"] for c in changes] == ["restored", "voided"]
-        assert changes[1]["detail"] == "Other: entered twice"
+        assert changes[1]["detail"] == "entered twice"
         withheld = _history(admin_client, tx, withhold="description")["changes"]
-        assert withheld[1]["detail"] == "Other: note withheld"
+        assert withheld[1]["detail"] == "note withheld"
 
     def test_a_pending_row_the_bank_posted(
         self, world: dict[str, Any], admin_client: TestClient, db_session: Session
@@ -680,7 +678,7 @@ class TestReviewFixes:
         assert body["created"]["source"] == "api_token"
         assert body["created"]["actor"]["token"]["name"] == "my-agent"
         assert [c["action"] for c in body["changes"]] == ["match_undone", "matched"]
-        assert body["changes"][1]["detail"] == "Settled by a bank row"
+        assert body["changes"][1]["detail"] == "Matched to a bank row"
         assert body["changes"] == before["changes"]
         # The bank row shows the settlement and its undoing, not the entry.
         assert [c["action"] for c in _history(admin_client, bank)["changes"]] == [
@@ -742,7 +740,7 @@ class TestReleaseFixes1003:
         assert resp.status_code == 200, resp.text
         head = resp.json()["id"]
         resp = admin_client.post(
-            f"/transactions/{head}/void", json={"reason": "other", "note": "dup of the 1200 rent"}
+            f"/transactions/{head}/void", json={"note": "dup of the 1200 rent"}
         )
         assert resp.status_code == 200, resp.text
 
@@ -752,7 +750,7 @@ class TestReleaseFixes1003:
         for answer in (_without_ids(detail.text), _without_ids(body["changes"])):
             assert "1200" not in answer and "1,200" not in answer, answer
         voided, edited, added = body["changes"]
-        assert voided["detail"] == "Other: dup of the [withheld] rent"
+        assert voided["detail"] == "dup of the [withheld] rent"
         # A memo (decision 413) is the person's text: amounts in it are withheld.
         assert (edited["label"], edited["detail"]) == (
             "Memo changed",
@@ -773,7 +771,7 @@ class TestReleaseFixes1003:
         assert "amount" not in call["privacy"]["identifiable"], call
         # Without withhold the words are the person's own.
         plain = _history(admin_client, head, raw)["changes"]
-        assert plain[0]["detail"] == "Other: dup of the 1200 rent"
+        assert plain[0]["detail"] == "dup of the 1200 rent"
 
     def test_withhold_amount_removes_split_lines_and_a_matched_bills_amount(
         self, world: dict[str, Any], admin_client: TestClient, db_session: Session

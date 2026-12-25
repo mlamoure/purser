@@ -1,21 +1,25 @@
-"""Pure lot accounting for hand-tracked positions (DESIGN section 8, issue
-#393, decision 107). No I/O: part of the mypy --strict core. The service
-(``purser.holdings.lots``) loads the facts and persists what these functions
-decide.
+"""Pure lot accounting for positions, hand-tracked or held by a feed account
+(DESIGN section 8, issue #393, decisions 107 and 327). No I/O: part of the
+mypy --strict core. The service (``purser.holdings.lots``) loads the facts and
+persists what these functions decide.
 
-A position's share count is still the history of its events
-(``core.holdings.quantity_timeline``). Lots are a sub-ledger beside it:
+A position's share count is the history of its events
+(``core.holdings.quantity_timeline``), or the feed's holdings on an account
+the feed counts (``purser.holdings.held``). Lots are a sub-ledger beside it:
 
 - A lot is opened by one event (a buy with a lot, a vest) and counts from that
   event's day, or it is ADOPTED from a capture and counts from the end of the
   capture's as-of day (shares disposed of that day are already out of the
   broker's figure, so only a later day may draw on it).
 - A lot's remaining quantity is its quantity less its live dispositions. A
-  disposition is live while its event is effective; a lot is live while its
+  disposition is live while its event is effective, or, for a closed lot a
+  broker's capture reported, while it is not voided; a lot is live while its
   opening event is (voided lots are never loaded).
-- The coverage invariant (``check``): on every day, the position holds at
-  least what its counted lots have left; the difference is the UNALLOCATED
-  remainder, derived and never stored. Every lot stays at or above zero.
+- The coverage invariant (``check``): on every day the events are the count,
+  the position holds at least what its counted lots have left; the difference
+  is the UNALLOCATED remainder, derived and never stored. On a day the feed is
+  the count the lots may hold more, which reads show (``over_count``). Every
+  lot stays at or above zero.
 - Once a lot can be drawn on, every sell or transfer_out is fully allocated
   (to lots, and to the unallocated remainder only by name).
 - A position that tracks lots on a day takes its basis from them: the sum of

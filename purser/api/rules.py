@@ -294,6 +294,8 @@ def _render_predicate(rule: Rule, paths: _Accounts) -> str:
 
 
 def _render_action(rule: Rule, paths: _Accounts) -> str:
+    if rule.type == rules_service.TYPE_CATEGORIZE and rule.category_id is None:
+        return "-> a deleted category"
     if rule.type == rules_service.TYPE_CATEGORIZE and rule.category_id:
         path = paths.get(rule.category_id)
         # A REAL-account target renders in brackets so the UI reads exactly
@@ -451,7 +453,7 @@ def preview_rule(body: RulePreview, _: ReadToken, session: DbSession) -> dict[st
     it, or `payee_scope_id` / a payee prefix narrow it) — `links` is exactly
     the count activating such a rule (or, with `rule_id`, saving that rule as
     edited) would ask you to confirm, with a sample of the pairs it would
-    link; `split_entries` of them are split entries it would settle."""
+    link; `split_entries` of them are split entries it would match."""
     pair = (body.pair_account_a, body.pair_account_b)
     if any(account is not None for account in pair):
         if body.pair_account_a is None or body.pair_account_b is None:
@@ -537,7 +539,7 @@ def apply_history(
 class RuleLinkOut(BaseModel):
     kind: Literal["merge", "absorb", "split"] = Field(
         description="merge: two one-sided rows became one transfer; absorb: a bank row joined a "
-        "transfer waiting for it; split: a bank row settled a split entry"
+        "transfer waiting for it; split: a bank row matched a split entry"
     )
     transaction_id: uuid.UUID | None = Field(
         description="the transfer (unlink: POST /transactions/{id}/unlink-transfer), or the "

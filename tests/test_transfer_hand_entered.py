@@ -929,4 +929,4 @@ class TestConfirmAndUnlinkProperty:
         assert statuses == {"posted", "pending" if status == "expected" else status}
         # Clean for the next example: the rows of this one leave the ledger's books.
         for tx_id in restored:
-            client.post(f"/transactions/{tx_id}/void", json={"reason": "other", "note": "test"})
+            client.post(f"/transactions/{tx_id}/void", json={"note": "test"})

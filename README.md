@@ -42,7 +42,7 @@ date, while your bank connection and your records stay with you.
 ## How it works
 
 <p align="center">
-  <img src="docs/public/architecture.svg" width="920" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call is logged. The Purser apps reach it with your sign-in: the web app in any browser and Purser for Linux in early preview, with Mac and Windows apps coming soon. Your AI agent, such as OpenClaw, Claude or OpenAI Codex, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon.">
+  <img src="docs/public/architecture.svg" width="920" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call is logged. The Purser apps reach it with your sign-in: the web app in any browser and Purser for Linux, with Mac and Windows apps coming soon. Your AI agent, such as OpenClaw, Claude or OpenAI Codex, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon.">
 </p>
 
 **Works with** Claude Code, Claude Desktop, Codex, Gemini CLI, OpenClaw and any
@@ -113,9 +113,9 @@ Or do it yourself:
 Kubernetes. Either way you finish in Purser's setup page, where you create your
 account and save your encryption key.
 
-Then open Purser in any browser. A native
-[Purser for Linux](https://github.com/mlamoure/purser-desktop-linux) is in
-early preview and Purser for Mac and Windows are on the way: see
+Then open Purser in any browser, or install the native
+[Purser for Linux](https://github.com/mlamoure/purser-desktop-linux).
+Purser for Mac and Windows are on the way: see
 [Choose an app](https://mlamoure.github.io/purser/how-to/clients/).
 
 ## Your records stay yours

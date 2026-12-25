@@ -7,6 +7,7 @@ import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { categoriesQuery, accountNamesQuery, usePathNames } from "../lib/names";
 import { postingAccountsQuery, readPostingAccounts, writePostingAccounts } from "../lib/postingAccounts";
+import { keepWhileSorting, nextOrder, orderQuery, readOrder, writeOrder } from "../lib/registerSort";
 import { STATUS_QUERY, statusFromParam, statusToParam, type RegisterStatus } from "../lib/registerViews";
 import { acrossAccountsRow } from "../lib/transfers";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
@@ -19,6 +20,7 @@ import { QueryState } from "../components/QueryState";
 import { SearchHelp } from "../components/SearchHelp";
 import { AddTransaction } from "../components/register/AddTransaction";
 import { RegisterTable } from "../components/register/RegisterTable";
+import { SelectButton, SelectionLine, useRowSelection } from "../components/register/Selection";
 
 type AccountOut = components["schemas"]["AccountOut"];
 type TransactionOut = components["schemas"]["TransactionOut"];
@@ -62,6 +64,7 @@ export default function Transactions() {
   const postingAccounts = readPostingAccounts(params);
   const accountQuery = postingAccountsQuery(postingAccounts);
   const offset = Math.max(0, Number(params.get("offset") ?? "0") || 0);
+  const order = readOrder(params);
 
   const [adding, setAdding] = useState(false);
   const [addAccountId, setAddAccountId] = useState("");
@@ -117,26 +120,31 @@ export default function Transactions() {
     ...(end ? { end } : {}),
     ...(reviewOnly ? { needs_review: true } : {}),
     ...accountQuery,
+    ...orderQuery(order),
   };
   useAgentPageFilters(agentFilters);
+  // The rows this view lists, whatever the page: the list and Select All's
+  // total (#1590) both ask for exactly these.
+  const filters = {
+    ...accountQuery,
+    status: STATUS_QUERY[statusFilter],
+    ...(sentQ ? { q: sentQ } : {}),
+    ...(account ? { account } : {}),
+    ...(category ? { category } : {}),
+    ...(payee ? { payee } : {}),
+    ...(start ? { start } : {}),
+    ...(end ? { end } : {}),
+    ...(reviewOnly ? { needs_review: true } : {}),
+  };
+  const selection = useRowSelection(filters);
+  const listKey = ["transactions", "list", sentQ, account, category, payee, statusFilter, start, end, reviewOnly, accountQuery, offset, order];
   const page = useQuery({
-    queryKey: ["transactions", "list", sentQ, account, category, payee, statusFilter, start, end, reviewOnly, offset, accountQuery],
+    queryKey: listKey,
+    placeholderData: keepWhileSorting(listKey),
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
-          query: {
-            ...accountQuery,
-            status: STATUS_QUERY[statusFilter],
-            limit: PAGE_SIZE,
-            offset,
-            ...(sentQ ? { q: sentQ } : {}),
-            ...(account ? { account } : {}),
-            ...(category ? { category } : {}),
-            ...(payee ? { payee } : {}),
-            ...(start ? { start } : {}),
-            ...(end ? { end } : {}),
-            ...(reviewOnly ? { needs_review: true } : {}),
-          },
+          query: { ...filters, ...orderQuery(order), limit: PAGE_SIZE, offset },
         },
       });
       if (error) throw new Error(errorDetail(error));
@@ -202,7 +210,7 @@ export default function Transactions() {
 
   return (
     <div className="space-y-6">
-      <PageHeader title="Transactions" subtitle="Every account, newest first." />
+      <PageHeader title="Transactions" subtitle="Every account." />
       <Card role="region" aria-label="Transactions" className="p-0 sm:p-0">
         <div className="flex flex-wrap items-center gap-2.5 border-b border-border px-4 py-3.5 sm:px-6">
           <div className="flex min-w-60 flex-[1_1_15rem] items-center gap-1">
@@ -309,6 +317,7 @@ export default function Transactions() {
               )}
             </Button>
           </Explainer>
+          <SelectButton selection={selection} />
           <Button
             type="button"
             aria-expanded={adding}
@@ -366,7 +375,7 @@ export default function Transactions() {
                   setAdding(false);
                   setSaved(
                     waiting
-                      ? (transfer ? "Saved. It stays out of the balance until the bank's row settles it." : "Saved. It counts from its date and remains not cleared until it matches.")
+                      ? (transfer ? "Saved. It stays out of the balance until it matches the bank's row." : "Saved. It counts from its date and remains not cleared until it matches.")
                       : "Saved.",
                   );
                 }}
@@ -383,6 +392,7 @@ export default function Transactions() {
             {saved}
           </p>
         )}
+        {selection.on && <SelectionLine selection={selection} total={page.data?.total ?? undefined} />}
         <QueryState
             query={page}
             what="transactions"
@@ -412,7 +422,28 @@ export default function Transactions() {
             }
             isEmpty={(data) => data.items.length === 0}
           >
-            {(data) => <RegisterTable items={data.items} prepare={prepare} agentFilters={agentFilters} />}
+            {(data) => (
+              <RegisterTable
+                items={data.items}
+                prepare={prepare}
+                agentFilters={agentFilters}
+                selection={selection.on ? selection : undefined}
+                sorting={{
+                  order,
+                  loading: page.isPlaceholderData,
+                  by: (sort) =>
+                    setParams(
+                      (current) => {
+                        const next = new URLSearchParams(current);
+                        next.delete("offset");
+                        writeOrder(next, nextOrder(order, sort));
+                        return next;
+                      },
+                      { replace: true },
+                    ),
+                }}
+              />
+            )}
         </QueryState>
         <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-border px-4 py-3 text-[13px] text-muted-foreground sm:px-6">
           <span>

@@ -98,7 +98,7 @@ Docker already works, and it stops with instructions if Docker Desktop or
 OrbStack is installed but not running:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.7/scripts/install-docker-macos.sh
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.8/scripts/install-docker-macos.sh
 bash install-docker-macos.sh
 ```
 
@@ -131,17 +131,17 @@ into it:
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.7/docker-compose.yml
-grep -c 'image: ghcr.io/mlamoure/purser:v2026.12.7' docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.8/docker-compose.yml
+grep -c 'image: ghcr.io/mlamoure/purser:v2026.12.8' docker-compose.yml
 ```
 
 If `mkdir` reports that `purser` already exists, stop and ask the human: it may
 hold an earlier installation and its key. The last command must print `1`.
 Every later command runs in this `purser` directory.
 
-This page installs the latest release, 2026.12.7. Each release has its own
+This page installs the latest release, 2026.12.8. Each release has its own
 compose file at the same address under its own tag (`vYYYY.M.PATCH`), and that
-file names the matching image, here `ghcr.io/mlamoure/purser:v2026.12.7`,
+file names the matching image, here `ghcr.io/mlamoure/purser:v2026.12.8`,
 published for linux/amd64 and linux/arm64.
 
 ## 3. Pull the images
@@ -405,7 +405,7 @@ Say these three things with it:
 
 - After mapping, the type can change only among checking, savings and cash,
   so it is worth a look.
-- A line with `confident: false` is one where the bank's data does not settle
+- A line with `confident: false` is one where the bank's data does not show
   what the account is: ask what it is instead of offering the proposal. When
   the line has a `note`, the bank names a cash product but also lists
   investments in it: ask whether it is an investment account (type
@@ -451,8 +451,8 @@ secrets only they hold.
 ## 10. Optional next steps
 
 Recommend an app for the computer the person uses each day, which may
-differ from the server. On Linux, offer the [Purser for Linux early
-preview and pairing instructions](../../how-to/clients/). Let the person
+differ from the server. On Linux, offer the [Purser for Linux
+app and pairing instructions](../../how-to/clients/). Let the person
 verify the server and sign in themselves. On a Mac, recommend the web app
 and mention that Purser for Mac is coming soon. Everyone can keep using
 the web app at the address from step 6.

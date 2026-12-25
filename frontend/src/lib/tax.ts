@@ -94,15 +94,6 @@ export type SellEstimate = components["schemas"]["SellEstimateOut"];
 export type SellEstimateBody = components["schemas"]["SellEstimateIn"];
 export type SellMethod = "fifo" | "lifo" | "hifo";
 
-/** A refusal's own sentence (`detail.message`), else the error as text. */
-export function refusalText(error: unknown): string {
-  if (error && typeof error === "object" && "detail" in error) {
-    const detail = (error as { detail: unknown }).detail;
-    if (detail && typeof detail === "object" && "message" in detail) return String((detail as { message: unknown }).message);
-  }
-  return errorDetail(error);
-}
-
 /** POST /positions/{id}/sell-estimate (#1347, decision 371): what a sale
  * the person describes would draw today, at the latest close. A read: it
  * records nothing, and a refusal is shown as its sentence. */
@@ -115,7 +106,7 @@ export const sellEstimateQuery = (positionId: string, body: SellEstimateBody) =>
       params: { path: { position_id: positionId } },
       body,
     });
-    if (error || !data) throw new Error(refusalText(error));
+    if (error || !data) throw new Error(errorDetail(error));
     return data;
   },
 });

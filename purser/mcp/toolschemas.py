@@ -375,7 +375,7 @@ class DigestSignChange(TypedDict):
 class DigestVoidPosted(TypedDict):
     # transaction.void_posted (#637): a charge voided while pending has
     # posted under the pending's identity; the posted row counts. Void it if
-    # it should not (as a duplicate of the other posted row, if it is one).
+    # it should not.
     transaction_id: str
     voided_pending_id: str | None
     date: str | None

@@ -38,6 +38,7 @@ from purser.live import routes as client_live_routes
 from purser.models import AgentRequest, ApiToken, AppSetting, AuditLog, SecurityPrice
 from tests import test_lots_api, test_mcp_feed, test_prices
 from tests.conftest import now, today
+from tests.people import add_person
 from tests.test_agent_requests import claim, create_request
 
 bridge = test_mcp_feed.bridge
@@ -61,8 +62,10 @@ def _browser(client: TestClient, origin: str = "http://testserver") -> dict[str,
 
 @pytest.fixture
 def agent_timers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quick pings and clock ticks. The pong limit stays the product's: it is
+    also how long the agent counts as connected, so a short one ends the
+    agent's presence under a test that a loaded runner holds up (#1450)."""
     monkeypatch.setattr(live_routes, "_PING_SECONDS", 0.15)
-    monkeypatch.setattr(live_routes, "_PONG_SECONDS", 1.4)
     monkeypatch.setattr(live_hub, "CLOCK_SECONDS", 0.15)
 
 
@@ -146,7 +149,10 @@ def test_agent_slot_and_revocation_across_apps(
         }
 
 
-def test_first_frame_and_pong_timeout(admin_client: TestClient, agent_timers: None) -> None:
+def test_first_frame_and_pong_timeout(
+    admin_client: TestClient, agent_timers: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(live_routes, "_PONG_SECONDS", 1.4)
     token = _token(admin_client, "Example Agent")
     with TestClient(create_app()) as client, client.websocket_connect("/agent-ui/socket") as agent:
         agent.send_json({"type": "auth", "token": token["token"]})
@@ -438,16 +444,14 @@ def test_member_does_not_receive_other_actors_or_password_reset_details(
     db_session: Session,
 ) -> None:
     credentials = {"email": "reader@example.com", "password": "example-reader-passphrase"}
-    user = admin_client.post("/users", json=credentials)
-    assert user.status_code == 201
-    reset_path = f"/users/{user.json()['id']}/password-reset"
-    assert admin_client.post(reset_path).status_code == 201
+    add_person(**credentials)
+    other = add_person("other@example.com", "example-other-passphrase")
     actor = _token(admin_client, "Example Agent")
     actor_id = UUID(actor["id"])
     with TestClient(create_app()) as member:
         assert member.post("/auth/login", json=credentials).is_success
         with member.websocket_connect("/live", headers=_browser(member)) as browser:
-            assert admin_client.delete(reset_path).is_success
+            assert admin_client.post(f"/users/{other}/password-reset").status_code == 201
             assert _next_changed(browser) == {"type": "changed", "bulk": True}
             entity_id = uuid4()
             _change(db_session, "transaction", entity_id, actor_id)
@@ -599,9 +603,11 @@ def test_real_upgrade_does_not_log_credentials_and_caps_utf8_frames(
                             }
                         )
                     )
-                    frame = json.loads(live.recv(timeout=10))
+                    # An app's first subscription builds its OpenAPI document:
+                    # over 2 s of CPU, and more than 10 s on a loaded runner.
+                    frame = json.loads(live.recv(timeout=60))
                     while frame.get("id") != "s":
-                        frame = json.loads(live.recv(timeout=10))
+                        frame = json.loads(live.recv(timeout=60))
                     live.send("x" * (client_live_routes.MAX_MESSAGE_BYTES + 1))
                     with pytest.raises(ConnectionClosed) as oversized:
                         while True:
@@ -857,10 +863,14 @@ def test_socket_presence_agrees_with_rest_and_pong_refreshes_contact(
         assert _subscribe(browser, "s", "/agent-requests/summary")["agent"]["state"] == "never"
         with receiver.websocket_connect("/agent-ui/socket", headers=_bearer(token)) as agent:
             assert agent.receive_json()["type"] == "hello"
+            # `hello` follows every write of the connection, so REST's answer is
+            # final; the socket may first show a state from between those writes.
+            rest = admin_client.get("/agent-requests/summary").json()
+            assert rest["agent"]["state"] == "connected"
+            assert rest["agent"]["token_name"] == "Example Agent"
             connected = _next_update(browser, "s")
-            assert connected["agent"]["state"] == "connected"
-            assert connected["agent"]["token_name"] == "Example Agent"
-            assert connected == admin_client.get("/agent-requests/summary").json()
+            while connected != rest:
+                connected = _next_update(browser, "s")
             checkpoint = db_session.get(AppSetting, "agent_ui_last_heard")
             assert checkpoint is not None
             checkpoint.value = {

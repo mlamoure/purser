@@ -10,9 +10,11 @@ from fastapi import APIRouter, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from purser import due_entries, expected, matching, transaction_identity
+from purser import due_entries, expected, match_criteria, matching, transaction_identity
+from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
+from purser.api.matching import MatchBankTextOut
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
@@ -28,11 +30,11 @@ ResolutionKind = Literal["matched", "posted", "skipped", "cancelled", "removed",
 
 
 class ResolutionOut(BaseModel):
-    """What settled an expected row that is no longer open."""
+    """What happened to an expected row that is no longer open."""
 
     kind: ResolutionKind = Field(
         description=(
-            "matched: a bank row settled it · posted: it was recorded as paid (or counts as "
+            "matched: a bank row matched it · posted: it was recorded as paid (or counts as "
             "pending) · skipped: an occurrence of a series was skipped · cancelled: a one-time "
             "payment was cancelled or a hand entry deleted · removed: its schedule changed and "
             "no longer plans it · changed: anything else (a match undone since: its open copy "
@@ -59,7 +61,7 @@ class SettledDetail(BaseModel):
     code: Literal["expected_settled"]
     message: str
     resolution: ResolutionOut = Field(
-        description="what settled it, without payee, description or amount: "
+        description="what happened to it, without payee, description or amount: "
         "GET /expected/{transaction_id} has them"
     )
 
@@ -73,14 +75,17 @@ _SETTLED: dict[int | str, dict[str, Any]] = {
         "model": SettledError,
         "description": "The expected row is no longer open (matched, recorded as paid, skipped "
         "or cancelled since it was listed). Nothing was changed; `detail.resolution` says what "
-        "settled it.",
+        "happened to it.",
     }
 }
 
 
 class ExpectedOut(BaseModel):
     transaction_id: uuid.UUID
-    open: bool = Field(description="still open for planned transaction actions")
+    open: bool = Field(
+        description="still open for the actions here; false for an occurrence its schedule "
+        "entered, which only a bank row can match (`can_match`)"
+    )
     can_match: bool = Field(description="eligible for Find payment and matching")
     status: str
     account_id: uuid.UUID | None = Field(description="the account the row is listed on")
@@ -114,7 +119,9 @@ class ExpectedOut(BaseModel):
         description="the ledger day Needs attention lists it again, while that is ahead"
     )
     ledger_today: date_type = Field(description="the ledger day: date choices count from it")
-    resolution: ResolutionOut | None = Field(description="what settled it, once `open` is false")
+    resolution: ResolutionOut | None = Field(
+        description="what happened to it, once `open` is false"
+    )
 
 
 class CandidateOut(BaseModel):
@@ -173,6 +180,11 @@ class ActionOut(BaseModel):
     remind_on: date_type | None = None
     match_id: uuid.UUID | None = Field(default=None, description="link: the confirmed match")
     posted_id: uuid.UUID | None = Field(default=None, description="link: the bank row")
+    bank_text: MatchBankTextOut | None = Field(
+        default=None,
+        description="link: whether the schedule looks for the bank's text, as POST /matching/match "
+        "answers it; null when no schedule made the entry",
+    )
 
 
 async def settled_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -197,6 +209,8 @@ async def settled_handler(request: Request, exc: Exception) -> JSONResponse:
 def _handle(exc: LedgerError) -> HTTPException:
     if isinstance(exc, NotFoundError):
         return HTTPException(status.HTTP_404_NOT_FOUND, str(exc))
+    if isinstance(exc, due_entries.MatchProposed):
+        return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, exc.detail)
     if "requires write scope" in str(exc):
         return HTTPException(status.HTTP_403_FORBIDDEN, str(exc))
     return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
@@ -215,7 +229,7 @@ _ROW_EMITS = Emits(
 def get_expected(transaction_id: uuid.UUID, token: ReadToken, session: DbSession) -> ExpectedOut:
     """One expected row as its actions need it: what it is, which actions
     fit (`connected`, `one_time`, `recurring`), the series' `next_date`, the
-    ledger day, and once it is no longer open what settled it
+    ledger day, and once it is no longer open what happened to it
     (`resolution`). Any row that counts (pending or posted) reads as
     `posted`."""
     try:
@@ -259,14 +273,14 @@ def list_candidates(
         ),
     ] = None,
 ) -> CandidatesOut:
-    """The posted bank rows that could settle an open expected row, best
+    """The posted bank rows that could match an open expected row, best
     first, for a person to compare and pick from: on one of its accounts, in
     the same direction and currency, that nothing else has matched (the
     matcher's own pool), dated at most `days` from it. A row of exactly the amount comes
     first, then the rows whose payee, amount and date agree best. Each says
     how far it is from the expected row. A pure read; POST
-    /expected/{transaction_id}/link settles against the one picked, at any
-    distance in date or amount. What settles on its own does not change."""
+    /expected/{transaction_id}/link matches it to the one picked, at any
+    distance in date or amount. What matches on its own does not change."""
     try:
         return CandidatesOut.model_validate(
             expected.candidates(
@@ -291,18 +305,20 @@ def _out(tx: Any, **extra: Any) -> ActionOut:
 def link_expected(
     transaction_id: uuid.UUID, body: LinkIn, token: WriteToken, session: DbSession
 ) -> ActionOut:
-    """Settle the expected row against the bank row a person picked (write
+    """Match the expected row to the bank row a person picked (write
     scope): the explicit match of POST /matching/match, taken under the
     expected row's lock. 409 when the row is no longer open; 422 when the
     bank row is not posted or was matched to something else meanwhile (read
     the candidates again)."""
     try:
-        match = expected.link(
-            session,
-            tx_id=transaction_identity.resolve(session, transaction_id, role="occurrence"),
-            posted_id=transaction_identity.resolve(session, body.posted_id),
-            token=token,
+        expected_id = transaction_identity.resolve(session, transaction_id, role="occurrence")
+        posted_id = transaction_identity.resolve(session, body.posted_id)
+        outcome = (
+            match_criteria.text_outcome(session, expected_id=expected_id, posted_id=posted_id)
+            if security.can_read(token.scopes)
+            else None
         )
+        match = expected.link(session, tx_id=expected_id, posted_id=posted_id, token=token)
         tx = matching._load_tx(
             session, transaction_identity.resolve(session, transaction_id, role="occurrence")
         )
@@ -311,7 +327,12 @@ def link_expected(
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _out(tx, match_id=match.id, posted_id=match.posted_id)
+    return _out(
+        tx,
+        match_id=match.id,
+        posted_id=match.posted_id,
+        bank_text=MatchBankTextOut(**outcome) if outcome is not None else None,
+    )
 
 
 @router.post("/{transaction_id}/settle", responses=_SETTLED)
@@ -328,7 +349,9 @@ def settle_expected(
     in one database transaction: once, whole, or not at all. 409 when the
     row is no longer open. 422 on an account a bank feeds (find and link
     the payment instead, or the bank's row would count it twice), for a
-    `date` after the ledger day, and for an `amount` of the opposite sign."""
+    planned occurrence with a proposed match (`match_proposed`, with
+    `match_id` and `posted_id`: confirm or reject it first), for a `date`
+    after the ledger day, and for an `amount` of the opposite sign."""
     payload = body or SettleIn()
     try:
         tx = expected.settle(

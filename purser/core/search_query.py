@@ -71,6 +71,16 @@ def fold(text: str) -> str:
     return _OTHER.sub(" ", bare.casefold()).strip()
 
 
+def word_start(name: str, typed: str) -> int | None:
+    """Where ``typed`` starts ``name`` or a later word of it, as completing a
+    name reads it (both folded): 0 is the name's own start, None no match.
+    Nothing typed starts every name."""
+    if name.startswith(typed):
+        return 0
+    at = name.find(" " + typed)
+    return None if at == -1 else at + 1
+
+
 @dataclass(frozen=True)
 class Text:
     """Folded text to find: ``field`` is ``any``, ``payee``, ``desc`` or

@@ -205,7 +205,7 @@ def test_a_loan_s_side_is_never_listed_as_waiting(
     if how == "split":
         response = client.post(
             f"/transactions/{expected_id}/void",
-            json={"reason": "other", "note": "Example payment entered as a split"},
+            json={"note": "Example payment entered as a split"},
         )
         assert response.status_code == 200, response.text
         response = client.post(

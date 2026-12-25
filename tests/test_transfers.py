@@ -414,7 +414,7 @@ class TestAbsorb:
         path = f"/transactions/{receipt}"
         requests = {
             "edit": ("PATCH", path, {"payee": payee}),
-            "void": ("POST", f"{path}/void", {"reason": "information_only"}),
+            "void": ("POST", f"{path}/void", {"note": "not a transfer"}),
             "post": ("POST", f"{path}/post", None),
         }
         method, address, body = requests[operation]
@@ -439,7 +439,7 @@ class TestAbsorb:
             assert restored["payee"] == payee
             assert survivor["payee"] != payee
         if operation == "void":
-            assert restored["void"]["reason"] == "information_only"
+            assert restored["void"]["note"] == "not a transfer"
             assert survivor["void"] is None
 
     def test_late_counterpart_with_signal_is_absorbed(

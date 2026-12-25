@@ -19,13 +19,13 @@ Bank sync is optional. For live bank data, have your
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.7/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.8/docker-compose.yml
 docker compose pull
-docker run --rm ghcr.io/mlamoure/purser:v2026.12.7 keygen
+docker run --rm ghcr.io/mlamoure/purser:v2026.12.8 keygen
 ```
 
-The compose file belongs to the latest release, 2026.12.7, and names its image,
-`ghcr.io/mlamoure/purser:v2026.12.7` (linux/amd64 and linux/arm64). Every
+The compose file belongs to the latest release, 2026.12.8, and names its image,
+`ghcr.io/mlamoure/purser:v2026.12.8` (linux/amd64 and linux/arm64). Every
 release publishes its own at the same address under its tag (`vYYYY.M.PATCH`).
 The last command generates a key without starting the app or connecting
 to the database.
@@ -103,8 +103,8 @@ the Overview lists it separately until you map or ignore it.
 
 ## 4. Choose your app
 
-On a Linux desktop, we recommend trying the
-[Purser for Linux early preview](../../how-to/clients/). The guide walks
+On a Linux desktop, we recommend
+[Purser for Linux](../../how-to/clients/). The guide walks
 you through installing the app and connecting it to the server you just
 set up. Your accounts are ready there too.
 
@@ -141,5 +141,5 @@ that release's published image until `docker compose pull purser`.
 - [Run with Docker Compose](../../how-to/docker-compose/) — `.env`, the database password, upgrades and the worker split.
 - [Put Purser behind a reverse proxy](../../how-to/reverse-proxy/) — HTTPS for remote access.
 - [Configuration](../../reference/configuration/) — every `PURSER_*` variable.
-- [Backup and restore](../../how-to/backup-restore/) — set this up before the books matter.
+- [Backup and restore](../../how-to/backup-restore/) — set this up before you rely on your records.
 - [The ledger](../../explanation/ledger/) — balanced postings, source records and correction history.

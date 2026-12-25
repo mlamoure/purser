@@ -109,7 +109,7 @@ describe("Settings, General: one matching option (#1047)", () => {
     expect(days).toHaveValue(7);
     // One sentence of visible help, which describes the field.
     expect(days).toHaveAccessibleDescription(
-      "A manual entry settles against the only bank row on its account with exactly its amount inside this many days (0 to 14; 5 by default).",
+      "A manual entry matches the only bank row on its account with exactly its amount inside this many days (0 to 14; 5 by default).",
     );
     const card = screen
       .getByRole("heading", { name: "When a bank row arrives for something Purser already recorded" })
