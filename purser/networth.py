@@ -1147,8 +1147,10 @@ def consume_watermark() -> int:
 def materialize_job() -> None:
     """Nightly job: consume the watermark, then the unconditional
     today-2 floor, then the running-balance heal + parity probe
-    (belt-and-suspenders for a writer that missed its mark)."""
+    (belt-and-suspenders for a writer that missed its mark), and every
+    register side's clearing read again (``clearing_open``, #1432)."""
 
+    from purser import clearing_open
     from purser.db import get_sessionmaker
 
     consume_watermark()
@@ -1157,3 +1159,4 @@ def materialize_job() -> None:
         materialize_range(session, today - timedelta(days=2), today)
         balances.heal_and_probe(session)
         session.commit()
+    clearing_open.settle(recheck=True)

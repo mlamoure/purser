@@ -207,8 +207,6 @@ describe("RegisterRow tags (#824)", () => {
     const voidOf = (prior: "posted" | "pending") => ({
       void_id: "v-1",
       original_id: "tx-0",
-      reason: "information_only" as const,
-      duplicate_of: null,
       note: null,
       amount: "-54.0000",
       prior_status: prior,
@@ -222,7 +220,7 @@ describe("RegisterRow tags (#824)", () => {
       const view = renderRow(t);
       expect(tagsOf().map((tag) => tag.firstChild?.textContent)).toEqual(["VOID"]);
       expect(screen.getByText("VOID").closest("td")).toHaveTextContent(/^Corner Grocer/);
-      expect(screen.getByText("Voided: information only")).toBeInTheDocument();
+      expect(screen.getByText("Voided")).toBeInTheDocument();
       expect(screen.getByRole("row")).toHaveClass("opacity-50");
       view.unmount();
     }
@@ -405,30 +403,34 @@ describe("RegisterRow decisions in the category cell (#824)", () => {
     expected_payee: "City Power",
     expected_description: null,
     expected_amount: "-90.0000",
+    expected_row_amount: "-90.0000",
     expected_date: "2026-11-10",
     score: 0.7,
     state: "proposed",
     variance: "-6.4000",
     variance_ratio: null,
     schedule_name: "City Power",
-    expected_category: "expenses.utilities",
-    expected_lines: [],
+    recorded_category: "expenses.utilities",
+    recorded_lines: [],
+    asks_first: false,
   } as MatchOut;
 
   it("matches a proposed expected row, or says not this one", async () => {
-    const { user } = renderRow(row(), { proposed: [match] });
+    const { user } = renderRow(row({ amount: "-96.4000" }), { proposed: [match] });
     mockApi({ "POST /matching/{match_id}/confirm": ok({}), "POST /matching/{match_id}/reject": ok({}) });
     // "Recommended match" (#1486): its preview says what the row becomes.
     const chip = screen.getByText("Recommended match");
     expect(chip).toHaveTextContent(
-      "Recommended match. Pays the scheduled City Power, expected Nov 10, 2026, −$90.00, category Utilities, difference −$6.40",
+      "Recommended match. City Power · scheduled Nov 10, 2026. Scheduled −$90.00, This payment −$96.40, Difference −$6.40. Category Utilities",
     );
     expect(screen.queryByText(/Matches the expected/)).not.toBeInTheDocument();
     const tip = await openTip(chip);
     expect(tip).toHaveTextContent("Recommended match");
-    expect(tip).toHaveTextContent("Pays the scheduled City Power");
+    expect(tip).toHaveTextContent("City Power · scheduled Nov 10, 2026");
     expect(tip).toHaveTextContent("Category");
     expect(tip).toHaveTextContent("Difference");
+    // No footer: the buttons beside it say what they do (#1569).
+    expect(tip).not.toHaveTextContent(/settles|Not this one/);
     await user.click(screen.getByRole("button", { name: "Match" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/confirm", { params: { path: { match_id: "m-1" } } });
     await user.click(screen.getByRole("button", { name: "Not this one" }));
@@ -947,7 +949,8 @@ describe("RegisterRow split rows say what they are (#1080)", () => {
     expect(tip).toHaveTextContent("Recommended split");
     expect(tip).toHaveTextContent("Copied from your Oct 14, 2026 split of Example Payroll ($2,500.00)");
     expect(tip).toHaveTextContent("+$2,550.00");
-    expect(tip).toHaveTextContent("Click to accept, edit or say no.");
+    // The preview ends with the total: no footer (#1569).
+    expect(tip).not.toHaveTextContent(/Click to/);
     await user.click(chip);
     expect(apiMock.GET).toHaveBeenCalledWith("/suggestions/{suggestion_id}", {
       params: { path: { suggestion_id: "s-9" } },
@@ -1133,6 +1136,27 @@ describe("editing posted transactions", () => {
     });
   });
 
+  it("completes the payee of a posted row and leaves its category alone (#1591)", async () => {
+    const { user } = renderRow(row());
+    mockApi({
+      "GET /payees": ok({ items: [{ payee: "Corner Cafe", count: 4, last_used: "2026-11-02", category: "expenses.dining" }] }),
+      "POST /transactions/{tx_id}/edit-preview": ok({ preview_token: "v1", affected: [], remove_matches: [], deltas: [] }),
+    });
+    await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
+    await user.clear(screen.getByLabelText("Payee"));
+    await user.type(screen.getByLabelText("Payee"), "corner");
+    await user.click(await screen.findByRole("option", { name: "Corner Cafe" }));
+    expect(apiMock.GET).toHaveBeenCalledWith("/payees", expect.objectContaining({
+      params: { query: { q: "corner", limit: 8, account: "assets.checking" } },
+    }));
+    await user.click(screen.getByRole("button", { name: "Review edit" }));
+    expect(apiMock.POST).toHaveBeenLastCalledWith("/transactions/{tx_id}/edit-preview", {
+      params: { path: { tx_id: "tx-1" } },
+      body: { account: "assets.checking", payee: "Corner Cafe" },
+    });
+  });
+
   it("saves a memo with a correction only when the reviewed edit is applied", async () => {
     const { user } = renderRow(row());
     mockApi({
@@ -1245,6 +1269,28 @@ describe("editing a manual transfer no bank row backs (#1186, decision 230)", ()
       expect(apiMock.PATCH).toHaveBeenCalledWith("/transactions/{tx_id}", {
         params: { path: { tx_id: "tx-1" } },
         body: { date: "2026-11-14", payee: "Example Bank", amount: "250.00", account: "assets.savings" },
+      }),
+    );
+  });
+
+  it("completes the payee of a manual entry (#1591)", async () => {
+    const { user } = renderFrom("assets.savings", incoming({ status: "pending" }));
+    mockApi({
+      "GET /payees": ok({ items: [{ payee: "Example Bank", count: 4, last_used: "2026-11-02", category: null }] }),
+      "PATCH /transactions/{tx_id}": ok(incoming()),
+    });
+    await items(user);
+    await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
+    const form = screen.getByRole("form", { name: "Edit this entry" });
+    await user.type(within(form).getByLabelText("Payee"), "exam");
+    await screen.findByRole("option", { name: "Example Bank" });
+    await user.keyboard("{ArrowDown}{Enter}");
+    expect(apiMock.PATCH).not.toHaveBeenCalled();
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/transactions/{tx_id}", {
+        params: { path: { tx_id: "tx-1" } },
+        body: { payee: "Example Bank" },
       }),
     );
   });

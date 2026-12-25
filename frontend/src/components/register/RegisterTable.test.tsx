@@ -71,6 +71,25 @@ describe("RegisterTable (#824)", () => {
     });
   });
 
+  it("offers the bank text of a match made here, under the bank's row (#1622)", async () => {
+    routes();
+    mockApi({
+      "GET /transactions": ok({ items: [row({ id: "tx-bank", payee: "CRNR GRCR 4471" })], total: 1, limit: 50, offset: 0 }),
+      "POST /matching/match": ok({ bank_text: { schedule_id: "s-1", accepted: false, offer: "CRNR GRCR" } }),
+    });
+    const expected = row({ status: "expected", origin: "human", balance: null });
+    const { user } = renderWithProviders(
+      <RegisterTable accountPath="assets.checking" items={[expected, row({ id: "tx-bank", payee: "CRNR GRCR 4471" })]} />,
+    );
+    await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
+    await user.click(screen.getByRole("menuitem", { name: "Mark paid" }));
+    const picker = within((await screen.findByText(/Which bank row paid this/)).parentElement!);
+    await user.click(await picker.findByRole("button", { name: /CRNR GRCR 4471/ }));
+    const offer = await screen.findByLabelText("Also match this bank text next time");
+    const under = offer.closest("tr");
+    expect(under?.previousElementSibling).toHaveTextContent("CRNR GRCR 4471");
+  });
+
   it("has the register's six columns, the balance fifth; a row with no balance shows none", () => {
     routes();
     renderWithProviders(

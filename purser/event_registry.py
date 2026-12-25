@@ -273,8 +273,8 @@ TYPES: tuple[EventType, ...] = (
     ),
     # -- the ledger -------------------------------------------------------------
     _t("transaction.posted", "date", text="description"),
-    _t("transaction.voided", "voided_id void_id reason duplicate_of prior_status date"),
-    _t("transaction.void_posted", "original_id void_id reason date"),
+    _t("transaction.voided", "voided_id void_id prior_status date"),
+    _t("transaction.void_posted", "original_id void_id date"),
     _t("transaction.restored", "original_id void_id prior_status date"),
     _t(
         "transaction.split",

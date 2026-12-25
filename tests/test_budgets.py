@@ -10,10 +10,11 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from purser import budgets as service
+from purser import crypto
 from purser import ledger as ledger_service
 from purser import schedules as schedules_service
 from purser.core import budgets as core
@@ -875,3 +876,22 @@ class TestConcurrentActivation:
             with maker() as session:
                 active = session.execute(select(Budget).where(Budget.is_active)).scalars().all()
                 assert len(active) == 1
+
+
+def test_a_budgets_notes_are_stored_encrypted(world: TestClient) -> None:
+    """A budget's notes are a person's words, so the database holds ciphertext
+    (#1598); its name stays readable, like an account's."""
+    note = "Example note: spend less on dining"
+    made = _create(world, name="Home", notes=note)
+    assert world.get(f"/budgets/{made['id']}").json()["notes"] == note
+    with get_sessionmaker()() as session:
+        stored = session.execute(
+            text("SELECT to_jsonb(b) FROM budgets b WHERE id = :id"), {"id": made["id"]}
+        ).scalar_one()
+        assert note not in str(stored) and stored["name"] == "Home"
+        ciphertext = session.execute(
+            text("SELECT notes_enc FROM budgets WHERE id = :id"), {"id": made["id"]}
+        ).scalar_one()
+    assert crypto.decrypt(bytes(ciphertext)) == note
+    assert world.patch(f"/budgets/{made['id']}", json={"notes": ""}).status_code == 200
+    assert world.get(f"/budgets/{made['id']}").json()["notes"] is None

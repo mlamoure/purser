@@ -17,7 +17,6 @@ import { closeTip, focusTip } from "../test/tooltip";
 import {
   confirmableInBulk,
   matchDifference,
-  rememberedBankText,
   SuggestionCard,
   type SuggestionOut,
 } from "./SuggestionCard";
@@ -129,6 +128,22 @@ describe("SuggestionCard — schedule", () => {
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
       params: { path: { suggestion_id: "s-gym" } },
       body: { decision: "edit_then_accept", edits: { category: "expenses.health" }, reject_scope: "exact" },
+    });
+  });
+
+  it("completes the payee when a suggested schedule is edited first (#1591)", async () => {
+    categories();
+    mockApi({ "GET /payees": ok({ items: [{ payee: "Riverside Gym", count: 4, last_used: "2026-11-02", category: null }] }) });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={gym} />);
+    await user.click(screen.getByRole("button", { name: "Edit first" }));
+    const payee = screen.getByRole("combobox", { name: "Payee" });
+    await user.clear(payee);
+    await user.type(payee, "riv");
+    await user.click(await screen.findByRole("option", { name: "Riverside Gym" }));
+    await user.click(screen.getByRole("button", { name: "Create with edits" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/decide", {
+      params: { path: { suggestion_id: "s-gym" } },
+      body: expect.objectContaining({ edits: expect.objectContaining({ payee: "Riverside Gym" }) }),
     });
   });
 
@@ -347,10 +362,9 @@ describe("SuggestionCard — match (#246, #705)", () => {
     unmount();
     renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
     expect(screen.queryByText(/looks just as likely|its own way/)).not.toBeInTheDocument();
-    expect(screen.queryByRole("link", { name: "Remember this bank text" })).not.toBeInTheDocument();
   });
 
-  it("asks about the payee and links to remembering the bank's text (decision 397)", () => {
+  it("asks about the payee", () => {
     renderWithProviders(
       <SuggestionCard
         suggestion={matchSuggestion({
@@ -367,10 +381,6 @@ describe("SuggestionCard — match (#246, #705)", () => {
     ).toBeInTheDocument();
     // The difference still shows: the payee is not all that can differ.
     expect(screen.getByText("$85.00 less (47%) · 3 days late")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Remember this bank text" })).toHaveAttribute(
-      "href",
-      "/schedules?edit=sch-1&payee_text=CITY%20UTIL%20WEB%20PMT",
-    );
   });
 
   it("confirms, offers the schedule's rule, and sets it", async () => {
@@ -400,6 +410,86 @@ describe("SuggestionCard — match (#246, #705)", () => {
     ).toBeInTheDocument();
   });
 
+  it("previews on Confirm match what the row is recorded as (#1573)", async () => {
+    mockApi({
+      "GET /categories": ok([]),
+      "GET /matching/proposed": ok([
+        {
+          expected_id: matchSuggestion().draft.expected_id,
+          posted_id: matchSuggestion().draft.posted_id,
+          schedule_name: "City Utilities",
+          recorded_lines: [
+            { target: "expenses.power", amount: "-60.00" },
+            { target: "expenses.fees", amount: "-35.00", difference: "85.00", scheduled_amount: "-120.00" },
+          ],
+        },
+      ]),
+    });
+    renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
+    const tip = await focusTip(screen.getByRole("button", { name: "Confirm match" }));
+    const line = await within(tip).findByTestId("changed-line");
+    expect(line).toHaveTextContent("−$35.00difference +$85.00−$120.00");
+    expect(tip).toHaveTextContent("Total · this payment−$95.00");
+  });
+
+  const texted = (offer: string | null) =>
+    ok({
+      suggestion: matchSuggestion({ status: "accepted" }),
+      match: { bank_text: { schedule_id: "sch-1", accepted: false, offer } },
+    });
+  const NEXT_TIME = "Also match this bank text next time";
+
+  it("offers the bank text the schedule does not look for, and adds it as the person leaves it (#1622)", async () => {
+    mockApi({ [DECIDE]: texted("ACH DEBIT CTY WTR"), "PATCH /schedules/{schedule_id}": ok({}) });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
+    expect(screen.queryByLabelText(NEXT_TIME)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
+    const field = await screen.findByLabelText(NEXT_TIME);
+    expect(field).toHaveValue("ACH DEBIT CTY WTR");
+    await user.clear(field);
+    expect(screen.getByRole("button", { name: "Add" })).toBeDisabled();
+    await user.type(field, "CTY WTR ");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect(apiMock.PATCH).toHaveBeenCalledWith("/schedules/{schedule_id}", {
+      params: { path: { schedule_id: "sch-1" } },
+      body: { add_payee_match_text: "CTY WTR" },
+    });
+    expect(await screen.findByText(/City Utilities now also matches the bank text/)).toHaveTextContent("the bank text CTY WTR.");
+    expect(screen.queryByLabelText(NEXT_TIME)).not.toBeInTheDocument();
+  });
+
+  it("says why the bank text could not be added", async () => {
+    mockApi({
+      [DECIDE]: texted("CTY WTR UTIL"),
+      "PATCH /schedules/{schedule_id}": fail(422, "a schedule has at most 10 bank texts"),
+    });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
+    await user.click(await screen.findByRole("button", { name: "Add" }));
+    expect(await screen.findByText("a schedule has at most 10 bank texts")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "No thanks" }));
+    expect(screen.queryByLabelText(NEXT_TIME)).not.toBeInTheDocument();
+  });
+
+  it("offers no bank text when the answer names none", async () => {
+    mockApi({ [DECIDE]: texted(null) });
+    const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
+    await user.click(screen.getByRole("button", { name: "Confirm match" }));
+    expect(await screen.findByText("Confirmed.")).toBeInTheDocument();
+    expect(screen.queryByLabelText(NEXT_TIME)).not.toBeInTheDocument();
+  });
+
+  it("offers it on a card a bulk confirm decided", () => {
+    renderWithProviders(
+      <SuggestionCard
+        suggestion={matchSuggestion()}
+        outcome="accepted"
+        bankText={{ schedule_id: "sch-1", accepted: false, offer: "CTY WTR UTIL" }}
+      />,
+    );
+    expect(screen.getByLabelText(NEXT_TIME)).toBeInTheDocument();
+  });
+
   it("undoes a confirm back to the question", async () => {
     mockApi({ [DECIDE]: decided("accepted"), [UNDO]: ok(matchSuggestion()) });
     const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
@@ -419,7 +509,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
         items: [{ id: "t-9", date: "2026-07-20", payee: "City Utilities", amount: "-180.00" }],
         next_cursor: null,
       }),
-      "POST /matching/match": ok({}),
+      "POST /matching/match": ok({ bank_text: { schedule_id: "sch-1", accepted: false, offer: "CTY WTR UTIL" } }),
     });
     const { user } = renderWithProviders(<SuggestionCard suggestion={matchSuggestion()} />);
     await user.click(screen.getByRole("button", { name: "Not this one" }));
@@ -435,6 +525,7 @@ describe("SuggestionCard — match (#246, #705)", () => {
       body: { expected_id: "e-1", posted_id: "t-9" },
     });
     expect(await screen.findByText("Matched to the transaction you picked.")).toBeInTheDocument();
+    expect(screen.getByLabelText(NEXT_TIME)).toBeInTheDocument();
   });
 
   it("shows a bulk decision made outside the card", () => {
@@ -555,26 +646,6 @@ describe("SuggestionCard — sign change (#638)", () => {
       body: { decision: "accept", reject_scope: "exact" },
     });
     expect(await screen.findByText(/Acknowledged\./)).toBeInTheDocument();
-  });
-});
-
-describe("rememberedBankText (decision 397)", () => {
-  it("drops every word that carries a digit", () => {
-    expect(rememberedBankText("ACME JANITORIAL SVC 0612 REF 99812")).toBe("ACME JANITORIAL SVC");
-    expect(rememberedBankText("CITY UTIL WEB PMT 0612 REF#99812")).toBe("CITY UTIL WEB PMT");
-    expect(rememberedBankText("  XSTRM  MEDIA  #A1B2 ")).toBe("XSTRM MEDIA");
-    // The first run: bank text leads with the merchant.
-    expect(rememberedBankText("CHIPOTLE 2419 DENVER CO")).toBe("CHIPOTLE");
-    expect(rememberedBankText("ACH DEBIT 0042 XSTRM MEDIA")).toBe("ACH DEBIT");
-    expect(rememberedBankText("0612 EXAMPLE SHOP 42 MAIN ST")).toBe("EXAMPLE SHOP");
-    expect(rememberedBankText("0042 1234")).toBe("");
-  });
-
-  it("is always a run of the row's own words, so the row passes it as contains", () => {
-    for (const text of ["ACME JANITORIAL SVC 0612 REF 99812", "POS 0612 EXAMPLE SHOP 42 MAIN ST", "ONLINE PMT"]) {
-      const remembered = rememberedBankText(text);
-      expect(` ${text.split(/\s+/).join(" ")} `).toContain(` ${remembered} `);
-    }
   });
 });
 

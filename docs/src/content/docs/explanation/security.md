@@ -63,7 +63,7 @@ You can also have Purser ask you before a few writes that are worth a second
 look: closing a hand-valued asset (`dispose_asset`), a reconcile that posts an
 adjustment (`reconcile_account`), setting or removing a starting balance
 (`set_starting_balance`), and making another budget the active one
-(`save_budget`). The setting is **Ask me before**, the last tab of **Settings -> Agents &
+(`save_budget`). The setting is **Ask me before**, a tab of **Settings -> Agents &
 API**; see [Ask before an agent writes](../../how-to/ask-before-writes/).
 
 This is not a limit on the agent's token. The agent still acts with your
@@ -95,7 +95,10 @@ default. The few that answer without a token are deliberate: sign-in
 callback), the [reset page](#passwords-and-reset-codes) (only with a reset
 code), first-run setup (until the first administrator exists, and only
 with the [setup code](#first-run-setup-and-the-setup-code)) and its status
-probe `GET /auth/setup/status`, `/healthz` (which also names the build: the
+probe `GET /auth/setup/status`, the four routes Purser's own apps
+[sign in through](#signed-in-devices)
+(`/.well-known/oauth-authorization-server`, `/oauth/authorize`,
+`/oauth/token` and `/oauth/revoke`), `/healthz` (which also names the build: the
 version, the commit, the build time and the schema revision, as public as the
 source and the version in the API description), `/llms.txt`, `/source`, and
 the API description (`/openapi.json`, `/docs` and `/redoc`).
@@ -420,17 +423,17 @@ A password is never shown, logged or written to the audit log, and only its
 argon2 hash is stored. It can be changed or reset three ways, and in each the
 person types the new password into Purser's own page:
 
-- **Change password** (Settings, Agents & API, Signed-in devices) needs the current
+- **Change password** (Settings, Your account) needs the current
   password and your own signed-in session with [device permissions](#device-permissions).
   API tokens cannot change passwords. A native app asks you to sign in again after the change. Wrong current passwords count toward
   [sign-in throttling](#sign-in-throttling) for that email. Every other
   signed-in device of the person (browser or app) is signed out, and the
   browser in use gets a fresh session, so a
-  copy of its old cookie stops working. A reset code already handed out stays
-  valid.
+  copy of its old cookie stops working.
 - **An administrator** chooses **Reset password…** in a user's **⋯** menu on Settings, Users. Purser
-  shows a one-time reset code once, which the administrator hands over; the
-  administrator never knows the new password. It works once, for 24 hours. Only
+  shows a one-time code once, which the administrator hands over; the
+  administrator never knows the new password. Adding a user gives the same kind
+  of code, so nobody ever chooses a password for someone else. It works once, for 24 hours. Only
   an administrator's own sign-in may issue one, never an API token.
 - **The host command** `purser reset-password EMAIL` prints a one-time code in
   the terminal, for one hour. Whoever can run commands where Purser runs
@@ -440,32 +443,27 @@ person types the new password into Purser's own page:
   which `docker compose exec` returns to your terminal and does not add to the
   container's log.
 
-A reset code is 16 characters from the same unambiguous alphabet as the setup
+A one-time code is 16 characters from the same unambiguous alphabet as the setup
 code (80 random bits). Only its SHA-256 digest is stored, so a copy of the
-database, even with the key, yields no usable code. Issuing a code ends the
-account's browser sessions at once; the current password keeps working until
-the code is used, so a mistaken reset locks no one out. Redeeming it sets the
-password, ends every session again and spends the code, in one step that two
-requests at once cannot both win; a code withdrawn or replaced meanwhile sets
-nothing. Changing the password does not cancel a code, and no account can
-issue or withdraw a code for itself. The Users list does not show an account
-the code issued for it, though the audit log records every code issued. For a
-member's account that settles it: someone who knows the old password can
-neither withdraw, replace nor undo the reset, nor look up whether one is
-outstanding, because a member cannot issue, withdraw or list codes, list users
-or read the audit log (being signed out when the code is issued is the only
-sign). The reset page's per-address limit, below, is the exception that needs
-no password: where every visitor shares one address, wrong codes from anyone
-make the page wait for everyone.
+database, even with the key, yields no usable code. Issuing a code
+ends the account's password and every sign-in at once and for good, so whoever
+knows the old password has nothing left to use, and the code is the only way
+to set the next one. (A linked single sign-on identity still signs in.) Purser
+does this by replacing the password's hash with that of a random secret it
+throws away. Redeeming the code sets the new password and spends the code, in
+one step that two requests at once cannot both win; a code replaced meanwhile
+sets nothing. If the browser was signed in as someone else, that sign-in ends
+too, so no other tab goes on as the previous person. A new code replaces the last one, and none is ever cancelled: a
+reset made by mistake is finished by using the code. The reset page's
+per-address limit, below, needs no password: where every visitor shares one
+address, wrong codes from anyone make the page wait for everyone.
 
-An administrator's account can make other administrators, and one administrator
-can withdraw or replace a code another administrator issued. So a code from the
-host command is treated differently: while it is outstanding, Purser's web app
-and API refuse to withdraw or replace it, whoever asks. Only the command (run
-again, or with `--cancel`) or its one-hour lapse ends it. That is the reset to
-use for an administrator's account whose password someone else may know. Once
-the code is used, the password is the person's and every session made with the
-old one is gone. The account stays theirs only after the checks that
+One administrator can replace a code another administrator issued, and use it.
+So a code from the host command is treated differently: while it is
+outstanding, Purser's web app and API refuse to replace it, whoever asks. Only
+the command, run again, or its one-hour lapse ends it. That is the reset to
+use for an administrator's account whose password someone else may know. The
+account stays theirs only after the checks that
 [Forgot your password](../../how-to/forgot-password/#if-someone-else-may-know-an-administrators-password)
 lists, some of which come before the code is used: an administrator, an API
 token or a single sign-on setting made with the account earlier can still
@@ -497,18 +495,20 @@ wait, only the first refusal of that wait is audited.
 
 ### What an admin API token can and cannot do
 
-Making someone an administrator needs an administrator signed in to Purser's
-web app. An API token, whatever its scopes, cannot create a user with the
-admin role (`403`); it can create members. It also cannot issue, read or
-withdraw a reset code, or change a password, and it cannot read the encryption
+Making someone an administrator needs an administrator's own sign-in: the web
+app, or an app with [device permissions](#device-permissions). An API token, whatever its scopes, cannot create a user with the
+admin role (`403`); it can create members, and is given the one-time code of
+each member it creates. It cannot issue or read a code for anyone else, or
+replace a reset code, or change a password, and it cannot read the encryption
 key once the key has been acknowledged. So a token cannot create an
-administrator with a password of its choosing and use that account to reset
-anyone else's.
+administrator, sign in as them and use that account to reset anyone else's.
 
 A token with the admin scope is still powerful, so give it only to an agent you
 trust with the whole installation: it can read and change all data and
 settings, create members (whose sign-ins cannot issue reset codes), mint more
-tokens for its own user, and change the single sign-on settings. With the last,
+tokens for its own user, send event webhooks to any address, change which
+server the AI categorizer sends transactions to, allow new addresses for
+agents' event webhooks, and change the single sign-on settings. With the last,
 a token that points SSO at an identity provider it controls could sign in as an
 existing account whose email that provider asserts as verified. Agents need
 `read` and `write`, never `admin`.
@@ -550,8 +550,8 @@ An app learns which authority to trust from **Connect a device** (a link and a
 QR code under **Settings**, **Agents & API**, **Signed-in devices**), which carries the
 authority's SHA-256 fingerprint. The app then trusts that authority for that
 Purser and nothing else: no "trust this certificate?" prompt, and no setting
-that turns the check off. Only a person signed in to the web app can read the
-link; an API token cannot, so pairing never passes through an agent. The link
+that turns the check off. Only a signed-in person can read the link; an API
+token cannot, so pairing never passes through an agent. The link
 holds no secret, and signing in still happens in the app.
 
 Pairing trusts what the link says the first time. The page that shows it is
@@ -718,7 +718,7 @@ reveals, and key rotation.
 ## The raw archive underneath
 
 Beneath the ledger, every bank payload is archived to `raw_fetches`
-**append-only, before** anything touches the books — no code path may update or
+**append-only, before** anything touches the ledger — no code path may update or
 delete it. The ledger is a projection that can always be re-derived from those
 bytes, which is the last line of the trust story: even the ledger cannot quietly
 diverge from what the bank actually sent. See [The ledger](../../explanation/ledger/).

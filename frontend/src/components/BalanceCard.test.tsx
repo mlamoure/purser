@@ -200,8 +200,8 @@ describe("BalanceCard scheduled days (#1442)", () => {
   });
 });
 
-describe("BalanceCard default window rings (#1442)", () => {
-  it("rings every scheduled day but the low on 3 months back and 30 days ahead", async () => {
+describe("BalanceCard default window scheduled days (#1442, #1569)", () => {
+  it("marks every scheduled day once, in the row under the chart, on 3 months back and 30 days ahead", async () => {
     const chart = balanceChartOut({
       history: [["2026-08-03", "300.0000"], ["2026-09-15", "260.0000"], ["2026-11-03", "200.0000"]],
       forecast: [
@@ -216,9 +216,12 @@ describe("BalanceCard default window rings (#1442)", () => {
     mockApi({ [ROUTE]: ok(chart) });
     renderWithProviders(<Harness account={accountOut()} />);
     await screen.findByText("In 30 days");
-    // Four scheduled days; the low (Nov 20) keeps its own ring.
     expect(screen.getAllByTestId("chart-scheduled-target")).toHaveLength(4);
-    expect(screen.getAllByTestId("chart-dot")).toHaveLength(3);
+    expect(screen.queryByTestId("chart-dot")).toBeNull();
+    // On the line itself only today's dot (and its pulse) and the low's ring.
+    const row = screen.getByTestId("chart-scheduled-row");
+    const onPlot = [...screen.getByRole("img").querySelectorAll("circle")].filter((c) => !row.contains(c));
+    expect(onPlot).toHaveLength(3);
   });
 });
 
@@ -441,7 +444,7 @@ describe("BalanceCard legend and details (#1144, #1490)", () => {
 
     const legend = await screen.findByRole("group", { name: "Chart legend" });
     // Only the keys, never a paragraph (#1490).
-    expect(shownText(legend)).toBe("BalanceForecast · 2 scheduledEstimate range1 match to confirm");
+    expect(shownText(legend)).toBe("BalanceForecast · 2 scheduledEstimate range");
     expect(screen.queryByText(/Dashed:|Shaded:|Select a day/)).toBeNull();
     expect(screen.queryByText(/suggestion/)).toBeNull();
     // Each key explains itself on keyboard focus (and hover).
@@ -449,11 +452,9 @@ describe("BalanceCard legend and details (#1144, #1490)", () => {
     expect((await focusTip(forecast)).textContent).toBe("What your 2 scheduled transactions do to the balance.");
     const range = within(legend).getByText("Estimate range").closest<HTMLElement>("[tabindex]")!;
     expect((await focusTip(range)).textContent).toBe("Bills with estimated amounts could land anywhere in the band.");
-    const match = within(legend).getByRole("link", { name: "1 match to confirm" });
-    expect(match).toHaveAttribute("href", "/needs-attention");
-    expect((await focusTip(match)).textContent).toBe(
-      "A bill has a bank row waiting for you to confirm; the forecast already counts it as paid.",
-    );
+    // A match waiting to be confirmed is not the chart's to say (#1569).
+    expect(within(legend).queryByRole("link")).toBeNull();
+    expect(screen.queryByText(/to confirm/)).toBeNull();
     // Selecting a day: the chart says so to a screen reader, the day card on hover.
     const img = screen.getByRole("img", { name: /Select a day to see it in the register\./ });
     img.focus();
@@ -572,15 +573,13 @@ describe("BalanceCard basics (#594)", () => {
 });
 
 describe("BalanceCard drawing (#1143, #1144)", () => {
-  it("draws the history solid to a Today divider and the forecast dashed after it, one event dot and the low mark", async () => {
+  it("draws the history solid to a Today divider and the forecast dashed after it, and the low mark", async () => {
     mockApi({ [ROUTE]: ok(balanceChartOut()) });
     renderWithProviders(<Harness account={accountOut()} />);
     await screen.findByText("In 30 days");
     expect(screen.getByTestId("chart-today")).toHaveTextContent("Today");
     expect(screen.getByTestId("chart-projected")).toHaveAttribute("stroke-dasharray", "5 5");
     expect(screen.getByTestId("chart-projected").getAttribute("d")).toMatch(/^M[\d.]+,[\d.]+(H[\d.]+(V[\d.]+)?)+$/);
-    // Two scheduled days, one of them the low (which keeps its ring).
-    expect(screen.getAllByTestId("chart-dot")).toHaveLength(1);
     expect(screen.getByTestId("chart-mark-label")).toHaveTextContent("Lowest $80.00 · Nov 4");
     expect(screen.getByTestId("chart-area")).toBeInTheDocument();
     // The plot keeps its 210 px; the row of scheduled days adds 18 under

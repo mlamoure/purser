@@ -26,7 +26,7 @@ from purser import (
 )
 from purser.feed import reconcile
 from purser.ledger import LedgerError
-from purser.models import Account, ApiToken, AuditLog, Match, Transaction
+from purser.models import Account, ApiToken, AuditLog, Match, Suggestion, Transaction
 from tests.conftest import PinnedClock, today
 from tests.revision_rows import live_revision_id
 from tests.test_feed import (
@@ -482,7 +482,7 @@ def test_waiting_entry_delete_does_not_offer_restore(admin_client: TestClient) -
     _seed(admin_client)
     _connect(CHECKING)
     entry = _entry(admin_client, amount="-38.40")
-    response = admin_client.post(f"/transactions/{entry}/void", json={"reason": "information_only"})
+    response = admin_client.post(f"/transactions/{entry}/void", json={"note": "Not this one"})
     assert response.status_code == 422
     response = admin_client.post(f"/transactions/{entry}/void")
     assert response.status_code == 200, response.text
@@ -581,7 +581,14 @@ def test_off_schedule_is_a_plan_until_entered(admin_client: TestClient) -> None:
     assert _balance(admin_client, CHECKING) == Decimal("-38.40")
 
 
-def _transfer_receipt(account: str, amount: str, *, status: str = "posted") -> str:
+def _transfer_receipt(
+    account: str,
+    amount: str,
+    *,
+    status: str = "posted",
+    description: str = "Example card payment",
+    payee: str | None = None,
+) -> str:
     from purser import crypto, ledger
     from purser.core.ledger import Origin, Status
     from purser.feed.importer import _uncategorized
@@ -606,7 +613,8 @@ def _transfer_receipt(account: str, amount: str, *, status: str = "posted") -> s
             category_ref=str(_uncategorized(session, income=Decimal(amount) > 0).id),
             amount=Decimal(amount),
             date=today(),
-            description="Example card payment",
+            payee_name=payee,
+            description=description,
             requested_status=Status(status),
             origin=Origin.IMPORT,
             source_fetch_id=fetch.id,
@@ -623,7 +631,9 @@ def test_entry_leaves_the_live_transfer_proposal_untouched(
 ) -> None:
     client = admin_client
     occurrence = _card_occurrence(client, dtstart=(today() + timedelta(days=1)).isoformat())
-    bank = _transfer_receipt(CHECKING, "-1200.00")
+    # Outside the schedule's tolerance, so a proposal: a fitting first row
+    # would settle the occurrence on its own (decision 422).
+    bank = _transfer_receipt(CHECKING, "-1250.00")
     with _session() as session:
         assert matching.run_matching(session)["proposed"] == 1
         proposal = session.scalars(select(Match)).one()
@@ -652,7 +662,7 @@ def test_entry_leaves_the_live_transfer_proposal_untouched(
                 AuditLog.entity_id == planned.id, AuditLog.action == "transaction.enter"
             )
         )
-    assert _balance(client, CHECKING) == Decimal("-1200.00")
+    assert _balance(client, CHECKING) == Decimal("-1250.00")
     assert _balance(client, CARD) == Decimal("0.00")
 
 
@@ -704,7 +714,7 @@ def test_promotion_after_matching_keeps_both_planned_transfer_legs(
         dtstart=(today() + timedelta(days=1)).isoformat(),
         counterparty_account=CARD,
         payee_match="equals",
-        payee_match_text="Example card payment",
+        payee_match_texts=[{"text": "Example card payment"}],
     )
     pinned_clock.advance(timedelta(days=1))
     bank = _transfer_receipt(CHECKING, "-38.40")
@@ -746,7 +756,8 @@ def _converted_transfer_proposal(
         name="Example card remittance",
         counterparty_account=CARD,
         amount="-1200.00",
-        amount_match="any",
+        amount_match="within",
+        within_amount="150.00",
         match_days=3,
         payee_match="automatic",
         autopost_policy="wait_for_match",
@@ -762,7 +773,13 @@ def _converted_transfer_proposal(
         json={"amount": evidence, "date": evidence},
     ).raise_for_status()
 
-    checking_id = uuid.UUID(_transfer_receipt(CHECKING, "-1180.00", status=checking_status))
+    # The paying bank's text does not name the card account (decision 422);
+    # the amount and the date agree, so the row is suggested.
+    checking_id = uuid.UUID(
+        _transfer_receipt(
+            CHECKING, "-1180.00", status=checking_status, description="Example crd payment"
+        )
+    )
     with _session() as session:
         assert matching.run_matching(session)["proposed"] == 1
         proposal = session.scalars(select(Match)).one()
@@ -827,7 +844,7 @@ def test_estimated_transfer_proposal_settles_after_bank_rows_link(
         assert (settled.expected_id, settled.posted_id, settled.auto_rule) == (
             occurrence,
             transfer_id,
-            "any",
+            "within",
         )
         session.commit()
     assert _balance(admin_client, CHECKING) == Decimal("-1180.00")
@@ -1030,7 +1047,7 @@ def test_confirmation_waits_when_a_scored_bank_row_becomes_a_transfer(
             amount="-1200.00",
             amount_match="any",
             payee_match="equals",
-            payee_match_text="Example card payment",
+            payee_match_texts=[{"text": "Example card payment"}],
             autopost_policy="wait_for_match",
         )
     )
@@ -1062,7 +1079,7 @@ def test_confirmation_waits_when_a_scored_bank_row_becomes_a_transfer(
         assert session.get_one(Match, proposal_id).state == "proposed"
         session.commit()
     with _session() as session:
-        assert matching.run_matching(session)["auto_matched"] == 1
+        assert matching.run_matching(session)["rule_confirmed"] == 1
         settled = session.get_one(Match, proposal_id)
         assert settled.posted_id == lineage.current_rows(session, [bank_id])[bank_id]
         assert abs(settled.variance) == Decimal("50.00")
@@ -1104,11 +1121,15 @@ def test_confirmation_waits_when_an_occurrence_is_edited_after_scoring(
     with _session() as session:
         assert matching.run_matching(session)["rule_confirmed"] == (1 if field == "amount" else 0)
         match = session.get_one(Match, proposal_id)
-        assert match.posted_id == transfer_id
         if field == "amount":
+            assert match.posted_id == transfer_id
             assert (match.state, abs(match.variance)) == ("confirmed", Decimal("120.00"))
         else:
-            assert match.state == "proposed"
+            # Two weeks from its bank row, the occurrence has no use for the
+            # card: it is withdrawn, not rejected.
+            assert (match.state, match.decided_by) == ("rejected", None)
+            card = session.scalars(select(Suggestion).where(Suggestion.kind == "match")).one()
+            assert card.status == "withdrawn"
             assert session.get_one(Transaction, occurrence).date.isoformat() == later
 
 
@@ -1191,7 +1212,7 @@ def test_entered_transfer_clears_each_bank_side(
         assert transfers.auto_link_pass(session)["transfers_absorbed"] == 0
     void = admin_client.post(
         f"/transactions/{tx_id}/void",
-        json={"reason": "other", "note": "Example transfer did not happen"},
+        json={"note": "Example transfer did not happen"},
     )
     assert void.status_code == 200, void.text
     assert _balance(admin_client, CHECKING) == -Decimal(actual) - Decimal("17.00")
@@ -1386,7 +1407,12 @@ def test_sync_carries_a_confirmed_match_without_settling_a_second_plan(
     use_bank_rows([])
     harness.sync(connection)
     (bank_debit,) = _register(client, CHECKING)
-    first_match = _match(client, first, bank_debit["id"])
+    # The debit names the card and fits the only schedule: it settles it on
+    # its own, held for the card's row (decision 422).
+    with _session() as session:
+        (only,) = session.scalars(select(Match).where(Match.expected_id == uuid.UUID(first)))
+        assert (only.state, only.posted_id) == ("confirmed", uuid.UUID(bank_debit["id"]))
+        first_match = str(only.id)
     second = _schedule(
         client,
         name="Additional card payment",
@@ -1422,9 +1448,7 @@ def test_restore_after_anchoring_the_bank_keeps_the_local_transfer(harness: Feed
         session.commit()
     unlinked = client.post(f"/transactions/{entry}/unlink-transfer")
     assert unlinked.status_code == 200, unlinked.text
-    voided = client.post(
-        f"/transactions/{entry}/void", json={"reason": "other", "note": "Example transfer"}
-    )
+    voided = client.post(f"/transactions/{entry}/void", json={"note": "Example transfer"})
     assert voided.status_code == 200, voided.text
     anchor = client.post(f"/accounts/{checking}/starting-balance", json={})
     assert anchor.status_code == 200, anchor.text
@@ -1617,7 +1641,7 @@ def test_one_fetch_can_clear_both_sides_at_the_amount_of_the_first_fit(
         amount_match="within",
         within_amount="25.00",
         payee_match="contains",
-        payee_match_text="card payment",
+        payee_match_texts=[{"text": "card payment"}],
     )
     _transfer_receipt(CARD, "1180.00")
     # The other bank describes the same payment differently.

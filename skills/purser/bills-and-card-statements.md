@@ -19,7 +19,7 @@ Purser never parses email server-side. Read the email yourself and call:
   takes `once=true` and `dtstart` instead of `rrule`. Never write `UNTIL` or
   `COUNT` into the rule yourself.
 - `create_transaction` with `status="expected"` for a one-off bill you expect
-  to see at the bank. It settles against the bank's row of exactly that
+  to see at the bank. It matches the bank's row of exactly that
   amount on that account, dated within the household's entry match window (5
   days either way unless changed), whatever either payee says, so record the
   amount the bank will post; `payee` is optional. A bank row of another amount
@@ -41,11 +41,18 @@ call:
   `amount_match="any"` for any amount;
 - `match_days` (0 to 5, default 3) is how far the date may move.
 
-A bank row inside the tolerance is then a certain match: it is confirmed on its
-own, and the waiting ones at once (`auto_confirmed` counts them), unless the
-household's matching option is Recommend (then every match waits). A bank row
-whose payee differs, or one with an equally likely rival, still waits. Set a
-tolerance only when the user asks; `amount_match="exact"` goes back.
+A bank row matches on its own when it meets all three of the schedule's
+criteria (the bank's text, the amount, the date) and nothing else does. The
+waiting ones that now do are confirmed at once (`auto_confirmed` counts them),
+unless the household's matching option is Recommend (then every match waits).
+With `any`, another charge from the same payee near the date can match, so
+prefer `within` for a payee that sends other amounts. Set a tolerance only when
+the user asks; `amount_match="exact"` goes back.
+
+A bank row whose text does not have the schedule's payee as whole words waits
+with `draft.reason` = `payee`. When the user confirms it, the answer offers the
+bank's text; `update_schedule(schedule_id, add_payee_match_text=...)` adds it,
+and the next one matches on its own.
 
 ## A fixed bill at a new price
 
@@ -53,7 +60,7 @@ A schedule with a fixed amount (a subscription, say) matches on its own only
 at that amount (`amount_match="exact"`, its default). A charge at another
 amount waits as a `kind='match'` suggestion with `draft.reason` =
 `price_changed`. Tell the user; when they confirm it,
-`decide_suggestion(suggestion_id, decision="accept")` settles the bill, and
+`decide_suggestion(suggestion_id, decision="accept")` confirms the match, and
 if the price really changed, `update_schedule(schedule_id, amount=...)` makes
 the new amount the schedule's. A bill whose amount really varies should be
 `estimated` instead (`amount_type`), which matches any amount by default.
@@ -96,7 +103,7 @@ month": the occurrence is voided and does not come back.
 
 A late row's `attention` says how `needs_attention` lists it: `late_bill`,
 or `unmatched_entry` for a purchase recorded after the fact. For either,
-`payment_candidates(transaction_id)` lists the bank rows that could settle
+`payment_candidates(transaction_id)` lists the bank rows that could match
 it, best first (`days` = its `wider_days` searches more dates); compare
 payee, date and amount with the user, then `match`. On an account with no
 bank feed no row will come: `settle_expected(transaction_id, amount, date)`

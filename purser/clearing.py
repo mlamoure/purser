@@ -5,9 +5,10 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
+from functools import cache
 from typing import Any, Literal
 
-from sqlalchemy import ColumnElement, and_, delete, func, or_, select, tuple_
+from sqlalchemy import ColumnElement, Select, and_, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased, load_only, selectinload
 
@@ -48,6 +49,7 @@ _LEDGER_FIELDS = load_only(
     Transaction.schedule_id,
     Transaction.split_account_id,
     Transaction.superseded_by,
+    Transaction.is_reversal,
 )
 
 
@@ -137,9 +139,15 @@ def locally_posted_clause(row: Any = Transaction) -> ColumnElement[bool]:
     )
 
 
+@cache
+def _original() -> Any:
+    """One alias for ``_inherited_fetch`` (as ``lineage._correction``)."""
+    return aliased(Transaction)
+
+
 def _inherited_fetch(row: Any = Transaction) -> ColumnElement[bool]:
     """Resurrection moves the identity and carries the same source fetch."""
-    original = aliased(Transaction)
+    original = _original()
     return (
         select(original.id)
         .where(
@@ -411,15 +419,17 @@ def classify(
     from purser.ledger.accounts import BALANCE_ADJUSTMENTS_PATH, OPENING_PATH, is_securities_trade
 
     starts = dict(coverage) if coverage is not None else {}
-    # Each account's first feed row, for every synced account the rows touch,
-    # in one read rather than one per account (#1434).
+    # Every synced account the rows touch, in one read (#1434).
     unread = {
-        posting.account.id
+        posting.account.id: posting.account
         for row in rows
         for posting in row.postings
         if posting.account.id not in starts and synced_account(posting.account)
     }
-    first_rows = merges.first_feed_rows(session, unread)
+    starts.update(
+        (account_id, covered.start)
+        for account_id, covered in merges.coverages(session, unread.values()).items()
+    )
     eligible: dict[SideKey, Decimal] = {}
     dated: dict[uuid.UUID, Transaction] = {}
     for row in rows:
@@ -433,10 +443,6 @@ def classify(
             account = posting.account
             if not synced_account(account):
                 continue
-            if account.id not in starts:
-                starts[account.id] = merges.coverage(
-                    session, account, first_feed_row=first_rows.get(account.id)
-                ).start
             start = starts[account.id]
             if start is not None and row.date < start:
                 continue
@@ -499,6 +505,10 @@ def classify(
     return _with_stored_marks(session, sides, dated)
 
 
+def _bears_mark_last(row: Transaction) -> tuple[bool, datetime, uuid.UUID]:
+    return not row.is_reversal, row.created_at, row.id
+
+
 def _with_stored_marks(
     session: Session, sides: dict[SideKey, Side], rows: dict[uuid.UUID, Transaction]
 ) -> dict[SideKey, Side]:
@@ -507,11 +517,16 @@ def _with_stored_marks(
     Bank evidence, cleared or pending, wins; a pending or open row keeps
     waiting for its bank row (decision 247), so its stored mark is not read.
     """
-    # One head per (stable_id, account) in a read; should two heads share a
-    # stable id for a moment, the mark shows on one of them.
+    # One head per (stable_id, account), as a rule. Deleting an account can
+    # leave several that share a stable id (#1629): the mark then clears the
+    # one its public id opens (``transaction_identity``), the newest that is no
+    # reversal, whatever order they were read in. ``clearing_open`` keeps every
+    # such side listed, so only this choice is ever made.
     keys = {
         (rows[row_id].stable_id, account_id): (row_id, account_id)
-        for (row_id, account_id), side in sides.items()
+        for (row_id, account_id), side in sorted(
+            sides.items(), key=lambda item: _bears_mark_last(rows[item[0][0]])
+        )
         if side.mark.status == "not_cleared" and rows[row_id].status == "posted"
     }
     if not keys:
@@ -526,28 +541,11 @@ def _with_stored_marks(
     return sides
 
 
-def balance_sides(
-    session: Session,
-    accounts: list[Account],
-    today: date,
-) -> dict[SideKey, Side]:
-    """Only sides that could explain part of the comparison, including bank pendings."""
-    from purser import merges
-
-    if not accounts:
-        return {}
-    starts = {account.id: merges.coverage(session, account).start for account in accounts}
-    by_start: dict[date | None, set[uuid.UUID]] = {}
-    for account_id, start in starts.items():
-        by_start.setdefault(start, set()).add(account_id)
-    by_account = or_(
-        *[
-            id_in(Posting.account_id, ids)
-            if start is None
-            else and_(id_in(Posting.account_id, ids), Transaction.date >= start)
-            for start, ids in by_start.items()
-        ]
-    )
+def settled_side_clause() -> tuple[ColumnElement[bool], Any, Any]:
+    """SQL: the enclosing query's ``Posting``, a real account's leg of its
+    ``Transaction``, is on a side ``classify`` can only call cleared or file
+    history. Returns the clause and the two aliases, ``reversal`` and
+    ``original``, the query outer-joins with :func:`with_correction`."""
     other = aliased(Posting)
     other_real_account = (
         select(other.id)
@@ -619,20 +617,61 @@ def balance_sides(
         .correlate(Transaction)
         .exists(),
     )
-    candidates = (
-        select(Posting.transaction_id)
-        .join(Transaction, Transaction.id == Posting.transaction_id)
-        .outerjoin(reversal, reversal.id == Transaction.reverses_id)
-        .outerjoin(
-            original, and_(original.id == reversal.reverses_id, original.reverses_id.is_(None))
-        )
-        .where(
-            by_account,
-            Transaction.date <= today,
-            ~known_posted_bank_side,
-            ~corrected_posted_bank_side,
-            ~file_history_row,
-        )
+    return (
+        or_(known_posted_bank_side, corrected_posted_bank_side, file_history_row),
+        reversal,
+        original,
+    )
+
+
+def with_correction(
+    stmt: Select[*tuple[Any, ...]], reversal: Any, original: Any
+) -> Select[*tuple[Any, ...]]:
+    """Join the row a once-corrected ``Transaction`` replaced (one hop:
+    replacement, reversal, original)."""
+    return stmt.outerjoin(reversal, reversal.id == Transaction.reverses_id).outerjoin(
+        original, and_(original.id == reversal.reverses_id, original.reverses_id.is_(None))
+    )
+
+
+def balance_sides(
+    session: Session,
+    accounts: list[Account],
+    today: date,
+) -> dict[SideKey, Side]:
+    """Only sides that could explain part of the comparison, including bank pendings."""
+    from purser import clearing_open, merges
+
+    if not accounts:
+        return {}
+    starts = {
+        account_id: covered.start
+        for account_id, covered in merges.coverages(session, accounts).items()
+    }
+    by_start: dict[date | None, set[uuid.UUID]] = {}
+    for account_id, start in starts.items():
+        by_start.setdefault(start, set()).add(account_id)
+    by_account = or_(
+        *[
+            id_in(Posting.account_id, ids)
+            if start is None
+            else and_(id_in(Posting.account_id, ids), Transaction.date >= start)
+            for start, ids in by_start.items()
+        ]
+    )
+    # Only the sides whose clearing is not settled (``clearing_open``, #1432):
+    # the rest of the account's history can add nothing. Until ``settle`` has
+    # read new ones, the SQL below still leaves out what it can.
+    settled, reversal, original = settled_side_clause()
+    candidates = with_correction(
+        select(Posting.transaction_id).join(Transaction, Transaction.id == Posting.transaction_id),
+        reversal,
+        original,
+    ).where(
+        Transaction.id.in_(clearing_open.rows_on(starts)),
+        by_account,
+        Transaction.date <= today,
+        ~settled,
     )
     rows = list(
         session.scalars(

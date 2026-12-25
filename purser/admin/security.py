@@ -45,6 +45,14 @@ def verify_password(password_hash: str, password: str) -> bool:
         return False
 
 
+def unusable_password_hash() -> str:
+    """The hash of a random secret that is discarded: no password matches it
+    (#1556). An account that holds one has a password as far as the account
+    is concerned (it is not SSO-only), but nobody can sign in with it until a
+    one-time code sets a real one. A fresh hash each time."""
+    return _hasher.hash(secrets.token_urlsafe(32))
+
+
 @functools.cache
 def dummy_password_hash() -> str:
     """A fixed argon2 hash that no password matches (issue #304).
@@ -52,10 +60,9 @@ def dummy_password_hash() -> str:
     Sign-in verifies against it when there is no real hash to check — an
     unknown email, or an account without a password — so every attempt costs
     one argon2 verification and the response time does not reveal whether
-    the account exists. It is the hash of a random secret that is discarded,
-    made once per process by the same hasher as real passwords, so it carries
-    the same cost parameters."""
-    return _hasher.hash(secrets.token_urlsafe(32))
+    the account exists. Made once per process by the same hasher as real
+    passwords, so it carries the same cost parameters."""
+    return unusable_password_hash()
 
 
 def can_read(scopes: list[str]) -> bool:

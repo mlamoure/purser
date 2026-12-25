@@ -346,7 +346,7 @@ To go back to this machine only, remove the `PURSER_BIND_ADDRESS`,
 
 ### HTTPS for the Purser apps
 
-The [Linux early preview](../clients/) opens a browser for sign-in.
+[Purser for Linux](../clients/) opens a browser for sign-in.
 Use an [HTTPS reverse proxy](../reverse-proxy/) with a certificate your
 browser and desktop trust. The built-in certificate described below
 covers the app connection alone.

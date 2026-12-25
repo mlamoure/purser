@@ -4,9 +4,9 @@ decision 397).
 Banks add words to a merchant's name ("BILL PMT", "ACH", a reference
 number, a city). When the schedule's payee is a run of whole words in the
 bank row's payee or description, the payee agrees for automatic matching, as
-``payee_match=contains`` would, unless the amount match is ``any``. A near
-miss still raises a card, which asks whether it is the payee. Synthetic data
-only.
+``payee_match=contains`` would, whatever the amount option. A row on the day at
+the scheduled amount with other wording raises a card, which asks whether it is
+the payee. Synthetic data only.
 """
 
 from datetime import date
@@ -127,27 +127,30 @@ def test_the_description_can_carry_the_payee(checking: TestClient, migrated_engi
     assert _matches(migrated_engine, posted) == [("confirmed", None)]
 
 
-@pytest.mark.parametrize(
-    ("bank", "amount", "difference"),
-    [
-        ("ACME JANITORIAL SVC", "-120.00", "same amount"),
-        ("ACME JANITORIAL SVC", "-125.00", "5.00 more than scheduled"),
-    ],
-)
-def test_a_near_miss_asks_whether_it_is_the_payee(
-    checking: TestClient, migrated_engine: Engine, bank: str, amount: str, difference: str
+def test_other_wording_at_the_scheduled_amount_asks_whether_it_is_the_payee(
+    checking: TestClient, migrated_engine: Engine
 ) -> None:
     due = _schedule(checking)
-    posted = _bank(checking, migrated_engine, amount, due, bank)
+    posted = _bank(checking, migrated_engine, "-120.00", due, "ACME JANITORIAL SVC")
     _run(checking)
 
     assert _matches(migrated_engine, posted) == [("proposed", "payee")]
     (card,) = _cards(checking)
     assert card["draft"]["reason"] == "payee"
     assert card["headline"] == (
-        f"Is this {PAYEE}? {amount} on {due} against -120.00 scheduled {due} on Checking"
-        f" — {difference}"
+        f"Is this {PAYEE}? -120.00 on {due} against -120.00 scheduled {due} on Checking"
+        " — same amount"
     )
+
+
+def test_other_wording_at_another_amount_is_not_suggested(
+    checking: TestClient, migrated_engine: Engine
+) -> None:
+    due = _schedule(checking)
+    posted = _bank(checking, migrated_engine, "-125.00", due, "ACME JANITORIAL SVC")
+    _run(checking)
+
+    assert _matches(migrated_engine, posted) == []
 
 
 def test_whole_words_only(checking: TestClient, migrated_engine: Engine) -> None:
@@ -161,12 +164,13 @@ def test_whole_words_only(checking: TestClient, migrated_engine: Engine) -> None
 
 def test_an_explicit_rule_still_decides(checking: TestClient, migrated_engine: Engine) -> None:
     """A schedule that names the bank's text keeps its rule: containing the
-    payee is no candidate when the rule refuses the row (decision 224)."""
-    due = _schedule(checking, payee_match="equals", payee_match_text="ACME CLEAN CO")
+    payee is not enough when the rule does not name the row, so at the right
+    amount and date it is a question (decision 224)."""
+    due = _schedule(checking, payee_match="equals", payee_match_texts=[{"text": "ACME CLEAN CO"}])
     posted = _bank(checking, migrated_engine, "-120.00", due, "ACME CLEANING SERVICE")
     _run(checking)
 
-    assert _matches(migrated_engine, posted) == []
+    assert _matches(migrated_engine, posted) == [("proposed", "payee")]
 
 
 def test_nested_payees_are_a_question(checking: TestClient, migrated_engine: Engine) -> None:
@@ -193,11 +197,12 @@ def test_a_one_word_payee_still_needs_the_amount(
     assert card["headline"].startswith("Uber: ")
 
 
-def test_containing_the_payee_does_not_count_under_any_amount(
+def test_containing_the_payee_is_enough_under_any_amount(
     checking: TestClient, migrated_engine: Engine
 ) -> None:
-    """With amount_match=any no amount stands behind the payee, so a row
-    that only contains it is weighed by similarity, as before: not settled."""
+    """The three criteria are all there is: with ``any`` every amount agrees,
+    so another charge whose text has the payee's words matches on its own. A
+    longer bank text or an amount range is how a person rules it out."""
     due = _schedule(
         checking,
         payee="Example Bank",
@@ -208,7 +213,7 @@ def test_containing_the_payee_does_not_count_under_any_amount(
     posted = _bank(checking, migrated_engine, "-1850.00", due, "EXAMPLE BANK MORTGAGE PMT 0612")
     _run(checking)
 
-    assert all(state != "confirmed" for state, _ in _matches(migrated_engine, posted))
+    assert _matches(migrated_engine, posted) == [("confirmed", None)]
 
 
 def test_a_card_shows_the_bank_payee_when_the_row_has_no_description(

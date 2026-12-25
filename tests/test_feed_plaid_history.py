@@ -429,7 +429,6 @@ class TestInteractions:
             db_session,
             tx_id=div.id,
             token=token,
-            reason="duplicate_of" and "other",
             note="synthetic test row",
         )
         db_session.commit()
@@ -448,7 +447,6 @@ class TestInteractions:
                 db_session,
                 tx_id=opening.transaction_id,
                 token=token,
-                reason="other",
                 note="synthetic test row",
             )
         db_session.rollback()

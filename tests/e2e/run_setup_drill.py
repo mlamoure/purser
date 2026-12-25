@@ -16,13 +16,21 @@ installation someone else set up first: its delete command refuses outside
 the purser directory and on an installation whose admin is not new, keeps a
 dump and the key outside the directory, and leaves a fresh installation.
 
-Last, the administrator forgets the password (#785): the drill runs the
+Then the administrator forgets the password (#785): the drill runs the
 "Forgot your password" page's host command, as the agent would, and checks
-that it signs the admin out without showing the code in Purser's log, that
-the person sets a new password on Purser's reset page and is signed in, that
-the old password stops working and the agent's token keeps working, that the
-audit log records the host command without the code, and that the key and
-`.env` are untouched.
+that it signs the admin out and ends the old password without showing the code
+in Purser's log, that the person sets a new password on Purser's reset page
+and is signed in, that the agent's token keeps working, that the audit log
+records the host command without the code, and that the key and `.env` are
+untouched.
+
+Last, the usability journeys in password_journeys.py (#1556): a person finds
+each password feature from Overview or the sign-in page, by what is on screen;
+the ones in favorite_journeys.py (#1580): they make an account a favorite; the one
+in payee_journeys.py (#1591): a payee completes as they type it; the one in
+selection_journeys.py (#1590): they add up selected transactions; the one in
+sort_journeys.py (#1589): they sort by a column; and the one in
+schedule_journeys.py (#1622): they see what a scheduled transaction matches.
 
 Supported setups, and so the scenarios (decided 2026-11-21):
 
@@ -96,6 +104,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import favorite_journeys
+import password_journeys
+import payee_journeys
+import schedule_journeys
+import selection_journeys
+import sort_journeys
 from https_pin import pinned_get, unpinned_refused
 
 REPO = Path(__file__).resolve().parents[2]
@@ -1338,6 +1352,18 @@ class Drill:
             )
             if difference is None or Decimal(difference) != 0:
                 unsettled.append(f"{account['path']}: {difference}")
+        self.bank_total = total
+        if not self.zone:
+            # The demo Bridge dates rows at the next UTC midnight, which no
+            # household has reached before 10:00 UTC. Until then today's ledger
+            # balances and net worth leave those rows out, while the bank's
+            # balances include them.
+            for check in ("F4", "F3", "F2"):
+                self.report.notes.append(
+                    f"{check} not checked: the demo Bridge dates rows ahead of every household's"
+                    " today before 10:00 UTC"
+                )
+            return
         self.report.add(
             "F4",
             "mapping leaves every account matching the bank with no further agent step",
@@ -1350,16 +1376,6 @@ class Drill:
             not unsettled,
             "; ".join(unsettled),
         )
-        self.bank_total = total
-        if not self.zone:
-            # Net worth is as of the ledger day; the demo Bridge dates rows at
-            # the next UTC midnight, which no household has reached before
-            # 10:00 UTC, so today's net worth leaves them out until then.
-            self.report.notes.append(
-                "F2 not checked: the demo Bridge dates rows ahead of every household's"
-                " today before 10:00 UTC"
-            )
-            return
         net = Decimal(mcp_call(self.local, self.token, "net_worth")["net_worth"])
         self.report.add(
             "F2",
@@ -1586,7 +1602,7 @@ class Drill:
         command = next(
             (
                 b
-                for b in Guide(FORGOT).blocks.get("get a reset code", [])
+                for b in Guide(FORGOT).blocks.get("get a one-time code", [])
                 if b.startswith("docker compose exec purser purser reset-password ")
             ),
             "",
@@ -1621,12 +1637,12 @@ class Drill:
             and http_json(base + "/auth/me", headers={"Cookie": f"purser_session={before}"})[0]
             == 401
         )
-        between = session_cookie(base, ADMIN_EMAIL, ADMIN_PASSWORD)
+        old_refused = not session_cookie(base, ADMIN_EMAIL, ADMIN_PASSWORD)
         r.add(
             "P3",
-            "the command signs the admin out, and the old password works until the code is used",
-            signed_out and bool(between),
-            f"signed out: {signed_out}; old password still works: {bool(between)}",
+            "the command signs the admin out and ends the old password",
+            signed_out and old_refused,
+            f"signed out: {signed_out}; old password refused: {old_refused}",
         )
 
         with sync_playwright() as pw:
@@ -1636,12 +1652,12 @@ class Drill:
             try:
                 page.goto(base, wait_until="networkidle")
                 page.get_by_role("link", name="Forgot your password?").click()
-                page.get_by_role("heading", name="Forgot your password?").wait_for()
+                page.get_by_role("heading", name="Set your password").wait_for()
                 page.get_by_label("Email", exact=True).fill(ADMIN_EMAIL)
-                page.get_by_label("Reset code", exact=True).fill(code.lower())
+                page.get_by_label("One-time code", exact=True).fill(code.lower())
                 page.get_by_label("New password (8+ characters)").fill(NEW_ADMIN_PASSWORD)
                 page.get_by_label("New password again").fill(NEW_ADMIN_PASSWORD)
-                page.get_by_role("button", name="Set new password", exact=True).click()
+                page.get_by_role("button", name="Set password", exact=True).click()
                 page.get_by_role("link", name="Settings").first.wait_for()
                 r.add(
                     "P4", "the person sets a new password on the reset page and is signed in", True
@@ -1666,14 +1682,11 @@ class Drill:
 
         after = session_cookie(base, ADMIN_EMAIL, NEW_ADMIN_PASSWORD)
         old_refused = not session_cookie(base, ADMIN_EMAIL, ADMIN_PASSWORD)
-        between_ended = (
-            http_json(base + "/auth/me", headers={"Cookie": f"purser_session={between}"})[0] == 401
-        )
         r.add(
             "P5",
-            "the new password signs in, the old one does not, and earlier sessions ended",
-            bool(after) and old_refused and between_ended,
-            f"new: {bool(after)}; old refused: {old_refused}; earlier ended: {between_ended}",
+            "the new password signs in and the old one still does not",
+            bool(after) and old_refused,
+            f"new: {bool(after)}; old refused: {old_refused}",
         )
         token_ok = (
             http_json(base + "/auth/me", headers={"Authorization": f"Bearer {self.token}"})[0]
@@ -1710,6 +1723,35 @@ class Drill:
             NEW_ADMIN_PASSWORD not in transcript and NEW_ADMIN_PASSWORD not in logs,
         )
         r.timings["forgotten password (host command, reset page)"] = time.time() - started
+
+    def journeys(self) -> None:
+        """The usability journeys (#1556, #1580, #1591), at the address the code panel
+        names: the home network's once the guide has set it."""
+        from playwright.sync_api import sync_playwright
+
+        started = time.time()
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch()
+            try:
+                for journeys in (
+                    password_journeys,
+                    favorite_journeys,
+                    payee_journeys,
+                    selection_journeys,
+                    sort_journeys,
+                    # It reads the account's bank transactions.
+                    *(() if self.args.no_feed else (schedule_journeys,)),
+                ):
+                    journeys.run(
+                        browser,
+                        self.lan or self.local,
+                        ADMIN_EMAIL,
+                        NEW_ADMIN_PASSWORD,
+                        self.report.add,
+                    )
+            finally:
+                browser.close()
+        self.report.timings["usability journeys"] = time.time() - started
 
     def secrets(self) -> None:
         env = self.host.sh("cat purser/.env", record=False).out
@@ -2021,6 +2063,7 @@ def main() -> int:
             if not args.no_lan:
                 drill.home_network()
             drill.recover_password()
+            drill.journeys()
             drill.secrets()
     finally:
         report.dump(args.report)

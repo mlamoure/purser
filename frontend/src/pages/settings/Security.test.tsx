@@ -130,6 +130,22 @@ describe("Settings, Security: record the encryption key after setup (#539)", () 
 });
 
 describe("Settings, Security: encryption in plain words (#541)", () => {
+  it("lists what is encrypted one item a line, and says what stays readable (#1598)", async () => {
+    const scopes = ["payee names", "rules' text, payees and notes"];
+    mockApi({
+      "GET /config": ok({ ...CONFIG, encryption: { ...CONFIG.encryption, encrypted_scopes: scopes } }),
+    });
+    const { user } = renderWithProviders(<Security />);
+    await user.click(await screen.findByText("Technical detail"));
+    const list = screen.getByRole("list", { name: "Encrypted in the database" });
+    expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual(scopes);
+    const detail = list.closest("details")!.textContent!.replace(/\s+/g, " ");
+    expect(detail).not.toMatch(/only the numeric/i);
+    for (const readable of ["amounts", "accounts", "budgets", "email addresses", "webhook addresses"]) {
+      expect(detail).toContain(readable);
+    }
+  });
+
   it("says what is encrypted in words and keeps the storage terms in Technical detail", async () => {
     mockApi({ "GET /config": ok({ ...CONFIG, encryption: { ...CONFIG.encryption, key_acknowledged_at: "2026-11-17T12:00:00Z" } }) });
     renderWithProviders(<Security />);
@@ -138,7 +154,7 @@ describe("Settings, Security: encryption in plain words (#541)", () => {
     expect(screen.getByText(/Payee names, descriptions, memos/)).toBeInTheDocument();
     const detail = screen.getByText("Technical detail").closest("details")!;
     expect(detail).toHaveTextContent("abcd1234");
-    expect(detail).toHaveTextContent("readmodel v2 views");
+    expect(detail).toHaveTextContent("reporting views");
     expect(detail).toHaveTextContent("self-check (canary) passed");
     expect(screen.queryByText(/canary check failed/)).not.toBeInTheDocument();
   });

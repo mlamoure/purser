@@ -30,6 +30,7 @@ from purser.admin.auth import (
 from purser.mcp import _registry
 from purser.models import ApiToken, OAuthGrant, User
 from tests.conftest import today
+from tests.people import add_person
 from tests.plaid_fake import plaid_enabled  # noqa: F401 (fixture)
 from tests.test_mcp import _mcp_call, live_server  # noqa: F401 (fixture)
 from tests.test_oauth_grants import (
@@ -139,13 +140,13 @@ def test_a_native_grant_cannot_create_an_admin_or_reset_a_password(
     _refused(
         app.post(
             "/users",
-            json={"email": "second@example.com", "password": "another-long-password"},
+            json={"email": "second@example.com"},
             headers=_bearer(native),
         )
     )
     member = admin_client.post(
         "/users",
-        json={"email": "member@example.com", "password": "member-password-1", "role": "member"},
+        json={"email": "member@example.com", "role": "member"},
     ).json()
     _refused(app.post(f"/users/{member['id']}/password-reset", headers=_bearer(native)))
     _refused(app.put("/config", json={}, headers=_bearer(native)))
@@ -215,7 +216,7 @@ def test_the_browser_still_consents(admin_client: TestClient) -> None:
 
 def test_a_native_member_is_told_about_the_scope_first(admin_client: TestClient) -> None:
     member = {"email": "member@example.com", "password": "member-password-1"}
-    admin_client.post("/users", json={**member, "role": "member"})
+    add_person(**member)
     browser = _browser_sign_in(admin_client.app, **member)
     native = _native(browser)["access_token"]
     refused = _anonymous(admin_client).get("/users", headers=_bearer(native))
@@ -292,7 +293,7 @@ def test_a_native_grant_cannot_change_the_password(admin_client: TestClient) -> 
 def _member_with_devices(admin_client: TestClient) -> tuple[TestClient, str]:
     """A member signed in from a browser and from an app: (browser, app token)."""
     member = {"email": "member@example.com", "password": "member-password-1"}
-    assert admin_client.post("/users", json={**member, "role": "member"}).status_code == 201
+    add_person(**member)
     browser = _browser_sign_in(admin_client.app, **member)
     return browser, _native(browser)["access_token"]
 
@@ -606,11 +607,12 @@ def test_the_mcp_principal_records_the_device(admin_client: TestClient) -> None:
     assert _authenticate(admin_api).may_administer is True  # type: ignore[union-attr]
 
 
-def _approved(browser: TestClient) -> dict[str, Any]:
+def _approved(browser: TestClient, client_id: str = grants.LINUX) -> dict[str, Any]:
     from tests.test_oauth_grants import _exchange, _query
 
     verifier, challenge = _pkce()
-    browser.get("/oauth/authorize", params=_authorize_params(challenge), follow_redirects=False)
+    params = _authorize_params(challenge, client_id=client_id)
+    browser.get("/oauth/authorize", params=params, follow_redirects=False)
     request_id = browser.get("/oauth/authorize/request").json()["request_id"]
     assert request_id
     stale = browser.post(
@@ -621,23 +623,24 @@ def _approved(browser: TestClient) -> dict[str, Any]:
         "/oauth/authorize/request", json={"allow": True, "approve_role_for": request_id}
     )
     code = _query(answer.json()["redirect_to"])["code"]
-    return _exchange(browser, code, verifier).json()
+    return _exchange(browser, code, verifier, client_id=client_id).json()
 
 
+@pytest.mark.parametrize("client_id", [grants.LINUX, grants.MAC])
 def test_approved_admin_role_survives_rotation_but_cannot_consent_from_device(
-    admin_client: TestClient,
+    admin_client: TestClient, client_id: str
 ) -> None:
     from tests.test_oauth_grants import _refresh
 
     app = _anonymous(admin_client)
-    tokens = _approved(admin_client)
+    tokens = _approved(admin_client, client_id)
     headers = _bearer(tokens["access_token"])
     assert app.get("/users", headers=headers).status_code == 200
     assert app.post("/tokens", json={"name": "agent"}, headers=headers).status_code == 201
     app.cookies.set(SESSION_COOKIE, tokens["access_token"])
     assert app.get("/oauth/authorize/request").status_code == 403
     app.cookies.clear()
-    rotated = _refresh(app, tokens["refresh_token"]).json()
+    rotated = _refresh(app, tokens["refresh_token"], client_id).json()
     assert app.get("/users", headers=_bearer(rotated["access_token"])).status_code == 200
 
 

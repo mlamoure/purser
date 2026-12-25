@@ -17,7 +17,10 @@ Purser derives it; nobody passes a date, a sign or a basis:
   own sign (a card is negative when owed, as in the ledger).
 - ``ledger(basis)``: the account's sum over ALL recorded dates on the drift
   check's basis (§7.3) at the moment it was set, so rows the bank dates ahead
-  of the ledger day are counted and there is no day to wait for.
+  of the ledger day are counted and there is no day to wait for. What still
+  waits for its bank row is left out (open manual and entered scheduled
+  transactions, waiting split entries); an entered scheduled transfer's side
+  counts from its bank row (``_bank_anchor_sums``).
 - ``older``: every row that has since arrived dated before the ``horizon``,
   the earliest row the account held when it was set. The starting balance
   stood for exactly those rows, so it gives way by their sum and moves to
@@ -893,8 +896,9 @@ def counted_for_line(
        that moment takes out what it gave up, and each restored after it
        puts back what it took back.
 
-    Fails closed (``StartingBalanceError``, with the remedy: remove the
-    starting balance and set it again, which counts the ledger as it is) when
+    Fails closed (``StartingBalanceError``, with the remedy: set the starting
+    balance again in place with one reset call, which counts the ledger as it
+    is; remove it on a brokerage account, whose one cannot be reset) when
     rule 2 cannot be answered: the line was in the ledger then but no row of
     it written at or before that moment survives (a purge and a replay
     re-landed it), or the current row then was a pending whose amount was

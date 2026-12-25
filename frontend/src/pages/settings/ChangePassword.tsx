@@ -6,8 +6,8 @@ import { meQuery } from "../../lib/me";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import { PASSWORD_MIN_LENGTH } from "../ResetPassword";
 
-/** Change my password (#785), on the Sign-ins tab: the current password and
- * the new one twice. The server ends the person's other sign-ins and keeps
+/** Change my password (#785), on Your account: the current password and the
+ * new one twice. The server ends the person's other sign-ins and keeps
  * this one; API tokens keep working, and the card says so. */
 export default function ChangePassword() {
   const qc = useQueryClient();
@@ -72,7 +72,12 @@ export default function ChangePassword() {
         <Link to="/settings/agents" className="underline">
           API tokens
         </Link>{" "}
-        keep working: revoke any you do not recognize.
+        keep working: revoke any you do not recognize. Never chose a password, or forgot it? An
+        administrator can give you a{" "}
+        <Link to="/reset-password" className="underline">
+          one-time code
+        </Link>
+        .
       </p>
       <form
         className="grid grid-cols-1 gap-4 md:grid-cols-3"

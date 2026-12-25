@@ -211,8 +211,11 @@ amount, payee, description, or category of a posted transaction. For a split,
 open its lines to change the transaction amount or distribute it differently.
 You can correct an existing transaction in a hidden or closed account.
 
+To take a payee off a transaction, clear the field and save. Over the API, send
+`"payee": null` to `PATCH /transactions/{id}`; leave `payee` out to keep it.
+
 Choose **Review edit** (or **Review split edit**) to see the balance changes.
-A description edit keeps an existing settlement. If the edited amount would
+A description edit keeps an existing match. If the edited amount would
 break a match, the preview lists the entries that would be released, including
 any other paycheck covered by the same bank row. **Back to edit** keeps your
 draft. **Remove match and save edit** applies both changes together. After
@@ -230,16 +233,16 @@ Some bank rows should not count at all:
   payment as principal plus interest, the interest row counts it twice.
 
 In its account's register, open the row's **More actions** menu, pick
-**Void…**, choose why (a duplicate
-names the row it repeats: same account and amount, within 7 days; anything
-else that is not "information only" needs a short note), and confirm. The row
-is not deleted. A posted row is corrected to zero, so it stays in the ledger
-as history, every balance counts it once, and no later sync, backfill or
-refetch brings it back. Voided rows are hidden from the register; turn on
+**Void…** and confirm, with a note if you want one. For a duplicate, void one
+copy and leave the other: Purser does not check that the other still counts.
+The row is not deleted. A posted row is corrected to zero, so it stays in the
+ledger as history, every balance counts it once, and no later sync, backfill
+or refetch brings it back. Voided rows are hidden from the register; turn on
 **Show voided** in the register's toolbar to see them, each with a **VOID**
-tag under its payee. **Restore** in the row's **More actions** menu undoes
-the void.
-A voided row settles no bill, whichever row of its history a match names,
+tag under its payee and its note in the tooltip on **Voided**. The row's
+history says who voided it and when, with the note. **Restore** in the row's
+**More actions** menu undoes the void.
+A voided row matches no bill, whichever row of its history a match names,
 and a row a bill's match holds is not voided until you unmatch it. Two voids,
 or two restores, of one row sent at the same moment do it once: the second is
 refused as already voided or already restored.
@@ -247,9 +250,11 @@ refused as already voided or already restored.
 Void only a row that should not exist. A real row in the wrong category is
 recategorized, and a balance that differs from the bank with no wrong row is
 a reconciliation (see [Reconcile an account](../../how-to/reconcile-an-account/)),
-never a void. A transfer, a split, a securities trade's cash and Purser's own
-entries (a starting balance, a balance true-up) are not voided; the refusal
-says what to do instead. A reconciliation adjustment is voided like any row
+never a void. A transfer with a bank row behind it, a split, a securities
+trade's cash and Purser's own entries (a starting balance, a balance true-up)
+are not voided; the refusal says what to do instead. A transfer you, an agent
+or a schedule entered, with no bank row on either side, is voided like any
+row. A reconciliation adjustment is voided like any row
 (see [Reconcile an account](../../how-to/reconcile-an-account/#undo-a-reconciliation)).
 
 A voided pending is listed with **Show voided** on too, and can be restored
@@ -257,23 +262,18 @@ while the bank has not posted it. Voiding a pending never holds back the
 charge the bank later posts: if the bank posts it under the same identity,
 the posted row comes in and counts, the void ends, and Purser says so once
 (`whats_new` and the `transaction.void_posted` event). If that posted row
-should not count either, void it, as a duplicate of the other posted row if
-it is one. If the bank posted the charge under another description, a
-restore names that row instead.
+should not count either, void it too. If the bank posted the charge under
+another description, a restore names that row instead.
 
 If an account's starting balance was set from the bank and a row it counted
 was imported again since (a purge and replay), Purser cannot tell what the
 starting balance counted for it, so the void is refused until you set the
 starting balance again in place: one call, `POST
 /accounts/{id}/starting-balance` with `{"reset": true}` (or the agent's
-`set_starting_balance` with `reset=true`), then void. On an account
-reconciled since, that call changes nothing and says why when it would
-move the reconciled balance.
+`set_starting_balance` with `reset=true`), then void.
 
-Over REST: `POST /transactions/{id}/void` with
-`{"reason": "duplicate", "duplicate_of": "<id>"}` (or `information_only`, or
-`other` with a `note`; `dry_run` checks without writing) and
-`POST /transactions/{id}/restore`. `GET /transactions?include_voided=true`
+Over REST: `POST /transactions/{id}/void` (`note` is optional; `dry_run`
+checks without writing) and `POST /transactions/{id}/restore`. `GET /transactions?include_voided=true`
 lists the voided rows, each with `void`. Each void and restore emits
 `transaction.voided` or `transaction.restored`.
 

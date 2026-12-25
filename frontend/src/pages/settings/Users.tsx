@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useNavigate } from "react-router-dom";
 import { api, errorDetail } from "../../lib/api";
 import { useFormatTimestamp } from "../../lib/clock";
 import { meQuery } from "../../lib/me";
@@ -7,10 +8,18 @@ import { QueryState } from "../../components/QueryState";
 import type { components } from "../../api/schema";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
 import { RowMenu } from "../../components/RowMenu";
+import { Hint } from "../../components/Tooltip";
 import { CopyButton } from "../wizard/CopyButton";
 
 type UserOut = components["schemas"]["UserOut"];
-type ResetIssued = components["schemas"]["PasswordResetIssued"] & { email: string };
+/** A one-time code just issued, for a user just added or for a reset. */
+type IssuedCode = {
+  why: "added" | "reset";
+  email: string;
+  code: string;
+  url: string;
+  expiresAt: string;
+};
 
 /** GET /users (admin scope), shared with the Settings overview. A 403
  * must read as an error, not as "no users". */
@@ -23,34 +32,69 @@ export const usersQuery = {
   },
 };
 
+/** The code to hand over, shown once (#785, #1556): the same panel for a new
+ * user and for a reset, where only what became of the old password differs. */
+function CodePanel({ issued, onDone }: { issued: IssuedCode; onDone: () => void }) {
+  const formatTimestamp = useFormatTimestamp();
+  return (
+    <div role="status" className="mt-4 space-y-2 rounded-md border border-border p-3 text-sm">
+      <p className="font-medium">One-time code for {issued.email}, shown once:</p>
+      <div className="flex flex-wrap items-center gap-2">
+        <code className="text-base tracking-wider">{issued.code}</code>
+        <CopyButton text={issued.code} label="Copy code" />
+      </div>
+      <p>
+        {issued.why === "reset"
+          ? "Their old password no longer works, and they were signed out everywhere."
+          : "They have no password until they use this code."}{" "}
+        Give them this code and this address: <span className="break-all">{issued.url}</span>
+      </p>
+      <p className="text-muted-foreground">
+        There they enter their email, the code and a password of their choice; you never see the
+        password. The code works once, until {formatTimestamp(issued.expiresAt)}. If it expires or
+        gets lost, choose Reset password… on their row for a new one.
+      </p>
+      <Button size="sm" variant="outline" onClick={onDone}>
+        Done
+      </Button>
+    </div>
+  );
+}
+
 export default function Users() {
   const qc = useQueryClient();
+  const navigate = useNavigate();
   const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
   const [role, setRole] = useState("member");
   const [error, setError] = useState<string | null>(null);
   const emailId = useId();
-  const passwordId = useId();
   const roleId = useId();
   const hintId = useId();
 
   const formatTimestamp = useFormatTimestamp();
   const users = useQuery(usersQuery);
-  // Why "Add user" is disabled, so it never disables silently. The server
-  // takes passwords of at least 8 characters (UserCreate).
-  const addHint = !email.trim()
-    ? "Enter an email address."
-    : password.length < 8
-      ? "The password needs at least 8 characters."
-      : null;
+  const [issued, setIssued] = useState<IssuedCode | null>(null);
+  // Why "Add user" is disabled, so it never disables silently.
+  const addHint = !email.trim() ? "Enter an email address." : null;
+  // The answer carries a one-time code (#1556): the new person chooses their
+  // own password with it.
   const create = useMutation({
     mutationFn: async () => {
-      const { error: err } = await api.POST("/users", { body: { email, password, role } });
+      const { data, error: err } = await api.POST("/users", {
+        body: { email, role, sso_only: false },
+      });
       if (err) throw new Error(errorDetail(err));
+      return data!;
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       setEmail("");
-      setPassword("");
+      setIssued({
+        why: "added",
+        email: data.email,
+        code: data.reset_code!,
+        url: data.reset_url!,
+        expiresAt: data.expires_at!,
+      });
       qc.invalidateQueries({ queryKey: ["users"] });
     },
     onError: (e) => setError(e.message),
@@ -68,11 +112,10 @@ export default function Users() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ["users"] }),
     onError: (e) => setUnlinkError(e.message),
   });
-  // A one-time reset code for another user (#785): shown here once, for the
-  // admin to hand over; the person chooses the password on the reset page.
+  // Reset another user's password (#785, #1556): it ends their old password
+  // and answers with a one-time code to hand over, shown here once.
   const me = useQuery({ ...meQuery, enabled: false });
   const myId = (me.data as { user?: { id?: string } } | null | undefined)?.user?.id;
-  const [issued, setIssued] = useState<ResetIssued | null>(null);
   const [resetError, setResetError] = useState<string | null>(null);
   const reset = useMutation({
     mutationFn: async (u: UserOut) => {
@@ -80,7 +123,13 @@ export default function Users() {
         params: { path: { user_id: u.id } },
       });
       if (err) throw new Error(errorDetail(err));
-      return { ...data!, email: u.email };
+      return {
+        why: "reset" as const,
+        email: u.email,
+        code: data!.reset_code,
+        url: data!.reset_url,
+        expiresAt: data!.expires_at,
+      };
     },
     onSuccess: (data) => {
       setIssued(data);
@@ -88,23 +137,10 @@ export default function Users() {
     },
     onError: (e) => setResetError(e.message),
   });
-  const cancelReset = useMutation({
-    mutationFn: async (u: UserOut) => {
-      const { error: err } = await api.DELETE("/users/{user_id}/password-reset", {
-        params: { path: { user_id: u.id } },
-      });
-      if (err) throw new Error(errorDetail(err));
-    },
-    onSuccess: () => {
-      setIssued(null);
-      qc.invalidateQueries({ queryKey: ["users"] });
-    },
-    onError: (e) => setResetError(e.message),
-  });
   const confirmReset = (u: UserOut) => {
     if (
       window.confirm(
-        `Give ${u.email} a one-time reset code? Their browsers are signed out now. Their current password works until they use the code, and their API tokens keep working.`,
+        `Reset the password of ${u.email}? Their old password stops working and they are signed out everywhere, at once. You get a one-time code to give them, and they choose a new password with it. Their API tokens keep working.`,
       )
     ) {
       setResetError(null);
@@ -127,14 +163,13 @@ export default function Users() {
     <div className="space-y-6">
       <Card>
         <CardTitle>Add a user</CardTitle>
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
+        <p className="mb-4 text-sm text-muted-foreground">
+          You get a one-time code to give them. They choose their own password with it.
+        </p>
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           <div className="space-y-1">
             <Label htmlFor={emailId}>Email</Label>
             <Input id={emailId} type="email" value={email} onChange={(e) => setEmail(e.target.value)} />
-          </div>
-          <div className="space-y-1">
-            <Label htmlFor={passwordId}>Password</Label>
-            <Input id={passwordId} type="password" value={password} onChange={(e) => setPassword(e.target.value)} />
           </div>
           <div className="space-y-1">
             <Label htmlFor={roleId}>Role</Label>
@@ -166,6 +201,7 @@ export default function Users() {
           </p>
         )}
         <ErrorText>{error}</ErrorText>
+        {issued?.why === "added" && <CodePanel issued={issued} onDone={() => setIssued(null)} />}
       </Card>
 
       <Card>
@@ -182,9 +218,23 @@ export default function Users() {
                     <Td>{u.email}</Td>
                     <Td><Badge variant={u.role === "admin" ? "green" : "default"}>{u.role}</Badge></Td>
                     <Td className="space-x-1">
-                      {u.has_password && <Badge>password</Badge>}
+                      {/* Until they use their code, no password of theirs works. */}
+                      {u.has_password && !u.password_reset_expires_at && <Badge>password</Badge>}
                       {u.has_oidc && <Badge>oidc</Badge>}
-                      {u.password_reset_expires_at && <Badge variant="amber">reset code out</Badge>}
+                      {u.password_reset_expires_at && (
+                        <Hint
+                          focusable
+                          text={
+                            new Date(u.password_reset_expires_at) <= new Date()
+                              ? "Their last one-time code expired unused. If they cannot sign in, choose Reset password… for a new one."
+                              : `They have a one-time code, which works until ${formatTimestamp(u.password_reset_expires_at)}`
+                          }
+                        >
+                          <Badge variant="amber">
+                            {new Date(u.password_reset_expires_at) <= new Date() ? "code expired" : "code not used yet"}
+                          </Badge>
+                        </Hint>
+                      )}
                     </Td>
                     <Td className="whitespace-nowrap">{formatTimestamp(u.created_at)}</Td>
                     <Td className="text-right">
@@ -192,6 +242,15 @@ export default function Users() {
                       <RowMenu
                         name={u.email}
                         actions={[
+                          ...(u.has_password && u.id === myId
+                            ? [
+                                {
+                                  key: "change-password",
+                                  label: "Change password…",
+                                  onSelect: () => navigate("/settings/account"),
+                                },
+                              ]
+                            : []),
                           ...(u.has_password && u.id !== myId
                             ? [
                                 {
@@ -199,20 +258,6 @@ export default function Users() {
                                   label: "Reset password…",
                                   disabled: reset.isPending,
                                   onSelect: () => confirmReset(u),
-                                },
-                              ]
-                            : []),
-                          ...(u.password_reset_expires_at
-                            ? [
-                                {
-                                  key: "cancel-reset",
-                                  label: "Cancel reset code",
-                                  hint: `The code works until ${formatTimestamp(u.password_reset_expires_at)}`,
-                                  disabled: cancelReset.isPending,
-                                  onSelect: () => {
-                                    setResetError(null);
-                                    cancelReset.mutate(u);
-                                  },
                                 },
                               ]
                             : []),
@@ -239,23 +284,7 @@ export default function Users() {
         </QueryState>
         <ErrorText>{unlinkError}</ErrorText>
         <ErrorText>{resetError}</ErrorText>
-        {issued && (
-          <div role="status" className="mt-4 space-y-2 rounded-md border border-border p-3 text-sm">
-            <p className="font-medium">Reset code for {issued.email}, shown once:</p>
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="text-base tracking-wider">{issued.reset_code}</code>
-              <CopyButton text={issued.reset_code} label="Copy code" />
-            </div>
-            <p className="text-muted-foreground">
-              Give it to them with this address: <span className="break-all">{issued.reset_url}</span>.
-              They enter their email, the code and a new password there; you never see the password.
-              The code works once, until {formatTimestamp(issued.expires_at)}.
-            </p>
-            <Button size="sm" variant="outline" onClick={() => setIssued(null)}>
-              Done
-            </Button>
-          </div>
-        )}
+        {issued?.why === "reset" && <CodePanel issued={issued} onDone={() => setIssued(null)} />}
       </Card>
     </div>
   );

@@ -80,7 +80,7 @@ Problems:
   bank rows that could have paid it, best first; when the right one is not
   there, call it again with `days` = the answer's `wider_days`. Show the
   user the row's payee, date and amount beside the bill's, and on their say
-  call `match(expected_id, posted_id)`: it settles the bill however late the
+  call `match(expected_id, posted_id)`: it matches the bill however late the
   row or different its amount. With no bank feed it is "Mark paid" ("Mark
   received", "Record transfer"): ask what was paid and when, then
   `settle_expected(transaction_id, amount, date)`. "Change expected date"
@@ -88,13 +88,14 @@ Problems:
   leaves the series; "Skip this payment" is "not this month" for an
   occurrence of a series, "Cancel planned payment" drops a one-time one;
   "Remind me tomorrow" (`remind_tomorrow`) only takes it off this list until
-  the next day. A bill settled since you read the list is refused, saying
-  what settled it: tell the user and read the list again.
+  the next day. A bill no longer open is refused, saying
+  what happened to it: tell the user and read the list again.
 - **Unmatched entries** (`unmatched_entries`): a purchase the user recorded
   after the fact, or a scheduled transaction entered on its due date, that
   no bank row has matched, listed only 7 days past it (the household's
-  entry match window, 5 days unless changed, plus 2). For a purchase
-  nothing is owed; for a scheduled one, ask whether it was paid, paid from
+  entry match window, 5 days unless changed, plus 2). A transfer recorded
+  as pending is listed from the day after its date. For a purchase or a
+  transfer nothing is owed; for a scheduled one, ask whether it was paid, paid from
   another account or came in at another amount. "Find transaction" works like "Find payment": a tip or a typo
   usually explains why the amounts differ. To correct the entry itself,
   offer its `url`.
@@ -105,8 +106,7 @@ Problems:
   (`accept_reconciliation_adjustment(transaction_id, note)`), when the user
   says it is right as it is. When the user has since recorded the rows it
   stood for, or the reconciliation was a mistake, it is voided like any row
-  (`void_transaction(transaction_id, reason="other", note=...)`): that undoes
-  the reconciliation.
+  (`void_transaction(transaction_id)`): that undoes the reconciliation.
 - **Bank sign changes** (`sign_changes`, kind `sign_change`): the bank sent
   again, with the opposite sign, transactions Purser already had, so it may
   have changed how it signs amounts on that account and new ones may be
@@ -227,9 +227,10 @@ Recommendations (optional; offer, never press):
 
 Done for you:
 
-- **Confirmed automatically** (`confirmed_automatically`): bank rows a
-  schedule's amount match settled on its own in the last 7 days, with their
-  `variance`. Nothing to decide and no buttons; mention a difference that
+- **Confirmed automatically** (`confirmed_automatically`): scheduled
+  transactions matched on their own in the last 7 days at another amount than
+  the scheduled one, with their `variance`, and bank rows matched on their own
+  to a split's line. Nothing to decide and no buttons; mention a difference that
   looks wrong and give its `url` (sending it back to review is done in the
   Purser UI).
 
@@ -250,11 +251,11 @@ it). That is a void, not a category:
 
 - **Void** when the row should not exist. Find the row it repeats with
   `search_transactions` on that account, confirm with the user, then
-  `void_transaction(transaction_id, reason="duplicate",
-  duplicate_of=<the row it repeats>)` (same account and amount, within 7
-  days). An information-only row is `reason="information_only"`; anything
-  else is `reason="other"` with a `note` saying why. The row stays in the
-  ledger as history, counts zero, and no sync brings it back.
+  `void_transaction(transaction_id)`, with a `note` if one helps. Void one
+  copy only: Purser does not check that the other still counts, and a posted
+  row beside a pending one of the same amount is usually that charge posting
+  (the next sync pairs them, so void neither). The row stays in the ledger as
+  history, counts zero, and no sync brings it back.
 - **Recategorize** when the row is real but filed wrong
   (`update_transaction(transaction_id, category=<path>)`). A row in the
   wrong category is never voided.

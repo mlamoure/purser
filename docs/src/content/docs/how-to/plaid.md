@@ -90,13 +90,14 @@ client ID shows as a sync error until the right keys are back.
 Each account shows the institution's name for it and, beside it, the last
 characters of its account number as Plaid states them (for example
 "Example IRA · ending 3C45"), so you can tell two accounts with the same name
-apart while you map them. Those characters appear only there, on this page in
-your own browser sign-in: they are never part of the account's name, the
+apart while you map them. Those characters appear only there, to an
+administrator signed in to Purser in the browser or in an app with
+[device permissions](../../explanation/security/#device-permissions): they are never part of the account's name, the
 proposed Purser name or path, or anything an API token or an agent reads.
 
 After mapping, every scheduled sync brings the holdings and balances.
 **Sync now** on an account page syncs the whole link: every account at that
-bank login; bills and categories settle shortly after it answers (see
+bank login; bills are matched and categories set shortly after it answers (see
 [Sync now](../simplefin/#sync-now), which works the same for both
 providers).
 

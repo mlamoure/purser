@@ -2,8 +2,9 @@ import { Pickable } from "../../agent-ui/Pickable";
 import { AgentLiveTag, PreviousValue } from "../../agent-ui/LiveRow";
 import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
 /* The register's header (#124, restyled in #824): a breadcrumb, the type's
- * icon (which names the type on hover, #1489) and the name, then labelled
- * fields saying what is set (#1489, decision 415; #1186, decision 229):
+ * icon (which names the type on hover, #1489), the name and its favorite star
+ * (#1580, decision 428), then labelled fields saying what is set (#1489,
+ * decision 415; #1186, decision 229):
  * Synced through and Last synced, or Entered by hand for an account no feed
  * fills, a brokerage account's Holdings from, a minimum balance, a card's
  * statement closing day; with "Sync now" beside them and the sync's result
@@ -17,7 +18,7 @@ import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronDown } from "lucide-react";
+import { ChevronDown, Star } from "lucide-react";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
@@ -44,6 +45,7 @@ import { LoanTermsForm } from "../loans/LoanTermsForm";
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu";
 import { QueryState } from "../QueryState";
 import { SyncNowButton, SyncResult, connectionScope, connectionsQuery, isLive, useSyncNow } from "../SyncNow";
+import { Hint } from "../Tooltip";
 import { Badge, Button, Card, ErrorText, Input } from "../ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -66,6 +68,28 @@ function useFeedConnection(account: AccountOut | undefined) {
   const connections = useQuery({ ...connectionsQuery, enabled: !!connectionId });
   if (!connectionId) return null;
   return connections.data?.find((c) => c.id === connectionId) ?? null;
+}
+
+/** Beside the account's name: makes it a favorite, or stops (#1580). As tall
+ * as the name's line, so the header keeps its height. */
+function FavoriteButton({ favorite, onChange }: { favorite: boolean; onChange: (favorite: boolean) => void }) {
+  const name = favorite ? "Remove from favorites" : "Add to favorites";
+  return (
+    <Hint text={name} announced>
+      <button
+        type="button"
+        aria-label={name}
+        aria-pressed={favorite}
+        onClick={() => onChange(!favorite)}
+        className={cn(
+          "flex h-8 w-8 shrink-0 items-center justify-center rounded-md hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          favorite ? "text-primary" : "text-muted-foreground hover:text-foreground",
+        )}
+      >
+        <Star aria-hidden="true" focusable="false" fill={favorite ? "currentColor" : "none"} className="h-5 w-5" />
+      </button>
+    </Hint>
+  );
 }
 
 export function AccountHeader({
@@ -127,6 +151,7 @@ export function AccountHeader({
     name: account?.name,
     closed: account?.closed_at ? "closed" : null,
     hidden: account?.hidden_at ? "hidden" : null,
+    favorite: account?.favorite_at ? "favorite" : null,
     balance: account && !balanceSummary ? formatMoney(account.balance, { currency: account.currency }) : null,
   };
   const highlight = useLiveHighlight("account", account?.id, fields, panels);
@@ -213,8 +238,9 @@ export function AccountHeader({
       </nav>
       <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
         <div className="min-w-0 flex-1 basis-72 space-y-1">
+          <div className="flex items-start gap-1">
           <Pickable anchor={{ kind: "account", account_id: account.id }} label={`Account · ${account.name}`}>
-          <h1 className="flex flex-wrap items-center gap-2 text-2xl font-semibold tracking-tight">
+          <h1 className="flex min-w-0 flex-wrap items-center gap-2 text-2xl font-semibold tracking-tight">
             <span className="flex text-muted-foreground">
               <TypeIcon type={account.type} kind={account.asset?.kind} className="h-5 w-5" />
             </span>
@@ -224,6 +250,8 @@ export function AccountHeader({
             {closed && <Badge variant="amber">closed</Badge>}
           </h1>
           </Pickable>
+          <FavoriteButton favorite={!!account.favorite_at} onChange={(favorite) => patch.mutate({ favorite })} />
+          </div>
           {brokerage && (
             <p className="flex flex-wrap gap-1.5">
               <Badge>{investmentKindLabel(account.investment_kind)}</Badge>

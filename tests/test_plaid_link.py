@@ -3,7 +3,7 @@ through the REST API.
 
 No test reaches Plaid: ``tests/plaid_fake.py`` answers every call. Covered:
 the keys are write-only and take admin scope, a sign-in or a token, while
-every link route needs a browser sign-in (decision 206); the link state
+every link route needs a person's sign-in (decision 206); the link state
 machine (confirm first, waiting, linked, exited, expired, failed exchange,
 the same login twice); a repair never exchanges; removal; and no key,
 token or hosted URL in any log line, audit row, event or response that is
@@ -34,7 +34,10 @@ from purser.models import (
 )
 from tests import plaid_fake as fake
 from tests.conftest import today
+from tests.people import add_person
 from tests.plaid_fake import plaid_enabled  # noqa: F401 (fixture)
+from tests.test_browser_grant import _approved, _member_with_devices
+from tests.test_oauth_grants import _bearer, _signed_in
 
 pytestmark = pytest.mark.usefixtures("plaid_enabled")
 
@@ -81,11 +84,13 @@ def link_one(client: TestClient) -> str:
     return polled["connection_id"]
 
 
-class TestMaskOnlyInTheBrowser:
-    def test_discovery_shows_the_mask_to_a_browser_sign_in_only(self, keyed: TestClient) -> None:
+class TestMaskOnlyForAnAdministratorsSignIn:
+    def test_discovery_shows_the_mask_to_a_sign_in_never_to_a_token(
+        self, keyed: TestClient
+    ) -> None:
         """Plaid's mask (#961) tells two accounts with one name apart while
-        an administrator maps them in the browser. No API token gets it, an
-        admin one included, and no name carries it."""
+        an administrator maps them. No API token gets it, an admin one
+        included, and no name carries it."""
         connection_id = link_one(keyed)
         browser = {
             d["external_id"]: d
@@ -102,6 +107,40 @@ class TestMaskOnlyInTheBrowser:
         inventory = keyed.get("/connections/inventory", headers=headers)
         assert inventory.status_code == 200
         assert fake.mask_leaks(inventory.text, ids=False) == []
+
+    def test_a_native_app_gets_the_mask_when_its_person_approved_it_as_administrator(
+        self, keyed: TestClient
+    ) -> None:
+        """A device approved for an administrator's role maps accounts like the
+        browser (decisions 420 and 438). Without that approval, or for a
+        member, it cannot read the list at all."""
+        url = f"/connections/{link_one(keyed)}/discovered"
+        app = TestClient(keyed.app)  # the native app's own HTTP client: no cookie
+        approved = app.get(url, headers=_bearer(_approved(keyed)["access_token"]))
+        assert approved.status_code == 200, approved.text
+        masks = {d["external_id"]: d["mask"] for d in approved.json()}
+        assert masks["acct-ira"] == fake.IRA_MASK
+        assert masks["acct-401k"] == fake.K401_MASK
+
+        member, _ = _member_with_devices(keyed)
+        for tokens in (_signed_in(keyed), _approved(member)):
+            refused = app.get(url, headers=_bearer(tokens["access_token"]))
+            assert refused.status_code == 403, refused.text
+            assert fake.mask_leaks(refused.text, ids=False) == []
+
+    @pytest.mark.parametrize("scopes", [["read"], ["read", "write"], ["admin"]])
+    def test_an_api_token_never_gets_the_mask(self, keyed: TestClient, scopes: list[str]) -> None:
+        connection_id = link_one(keyed)
+        minted = keyed.post("/tokens", json={"name": "agent", "scopes": scopes}).json()
+        answer = TestClient(keyed.app).get(
+            f"/connections/{connection_id}/discovered", headers=_bearer(minted["token"])
+        )
+        if "admin" in scopes:
+            assert answer.status_code == 200, answer.text
+            assert {d["mask"] for d in answer.json()} == {None}
+        else:
+            assert answer.status_code == 403, answer.text
+        assert fake.mask_leaks(answer.text, ids=False) == []
 
     def test_keys_a_header_cannot_carry_are_refused(self, keyed: TestClient) -> None:
         resp = keyed.put("/plaid/keys", json={**KEYS_BODY, "secret": "s\u00e9cret-value"})
@@ -188,7 +227,7 @@ class TestKeys:
         agent = {"Authorization": f"Bearer {minted.json()['token']}"}
         reader = keyed.post("/tokens", json={"name": "reader", "scopes": ["read"]})
         read_only = {"Authorization": f"Bearer {reader.json()['token']}"}
-        assert keyed.post("/users", json=MEMBER).status_code == 201
+        add_person(**MEMBER)
         calls = len(plaid.calls)
         with _second_client(keyed) as member, _second_client(keyed) as script:
             assert member.post("/auth/login", json=MEMBER).status_code == 200

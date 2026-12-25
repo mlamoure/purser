@@ -680,13 +680,13 @@ class TestOverrides:
         being asked (decision 46). An overridden row is not one of those: it
         carries no ``transaction.categorize`` audit row, like any row that
         kept its file's category."""
-        from purser import rules
+        from purser import hand_entries
         from purser.models import Transaction
 
         _commit(client, _qif(ROWS), [_grocer()])
         with Session(migrated_engine) as s:
-            ids = list(s.execute(select(Transaction.id)).scalars())
-            assert rules._automation_categorized(s, ids) == set()
+            rows = list(s.execute(select(Transaction)).scalars())
+            assert hand_entries.set_by_automation(s, rows) == set()
 
     def test_the_preview_writes_nothing_and_echoes_no_payee(
         self, seeded: None, client: TestClient, migrated_engine: Engine

@@ -226,7 +226,7 @@ def _convert_split_backing() -> None:
     """Split lines still backed the old way become merges (#1042, A9): after
     the migrations, before serving, so nothing reads them half-converted.
     Never stops the start: a failure leaves the lines as they were (logged;
-    Needs attention lists them; the daily pass retries)."""
+    the next start tries again)."""
     from purser import merges
 
     merges.convert_pending()
@@ -515,29 +515,22 @@ def worker() -> None:
 @app.command("reset-password")
 def reset_password(
     email: Annotated[str, typer.Argument(help="The email of the user who forgot the password.")],
-    cancel: Annotated[
-        bool,
-        typer.Option(
-            "--cancel",
-            help="Withdraw the account's outstanding reset code instead of issuing one.",
-        ),
-    ] = False,
 ) -> None:
-    """Print a one-time code that lets this user choose a new password.
+    """End this user's password and print a one-time code to choose a new one.
 
     For a person who cannot sign in, a sole administrator included (#785,
-    decision 164). Run it where Purser runs: `docker compose exec purser
+    decisions 164 and 423). Run it where Purser runs: `docker compose exec purser
     purser reset-password you@example.com`. The person enters their email,
     the code and a new password on Purser's reset page; nobody types or sees
-    the password here. The code works once, for one hour. The user's browser
-    sign-ins end now; the current password works until the code is used, and
-    API tokens keep working. Audited as `user.password_reset_issued`. The
-    code is printed here only: never logged, never in the audit log.
-    Whoever can run this controls the installation already.
+    the password here. The code works once, for one hour. The user's sign-ins
+    and their old password end now, for good; API tokens keep working.
+    Audited as `user.password_reset_issued`. The code is printed here only:
+    never logged, never in the audit log. Whoever can run this controls the
+    installation already.
 
-    While a code from this command is outstanding, Purser's web app and API
-    can neither withdraw nor replace it, whoever asks (#870): run the command
-    again to replace it, or with `--cancel` to withdraw it.
+    Run the command again to replace a code that expired or got lost. While a
+    code from this command is outstanding, Purser's web app and API cannot
+    replace it, whoever asks (#870).
     """
     _require_encryption_key()
     configure_logging(get_settings().log_level, stderr=True)
@@ -545,7 +538,7 @@ def reset_password(
 
     from purser.admin.password import reset_password_command
 
-    raise typer.Exit(reset_password_command(email, cancel=cancel))
+    raise typer.Exit(reset_password_command(email))
 
 
 @app.command("import-quicken")
@@ -789,7 +782,7 @@ def rederive_feed_basis(
 
 
 merges_app = typer.Typer(
-    help="Split entries settled by bank rows (#1042): the upgrade's conversion of split backing.",
+    help="Split entries matched to bank rows (#1042): the upgrade's conversion of split backing.",
     pretty_exceptions_show_locals=False,
 )
 app.add_typer(merges_app, name="merges")
@@ -803,8 +796,8 @@ def merges_preflight() -> None:
     so the counts are exactly what the upgrade will do; lines it cannot
     convert are listed as kept, with the reason (closed_account,
     backing_changed, error). On an upgraded database it reports the lines
-    still in the old model. Changes nothing; never migrates. Retired with the
-    conversion in the release after the one that ships merges (decision 221)."""
+    still in the old model. Changes nothing; never migrates. This command may
+    be removed in a later release."""
     _require_encryption_key()
     configure_logging(get_settings().log_level, stderr=True)
     import json
@@ -838,7 +831,7 @@ def purge_retired_rows(
         list[str] | None,
         typer.Option(
             "--row",
-            help="A hand-entered or imported row to purge, by the id of any row of its "
+            help="A manual transaction or imported row to purge, by the id of any row of its "
             "correction chain (repeatable): an old-form opening balance, a patch row.",
         ),
     ] = None,
@@ -879,7 +872,7 @@ def purge_retired_rows(
         typer.Option("--apply", "--yes", help="Execute the purge (default is a dry run)."),
     ] = False,
 ) -> None:
-    """Remove an import batch or hand-entered rows, with everything derived from them.
+    """Remove an import batch or manual transactions, with everything derived from them.
 
     For rows no feed can rebuild (issues #284, #846, #847): an import's
     creation batch (QIF, CSV, Quicken, or a retired ingest's), or rows a person

@@ -22,7 +22,7 @@ how-tos cost nothing in a conversation that does not use them.
 | `bills-and-card-statements` | Bill emails, bills that vary on purpose (confirm within a tolerance), card statement emails, low-balance warnings |
 | `brokerage-holdings` | Reading holdings, pricing a fund the feed sends with no value, marking buy and sell rows, and holdings entered in Purser: positions, purchases, sales, stock splits, tax lots, equity awards |
 | `hand-valued-assets` | A house or a car: value changes, setting a value from an appraisal, money put in, linked loans, a sale or write-off |
-| `splits-and-paychecks` | Splitting a paycheck or a mixed purchase, settling an account line with that account's bank row, merging one row with several paychecks' lines, "split like last time" |
+| `splits-and-paychecks` | Splitting a paycheck or a mixed purchase, matching an account line to that account's bank row, merging one row with several paychecks' lines, "split like last time" |
 
 What every session needs whatever the task (write or propose, privacy per
 call, amounts as decimal strings, never adding rows up yourself, the bank

@@ -113,7 +113,7 @@ class CashAlreadyRecorded(LedgerError):
         if match is not None:
             # The link would be refused while the bank line settles a bill.
             ways += (
-                f". That row's bank line settles expected {match.expected_id}: "
+                f". That row's bank line has a match with expected {match.expected_id}: "
                 f"{match_remedy(match)} before linking it"
             )
         super().__init__(f"{found}; {ways}")
@@ -689,8 +689,8 @@ def link(
     match = live_match_on_chain(session, tx)
     if match is not None:
         raise LedgerError(
-            f"transaction {tx.id} settles expected {match.expected_id} (a bill or a deposit "
-            "the matcher paired its bank line with), and sale cash never settles a bill: "
+            f"transaction {tx.id} has a match with expected {match.expected_id} (a bill or a "
+            "deposit the matcher paired its bank line with), and sale cash never matches a bill: "
             f"{match_remedy(match)} first if it is this trade's cash"
         )
     return ledger.reverse_and_replace_with_specs(

@@ -169,6 +169,8 @@ def _vanished_lines(
     #282): the bank dropped them. A dropped hold is routine; a dropped refund or
     a charge that later posts under another amount is worth a look, so every one
     is counted and those above the materiality bar are itemized, largest first.
+    A pending whose posted row came in a later fetch is left out (#1595); a
+    transfer to review stays, since the posted row does not rebuild it.
     """
     ids = [e.entity_id for e in event_rows if e.entity_id is not None]
     txs = (
@@ -186,6 +188,13 @@ def _vanished_lines(
         if ids
         else {}
     )
+    event_rows = [
+        event
+        for event in event_rows
+        if (event.payload or {}).get("transfer_account_id")
+        or (tx := txs.get(event.entity_id) if event.entity_id else None) is None
+        or tx.superseded_by is None
+    ]
     notable: list[tuple[Decimal, dict[str, Any]]] = []
     for event in event_rows:
         tx = txs.get(event.entity_id) if event.entity_id else None

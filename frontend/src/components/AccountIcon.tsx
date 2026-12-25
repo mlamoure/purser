@@ -16,6 +16,7 @@ import {
   Palette,
   PiggyBank,
   Sailboat,
+  Star,
   Wallet,
   Wrench,
 } from "lucide-react";
@@ -120,5 +121,16 @@ export function TypeIcon({
         <AccountIcon type={type} kind={kind} className={className} />
       </span>
     </Hint>
+  );
+}
+
+/** The small star in front of a favorite's name wherever accounts are listed
+ * by group (#1580, decision 428); a screen reader hears "Favorite". */
+export function FavoriteMark() {
+  return (
+    <>
+      <Star aria-hidden="true" focusable="false" fill="currentColor" className="h-3 w-3 shrink-0 text-primary" />
+      <span className="sr-only">Favorite,</span>{" "}
+    </>
   );
 }

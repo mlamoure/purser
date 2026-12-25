@@ -222,15 +222,40 @@ def test_original_survives_override_pause_resume(seeded: None, client: TestClien
         allow_infinity=False,
     )
 )
-def test_direction_and_ambiguity_are_hard_matching_invariants(amount: Decimal) -> None:
+def test_direction_is_a_hard_matching_invariant(amount: Decimal) -> None:
     expected = matching.MatchInput(uuid.uuid4(), date(2026, 11, 15), -amount, "example")
     refund = matching.MatchInput(uuid.uuid4(), expected.date, amount, "example")
-    assert matching.score(expected, refund).tier == matching.Tier.NONE
-    candidates = [
-        matching.MatchInput(uuid.uuid4(), expected.date, -amount, "example") for _ in range(2)
+    payment = matching.MatchInput(uuid.uuid4(), expected.date, -amount, "example")
+    assert not matching.compatible(expected, refund)
+    assert matching.compatible(expected, payment)
+
+
+@pytest.mark.parametrize("copies", [1, 2])
+@pytest.mark.parametrize("amount", ["-0.01", "-100.00", "-100000.00"])
+def test_two_payments_alike_are_never_decided_between(
+    seeded: None, client: TestClient, migrated_engine: Engine, amount: str, copies: int
+) -> None:
+    """At any amount: one payment that fits is the occurrence's, and of two
+    alike neither is until a person says which."""
+    create(client, amount=amount, date_mode="fixed")
+    for _ in range(copies):
+        _imported(
+            client,
+            migrated_engine,
+            "assets.checking",
+            amount,
+            today(),
+            payee="Example landscaping",
+        )
+    for _ in range(2):
+        assert client.post("/matching/run").status_code == 200
+    with migrated_engine.connect() as conn:
+        found = conn.execute(
+            text("SELECT state, review_reason FROM matches WHERE state <> 'rejected'")
+        ).all()
+    assert [tuple(row) for row in found] == [
+        ("confirmed", None) if copies == 1 else ("proposed", "ambiguous")
     ]
-    best = matching.best_match(expected, candidates)
-    assert best is not None and best.tier == matching.Tier.PROPOSED
 
 
 def test_card_statement_and_actual_keep_original_on_both_perspectives(

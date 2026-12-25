@@ -87,7 +87,7 @@ def test_a_line_the_last_pass_cannot_convert_is_kept(
     assert merges.waiting_entries(db_session, account_ids=[book.plan.id]) == []
     assert merges.held_for_waiting(db_session, book.plan, today()) == (D("0.00"), 0)
     assert split_backing.settle_arrivals(db_session) == 0
-    with pytest.raises(merges.MergeError, match="settled the old way"):
+    with pytest.raises(merges.MergeError, match="matched the old way"):
         merges.merge(
             db_session,
             entries=[merges.EntryRef(head.id, entry.line)],

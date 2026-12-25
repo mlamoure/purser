@@ -3,8 +3,8 @@
 
 A suggestion is a *typed draft* of a target object plus the state the target
 must not carry: evidence, confidence, a stable fingerprint, snooze, a scoped
-rejection, and what accepting it produced. Two kinds, each with its own draft
-type and its own apply:
+rejection, and what accepting it produced. The kinds (``KINDS``), each with its
+own draft type and its own apply:
 
 - ``schedule`` — a :class:`ScheduleDraft`; accept creates the schedule
   (active, materialized).
@@ -31,6 +31,13 @@ type and its own apply:
   ``splits.split_transaction`` (``edit_then_accept`` with edited ``lines``);
   reject is remembered. A card whose row stopped being a plain bank row (split,
   linked, voided) is ``withdrawn``.
+- ``trade_rule`` (#591, decision 119) — a :class:`TradeRuleDraft`: after a row
+  is marked as a securities trade, a categorize rule that would mark the rows
+  like it on that account. Accept creates the rule as a draft; activating it is
+  a separate act.
+- ``sign_change`` (#638, decision 165) — a notice, not a draft: the bank sent
+  rows again with the opposite sign. Accept and reject both only acknowledge
+  it, and each original is reported once.
 - ``split_backing`` (#627, decision 180; #1042, decision 185) — a
   :class:`SplitBackingDraft`: a bank row (or one day's rows from one fetch)
   that may settle a split entry (a split's waiting ``[Account]`` line).
@@ -61,7 +68,7 @@ one row.
 import hashlib
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_value_type
@@ -166,6 +173,16 @@ class SuggestionWithdrawn(SuggestionError):
     answering 422 — the card must not stay in the inbox for another try."""
 
 
+class DraftBankText(BaseModel):
+    """One bank text of a proposed schedule (#1622), as ``payee_match_texts``
+    takes it."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    anywhere: bool = False
+
+
 class ScheduleDraft(BaseModel):
     """The typed draft a schedule suggestion carries — exactly the arguments
     ``create_schedule`` takes, so accepting is a pure apply. Versioned so a
@@ -196,10 +213,10 @@ class ScheduleDraft(BaseModel):
     amount_match: Literal["exact", "within", "any"] | None = None
     within_amount: Decimal | None = None
     within_percent: Decimal | None = None
-    # Decision 224: the bank payee rule a proposal was sent with; none means
+    # Decision 224: the bank-text rule a proposal was sent with; none means
     # automatic.
     payee_match: Literal["equals", "contains"] | None = None
-    payee_match_text: str | None = Field(default=None, max_length=200)
+    payee_match_texts: list[DraftBankText] | None = None
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
@@ -698,6 +715,7 @@ def _create(
     detector_version: int,
     actor_token_id: uuid.UUID | None,
     event_payload: dict[str, Any],
+    announce: bool = True,
 ) -> Suggestion:
     """A new open row, its audit row and its ``suggestion.created`` event —
     or, when another session created the fingerprint first, that row
@@ -717,6 +735,7 @@ def _create(
         detector_version=detector_version,
         actor_token_id=actor_token_id,
         event_payload=event_payload,
+        announce=announce,
     )
     return row
 
@@ -737,6 +756,7 @@ def _create_once(
     detector_version: int,
     actor_token_id: uuid.UUID | None,
     event_payload: dict[str, Any],
+    announce: bool = True,
 ) -> tuple[Suggestion, bool]:
     """``(row, True)`` for a new open row, with its audit row and its
     ``suggestion.created`` event; ``(existing, False)`` when another session
@@ -793,6 +813,8 @@ def _create_once(
             "confidence": str(confidence) if confidence is not None else None,
         },
     )
+    if not announce:
+        return row, True
     events.emit(
         session,
         type_="suggestion.created",
@@ -1280,7 +1302,7 @@ def draft_from_create_args(
     within_amount: Decimal | None = None,
     within_percent: Decimal | None = None,
     payee_match: str | None = None,
-    payee_match_text: str | None = None,
+    payee_match_texts: list[dict[str, Any]] | None = None,
 ) -> tuple[ScheduleDraft, Account, Account | None]:
     """The ``propose=True`` path of ``create_schedule``: the same validation
     the direct path runs, captured as a draft instead of a row."""
@@ -1310,7 +1332,7 @@ def draft_from_create_args(
             within_amount=within_amount,
             within_percent=within_percent,
             payee_match=payee_match,
-            payee_match_text=payee_match_text,
+            payee_match_texts=payee_match_texts,
         )
     except ValidationError as exc:
         raise SuggestionError(f"invalid schedule draft: {exc.errors()[0]['msg']}") from exc
@@ -1458,6 +1480,38 @@ def rejected_bank_rows(session: Session, expected: Transaction) -> set[uuid.UUID
         )
     ).scalars()
     return {uuid.UUID(fp[len(prefix) :]) for fp in fingerprints}
+
+
+def forget_rejections(
+    session: Session,
+    expected: Transaction,
+    bank_rows: Collection[uuid.UUID],
+    *,
+    actor_token_id: uuid.UUID,
+) -> None:
+    """Drop the rejection of ``expected`` with each of ``bank_rows``: a
+    person decided the pair otherwise since. A forgotten card is
+    ``withdrawn``, so the pair can have an open card again."""
+    prefix = _match_slot_prefix(expected)
+    for row in session.scalars(
+        select(Suggestion).where(
+            Suggestion.kind == KIND_MATCH,
+            Suggestion.status == STATUS_REJECTED,
+            Suggestion.fingerprint.in_(f"{prefix}{row_id}" for row_id in bank_rows),
+        )
+    ).all():
+        row.status = STATUS_WITHDRAWN
+        row.updated_at = datetime.now(UTC)
+        session.flush()
+        audit.record(
+            session,
+            actor_token_id=actor_token_id,
+            action="suggestion.forget_rejection",
+            entity_type="suggestion",
+            entity_id=row.id,
+            before={"status": STATUS_REJECTED},
+            after={"status": STATUS_WITHDRAWN},
+        )
 
 
 def _match_rows(session: Session, match: Match) -> tuple[Transaction, Transaction] | None:
@@ -1683,6 +1737,7 @@ def _close_match_card(
     match: Match,
     actor_token_id: uuid.UUID | None,
     reason: str,
+    announce: bool = True,
 ) -> None:
     """Close a match card because its proposal closed outside the card: a
     token's confirm or reject in the register (or ``match``), or a system
@@ -1695,6 +1750,7 @@ def _close_match_card(
         reason=reason,
         result=("match", match.id),
         withdraw_context={"match_id": str(match.id)},
+        announce=announce,
     )
 
 
@@ -1715,6 +1771,7 @@ def _close_card(
     reason: str,
     result: tuple[str, uuid.UUID] | None = None,
     withdraw_context: dict[str, str] | None = None,
+    announce: bool = True,
 ) -> bool:
     """Close a mirror card (match, transfer_pair) because what it mirrors
     was decided outside the card or went away: ``accepted`` records
@@ -1725,7 +1782,8 @@ def _close_card(
     A system close (``withdrawn``, or ``accepted`` because what the card
     mirrors was decided elsewhere) applies only to a card still open under
     its row lock (``_still_open``): a person's decision committed meanwhile
-    stands. Returns whether the card was closed."""
+    stands. Returns whether the card was closed. ``announce`` is off for a
+    card that never was open: no event says it was."""
     if status in (STATUS_WITHDRAWN, STATUS_ACCEPTED) and not _still_open(session, row):
         return False
     before = {"status": row.status}
@@ -1766,6 +1824,8 @@ def _close_card(
             "result_entity_id": str(row.result_entity_id) if row.result_entity_id else None,
         },
     )
+    if not announce:
+        return True
     events.emit(
         session,
         type_="suggestion.decided",
@@ -1800,7 +1860,7 @@ def on_proposal_closed(
 
     A rejection is remembered even when the proposal never had a card (a
     held transfer leg, or a proposal made before the sweep ran): the card is
-    written straight to ``rejected``."""
+    written straight to ``rejected``, with no event, since nothing was open."""
     if outcome not in (STATUS_ACCEPTED, STATUS_REJECTED, STATUS_WITHDRAWN):
         raise ValueError(f"unknown proposal outcome {outcome}")
     loaded = _match_rows(session, match)
@@ -1813,6 +1873,7 @@ def on_proposal_closed(
     ).scalar_one_or_none()
     if row is not None and row.id == via_suggestion:
         return
+    had_card = row is not None
     if outcome == STATUS_REJECTED:
         if row is None:
             parts = _match_card(session, match, expected, posted)
@@ -1839,13 +1900,20 @@ def on_proposal_closed(
                     "expected_date": draft.expected_date.isoformat(),
                     "posted_amount": str(draft.posted_amount),
                 },
+                announce=False,
             )
         if row.status == STATUS_REJECTED:
             return
     elif row is None or row.status != STATUS_OPEN:
         return
     _close_match_card(
-        session, row, status=outcome, match=match, actor_token_id=actor_token_id, reason=reason
+        session,
+        row,
+        status=outcome,
+        match=match,
+        actor_token_id=actor_token_id,
+        reason=reason,
+        announce=had_card,
     )
 
 
@@ -2367,7 +2435,11 @@ def _apply_draft(
         within_amount=draft.within_amount,
         within_percent=draft.within_percent,
         payee_match=draft.payee_match,
-        payee_match_text=draft.payee_match_text,
+        payee_match_texts=(
+            [core_matching.BankText(t.text, anywhere=t.anywhere) for t in draft.payee_match_texts]
+            if draft.payee_match_texts is not None
+            else None
+        ),
     )
     assert isinstance(created, Schedule)  # a commit token never yields a suggestion
     return created
@@ -2824,7 +2896,7 @@ def undo_match_decision(
     the matcher leaves it to the person. Refused when the rows moved on — the
     bank row matched elsewhere, the scheduled transaction settled — and for
     any other card or status. Write scope."""
-    from purser import matching  # function-local: matching imports this module
+    from purser import matching, occurrences  # function-local: both import this module
 
     if not security.can_write(token.scopes):
         raise SuggestionError("undoing a decision requires write scope")
@@ -2848,17 +2920,19 @@ def undo_match_decision(
     elif row.status == STATUS_REJECTED:
         draft = MatchDraft.model_validate(row.draft)
         expected = session.get(Transaction, draft.expected_id)
-        posted = session.get(Transaction, draft.posted_id)
-        if expected is None or posted is None:
+        if expected is None or session.get(Transaction, draft.posted_id) is None:
             raise SuggestionError("the transactions behind this card are gone; nothing to undo")
-        # The rejection is forgotten first, so proposing the pair reopens this
-        # card rather than meeting its memory.
-        row.status = STATUS_WITHDRAWN
-        session.flush()
+        if expected.schedule_id is not None and expected.occurrence_date is not None:
+            # An undone match opened its slot again as a new row.
+            expected = (
+                occurrences.slot_holder(session, expected.schedule_id, expected.occurrence_date)
+                or expected
+            )
+        posted_id = bank_lineage.current_rows(session, [draft.posted_id])[draft.posted_id]
         proposal = matching.propose_pair(
             session,
             expected=matching._load_tx(session, expected.id),
-            posted=matching._load_tx(session, posted.id),
+            posted=matching._load_tx(session, posted_id),
             reason="returned",
             actor_token_id=token.id,
             via="undo_reject",

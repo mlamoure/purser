@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import Select, func, or_, select, tuple_
 from sqlalchemy.orm import Session, selectinload
 
-from purser import appsettings, audit, crypto, voids
+from purser import appsettings, audit, crypto, hand_entries, voids
 from purser.core import ledger as core_ledger
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
@@ -477,11 +477,11 @@ def resolve_payee_id(session: Session, payee_id: uuid.UUID | None) -> uuid.UUID 
 def alias_group(session: Session, payee_id: uuid.UUID) -> list[uuid.UUID]:
     """Every payee id that resolves to the same surviving payee.
 
-    ``alias_payee`` always points at the RESOLVED target, so chains stay one
-    hop deep and "the target plus everything pointing directly at it" is
-    complete. This is what makes a retroactive rename reach payee memory: it
-    reads posted rows across the whole group, not just the friendly payee's
-    own rows.
+    ``alias_payee`` always points at the RESOLVED target and moves the
+    source's own aliases with it, so chains stay one hop deep and "the target
+    plus everything pointing directly at it" is complete. This is what makes
+    a retroactive rename reach payee memory: it reads posted rows across the
+    whole group, not just the friendly payee's own rows.
     """
     target = resolve_payee_id(session, payee_id)
     if target is None:
@@ -506,6 +506,10 @@ def alias_payee(
     re-pointing history is structurally impossible on exactly the rows a
     rename wants to consolidate. Aliasing the entity engages no guard, mints
     no reversal pair, and is reversible by clearing the column.
+
+    The source's own aliases move to the target with it, so every alias
+    points straight at its surviving payee, which is all ``alias_group``
+    reads (#1609). The audit row names them.
     """
     if source_id == target_id:
         raise ValueError("a payee cannot be aliased to itself")
@@ -518,7 +522,14 @@ def alias_payee(
     resolved_target = resolve_payee_id(session, target_id)
     if resolved_target == source_id:
         raise ValueError("that alias would create a cycle")
-    source.merged_into_id = resolved_target
+    before = source.merged_into_id
+    aliases = list(
+        session.execute(
+            select(Payee).where(Payee.merged_into_id == source_id).order_by(Payee.id)
+        ).scalars()
+    )
+    for payee in (source, *aliases):
+        payee.merged_into_id = resolved_target
     session.flush()
     audit.record(
         session,
@@ -526,14 +537,18 @@ def alias_payee(
         action="payee.merge",
         entity_type="payee",
         entity_id=source_id,
-        before={"merged_into_id": None},
-        after={"merged_into_id": str(resolved_target)},
+        before={"merged_into_id": str(before) if before else None},
+        after={
+            "merged_into_id": str(resolved_target),
+            "moved_aliases": [str(payee.id) for payee in aliases],
+        },
     )
 
 
 def blind_index_for(pattern: str) -> str:
-    """The dedup index for a rule's match text — same normalization the
-    predicate applies, so two rules that would match identically collide."""
+    """The blind index of a rule's match text, with the normalization the
+    predicate applies: two texts that match identically get one index (a
+    trade rule card's fingerprint, ``suggestions``)."""
     return crypto.blind_index(core_ledger.normalize_payee(pattern))
 
 
@@ -836,8 +851,6 @@ def create(
     rule = Rule(**fields)
     rule.state = STATE_ACTIVE if activate else STATE_DRAFT
     rule.created_by = token.id if token else None
-    if rule.match_text:
-        rule.match_text_bidx = blind_index_for(rule.match_text)
     session.add(rule)
     session.flush()
     after = _shape(rule)
@@ -897,8 +910,6 @@ def update(
     before = _shape(rule)
     for key, value in changes.items():
         setattr(rule, key, value)
-    if "match_text" in changes:
-        rule.match_text_bidx = blind_index_for(rule.match_text) if rule.match_text else None
     rule.updated_at = datetime.now(UTC)
     session.flush()
     edited = _declared_of(session, rule) if moved else None
@@ -917,6 +928,15 @@ def update(
     if projected:
         link_now(session, rule, only=added)
     return rule
+
+
+def _require_category(rule: Rule) -> None:
+    """A deleted rule loses its category when that category is deleted
+    (:func:`clear_deleted_category`), and an archived rule is never edited."""
+    if rule.type == TYPE_CATEGORIZE and rule.category_id is None:
+        raise RuleError(
+            "this rule's category was deleted: create a new rule with the category it should use"
+        )
 
 
 def set_state(
@@ -944,6 +964,8 @@ def set_state(
     rule = session.get(Rule, rule_id)
     if rule is None:
         raise RuleError("rule not found")
+    if state != STATE_ARCHIVED:
+        _require_category(rule)
     before: dict[str, Any] = {"state": rule.state}
     if state == STATE_ACTIVE and rule.type == TYPE_TRANSFER_LINK:
         projected = project_links(session, rule)
@@ -1475,45 +1497,6 @@ def project_draft(
     return transfers + _split_projection(session, candidate, exclude=excluded)
 
 
-def _automation_categorized(session: Session, tx_ids: list[uuid.UUID]) -> set[uuid.UUID]:
-    """Rows whose current category was set by automation, not a human.
-
-    A `transaction.categorize` audit row exists iff some pass (deterministic
-    memory, the AI classifier, or a rule) set it — a human PATCH audits as an
-    update instead. That is the whole distinction apply-history needs:
-    automation correcting automation is fine; automation overriding a human is
-    opt-in (decision 46, Q3). The one exception is a category a settled hand
-    entry gave its bank row (source ``hand_entry``, decision 177): the person
-    named it when they entered the row, so it is theirs — and so is the one
-    a person chose on the pending row it posted from (source ``person``).
-    """
-    if not tx_ids:
-        return set()
-    from purser import audit
-    from purser.hand_entries import PERSON_SOURCES
-    from purser.models import AuditLog
-
-    rows = session.execute(
-        select(AuditLog.entity_id, AuditLog.replacement_id, AuditLog.before_after)
-        .where(
-            AuditLog.action == "transaction.categorize",
-            or_(AuditLog.entity_id.in_(tx_ids), AuditLog.replacement_id.in_(tx_ids)),
-        )
-        .order_by(*audit.oldest_first())
-    ).all()
-    wanted = set(tx_ids)
-    # The latest categorization of a row decides: a pending row a rule
-    # categorized at import keeps that audit row after a hand entry's, and
-    # two written in one transaction (one ``at``) are told apart by ``seq``.
-    latest: dict[uuid.UUID, bool] = {}
-    for entity_id, replacement_id, change in rows:
-        by_hand = ((change or {}).get("after") or {}).get("source") in PERSON_SOURCES
-        for candidate in (entity_id, replacement_id):
-            if candidate in wanted:
-                latest[candidate] = by_hand
-    return {row_id for row_id, by_hand in latest.items() if not by_hand}
-
-
 def apply_history(
     session: Session,
     *,
@@ -1555,6 +1538,7 @@ def apply_history(
     rule = session.get(Rule, rule_id)
     if rule is None:
         raise RuleError("rule not found")
+    _require_category(rule)
     return _apply_history(
         session,
         rule,
@@ -1690,7 +1674,7 @@ def _apply_history(
             selected.append(tx)
         if rule.type == TYPE_CATEGORIZE:
             # Per batch, so the IN list stays one batch long.
-            automation |= _automation_categorized(session, [t.id for t in selected])
+            automation |= hand_entries.set_by_automation(session, selected)
         candidates.extend(selected)
 
     result: dict[str, Any] = {
@@ -1891,7 +1875,7 @@ def rule_names(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, 
         else:
             category = names.get(rule.category_id) if rule.category_id else None
             if category is None:
-                target = "?"
+                target = "a deleted category"
             elif str(category.path) == SECURITIES_PATH:
                 target = "Securities trade"
             elif category.is_virtual:
@@ -1900,6 +1884,47 @@ def rule_names(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, 
                 target = f"[{category.name}]"
         out[rule.id] = (rule.type, f"{subject} → {target}")
     return out
+
+
+def live_rules_filing_to(session: Session, category_id: uuid.UUID) -> list[str]:
+    """The names of the rules not deleted (archived) that file rows to a
+    category, in evaluation order: they keep it from being deleted."""
+    ids = list(
+        session.scalars(
+            select(Rule.id)
+            .where(Rule.category_id == category_id, Rule.state != STATE_ARCHIVED)
+            .order_by(Rule.priority, Rule.created_at, Rule.id)
+        )
+    )
+    names = rule_names(session, ids)
+    return [names[rule_id][1] for rule_id in ids]
+
+
+def clear_deleted_category(
+    session: Session, category: Account, *, actor_token_id: uuid.UUID | None
+) -> None:
+    """Take a category about to be deleted off the deleted (archived) rules
+    that file to it (#1609): each is kept only so the audit log stays
+    readable, and its own audit row says which category it had."""
+    archived = session.scalars(
+        select(Rule)
+        .where(Rule.category_id == category.id, Rule.state == STATE_ARCHIVED)
+        .order_by(Rule.id)
+        .with_for_update()
+    ).all()
+    for rule in archived:
+        rule.category_id = None
+        rule.updated_at = datetime.now(UTC)
+        audit.record(
+            session,
+            actor_token_id=actor_token_id,
+            action="rule.update",
+            entity_type="rule",
+            entity_id=rule.id,
+            before={"category_id": str(category.id), "category": category.path},
+            after={**_shape(rule), "category_id": None, "reason": "category_deleted"},
+        )
+    session.flush()
 
 
 def rule_sentence(session: Session, rule: Rule) -> str | None:

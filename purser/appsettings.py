@@ -55,8 +55,8 @@ PRICE_KEY_BINDINGS = {
 }
 _UNBOUND_PRICE_KEY_PROVIDER = {PRICE_API_KEY: "tiingo", PRICE_FALLBACK_API_KEY: None}
 # A person's own Plaid keys (#688 slice 1b, DESIGN §7.7): standalone keys
-# with no PURSER_* default, set only from an administrator's own browser
-# sign-in (``PUT /plaid/keys``), never through ``PUT /config``. The client id
+# with no PURSER_* default, set by an administrator's sign-in or an admin API
+# token (``PUT /plaid/keys``), never through ``PUT /config``. The client id
 # and secret are secrets (Fernet, write-only); the environment (``sandbox`` or
 # ``production``) says which Plaid host every call goes to.
 PLAID_CLIENT_ID = "plaid_client_id"

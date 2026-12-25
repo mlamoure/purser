@@ -8,10 +8,10 @@ the household's option is "on its own". A proposal a person sent back to
 review, or put back by undoing a rejection, stays; so does a confirmed match;
 and a row that scores the same or lower replaces nothing.
 
-The example from the issue: a monthly contribution from checking, an
-estimated 100.00 with no payee. A 130.00 P2P payment dated the day before the
-occurrence scores in the review tier; the 100.00 "BROKER BUY" row on the
-occurrence's day scores higher, and is still not certain (no payee). Most
+The example: a monthly contribution of exactly 100.00 from checking to a
+broker. A 130.00 P2P payment to the broker three days before the occurrence is
+suggested (its text agrees, its amount does not); the 104.00 "BROKER BUY" row
+on the occurrence's day is suggested too, and scores clearly higher. Most
 tests use a flat schedule, whose proposals get their cards at once; the
 issue's own shape, a transfer to a retirement account (a held transfer leg's
 card waits for the other side, decision 65), has a test of its own.
@@ -32,6 +32,7 @@ from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import Session
 
 from purser import db, ledger, matching
+from purser.core import matching as core_matching
 from purser.ledger import LedgerError
 from purser.models import AuditLog, Match, Transaction
 from tests.conftest import ADMIN_SETUP, reset_db, today
@@ -40,9 +41,9 @@ from tests.test_matching_concurrency import Bills, _race, _session, _token
 
 CHECKING = "assets.checking"
 CATEGORY = "expenses.contributions"
-MEMO = "Broker contribution"
-P2P = ("-130.00", -1, "ZELLE TO BROKER")  # amount, days from the slot, payee
-BROKER = ("-100.00", 0, "BROKER BUY")
+PAYEE = "Broker"
+P2P = ("-130.00", -3, "ZELLE TO BROKER")  # amount, days from the slot, payee
+BROKER = ("-104.00", 0, "BROKER BUY")
 
 
 def _setup(client: TestClient) -> None:
@@ -61,17 +62,16 @@ def seeded(admin_client: TestClient) -> None:
 
 
 def _schedule(client: TestClient, **fields: Any) -> tuple[str, date]:
-    """The monthly contribution, estimated, no payee (a memo only);
-    returns its first occurrence's expected row and slot date."""
+    """The monthly contribution, a fixed amount; returns its first
+    occurrence's expected row and slot date."""
     body: dict[str, Any] = {
         "account": CHECKING,
         "category": CATEGORY,
         "rrule": "FREQ=MONTHLY",
         "dtstart": today().isoformat(),
-        "amount_type": "estimated",
-        "estimate_basis": "last",
+        "amount_type": "fixed",
         "amount": "-100.00",
-        "memo": MEMO,
+        "payee": PAYEE,
         **fields,
     }
     resp = client.post("/schedules", json=body)
@@ -173,12 +173,11 @@ def _rejection_memory(expected_id: str) -> set[uuid.UUID]:
 # --------------------------------------------------------------------------
 
 
-def test_the_example_scores_as_the_issue_says(seeded: None, client: TestClient) -> None:
-    """Pins the synthetic example: both rows in the review tier, the exact
-    row well ahead (not ambiguous) and not certain."""
-    from purser import appsettings
-    from purser.core import matching as core_matching
-
+def test_the_example_is_two_suggestions_one_clearly_better(
+    seeded: None, client: TestClient
+) -> None:
+    """Pins the synthetic example: both rows are suggestions, and the later
+    one is well ahead (not ambiguous)."""
     expected_id, slot = _schedule(client)
     engine = db.get_engine()
     p2p = _row(client, engine, slot, P2P)
@@ -190,14 +189,13 @@ def test_the_example_scores_as_the_issue_says(seeded: None, client: TestClient) 
         )
         assert best is not None and str(best.candidate_id) == broker
         assert best.tier is core_matching.Tier.PROPOSED and not best.ambiguous
-        option = matching._slot_option(session, expected)
-        assert not core_matching.certain(best, option, matching._slot_rule(session, expected))
-        assert appsettings.matches_on_its_own()
-    assert p2p != broker
+        p2p_claim = matching._claim(session, expected, matching._load_tx(session, uuid.UUID(p2p)))
+        assert p2p_claim is not None and p2p_claim.tier is core_matching.Tier.PROPOSED
+        assert p2p_claim.score < best.score - core_matching.AMBIGUITY_MARGIN
 
 
 @pytest.mark.parametrize("first", ["p2p", "broker"])
-def test_in_one_sync_the_exact_row_is_proposed(
+def test_in_one_sync_the_better_row_is_proposed(
     seeded: None, client: TestClient, migrated_engine: Engine, first: str
 ) -> None:
     expected_id, slot = _schedule(client)
@@ -218,7 +216,7 @@ def test_in_one_sync_the_exact_row_is_proposed(
 def test_a_better_row_in_a_later_sync_replaces_the_proposal(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
-    """The bug: the P2P row is proposed in the first sync; the exact row that
+    """The bug: the P2P row is proposed in the first sync; the better row that
     arrives in the second sync used to stay unmatched behind it."""
     expected_id, slot = _schedule(client)
     p2p = _row(client, migrated_engine, slot, P2P)
@@ -261,7 +259,7 @@ def test_a_better_row_in_a_later_sync_replaces_the_proposal(
 def test_the_issue_s_transfer_schedule(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
-    """The issue's own shape: a transfer to a retirement account, no payee."""
+    """The issue's own shape: a transfer to a retirement account, to the broker."""
     resp = client.post(
         "/accounts", json={"name": "Retirement", "type": "savings", "path": "assets.retirement"}
     )
@@ -318,9 +316,9 @@ def test_a_row_only_slightly_better_replaces_nothing(
     """The same P2P amount, one day nearer the occurrence: better, but within
     the ambiguity margin of the proposal's row, so it replaces nothing."""
     _, slot = _schedule(client)
-    first = _row(client, migrated_engine, slot, ("-100.00", -1, "ZELLE TO BROKER"))
+    first = _row(client, migrated_engine, slot, ("-104.00", -1, "ZELLE TO BROKER"))
     _run(client)
-    _row(client, migrated_engine, slot, ("-100.00", 0, "ZELLE TO BROKER"))
+    _row(client, migrated_engine, slot, ("-104.00", 0, "ZELLE TO BROKER"))
     before = _snapshot(migrated_engine)
     assert _run(client)["proposed"] == 0
     (live,) = _live(migrated_engine)
@@ -333,16 +331,12 @@ def test_two_bills_from_one_payee_keep_their_rows(
 ) -> None:
     """Two fixed bills from one payee due the same day, 500.00 and 240.00.
     The 500.00 row (two days late) is proposed for the 500.00 bill; then a
-    250.00 row on the day arrives. For the 500.00 bill it scores a little
-    higher than its own row, and ambiguous: it must not take it (the 240.00
-    bill would then take the freed 500.00 row and both would hold the wrong
-    one), in either order of the bills."""
-    bill_500, slot = _schedule(
-        client, amount_type="fixed", amount="-500.00", payee="Broker", memo=None
-    )
-    bill_240, _ = _schedule(
-        client, amount_type="fixed", amount="-240.00", payee="Broker", memo=None
-    )
+    250.00 row on the day arrives. It scores a little higher for the 500.00
+    bill than its own row, which meets every criterion and so comes first: the
+    bill must not take the other (the 240.00 bill would then take the freed
+    500.00 row and both would hold the wrong one), in either order."""
+    bill_500, slot = _schedule(client, amount="-500.00")
+    bill_240, _ = _schedule(client, amount="-240.00")
     row_500 = _row(client, migrated_engine, slot, ("-500.00", 2, "BROKER BUY"))
     with db.get_sessionmaker()() as session:
         claimed = ledger.trade_cash_lineage_set(session)
@@ -363,7 +357,7 @@ def test_two_bills_from_one_payee_keep_their_rows(
             ledger.trade_cash_lineage_set(session),
             proposed_row=matching._load_tx(session, uuid.UUID(row_500)),
         )
-        assert best is not None and str(best.candidate_id) == row_250 and best.ambiguous
+        assert best is not None and str(best.candidate_id) == row_500
     for order in ((bill_500, bill_240), (bill_240, bill_500)):
         with db.get_sessionmaker()() as session:
             claimed = ledger.trade_cash_lineage_set(session)
@@ -428,12 +422,12 @@ def test_a_second_pass_after_the_replacement_changes_nothing(
 def test_a_certain_better_row_settles_or_is_recommended(
     seeded: None, client: TestClient, migrated_engine: Engine, recommend: bool
 ) -> None:
-    """With a payee the exact row is certain: on its own it settles the
+    """The row at the exact amount is certain: on its own it settles the
     occurrence (replacing the proposal, as before); under Recommend it is
     proposed with reason ``recommend`` in the proposal's place."""
     if recommend:
         assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
-    expected_id, slot = _schedule(client, payee="Broker")
+    expected_id, slot = _schedule(client)
     p2p = _row(client, migrated_engine, slot, P2P)
     _run(client)
     assert [m["posted_id"] for m in _live(migrated_engine)] == [p2p]
@@ -514,7 +508,7 @@ def test_the_withdrawn_row_is_proposed_again_when_it_is_the_best_again(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
     """The withdrawal is no rejection (decision 86 is untouched): once a
-    person rejects the exact row, the P2P row is the slot's best again and is
+    person rejects the better row, the P2P row is the slot's best again and is
     proposed again, its card re-opened."""
     expected_id, slot = _schedule(client)
     p2p = _row(client, migrated_engine, slot, P2P)
@@ -544,33 +538,18 @@ ROW_VARIANTS = st.tuples(
 )
 
 
-def _scores(expected_id: str, row_ids: list[str]) -> dict[str, float]:
-    """Each row's score for the occurrence, computed without the pass: the
-    viable ones only."""
-    from purser import occurrences
-    from purser.core import matching as core_matching
-
-    out: dict[str, float] = {}
+def _claims(expected_id: str, row_ids: list[str]) -> dict[str, core_matching.Scored]:
+    """What the occurrence makes of each row, computed without the pass: the
+    matching and suggested ones only."""
+    out: dict[str, core_matching.Scored] = {}
     with db.get_sessionmaker()() as session:
         expected = matching._load_tx(session, uuid.UUID(expected_id))
-        (leg,) = matching._real_legs(expected)
-        account_id = leg.account_id
-        detail = occurrences.describe(session, expected)
-        ei = matching._match_input(expected, account_id)
-        assert ei is not None
-        ei = core_matching.MatchInput(
-            **{
-                **ei.__dict__,
-                "amount_estimated": detail["amount_estimated"],
-                "date_estimated": detail["date_estimated"],
-            }
-        )
         for row_id in row_ids:
-            ci = matching._match_input(matching._load_tx(session, uuid.UUID(row_id)), account_id)
-            assert ci is not None
-            scored = core_matching.score(ei, ci)
-            if scored.tier is not core_matching.Tier.NONE:
-                out[row_id] = scored.score
+            scored = matching._claim(
+                session, expected, matching._load_tx(session, uuid.UUID(row_id))
+            )
+            if scored is not None:
+                out[row_id] = scored
     return out
 
 
@@ -589,11 +568,8 @@ def test_any_arrival_order_ends_with_a_settled_choice(
     """Under Recommend (nothing settles, so every arrival can still move the
     slot): rows arrive one at a time, each followed by a pass (or all
     together). At the end exactly one live match holds the slot, no row is
-    clearly better than its row (the best row scores within the ambiguity
-    margin of the holder, or another row contests the best), and further
-    passes change nothing."""
-    from purser.core import matching as core_matching
-
+    clearly better than its row (or another row contests the best), and
+    further passes change nothing."""
     reset_db(migrated_engine)
     assert client.post("/auth/setup", json=ADMIN_SETUP).status_code in (200, 201)
     _setup(client)
@@ -605,19 +581,25 @@ def test_any_arrival_order_ends_with_a_settled_choice(
         if passes_between:
             _run(client)
     _run(client)
-    scores = _scores(expected_id, ids)
+    claims = _claims(expected_id, ids)
     live = _live(migrated_engine)
-    if not scores:
+    if not claims:
         assert live == []
         return
     (holder,) = live
     assert holder["expected_id"] == expected_id and holder["state"] == "proposed"
-    best = max(scores, key=lambda row_id: (scores[row_id], row_id))
+    best = max(claims, key=lambda row_id: (claims[row_id].rank, row_id))
+    certain = claims[best].tier is core_matching.Tier.AUTO
     contested = any(
-        row_id != best and score >= scores[best] - core_matching.AMBIGUITY_MARGIN
-        for row_id, score in scores.items()
+        row_id != best
+        and (
+            claim.tier is core_matching.Tier.AUTO
+            if certain
+            else claim.score >= claims[best].score - core_matching.AMBIGUITY_MARGIN
+        )
+        for row_id, claim in claims.items()
     )
-    assert holder["posted_id"] == best or contested, (scores, holder)
+    assert holder["posted_id"] == best or contested, (claims, holder)
     before = _snapshot(migrated_engine)
     _run(client)
     _run(client)

@@ -145,24 +145,22 @@ def test_transaction_posted(ledger: TestClient) -> None:
 @case("transaction.voided")
 def test_transaction_voided(ledger: TestClient) -> None:
     tx = _tx(ledger, "-40.00", today(), "posted")
-    resp = ledger.post(
-        f"/transactions/{tx}/void", json={"reason": "other", "note": "synthetic duplicate"}
-    )
+    resp = ledger.post(f"/transactions/{tx}/void", json={"note": "synthetic duplicate"})
     assert resp.status_code == 200, resp.text
     pending = _tx(ledger, "-15.00", today(), "pending")
     assert ledger.post(f"/transactions/{pending}/void").status_code == 200
     by_status = {d["prior_status"]: d for d in validate_all("transaction.voided", expect=2)}
     posted, voided_pending = by_status["posted"], by_status["pending"]
     assert posted["transaction_id"] == tx and posted["voided_id"] != resp.json()["voided_id"] == tx
-    assert posted["reason"] == "other" and posted["prior_status"] == "posted"
+    assert "reason" not in posted and "duplicate_of" not in posted
     assert posted["account"] == "assets.checking" and posted["amount"] == "-40.0000"
-    assert voided_pending["voided_id"] is None and voided_pending["reason"] is None
+    assert voided_pending["voided_id"] is None
 
 
 @case("transaction.restored")
 def test_transaction_restored(ledger: TestClient) -> None:
     tx = _tx(ledger, "-40.00", today(), "posted")
-    voided = ledger.post(f"/transactions/{tx}/void", json={"reason": "information_only"})
+    voided = ledger.post(f"/transactions/{tx}/void")
     assert voided.status_code == 200, voided.text
     restored = ledger.post(f"/transactions/{tx}/restore")
     assert restored.status_code == 200, restored.text

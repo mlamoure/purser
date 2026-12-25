@@ -184,3 +184,12 @@ class TestFavicon:
             source = self.FRONTEND / href.lstrip("/")
             public = self.FRONTEND / "public" / href.lstrip("/")
             assert source.is_file() or public.is_file(), href
+
+    def test_every_copy_of_the_icon_is_the_same_drawing(self) -> None:
+        # One drawing, three files (#1582); the 32 px image is shared too.
+        root = self.FRONTEND.parent
+        svg = (self.FRONTEND / "src/assets/favicon.svg").read_bytes()
+        assert (root / "docs/public/favicon.svg").read_bytes() == svg
+        assert (root / "purser/mcp/icon.svg").read_bytes() == svg
+        ico = (self.FRONTEND / "public/favicon.ico").read_bytes()
+        assert (root / "purser/mcp/icon-32.png").read_bytes() in ico

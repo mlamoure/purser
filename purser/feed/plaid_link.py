@@ -43,8 +43,9 @@ unmaps it, §3.4) and keeps the connection as ``disabled`` with its
 ``plaid_items`` row, so Purser's count of the Items it created stays true.
 
 The agent never links, repairs or removes: every link route needs an
-administrator's own browser sign-in, while the keys take admin scope, a
-sign-in or a token (DESIGN §9, decision 206).
+administrator's own sign-in, in the browser or on a device approved for that
+role, while the keys take admin scope, a sign-in or a token (DESIGN §9,
+decisions 206 and 420).
 """
 
 import uuid
@@ -273,7 +274,7 @@ def session_view(
     link_session: PlaidLinkSession, viewer_token_id: uuid.UUID | None
 ) -> dict[str, Any]:
     """A session as the admin page reads it. The hosted URL is a short-lived
-    bearer value: it goes only to an administrator's own browser sign-in
+    bearer value: it goes only to an administrator's own sign-in
     (``viewer_token_id``; the routes admit no other), only while the session
     waits, and is never stored after it ends."""
     out: dict[str, Any] = {

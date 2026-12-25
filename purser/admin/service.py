@@ -275,10 +275,11 @@ def lock_password_hash(
     - **Sign-in** (``for_write=False``) takes ``FOR SHARE`` after argon2 has
       verified the password and compares the hash it verified with this one.
       Shared locks do not conflict, so sign-ins never wait for each other.
-    - **Change, redemption and issuing a code** (``for_write=True``) take
-      ``FOR NO KEY UPDATE``, the lock an ``UPDATE users`` takes anyway,
-      before they write the hash or end sessions; a change checks under it
-      that its own session is live and the hash is the one it verified.
+    - **Change, redemption and issuing a code** (``for_write=True``) each
+      write the hash and end the sessions. They take ``FOR NO KEY UPDATE``,
+      the lock an ``UPDATE users`` takes anyway, before either; a change
+      checks under it that its own session is live and the hash is the one
+      it verified.
 
     The two conflict, so a sign-in either commits its session before a
     change or reset locks the row, and that change's ``end_sessions`` (a

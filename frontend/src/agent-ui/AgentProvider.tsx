@@ -113,7 +113,7 @@ export function useAgentPageFilters(filters: Filters) {
 const POSTING_FILTERS = ["include_accounts", "exclude_accounts", "include_account_types", "exclude_account_types"];
 const URL_FILTERS = new Map([
   ["/", ["networth"]],
-  ["/transactions", ["q", "account", "category", "payee", "status", "start", "end", "needs_review", "offset", ...POSTING_FILTERS]],
+  ["/transactions", ["q", "account", "category", "payee", "status", "start", "end", "needs_review", "sort", "direction", "offset", ...POSTING_FILTERS]],
   ["/spending", ["period", "start", "end", "chart", "view", ...POSTING_FILTERS]],
   ["/needs-attention", ["type", "card"]],
   ["/selection", ["id"]],

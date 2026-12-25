@@ -321,6 +321,9 @@ If the amount changes
 purser merges convert
 transaction.split_backing_posted
 
+# Void reasons (decision 427, #1574): a void takes only an optional note.
+information_only
+
 # The forecast moved to each account's page (#1144): the scheduled
 # transactions page holds no chart and is named Bills & income. Grafana's
 # "Upcoming bills & forecast" dashboard keeps its name.
@@ -395,3 +398,20 @@ split like last time\?
 
 # The decision is the same with or without a difference (#1510).
 payment variations
+
+# A one-time password code is replaced by a new one, never cancelled, and the
+# old password ends when the code is issued (#1556, decision 423).
+reset-password .*--cancel
+cancel reset code
+password_reset_cancelled
+password (keeps working|works) until the code is used
+
+# A transaction a person or an agent enters is a "manual transaction" (#1534).
+# "entered by hand" still describes the act and is not retired.
+hand[- ]entr(y|ies)
+hand[- ]entered
+
+# A bank row "matches" the entry whose place it takes, it does not settle it
+# (#1569, #1575, decision 425). A trade's settlement date, settled cash and a
+# pending charge settling are ordinary finance and stay.
+settl(e|es|ed|ing) (a|an|the|such an|several|one) ([a-z-]+ )?(bills?|entr(y|ies)|account line|occurrence|instance|expectation)

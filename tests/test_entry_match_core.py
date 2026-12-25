@@ -125,16 +125,13 @@ class TestEntryMatch:
         assert scored is not None
         assert (scored.expected_id, scored.candidate_id) == (entry.id, row.id)
         assert scored.tier is core_matching.Tier.AUTO and not scored.ambiguous
-        assert (scored.variance, scored.date_gap, scored.score) == (Decimal(0), 2, 1.0)
-        # Certain by the same test every pair goes through, with no rule.
-        assert core_matching.certain(scored, core_matching.AmountMatch(mode="exact"), None)
+        assert (scored.variance, scored.score) == (Decimal(0), 1.0)
 
     def test_a_row_another_entry_could_claim_is_a_review(self) -> None:
         scored = core_matching.entry_match(_row(), [_row()], contested=True)
         assert scored is not None
         assert scored.tier is core_matching.Tier.PROPOSED and scored.ambiguous
         assert core_matching.review_reason(scored) == "ambiguous"
-        assert not core_matching.certain(scored, core_matching.AmountMatch(mode="exact"), None)
 
     def test_two_fits_are_a_review_on_the_nearest_date(self) -> None:
         entry = _row()
@@ -178,34 +175,45 @@ class TestEntryMatch:
         assert scored.variance == 0
         # The chosen fit is one of them, and none is nearer in date.
         assert scored.candidate_id in {f.id for f in fits}
-        assert scored.date_gap == min(abs((f.date - entry.date).days) for f in fits)
+        gaps = {f.id: abs((f.date - entry.date).days) for f in fits}
+        assert gaps[scored.candidate_id] == min(gaps.values())
         # The order the fits were found in never changes the answer.
         assert core_matching.entry_match(entry, fits[::-1], contested=contested) == scored
 
 
-class TestPayeeRule:
-    def test_automatic_passes_every_row(self) -> None:
-        assert core_matching.payee_rule_passes("automatic", "", payee=None, description=None)
+def _passes(
+    mode: str, *texts: str | core_matching.BankText, payee: str | None, description: str | None
+) -> bool:
+    wanted = tuple(t if not isinstance(t, str) else core_matching.BankText(t) for t in texts)
+    return core_matching.payee_rule_passes(
+        core_matching.PayeeRule(mode, wanted), payee=payee, description=description
+    )
 
+
+class TestPayeeRule:
     def test_equals_is_the_normalized_payee_or_description(self) -> None:
-        passes = core_matching.payee_rule_passes
-        assert passes("equals", "City Power Co.", payee="CITY POWER CO", description=None)
-        assert passes("equals", "city power co", payee="Utility", description="CITY  POWER, CO")
-        assert not passes("equals", "City Power", payee="CITY POWER CO", description="ACH DEBIT")
+        assert _passes("equals", "City Power Co.", payee="CITY POWER CO", description=None)
+        assert _passes("equals", "city power co", payee="Utility", description="CITY  POWER, CO")
+        assert not _passes("equals", "City Power", payee="CITY POWER CO", description="ACH DEBIT")
 
     def test_contains_is_a_whole_word_run_in_either(self) -> None:
-        passes = core_matching.payee_rule_passes
-        assert passes("contains", "city power", payee="ACH CITY POWER CO 0042", description=None)
-        assert passes("contains", "POWER CO", payee=None, description="ach debit city power co")
+        assert _passes("contains", "city power", payee="ACH CITY POWER CO 0042", description=None)
+        assert _passes("contains", "POWER CO", payee=None, description="ach debit city power co")
         # Token boundaries: a word inside a word is not a match.
-        assert not passes("contains", "ridge", payee="BRIDGE TOLL", description="BRIDGE TOLL")
-        assert not passes("contains", "power co", payee="CITY POWER CORP", description=None)
+        assert not _passes("contains", "ridge", payee="BRIDGE TOLL", description="BRIDGE TOLL")
+        assert not _passes("contains", "power co", payee="CITY POWER CORP", description=None)
+
+    def test_any_listed_text_is_enough(self) -> None:
+        texts = ("city power", "cty pwr")
+        assert _passes("contains", *texts, payee=None, description="CITY POWER 0042")
+        assert _passes("contains", *texts, payee=None, description="AUTOPAY CTY PWR")
+        assert not _passes("contains", *texts, payee=None, description="CITY WATER")
 
     def test_an_empty_text_or_an_empty_row_passes_nothing(self) -> None:
-        passes = core_matching.payee_rule_passes
-        assert not passes("contains", " -- ", payee="CITY POWER CO", description="x")
-        assert not passes("equals", "city power co", payee=None, description=None)
-        assert not passes("contains", "city", payee="", description="")
+        assert not _passes("contains", " -- ", payee="CITY POWER CO", description="x")
+        assert not _passes("equals", "city power co", payee=None, description=None)
+        assert not _passes("contains", "city", payee="", description="")
+        assert not _passes("contains", payee="CITY POWER CO", description="x")
 
     @given(
         words=st.lists(st.sampled_from(["city", "power", "co", "ach", "0042"]), min_size=1),
@@ -217,11 +225,10 @@ class TestPayeeRule:
     ) -> None:
         text = " ".join(words)
         run = " ".join(words[start : start + length])
-        passes = core_matching.payee_rule_passes
         if run:
-            assert passes("contains", run.upper(), payee=text, description=None)
-        assert passes("equals", text.upper(), payee=None, description=text)
-        assert passes("contains", text, payee=None, description=text)
+            assert _passes("contains", run.upper(), payee=text, description=None)
+        assert _passes("equals", text.upper(), payee=None, description=text)
+        assert _passes("contains", text, payee=None, description=text)
 
 
 class TestPayeeAgreed:
@@ -239,10 +246,9 @@ class TestPayeeAgreed:
 
     def test_a_row_that_passed_the_rule_agrees_on_who(self) -> None:
         plain, agreed = self._pair(agreed=False), self._pair(agreed=True)
-        assert plain.payee < core_matching.RULE_PAYEE_MIN
-        assert plain.tier is not core_matching.Tier.AUTO
-        assert agreed.payee == 1.0
-        assert agreed.tier is core_matching.Tier.AUTO
+        assert agreed.score > plain.score
+        # The score orders; it never decides.
+        assert plain.tier is agreed.tier is core_matching.Tier.NONE
 
     def test_it_never_makes_an_incompatible_pair_viable(self) -> None:
         occurrence = _row("-80.00", payee="city power")

@@ -95,20 +95,22 @@ def test_forward_upgrade_books_one_year_of_open_dues(
             1,
         ):
             first = end - timedelta(days=360)
-            schedule = Schedule(
-                name=f"Example bill {index}",
-                account_id=account_id,
-                category_path=category_path,
-                rrule="FREQ=DAILY;INTERVAL=30",
-                dtstart=first,
-                amount_type="fixed",
-                amount=Decimal(amount),
-                source="manual",
+            schedule_id = session.scalar(
+                insert(Schedule.__table__)
+                .values(
+                    name_enc=f"Example bill {index}",
+                    account_id=account_id,
+                    category_path=category_path,
+                    rrule="FREQ=DAILY;INTERVAL=30",
+                    dtstart=first,
+                    amount_type="fixed",
+                    amount=Decimal(amount),
+                    source="manual",
+                )
+                .returning(Schedule.id)
             )
-            session.add(schedule)
-            session.flush()
             for slot in range(13):
-                open_row(account_id, amount, first + timedelta(days=30 * slot), "rule", schedule.id)
+                open_row(account_id, amount, first + timedelta(days=30 * slot), "rule", schedule_id)
         hand = [
             open_row(ids[0], amount, end + timedelta(days=days), "human")
             for amount, days in [("-38.40", -3), ("-18.20", -40), ("-28.15", 3)]

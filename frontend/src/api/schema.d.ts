@@ -60,8 +60,8 @@ export interface paths {
         head?: never;
         /**
          * Update Account
-         * @description Rename / re-describe / hide / move a real account, change its thresholds, or change
-         *     its type among checking, savings and cash.
+         * @description Rename / re-describe / hide / favorite / move a real account, change its thresholds,
+         *     or change its type among checking, savings and cash.
          *
          *     ``min_balance`` sets (or, with null, clears) the floor the nightly
          *     forecast scan checks. ``credit_limit`` sets or clears a card's limit. A new ``path`` moves the
@@ -1285,8 +1285,7 @@ export interface paths {
          *     Needs the current password, checked under sign-in's throttle for your
          *     email and address (decision 59: 429 + `Retry-After` before any check). A
          *     wrong one is 403 (`auth.password_change_failed`). On success every
-         *     sign-in ends. A browser receives a fresh cookie. Outstanding reset
-         *     codes stay valid and API tokens keep working.
+         *     sign-in ends. A browser receives a fresh cookie. API tokens keep working.
          *     Audited as `user.password_change`, without either password. An API token
          *     gets 403 whatever its scopes; an SSO-only account gets 409.
          *
@@ -1312,9 +1311,10 @@ export interface paths {
         put?: never;
         /**
          * Redeem Password Reset
-         * @description Choose a new password with a one-time reset code (no credential;
-         *     DESIGN decision 164). The code comes from an administrator (Settings,
-         *     Users) or from `purser reset-password` on the host.
+         * @description Choose a password with a one-time code (no credential; DESIGN decisions
+         *     164 and 423). The code comes from an administrator, who added the person or
+         *     reset their password (Settings, Users), or from `purser reset-password` on
+         *     the host.
          *
          *     Throttled per client address with sign-in's backoff, apart from
          *     sign-in's own counts: 429 + `Retry-After` before the code is compared.
@@ -1325,8 +1325,10 @@ export interface paths {
          *     as `auth.password_reset_failed` (the first refusal of each lockout as
          *     `auth.password_reset_throttled`), with the email as entered, never the
          *     code. The right code sets the password, ends every sign-in of the user,
-         *     spends the code (`user.password_reset`) and signs this browser in. API
-         *     tokens keep working.
+         *     spends the code (`user.password_reset`) and signs this browser in. A
+         *     session cookie the request carried ends too, whoever's it was
+         *     (`token.revoke`): the browser is now this account's. API tokens keep
+         *     working.
          */
         post: operations["redeem_password_reset_auth_password_reset_post"];
         delete?: never;
@@ -1655,8 +1657,10 @@ export interface paths {
         post?: never;
         /**
          * Delete Category
-         * @description Delete an UNUSED category (no children, postings, schedule templates
-         *     or budget lines). Used categories are ledger history — rename instead.
+         * @description Delete an UNUSED category (no children, postings, schedule templates,
+         *     budget lines or rules). 422 says what uses it, naming the budgets or the
+         *     rules. A deleted rule does not count: it loses its category. Used
+         *     categories are ledger history — rename instead.
          */
         delete: operations["delete_category_categories__category_id__delete"];
         options?: never;
@@ -1914,9 +1918,11 @@ export interface paths {
         /**
          * Ai Test
          * @description Test connection (#640): reachable, authenticated, and the model
-         *     answers in the JSON shape Purser parses. At most two requests to the
-         *     provider; messages never contain the key or the provider's reply. The
-         *     stored key is sent only to the saved provider and base URL (#667).
+         *     answers in the JSON shape Purser parses. Two requests to the provider
+         *     (its model list, and one short question), or three the first time a model
+         *     refuses temperature 0 and is asked again without it. Messages never
+         *     contain the key or the provider's reply. The stored key is sent only to
+         *     the saved provider and base URL (#667).
          */
         post: operations["ai_test_config_ai_test_post"];
         delete?: never;
@@ -2401,7 +2407,7 @@ export interface paths {
          * Get Expected
          * @description One expected row as its actions need it: what it is, which actions
          *     fit (`connected`, `one_time`, `recurring`), the series' `next_date`, the
-         *     ledger day, and once it is no longer open what settled it
+         *     ledger day, and once it is no longer open what happened to it
          *     (`resolution`). Any row that counts (pending or posted) reads as
          *     `posted`.
          */
@@ -2423,14 +2429,14 @@ export interface paths {
         };
         /**
          * List Candidates
-         * @description The posted bank rows that could settle an open expected row, best
+         * @description The posted bank rows that could match an open expected row, best
          *     first, for a person to compare and pick from: on one of its accounts, in
          *     the same direction and currency, that nothing else has matched (the
          *     matcher's own pool), dated at most `days` from it. A row of exactly the amount comes
          *     first, then the rows whose payee, amount and date agree best. Each says
          *     how far it is from the expected row. A pure read; POST
-         *     /expected/{transaction_id}/link settles against the one picked, at any
-         *     distance in date or amount. What settles on its own does not change.
+         *     /expected/{transaction_id}/link matches it to the one picked, at any
+         *     distance in date or amount. What matches on its own does not change.
          */
         get: operations["list_candidates_expected__transaction_id__candidates_get"];
         put?: never;
@@ -2472,7 +2478,7 @@ export interface paths {
         put?: never;
         /**
          * Link Expected
-         * @description Settle the expected row against the bank row a person picked (write
+         * @description Match the expected row to the bank row a person picked (write
          *     scope): the explicit match of POST /matching/match, taken under the
          *     expected row's lock. 409 when the row is no longer open; 422 when the
          *     bank row is not posted or was matched to something else meanwhile (read
@@ -2549,7 +2555,9 @@ export interface paths {
          *     in one database transaction: once, whole, or not at all. 409 when the
          *     row is no longer open. 422 on an account a bank feeds (find and link
          *     the payment instead, or the bank's row would count it twice), for a
-         *     `date` after the ledger day, and for an `amount` of the opposite sign.
+         *     planned occurrence with a proposed match (`match_proposed`, with
+         *     `match_id` and `posted_id`: confirm or reject it first), for a `date`
+         *     after the ledger day, and for an `amount` of the opposite sign.
          */
         post: operations["settle_expected_expected__transaction_id__settle_post"];
         delete?: never;
@@ -2595,7 +2603,7 @@ export interface paths {
          *     Instances beyond the materialized horizon are expanded from the rules
          *     (`projected`), so `days` is honoured up to 365; `coverage` says what the
          *     line is made of. Every event names its `basis`; an estimated one carries
-         *     a `range` band (min/max of its schedule's newest settled amounts and its
+         *     a `range` band (min/max of its schedule's newest matched amounts and its
          *     own), and then each day carries `low`/`high` — the balance with every
          *     ranged event at its worst / best — and `pessimistic_low`/`optimistic_low`
          *     their minimums. `first_shortfall` stays on the point series.
@@ -3255,10 +3263,10 @@ export interface paths {
         };
         /**
          * List Auto Confirmed
-         * @description What a schedule's amount match settled on its own lately (decisions
-         *     142 and 186),
-         *     newest first: each scheduled amount against what the bank posted, so a
-         *     difference nobody reviewed is still in view. POST
+         * @description The scheduled transactions matched on their own lately at another
+         *     amount than the scheduled one (decisions 142 and 456), newest first: each
+         *     scheduled amount against what the bank posted, so a difference nobody
+         *     reviewed is still in view. A match at the scheduled amount is not listed. POST
          *     /matching/{match_id}/review sends one back to review.
          */
         get: operations["list_auto_confirmed_matching_auto_confirmed_get"];
@@ -3590,10 +3598,10 @@ export interface paths {
         /**
          * Return To Review
          * @description Send a confirmed match back to review (write scope, #705): the
-         *     settlement is released as by unmatch, and the same pair is proposed
+         *     match is released as by unmatch, and the same pair is proposed
          *     again with its card open in the suggestions inbox. The matcher leaves a
-         *     returned pair to the person, and a schedule rule never confirms that
-         *     occurrence again. 422 when the bank row has moved on (unmatch instead).
+         *     returned pair to the person, and an earlier rejection of it is
+         *     forgotten. 422 when the bank row has moved on (unmatch instead).
          */
         post: operations["return_to_review_matching__match_id__review_post"];
         delete?: never;
@@ -3611,7 +3619,13 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Unmatch */
+        /**
+         * Unmatch
+         * @description Undo a confirmed match (write scope): the entry is open again, and for
+         *     a scheduled transaction the pair is remembered as rejected, so the matcher
+         *     does not make or suggest it again. Another bank transaction can still
+         *     match. To be asked about the same pair, use /matching/{match_id}/review.
+         */
         post: operations["unmatch_matching__match_id__unmatch_post"];
         delete?: never;
         options?: never;
@@ -3629,7 +3643,7 @@ export interface paths {
         /**
          * Split Entries
          * @description Every waiting split entry per destination account, with the bank rows
-         *     that could settle them: what the Merge action in a register offers.
+         *     that could match them: what the Merge action in a register offers.
          *     `combinations` are the merges the evidence supports (one bank row, two
          *     or more entries inside its row window, the same total exactly): Needs
          *     attention lists an account only when it has one, or a merge the bank's
@@ -3640,14 +3654,14 @@ export interface paths {
         put?: never;
         /**
          * Create Merge
-         * @description Settle split entries with the destination's bank rows (decision 185):
+         * @description Merge split entries with the destination's bank rows (decision 185):
          *     the rows become the record in the destination's register, on the
          *     bank's dates; the entries leave it and are listed on the record. The
          *     entries and the rows sum exactly the same. Several entries for one row
          *     (a paycheck and a bonus check paid the same day, one plan contribution)
-         *     is always this explicit call; one entry for one row is usually settled
+         *     is always this explicit call; one entry for one row is usually matched
          *     by the matcher. `dry_run` checks everything and writes nothing. With
-         *     `create_rule` it also creates the transfer_link rule that settles entries
+         *     `create_rule` it also creates the transfer_link rule that matches entries
          *     like these on its own from now on (decision 241).
          */
         post: operations["create_merge_merges_post"];
@@ -3700,7 +3714,7 @@ export interface paths {
          * Unmerge
          * @description Undo a merge exactly: each row gets its category back and each split
          *     entry is back on the account, waiting again. A one-to-one match undone
-         *     is remembered, so it is never settled automatically again. A kept
+         *     is remembered, so it is never matched automatically again. A kept
          *     record simply ends.
          */
         delete: operations["unmerge_merges__merge_id__delete"];
@@ -3965,6 +3979,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/payees": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Payees
+         * @description Complete a payee from the ones the ledger already has. Payees used in
+         *     `account` come first, then names that start with `q` before names with a
+         *     later word that does, then the most used and the latest. A payee merged
+         *     into another by a rename rule is listed once, under its new name. A name
+         *     only Purser's own entries carry is not listed. Made to
+         *     be called as someone types: wait for a pause of about 150 ms and drop the
+         *     answer to an earlier text.
+         */
+        get: operations["list_payees_payees_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/plaid": {
         parameters: {
             query?: never;
@@ -4069,8 +4109,9 @@ export interface paths {
         /**
          * Start Plaid Link
          * @description Start a Hosted Link session: a new link (`confirm` required) or a
-         *     repair of an existing one (Plaid's update mode, no new Item). Returns the
-         *     hosted URL to open in the administrator's own browser.
+         *     repair of an existing one (Plaid's update mode, no new Item). Takes an
+         *     administrator's own sign-in, never an API token. Returns the hosted URL
+         *     to open in the administrator's own browser.
          */
         post: operations["start_plaid_link_plaid_links_post"];
         delete?: never;
@@ -4540,7 +4581,7 @@ export interface paths {
          *     it, or `payee_scope_id` / a payee prefix narrow it) — `links` is exactly
          *     the count activating such a rule (or, with `rule_id`, saving that rule as
          *     edited) would ask you to confirm, with a sample of the pairs it would
-         *     link; `split_entries` of them are split entries it would settle.
+         *     link; `split_entries` of them are split entries it would match.
          */
         post: operations["preview_rule_rules_preview_post"];
         delete?: never;
@@ -4699,6 +4740,30 @@ export interface paths {
         patch: operations["update_occurrence_certainty_schedules_instances__transaction_id__certainty_patch"];
         trace?: never;
     };
+    "/schedules/match-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Match Preview
+         * @description Which of the account's recent bank transactions a scheduled
+         *     transaction would match, before it is saved (read scope; nothing is
+         *     stored). Each is compared criterion by criterion: the bank's text, the
+         *     amount, and the date against the nearest due date, on the repeat rule as
+         *     if it had always run.
+         */
+        post: operations["match_preview_schedules_match_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/schedules/materialize": {
         parameters: {
             query?: never;
@@ -4728,10 +4793,12 @@ export interface paths {
         };
         /**
          * Payee Match Preview
+         * @deprecated
          * @description What a schedule's payee rule would take (decision 224): the bank rows
          *     on the account from the last 180 days, grouped by payee and description,
          *     each marked with the rule's verdict. A read: nothing is stored, and the
-         *     rule need not exist yet.
+         *     rule need not exist yet. Deprecated: `POST /schedules/match-preview`
+         *     answers for a list of texts, the amount and the date too.
          */
         get: operations["payee_match_preview_schedules_payee_match_preview_get"];
         put?: never;
@@ -5054,7 +5121,7 @@ export interface paths {
          *     edited `lines`, edit_then_accept) through PUT /transactions/{id}/split;
          *     a row that stopped being splittable answers 422. A sign_change
          *     suggestion's accept (or reject) acknowledges it; nothing else changes. A
-         *     split_backing suggestion's accept settles the split entry with its rows
+         *     split_backing suggestion's accept matches the split entry to its rows
          *     (`split_backing`, with `create_rule` the rule too), reject remembers they
          *     are not its row (exactly); nothing to edit, and rows that moved on
          *     withdraw it with a 422. `create_rule`, `link_earlier` and `confirm_links`
@@ -5324,6 +5391,35 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/transactions/selection/totals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Selection Totals
+         * @description What a selection of transactions adds up to (#1590): the count, and the
+         *     total per currency. Send `transaction_ids` for a list of rows, or send
+         *     `{}` with the filters of `GET /transactions` as query parameters for every
+         *     row they select, with `excluded_ids` for the rows left out.
+         *
+         *     A row counts once, by the `amount` `GET /transactions` gives it for the
+         *     same `account`: a split by its whole amount; a transfer by its signed side
+         *     on that account, and with no account as money out (negative), the way a
+         *     list across accounts shows it, though its `amount` there is positive. A
+         *     read: nothing changes.
+         */
+        post: operations["selection_totals_transactions_selection_totals_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/transactions/transfer": {
         parameters: {
             query?: never;
@@ -5530,7 +5626,14 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Post Transaction */
+        /**
+         * Post Transaction
+         * @description Post an expected or pending entry as it stands (write scope). 422 for
+         *     an expected entry on an account a bank feeds, or an entry waiting for its
+         *     bank row (match that row instead, or it would count the money twice), and
+         *     for a planned occurrence with a proposed match (`match_proposed`, with
+         *     `match_id` and `posted_id`: confirm or reject it first).
+         */
         post: operations["post_transaction_transactions__tx_id__post_post"];
         delete?: never;
         options?: never;
@@ -5682,16 +5785,20 @@ export interface paths {
          *
          *     - **posted**: a correction to zero — the reversal plus a zero replacement
          *       (the VOID row). The original stays in the ledger and keeps its bank
-         *       identity, so no sync, backfill or refetch brings it back. `reason` is
-         *       required. Refused (422, with what to do instead) on a transfer, a
-         *       split, a recorded trade's cash, a row marked as a securities trade, a
-         *       true-up, a starting balance, an asset value change, a corrected row
-         *       (void the row that stands now), a row a
-         *       match settles (reject or unmatch it first) and a closed account's row.
-         *     - **pending**: voided; a match it held is settled as before. The reason
-         *       is optional. A manual transaction or occurrence waiting for its bank
-         *       row uses the expected-entry path with no body.
-         *     - **expected**: skipped; the slot stays filled. No body.
+         *       identity, so no sync, backfill or refetch brings it back. Refused
+         *       (422, with what to do instead) on a transfer (unless a person, an
+         *       agent or a schedule entered it and no bank row backs it: then both
+         *       sides go to zero), a split, a recorded trade's cash, a row marked as a
+         *       securities trade, a true-up, a
+         *       starting balance, an asset value change, a corrected row (void the row
+         *       that stands now), a row a match holds (reject or unmatch it first) and
+         *       a closed account's row.
+         *     - **pending**: voided; a match it held is released as before. A manual
+         *       transaction still waiting for its bank row, on an account with a bank
+         *       feed, is skipped like an expected entry instead and takes no note.
+         *     - **expected**: skipped; the slot stays filled. No note.
+         *
+         *     `note` is optional and is shown on the voided row and in its history.
          *
          *     Undo with `POST /transactions/{id}/restore`.
          */
@@ -5712,10 +5819,12 @@ export interface paths {
         /**
          * List Users
          * @description Every user (admin scope). `password_reset_expires_at` says when a
-         *     user's outstanding reset code lapses; it is always null on the caller's
-         *     own row (DESIGN decision 164): only the person redeeming a code, another
-         *     administrator or the host acts on it, and whoever signs in with an
-         *     account's old password is not told that a reset is under way.
+         *     user's unused one-time code lapses. In the past, the code expired unused:
+         *     someone who cannot sign in needs a new one, while someone who uses SSO, or
+         *     whose code was issued before #1556, may be signing in without it. It is
+         *     null once they have used a code, and always null on the caller's own row
+         *     (DESIGN decision 164): an administrator issues no code for themselves, so
+         *     there is nothing for them to act on.
          */
         get: operations["list_users_users_get"];
         put?: never;
@@ -5723,12 +5832,22 @@ export interface paths {
          * Create User
          * @description Create a user (admin scope; audited as `user.create`).
          *
+         *     The person chooses their own password: the response carries a one-time
+         *     code (`reset_code`, in this response only, audited without it as
+         *     `user.password_reset_issued`) that works once, for 24 hours, at
+         *     `reset_url`. Until then no password signs in to the account. An expired
+         *     or lost code is replaced with `POST /users/{user_id}/password-reset`,
+         *     which takes an administrator's own sign-in: an API token, which may add a
+         *     member here, gets 403 there. A request with a `password` is refused
+         *     (422). `sso_only: true` creates an account without a password, for
+         *     someone who signs in only through SSO, and
+         *     no code.
+         *
          *     Any admin-scoped credential may create a member. Making someone an
          *     administrator needs an administrator's own sign-in (DESIGN
          *     decision 164): an API token of any scope gets 403 for `role: admin`.
-         *     Otherwise an admin token could create an administrator with a password
-         *     it chose, sign in as that person and take over any account through a
-         *     reset code.
+         *     Otherwise an admin token could create an administrator, use its code to
+         *     sign in as that person and take over any account through a reset code.
          */
         post: operations["create_user_users_post"];
         delete?: never;
@@ -5774,31 +5893,20 @@ export interface paths {
         put?: never;
         /**
          * Issue Password Reset
-         * @description Issue a one-time password reset code for another user (an
-         *     administrator's own sign-in only; DESIGN decision 164).
+         * @description Reset another user's password: end it and issue a one-time code to
+         *     choose a new one with (an administrator's own sign-in only; DESIGN
+         *     decisions 164 and 423).
          *
-         *     The code is in this response only; give it to the person with
-         *     `reset_url`, where they choose a new password that you never see. It
-         *     works once, for 24 hours, and replaces any earlier code, except one that
-         *     `purser reset-password` issued on the host and that is still outstanding
-         *     (409: only the host replaces or withdraws it). The user's browser
-         *     sign-ins end now; their current password keeps working until the code is
-         *     used, and their API tokens keep working. Audited as
-         *     `user.password_reset_issued`, without the code.
+         *     The user's sign-ins and their old password end now, for good; a linked
+         *     SSO sign-in and their API tokens keep working. The code is in this
+         *     response only; give it to the person with `reset_url`, where they choose a
+         *     new password that you never see. It works once, for 24 hours, and replaces
+         *     any earlier code, except one that `purser reset-password` issued on the
+         *     host and that is still outstanding (409: only the host replaces it).
+         *     Audited as `user.password_reset_issued`, without the code.
          */
         post: operations["issue_password_reset_users__user_id__password_reset_post"];
-        /**
-         * Cancel Password Reset
-         * @description Withdraw another user's outstanding reset code (an administrator's own
-         *     sign-in; audited as `user.password_reset_cancelled`). 404 for an unknown
-         *     user or when no code is outstanding; 409 for your own account, as when
-         *     issuing: your current password keeps working until a code is redeemed, so
-         *     whoever knows it must not be able to withdraw a code an administrator or
-         *     the host command issued for you (DESIGN decision 164). Also 409 for a
-         *     code `purser reset-password` issued that is still outstanding, whoever
-         *     asks: only the host withdraws it (`purser reset-password EMAIL --cancel`).
-         */
-        delete: operations["cancel_password_reset_users__user_id__password_reset_delete"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -6124,6 +6232,11 @@ export interface components {
             /** External Id */
             external_id: string | null;
             /**
+             * Favorite At
+             * @description When the account was made a favorite; null when it is not one. The apps list a group's favorites first. The same for everyone who signs in; always null for categories.
+             */
+            favorite_at: string | null;
+            /**
              * Feed Balance Is Cash
              * @default false
              */
@@ -6269,6 +6382,11 @@ export interface components {
             /** External Id */
             external_id: string | null;
             /**
+             * Favorite At
+             * @description When the account was made a favorite; null when it is not one. The apps list a group's favorites first. The same for everyone who signs in; always null for categories.
+             */
+            favorite_at: string | null;
+            /**
              * Feed Balance Is Cash
              * @default false
              */
@@ -6371,8 +6489,9 @@ export interface components {
         };
         /**
          * AccountUpdate
-         * @description Rename / re-describe / hide / move a real account (DESIGN §3.4).
-         *     ``hidden`` toggles the display-only ``hidden_at`` timestamp; ``path``
+         * @description Rename / re-describe / hide / favorite / move a real account (DESIGN
+         *     §3.4). ``hidden`` toggles the display-only ``hidden_at`` timestamp and
+         *     ``favorite`` toggles ``favorite_at`` (#1580, decision 428); ``path``
          *     moves the account and everything beneath it (decision 72).
          *
          *     ``feed_start`` (§7.1, decision 40) is admin-only: explicit null clears,
@@ -6419,6 +6538,11 @@ export interface components {
              * @description Pin the ledger basis the post-sync balance-drift check compares this account's bank balance on: `posted_only` (the bank leaves pending charges out of its balance) or `pending_inclusive`. An explicit null clears the pin and the basis is learned from the account's sync history again; absent leaves it unchanged. Admin scope; checking, savings, cash and credit-card accounts only (422 otherwise).
              */
             drift_basis_override?: ("pending_inclusive" | "posted_only") | null;
+            /**
+             * Favorite
+             * @description Make the account a favorite (true), which the apps list first in its group, or stop (false); for everyone who signs in. Absent leaves it unchanged. Write scope.
+             */
+            favorite?: boolean | null;
             /**
              * Feed Balance Is Cash
              * @description Say that this brokerage account's feed balance is its CASH, as for a cash sweep whose positions are entered in Purser (`holdings_source` `manual`; 422 otherwise). The post-sync drift check then compares that balance with the account's transactions, like a checking account's. Off by default because many brokers report the whole account value instead. Turning it off clears a drift-basis pin; switching the account back to the feed turns it off. Admin scope.
@@ -6495,6 +6619,8 @@ export interface components {
         };
         /** ActionOut */
         ActionOut: {
+            /** @description link: whether the schedule looks for the bank's text, as POST /matching/match answers it; null when no schedule made the entry */
+            bank_text?: components["schemas"]["MatchBankTextOut"] | null;
             /**
              * Date
              * Format: date
@@ -8352,6 +8478,33 @@ export interface components {
              * @enum {string}
              */
             time_precision: "timestamp" | "date" | "unknown";
+        };
+        /**
+         * BankTextIn
+         * @description One text the bank writes on a schedule's transactions (#1622).
+         */
+        BankTextIn: {
+            /**
+             * Anywhere
+             * @description contains only: also find the text inside a longer word; it then needs at least 4 letters or digits
+             * @default false
+             */
+            anywhere: boolean;
+            /**
+             * Text
+             * @description needs letters or digits
+             */
+            text: string;
+        };
+        /** BankTextOut */
+        BankTextOut: {
+            /**
+             * Anywhere
+             * @description also found inside a longer word
+             */
+            anywhere: boolean;
+            /** Text */
+            text: string;
         };
         /** BatchItemOut */
         BatchItemOut: {
@@ -10303,7 +10456,10 @@ export interface components {
         };
         /** CloseAccount */
         CloseAccount: {
-            /** Adjustment Category */
+            /**
+             * Adjustment Category
+             * @description The category a closing adjustment books to: a path (created if it does not exist) or an id. Needed when the account still has a balance, and there is no default: such a close without it is refused. Not used for an asset or a loan, whose leftover is recorded as a change in its value.
+             */
             adjustment_category?: string | null;
             /**
              * As Of
@@ -10501,7 +10657,7 @@ export interface components {
             ai_daily_limit?: number | null;
             /**
              * Ai Min Confidence
-             * @description An AI category guess below this confidence (0 to 1) is not applied: the row stays uncategorized. An [account] answer needs at least 0.85 as well.
+             * @description An AI category guess below this confidence (0 to 1) is not applied: the row stays uncategorized.
              */
             ai_min_confidence?: number | null;
             /** Ai Model */
@@ -10530,7 +10686,7 @@ export interface components {
             audit_retention_days?: number | null;
             /**
              * Auto Match
-             * @description When a bank row arrives for something Purser already recorded (the other side of a transfer, a scheduled bill, a manual transaction, a split entry): recommend = every match waits for approval; when_certain = a certain match settles on its own, listed with Undo. DELETE /config/auto_match returns to when_certain.
+             * @description When a bank row arrives for something Purser already recorded (the other side of a transfer, a scheduled bill, a manual transaction, a split entry): recommend = every match waits for approval; when_certain = a certain match is automatic, listed with Undo. DELETE /config/auto_match returns to when_certain.
              */
             auto_match?: ("recommend" | "when_certain") | null;
             /**
@@ -10599,7 +10755,7 @@ export interface components {
             /**
              * Split Backing Auto Attach
              * @deprecated
-             * @description Retired (#1042): a split entry settles as an ordinary match, automatically when certain. Setting it is refused.
+             * @description Retired (#1042): a split entry matches like any other, automatically when certain. Setting it is refused.
              */
             split_backing_auto_attach?: boolean | null;
             sync_schedule?: components["schemas"]["SyncSchedule"] | null;
@@ -11106,6 +11262,13 @@ export interface components {
             /** @description Rows the file marks uncleared and dates before a threshold (decision 204, every format): `post` lands them posted, as the source's register balance counts them; `leave_out` does not import them. Without a rule every uncleared row lands `expected`, however old. An account's own `account_options[...].uncleared` wins over it. An account that marks no row cleared carries no clearing information: all its rows count as cleared. */
             uncleared_older_than?: components["schemas"]["UnclearedOlderThan"] | null;
         };
+        /** CurrencyTotalOut */
+        CurrencyTotalOut: {
+            /** Currency */
+            currency: string;
+            /** Total */
+            total: string;
+        };
         /** Curve */
         Curve: {
             /** Balance Grows */
@@ -11207,7 +11370,7 @@ export interface components {
             rule?: components["schemas"]["RuleOut"] | null;
             /** @description the schedule an accept produced (active, materialized) */
             schedule?: components["schemas"]["ScheduleOut"] | null;
-            /** @description split_backing accepts: the split whose entry the rows settled, the rows, and the rule (create_rule) or whether the pattern repeats */
+            /** @description split_backing accepts: the split whose entry the rows matched, the rows, and the rule (create_rule) or whether the pattern repeats */
             split_backing?: components["schemas"]["SplitBackingDecisionOut"] | null;
             /**
              * Split Transaction Id
@@ -11599,11 +11762,15 @@ export interface components {
          * EncryptionStatus
          * @description Read-only posture block (issue #123). Field-level Fernet encryption is
          *     mandatory (startup fails closed without a working key), so this mostly
-         *     attests rather than warns. Since #137 the narrative layer (payee names,
-         *     descriptions, memos, schedule names, audit/event payloads) is encrypted
-         *     too; only the numeric skeleton (amounts, dates, statuses, ltree paths, ids)
-         *     and the readmodel v2 views over it stay plaintext by design (decision 36).
-         *     Storage-level encryption remains a deployment concern the app can't attest.
+         *     attests rather than warns. `encrypted_scopes` names, in plain words,
+         *     everything that is encrypted. The rest stays readable in the database:
+         *     amounts, quantities, prices, dates and statuses; the names of accounts,
+         *     categories, budgets and securities; the bank's account ids, and a Plaid
+         *     link's bank name, account names and masks; people's names, email addresses
+         *     and single sign-on ids; token and device names; webhook addresses;
+         *     settings that are not secret; and who did what kind of thing, and when.
+         *     Encrypting the database's own files is up to the deployment, and Purser
+         *     cannot attest to it.
          */
         EncryptionStatus: {
             /** Canary Ok */
@@ -11970,7 +12137,7 @@ export interface components {
             one_time: boolean;
             /**
              * Open
-             * @description still open for planned transaction actions
+             * @description still open for the actions here; false for an occurrence its schedule entered, which only a bank row can match (`can_match`)
              */
             open: boolean;
             /** Payee */
@@ -11985,7 +12152,7 @@ export interface components {
              * @description the ledger day Needs attention lists it again, while that is ahead
              */
             remind_on: string | null;
-            /** @description what settled it, once `open` is false */
+            /** @description what happened to it, once `open` is false */
             resolution: components["schemas"]["ResolutionOut"] | null;
             /** Schedule Id */
             schedule_id: string | null;
@@ -12233,7 +12400,7 @@ export interface components {
         /**
          * ForecastRangeOut
          * @description An estimated amount's band (#247, decision 85), in this account's
-         *     sign: min/max of the schedule's newest settled amounts and this one.
+         *     sign: min/max of the schedule's newest matched amounts and this one.
          */
         ForecastRangeOut: {
             /** High */
@@ -12473,7 +12640,10 @@ export interface components {
         };
         /** HistoricalEditPreview */
         HistoricalEditPreview: {
-            /** Affected */
+            /**
+             * Affected
+             * @description Every entry the edit reads and protects against a concurrent change, including other entries that share a match with the edited one. It is not the list of what changes: `deltas` holds the account balance changes and `remove_matches` the matches the edit removes.
+             */
             affected: components["schemas"]["EditEntryOut"][];
             /** Deltas */
             deltas: components["schemas"]["EditPostingOut"][];
@@ -14455,7 +14625,7 @@ export interface components {
             counts: boolean;
             /**
              * Transaction Ids
-             * @description the rows a link would join: two one-sided rows, a bank row and a transfer waiting for its other side, or a split and the bank row(s) that settle its entry
+             * @description the rows a link would join: two one-sided rows, a bank row and a transfer waiting for its other side, or a split and the bank row(s) that match its entry
              */
             transaction_ids: string[];
         };
@@ -14869,7 +15039,7 @@ export interface components {
             content: string;
             /**
              * Date Format
-             * @description The order of slashed dates; YYYY-MM-DD always reads. Default: read from the file, where a part above 12 is the day; a file whose dates do not settle it is a 422 asking for date_format.
+             * @description The order of slashed dates; YYYY-MM-DD always reads. Default: read from the file, where a part above 12 is the day; a file whose dates do not show it is a 422 asking for date_format.
              */
             date_format?: ("mdy" | "dmy") | null;
             /**
@@ -15344,6 +15514,28 @@ export interface components {
             type: string;
         };
         /**
+         * MatchBankTextOut
+         * @description Whether the bank's text agreed with the schedule (#1622), and what the
+         *     schedule could look for next time when it did not.
+         */
+        MatchBankTextOut: {
+            /**
+             * Accepted
+             * @description the schedule's bank-text criterion took the transaction
+             */
+            accepted: boolean;
+            /**
+             * Offer
+             * @description not accepted: the bank text to offer, a starting point to trim to the words that name the payee. Add it with PATCH /schedules/{schedule_id} {add_payee_match_text}. Null when there is nothing to offer: the text is all numbers, or the schedule has no occurrence left to match or no room for another
+             */
+            offer?: string | null;
+            /**
+             * Schedule Id
+             * Format: uuid
+             */
+            schedule_id: string;
+        };
+        /**
          * MatchDraft
          * @description The typed draft a match card carries (decision 86): the proposal's
          *     two rows as the card shows them, money as decimal strings when stored.
@@ -15427,6 +15619,14 @@ export interface components {
         MatchMode: "equals" | "prefix" | "contains";
         /** MatchOut */
         MatchOut: {
+            /**
+             * Asks First
+             * @description true: confirming does not split the row. It is recorded in recorded_category, and recorded_lines are what its split card then proposes
+             * @default false
+             */
+            asks_first: boolean;
+            /** @description on the answer to a match a person just made or confirmed; null when no schedule made the entry, and on every other read */
+            bank_text?: components["schemas"]["MatchBankTextOut"] | null;
             /** Expected Amount */
             expected_amount?: string | null;
             /**
@@ -15451,6 +15651,11 @@ export interface components {
             /** Expected Payee */
             expected_payee?: string | null;
             /**
+             * Expected Row Amount
+             * @description proposed only: the expected amount on the bank row's account, also where expected_amount is null (a transfer, a split with an account line)
+             */
+            expected_row_amount?: string | null;
+            /**
              * Id
              * Format: uuid
              */
@@ -15460,6 +15665,16 @@ export interface components {
              * Format: uuid
              */
             posted_id: string;
+            /**
+             * Recorded Category
+             * @description proposed only: the category path the bank row is recorded in if the match is confirmed now; null when it is split (see recorded_lines) and for a transfer
+             */
+            recorded_category?: string | null;
+            /**
+             * Recorded Lines
+             * @description proposed only: the lines the bank row is recorded as if the match is confirmed now, the difference placed by the schedule's rule; they sum to the bank row's amount. Empty for a one-category row
+             */
+            recorded_lines?: components["schemas"]["RecordedLineOut"][];
             /**
              * Schedule Name
              * @description the schedule whose occurrence this is; null for an entry
@@ -15473,6 +15688,174 @@ export interface components {
             variance: string | null;
             /** Variance Ratio */
             variance_ratio: string | null;
+        };
+        /** MatchPreview */
+        MatchPreview: {
+            /**
+             * Amount High
+             * @description the highest amount it accepts; equal to amount_low when only one is
+             */
+            amount_high: string | null;
+            /**
+             * Amount Low
+             * @description the lowest amount the amount criterion accepts; null for any amount
+             */
+            amount_low: string | null;
+            /**
+             * Expected Amount
+             * @description the amount compared with: the fixed amount, or the estimate as it is now; null when there is none yet, and then the amount is not compared
+             */
+            expected_amount: string | null;
+            /**
+             * Expected Basis
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             */
+            expected_basis: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_projection" | "statement_average" | "same_cycle_last_year") | null;
+            /**
+             * Matched
+             * @description how many of them match, listed or not
+             */
+            matched: number;
+            /**
+             * Rows
+             * @description newest first, at most 50. When there are more, those that match are kept first, then those whose bank text agrees
+             */
+            rows: components["schemas"]["MatchPreviewRow"][];
+            /**
+             * Scanned
+             * @description the bank transactions compared: the account's last 180 days, at most the newest 500
+             */
+            scanned: number;
+            /** @description a transfer with no payee: what payee_match=automatic looks for; else null */
+            transfer_text: components["schemas"]["TransferTextOut"] | null;
+        };
+        /**
+         * MatchPreviewRequest
+         * @description The scheduled-transaction form as it stands, saved or not. The fields
+         *     are those of a create; a form still being filled in is answered too: a
+         *     blank bank text agrees with nothing, and with no amount yet the amount is
+         *     not compared.
+         */
+        MatchPreviewRequest: {
+            /**
+             * Account
+             * @description account id or path
+             */
+            account: string;
+            /**
+             * Amount
+             * @description the amount, or an estimate's fallback; negative = money out
+             */
+            amount?: number | string | null;
+            /**
+             * Amount Match
+             * @description omitted: the amount kind's default
+             */
+            amount_match?: ("exact" | "within" | "any") | null;
+            /**
+             * Amount Type
+             * @default fixed
+             * @enum {string}
+             */
+            amount_type: "fixed" | "estimated";
+            /**
+             * Counterparty Account
+             * @description a transfer's other account
+             */
+            counterparty_account?: string | null;
+            /**
+             * Dtstart
+             * @description default today
+             */
+            dtstart?: string | null;
+            /** Ends On */
+            ends_on?: string | null;
+            /** Estimate Basis */
+            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance") | null;
+            /** Later Estimate */
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "fixed") | null;
+            /** Later Window */
+            later_window?: number | null;
+            /**
+             * Match Days
+             * @description default 3
+             */
+            match_days?: number | null;
+            /**
+             * Memo
+             * @description stands in for the payee on a flat schedule that has none
+             */
+            memo?: string | null;
+            /**
+             * Once
+             * @default false
+             */
+            once: boolean;
+            /** Payee */
+            payee?: string | null;
+            /**
+             * Payee Match
+             * @default automatic
+             * @enum {string}
+             */
+            payee_match: "automatic" | "equals" | "contains";
+            /** Payee Match Texts */
+            payee_match_texts?: components["schemas"]["BankTextIn"][];
+            /** Payment Amount */
+            payment_amount?: ("statement_balance" | "minimum_due" | "fixed" | "current_balance") | null;
+            /**
+             * Rrule
+             * @description omitted with once=true
+             */
+            rrule?: string | null;
+            /**
+             * Schedule Id
+             * @description the schedule being edited: its matched history is what an estimate reads
+             */
+            schedule_id?: string | null;
+            /** Within Amount */
+            within_amount?: number | string | null;
+            /** Within Percent */
+            within_percent?: number | string | null;
+        };
+        /** MatchPreviewRow */
+        MatchPreviewRow: {
+            /**
+             * Amount
+             * @description on this account; negative = money out
+             */
+            amount: string;
+            /** Amount Agrees */
+            amount_agrees: boolean;
+            /** Bank Text Agrees */
+            bank_text_agrees: boolean;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Date Agrees */
+            date_agrees: boolean;
+            /**
+             * Description
+             * @description the bank's description
+             */
+            description: string | null;
+            /**
+             * Matches
+             * @description all three agree
+             */
+            matches: boolean;
+            /**
+             * Payee
+             * @description the bank's payee, as it was before any match
+             */
+            payee: string | null;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
         };
         MaterialIcon: string;
         /** MemoIn */
@@ -15563,7 +15946,7 @@ export interface components {
         /**
          * MergeOut
          * @description A merge (or, with `dry_run`, what it would be): the account, the
-         *     entries it settles, the rows that are its record and the record's date
+         *     entries it covers, the rows that are its record and the record's date
          *     (the latest row's). `kind` is `feed_rows`, or `kept` for entries kept
          *     as they are.
          */
@@ -15617,13 +16000,13 @@ export interface components {
         /**
          * MergeRecordOut
          * @description Set on a bank row that is the record of a merge (#1042, decision
-         *     185): the split entries it settles, which the account's register no
+         *     185): the split entries it covers, which the account's register no
          *     longer lists. `DELETE /merges/{merge_id}` undoes it.
          */
         MergeRecordOut: {
             /**
              * Automatic
-             * @description settled at import as a certain one-to-one match
+             * @description matched at import as a certain one-to-one match
              */
             automatic: boolean;
             /** Covers */
@@ -16303,6 +16686,38 @@ export interface components {
              */
             payee: string | null;
         };
+        /** PayeeOut */
+        PayeeOut: {
+            /**
+             * Category
+             * @description With `account`: the path of the category last chosen for this payee in that account, to offer when the payee is picked. Null when there is none, and without `account`.
+             */
+            category: string | null;
+            /**
+             * Count
+             * @description Transactions with this payee, in every account. Voided and replaced rows, scheduled ones that have not happened, and the ones Purser makes itself (a balance adjustment, a change in value, a starting balance) are not counted.
+             */
+            count: number;
+            /**
+             * Last Used
+             * Format: date
+             * @description The date of the latest of them.
+             */
+            last_used: string;
+            /**
+             * Payee
+             * @description The payee's name, as the ledger spells it.
+             */
+            payee: string;
+        };
+        /** PayeesOut */
+        PayeesOut: {
+            /**
+             * Items
+             * @description The most relevant first, at most `limit`.
+             */
+            items: components["schemas"]["PayeeOut"][];
+        };
         /** PayoffOut */
         PayoffOut: {
             /**
@@ -16811,8 +17226,9 @@ export interface components {
          * PlaidSessionOut
          * @description One Hosted Link session. ``state``: waiting, linked, repaired, exited,
          *     expired, duplicate (the same login as a link Purser holds; not
-         *     exchanged) or failed. ``url`` is the Hosted Link address, only for the
-         *     sign-in that started the session and only while it waits.
+         *     exchanged) or failed. ``url`` is the Hosted Link address, only for an
+         *     administrator's own sign-in and only while the session waits; the list in
+         *     the Plaid status never carries it.
          */
         PlaidSessionOut: {
             /** Accounts */
@@ -17098,7 +17514,7 @@ export interface components {
             quantity: string | null;
             /**
              * Short Term Gain
-             * @description Unrealized gain of the line's open lots held a year or less (#1343). Null when the line has no open lots (a feed line, a position that tracks none: shares outside lots have no term) or one of those lots has no known gain.
+             * @description Unrealized gain of the line's open lots held a year or less (#1343). Null when the line has no open lots, when its lots do not hold exactly the shares the line does (shares outside lots have no term), or when one of those lots has no known gain. A line from the bank feed has lots once a lot capture recorded them.
              */
             short_term_gain?: string | null;
             /** Source */
@@ -17417,7 +17833,7 @@ export interface components {
             split_numerator?: number | null;
             /**
              * Transaction Id
-             * @description Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may settle a bill; any other row is a 422.
+             * @description Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may match a bill; any other row is a 422.
              */
             transaction_id?: string | null;
             /**
@@ -17585,7 +18001,7 @@ export interface components {
             split_numerator?: number | null;
             /**
              * Transaction Id
-             * @description Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may settle a bill; any other row is a 422.
+             * @description Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may match a bill; any other row is a 422.
              */
             transaction_id?: string | null;
             /**
@@ -18777,6 +19193,29 @@ export interface components {
             seq: number | null;
             undo: components["schemas"]["Undo"] | null;
         };
+        /** RecordedLineOut */
+        RecordedLineOut: {
+            /**
+             * Amount
+             * @description the line's share of the amount, in its sign
+             */
+            amount: string;
+            /**
+             * Difference
+             * @description on the one line that takes the difference from the scheduled lines: how much; null on every other line
+             */
+            difference?: string | null;
+            /**
+             * Scheduled Amount
+             * @description on the line that takes the difference: its amount before it; null when the line was added for the difference
+             */
+            scheduled_amount?: string | null;
+            /**
+             * Target
+             * @description category path, or [account path] for an account line
+             */
+            target: string;
+        };
         /** Ref */
         Ref: {
             /**
@@ -19071,7 +19510,7 @@ export interface components {
         };
         /**
          * ResolutionOut
-         * @description What settled an expected row that is no longer open.
+         * @description What happened to an expected row that is no longer open.
          */
         ResolutionOut: {
             /** Amount */
@@ -19087,7 +19526,7 @@ export interface components {
             description?: string | null;
             /**
              * Kind
-             * @description matched: a bank row settled it · posted: it was recorded as paid (or counts as pending) · skipped: an occurrence of a series was skipped · cancelled: a one-time payment was cancelled or a hand entry deleted · removed: its schedule changed and no longer plans it · changed: anything else (a match undone since: its open copy is listed in its place)
+             * @description matched: a bank row matched it · posted: it was recorded as paid (or counts as pending) · skipped: an occurrence of a series was skipped · cancelled: a one-time payment was cancelled or a hand entry deleted · removed: its schedule changed and no longer plans it · changed: anything else (a match undone since: its open copy is listed in its place)
              * @enum {string}
              */
             kind: "matched" | "posted" | "skipped" | "cancelled" | "removed" | "changed";
@@ -19191,7 +19630,7 @@ export interface components {
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
             memo?: string | null;
-            /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
+            /** @description Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
              * Money Put In
@@ -19232,7 +19671,7 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
-            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row. */
             schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
@@ -19314,7 +19753,7 @@ export interface components {
             transfer_editable: boolean;
             /**
              * Unmatched
-             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
              */
             unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
             /**
@@ -19555,8 +19994,9 @@ export interface components {
         };
         /**
          * RuleConfirmedOut
-         * @description A match a schedule's amount match settled on its own (#705,
-         *     decisions 142 and 186), from the schedule account's side.
+         * @description A scheduled transaction matched on its own at another amount than the
+         *     scheduled one (#705, decisions 142 and 456), from the schedule account's
+         *     side.
          */
         RuleConfirmedOut: {
             /**
@@ -19686,7 +20126,7 @@ export interface components {
             date: string | null;
             /**
              * Kind
-             * @description merge: two one-sided rows became one transfer; absorb: a bank row joined a transfer waiting for it; split: a bank row settled a split entry
+             * @description merge: two one-sided rows became one transfer; absorb: a bank row joined a transfer waiting for it; split: a bank row matched a split entry
              * @enum {string}
              */
             kind: "merge" | "absorb" | "split";
@@ -19974,7 +20414,7 @@ export interface components {
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
             memo?: string | null;
-            /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
+            /** @description Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
              * Money Put In
@@ -20004,7 +20444,7 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
-            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row. */
             schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
@@ -20091,7 +20531,7 @@ export interface components {
             transfer_editable: boolean;
             /**
              * Unmatched
-             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
              */
             unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
             /**
@@ -20166,7 +20606,7 @@ export interface components {
         /**
          * ScheduleBrief
          * @description The schedule a register row belongs to (#1485): the occurrence's own
-         *     schedule, or the one whose occurrence the bank row settled.
+         *     schedule, or the one whose occurrence the bank row matched.
          */
         ScheduleBrief: {
             /**
@@ -20193,7 +20633,7 @@ export interface components {
             amount?: number | string | null;
             /**
              * Amount Match
-             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Omitted: the kind's default
+             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Omitted: the kind's default
              */
             amount_match?: ("exact" | "within" | "any") | null;
             /**
@@ -20254,7 +20694,7 @@ export interface components {
             later_window?: number | null;
             /**
              * Lines
-             * @description split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a settled occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none
+             * @description split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a matched occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none
              */
             lines?: components["schemas"]["ScheduleLineIn"][] | null;
             /**
@@ -20284,7 +20724,7 @@ export interface components {
             note?: string | null;
             /**
              * On Difference
-             * @description when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would; default line
+             * @description when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would; default line
              */
             on_difference?: ("line" | "category" | "ask") | null;
             /**
@@ -20300,14 +20740,20 @@ export interface components {
             payee?: string | null;
             /**
              * Payee Match
-             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row. Omitted: automatic
+             * @description how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row. Omitted: automatic
              */
             payee_match?: ("automatic" | "equals" | "contains") | null;
             /**
              * Payee Match Text
-             * @description the bank's text for payee_match equals or contains (required with them)
+             * @deprecated
+             * @description deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts
              */
             payee_match_text?: string | null;
+            /**
+             * Payee Match Texts
+             * @description the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each (required with them)
+             */
+            payee_match_texts?: components["schemas"]["BankTextIn"][] | null;
             /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance
@@ -20346,7 +20792,7 @@ export interface components {
             amount: string | null;
             /**
              * Amount Match
-             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
+             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
              * @enum {string}
              */
             amount_match: "exact" | "within" | "any";
@@ -20413,7 +20859,7 @@ export interface components {
             later_window?: number | null;
             /**
              * Lines
-             * @description split lines (#1079): the bank row a settled occurrence is split into; empty = none
+             * @description split lines (#1079): the bank row a matched occurrence is split into; empty = none
              */
             lines?: components["schemas"]["ScheduleLineOut"][];
             /**
@@ -20441,7 +20887,7 @@ export interface components {
             next_due: string | null;
             /**
              * On Difference
-             * @description when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @description when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
              * @default line
              * @enum {string}
              */
@@ -20459,16 +20905,22 @@ export interface components {
             payee?: string | null;
             /**
              * Payee Match
-             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row
+             * @description how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row
              * @default automatic
              * @enum {string}
              */
             payee_match: "automatic" | "equals" | "contains";
             /**
              * Payee Match Text
-             * @description the bank's text for payee_match equals or contains; null for automatic
+             * @deprecated
+             * @description deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts
              */
             payee_match_text?: string | null;
+            /**
+             * Payee Match Texts
+             * @description the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; empty for automatic
+             */
+            payee_match_texts?: components["schemas"]["BankTextOut"][];
             /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
@@ -20549,7 +21001,7 @@ export interface components {
             amount: string | null;
             /**
              * Amount Match
-             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
+             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
              * @enum {string}
              */
             amount_match: "exact" | "within" | "any";
@@ -20614,7 +21066,7 @@ export interface components {
             later_window?: number | null;
             /**
              * Lines
-             * @description split lines (#1079): the bank row a settled occurrence is split into; empty = none
+             * @description split lines (#1079): the bank row a matched occurrence is split into; empty = none
              */
             lines?: components["schemas"]["ScheduleLineOut"][];
             /**
@@ -20637,7 +21089,7 @@ export interface components {
             next_due: string | null;
             /**
              * On Difference
-             * @description when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @description when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
              * @default line
              * @enum {string}
              */
@@ -20655,16 +21107,22 @@ export interface components {
             payee?: string | null;
             /**
              * Payee Match
-             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row
+             * @description how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row
              * @default automatic
              * @enum {string}
              */
             payee_match: "automatic" | "equals" | "contains";
             /**
              * Payee Match Text
-             * @description the bank's text for payee_match equals or contains; null for automatic
+             * @deprecated
+             * @description deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts
              */
             payee_match_text?: string | null;
+            /**
+             * Payee Match Texts
+             * @description the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; empty for automatic
+             */
+            payee_match_texts?: components["schemas"]["BankTextOut"][];
             /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
@@ -20695,11 +21153,16 @@ export interface components {
          *     the API does not know is refused (#1047).
          */
         ScheduleUpdate: {
+            /**
+             * Add Payee Match Text
+             * @description one more bank text the schedule accepts, as whole words: what a match answer's bank_text.offer names. The rule becomes contains with it added; automatic keeps the payee (on a transfer without one, the other account's name) as the first text and equals keeps its text. Not sent together with the other bank-text fields
+             */
+            add_payee_match_text?: string | null;
             /** Amount */
             amount?: number | string | null;
             /**
              * Amount Match
-             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once. An edit that switches the amount kind and sends none takes the new kind's default
+             * @description how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once. An edit that switches the amount kind and sends none takes the new kind's default
              */
             amount_match?: ("exact" | "within" | "any") | null;
             /** Amount Type */
@@ -20741,7 +21204,7 @@ export interface components {
             later_window?: number | null;
             /**
              * Lines
-             * @description split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a settled occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none
+             * @description split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a matched occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none
              */
             lines?: components["schemas"]["ScheduleLineIn"][] | null;
             /**
@@ -20766,7 +21229,7 @@ export interface components {
             name?: string | null;
             /**
              * On Difference
-             * @description when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @description when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
              */
             on_difference?: ("line" | "category" | "ask") | null;
             /**
@@ -20781,14 +21244,20 @@ export interface components {
             payee?: string | null;
             /**
              * Payee Match
-             * @description how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row. automatic clears the text. A change withdraws the schedule's open match proposals whose bank row fails the rule and decides those occurrences again
+             * @description how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row. automatic clears the texts. A change withdraws the schedule's open match proposals whose bank row fails the rule and decides those occurrences again
              */
             payee_match?: ("automatic" | "equals" | "contains") | null;
             /**
              * Payee Match Text
-             * @description the bank's text for payee_match equals or contains; sent alone it replaces the current rule's text
+             * @deprecated
+             * @description deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts
              */
             payee_match_text?: string | null;
+            /**
+             * Payee Match Texts
+             * @description the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; sent alone it replaces the current rule's texts
+             */
+            payee_match_texts?: components["schemas"]["BankTextIn"][] | null;
             /**
              * Payment Amount
              * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off
@@ -20826,11 +21295,16 @@ export interface components {
             items: components["schemas"]["TransactionOut"][];
             /** Limit */
             limit: number;
+            /**
+             * Next Cursor
+             * @description pass as `after` to read the rows that follow this page; null when none do, and under any order but the default
+             */
+            next_cursor: string | null;
             /** Offset */
             offset: number;
             /**
              * Total
-             * @description every row the filters select; null with include_total=false
+             * @description every row the filters select; null with include_total=false or after
              */
             total: number | null;
         };
@@ -20851,6 +21325,40 @@ export interface components {
              * Format: uuid
              */
             answer_id: string;
+        };
+        /**
+         * SelectionTotalsIn
+         * @description The selection, when it is not every row the filters select.
+         */
+        SelectionTotalsIn: {
+            /**
+             * Excluded Ids
+             * @description rows taken out of what the filters select (Select All, then some rows cleared); one the filters do not select changes nothing
+             */
+            excluded_ids?: string[];
+            /**
+             * Transaction Ids
+             * @description the selected rows, any number of them; the whole selection, so no filter but `account` goes with it
+             */
+            transaction_ids?: string[] | null;
+        };
+        /** SelectionTotalsOut */
+        SelectionTotalsOut: {
+            /**
+             * Count
+             * @description the rows selected
+             */
+            count: number;
+            /**
+             * Totals
+             * @description the sum of the rows' amounts as GET /transactions shows them (with no `account`, a transfer as money out), one entry per currency, by currency code; empty when no selected row has an amount
+             */
+            totals: components["schemas"]["CurrencyTotalOut"][];
+            /**
+             * Without Amount
+             * @description selected rows counted but not added: void rows, which move nothing, and rows whose `amount` is null
+             */
+            without_amount: number;
         };
         /**
          * SellEstimateAnchor
@@ -21155,7 +21663,7 @@ export interface components {
             code: "expected_settled";
             /** Message */
             message: string;
-            /** @description what settled it, without payee, description or amount: GET /expected/{transaction_id} has them */
+            /** @description what happened to it, without payee, description or amount: GET /expected/{transaction_id} has them */
             resolution: components["schemas"]["ResolutionOut"];
         };
         /** SettledError */
@@ -21483,7 +21991,7 @@ export interface components {
             target: string;
             /**
              * Unbacked
-             * @description an account line no bank row settles yet: a split entry, counted on its account until that account's own row settles it (#1042), as the detail's split line says (#1114); false on a category line
+             * @description an account line no bank row matches yet: a split entry, counted on its account until that account's own row matches it (#1042), as the detail's split line says (#1114); false on a category line
              * @default false
              */
             unbacked: boolean;
@@ -21539,7 +22047,7 @@ export interface components {
         /**
          * SplitEntriesOut
          * @description One destination account's waiting split entries, the bank rows that
-         *     could settle them (for a merge made by hand) and the combinations the
+         *     could match them (for a merge made by hand) and the combinations the
          *     evidence supports (decision 227).
          */
         SplitEntriesOut: {
@@ -21644,7 +22152,7 @@ export interface components {
             memo?: string | null;
             /**
              * Merge Id
-             * @description the merge that settles (or keeps) this account line (#1042); DELETE /merges/{merge_id} undoes it
+             * @description the merge that covers (or keeps) this account line (#1042); DELETE /merges/{merge_id} undoes it
              */
             merge_id?: string | null;
             /** Merge Kind */
@@ -21666,7 +22174,7 @@ export interface components {
             target: string;
             /**
              * Unbacked
-             * @description an account line no bank row settles yet: a split entry, counted on its account until that account's own row settles it (#1042)
+             * @description an account line no bank row matches yet: a split entry, counted on its account until that account's own row matches it (#1042)
              * @default false
              */
             unbacked: boolean;
@@ -22141,7 +22649,7 @@ export interface components {
             id: string;
             /**
              * Kind
-             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept settles the entry with them, reject remembers they are not its row). A certain row is settled on its own, recorded already accepted, source automatic.
+             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept matches the entry to them, reject remembers they are not its row). A certain row is matched on its own, recorded already accepted, source automatic.
              * @enum {string}
              */
             kind: "schedule" | "transfer_link" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing";
@@ -23285,7 +23793,7 @@ export interface components {
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
             memo?: string | null;
-            /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
+            /** @description Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
              * Money Put In
@@ -23315,7 +23823,7 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
-            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row. */
             schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
@@ -23397,7 +23905,7 @@ export interface components {
             transfer_editable: boolean;
             /**
              * Unmatched
-             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
              */
             unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
             /**
@@ -23537,7 +24045,7 @@ export interface components {
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
             memo?: string | null;
-            /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
+            /** @description Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
              * Money Put In
@@ -23565,7 +24073,7 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
-            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row. */
             schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
@@ -23639,7 +24147,7 @@ export interface components {
             transfer_editable: boolean;
             /**
              * Unmatched
-             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
              */
             unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
             /**
@@ -23676,7 +24184,10 @@ export interface components {
              * @description The person's own note on the row (decision 413); null or empty clears it, absent leaves it. A memo alone is an annotation: it writes no correction on a posted row, whatever the row's status.
              */
             memo?: string | null;
-            /** Payee */
+            /**
+             * Payee
+             * @description who was paid or paid you; null or empty takes the payee off, absent leaves it
+             */
             payee?: string | null;
             /**
              * Securities Trade
@@ -23741,7 +24252,7 @@ export interface components {
             payee?: string | null;
             /**
              * Status
-             * @description expected: a transfer entered ahead of the bank, outside the balances until the matching engine settles it against the bank's row (§5)
+             * @description expected: a transfer entered ahead of the bank, outside the balances until the matching engine matches it to the bank's row (§5)
              * @default pending
              * @enum {string}
              */
@@ -23811,6 +24322,22 @@ export interface components {
              * @description the household's transfer window (Settings): a row within it is the one 'Transfer to' merges on its own
              */
             window_days: number;
+        };
+        /**
+         * TransferTextOut
+         * @description What `automatic` looks for in the bank's text on a transfer with no payee.
+         */
+        TransferTextOut: {
+            /**
+             * Account Name
+             * @description the other account, whose name the text must have
+             */
+            account_name: string;
+            /**
+             * Transfer Words
+             * @description true where the money arrives: a word such as payment or transfer is enough too
+             */
+            transfer_words: boolean;
         };
         /**
          * TrueUpOut
@@ -23976,7 +24503,7 @@ export interface components {
             amount_estimated?: boolean | null;
             /**
              * Attention
-             * @description the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), or for an occurrence its schedule entered that still waits for its bank row past the same wait (#1453), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted
+             * @description the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), for a transfer recorded as pending from the day after its date (#1609), or for an occurrence its schedule entered that still waits for its bank row past the same wait (#1453), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted
              */
             attention?: ("late_bill" | "unmatched_entry") | null;
             /**
@@ -24184,12 +24711,58 @@ export interface components {
              * Format: email
              */
             email: string;
-            /** Password */
-            password?: string | null;
             /**
              * Role
              * @default member
              */
+            role: string;
+            /**
+             * Sso Only
+             * @description Create an account with no Purser password and no code, for someone who signs in only through SSO.
+             * @default false
+             */
+            sso_only: boolean;
+        };
+        /** UserCreated */
+        UserCreated: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Display Name */
+            display_name: string | null;
+            /** Email */
+            email: string;
+            /**
+             * Expires At
+             * @description When the code lapses. Null with `sso_only`.
+             */
+            expires_at?: string | null;
+            /** Has Oidc */
+            has_oidc: boolean;
+            /** Has Password */
+            has_password: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Oidc Issuer */
+            oidc_issuer?: string | null;
+            /** Password Reset Expires At */
+            password_reset_expires_at?: string | null;
+            /**
+             * Reset Code
+             * @description The one-time code the new person sets their password with, shown only in this response. Give it to them with `reset_url`; Purser keeps only a digest of it. Null with `sso_only`.
+             */
+            reset_code?: string | null;
+            /**
+             * Reset Url
+             * @description Where the person enters their email, the code and a password of their choice. Null with `sso_only`.
+             */
+            reset_url?: string | null;
+            /** Role */
             role: string;
         };
         /** UserOut */
@@ -24428,9 +25001,8 @@ export interface components {
         };
         /**
          * VoidIn
-         * @description Why a row should not count (decision 174). Required on a posted row;
-         *     optional on a pending one; an expected row (a schedule instance) takes
-         *     no body and is skipped.
+         * @description An optional note on the void (decisions 174 and 427); an expected row
+         *     (a schedule instance) is skipped and takes none.
          */
         VoidIn: {
             /**
@@ -24441,16 +25013,18 @@ export interface components {
             dry_run: boolean;
             /**
              * Duplicate Of
-             * @description reason duplicate: the live row this one repeats (same account and amount, dated within 7 days)
+             * @deprecated
+             * @description Ignored. Sent by Purser for Linux 2026.12.7 and earlier.
              */
-            duplicate_of?: string | null;
+            duplicate_of?: unknown;
             /** Note */
             note?: string | null;
             /**
              * Reason
-             * @description duplicate (with duplicate_of), information_only (a row the bank lists only for information, already counted in another row), or other (with a note)
+             * @deprecated
+             * @description Ignored. Sent by Purser for Linux 2026.12.7 and earlier.
              */
-            reason?: ("duplicate" | "information_only" | "other") | null;
+            reason?: unknown;
         };
         /**
          * VoidOut
@@ -24473,11 +25047,6 @@ export interface components {
              * @description the token that voided it; null for a replay
              */
             by: string | null;
-            /**
-             * Duplicate Of
-             * @description reason duplicate: the live row this one repeated
-             */
-            duplicate_of?: string | null;
             /** Note */
             note?: string | null;
             /**
@@ -24490,11 +25059,6 @@ export interface components {
              * @enum {string}
              */
             prior_status: "pending" | "posted";
-            /**
-             * Reason
-             * @description null only on a voided pending given none
-             */
-            reason: ("duplicate" | "information_only" | "other") | null;
             /**
              * Void Id
              * Format: uuid
@@ -24584,7 +25148,7 @@ export interface components {
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
             memo?: string | null;
-            /** @description Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
+            /** @description Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it. */
             merge?: components["schemas"]["MergeRecordOut"] | null;
             /**
              * Money Put In
@@ -24614,7 +25178,7 @@ export interface components {
              * @description why the row needs review, null when it does not: uncategorized (a bank-sync row with no category, or a split line with none; clears when it is categorized) or reconciliation_adjustment (the difference a reconcile posted; clears when it is recategorized or split away from expenses.reconciliation_adjustments, or accepted with POST /transactions/{id}/accept-adjustment)
              */
             review_reason?: ("uncategorized" | "reconciliation_adjustment") | null;
-            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row. */
+            /** @description The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row. */
             schedule?: components["schemas"]["ScheduleBrief"] | null;
             /** Schedule Id */
             schedule_id?: string | null;
@@ -24696,7 +25260,7 @@ export interface components {
             transfer_editable: boolean;
             /**
              * Unmatched
-             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
+             * @description Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.
              */
             unmatched?: ("hand_entry" | "transfer_side" | "split_entry") | null;
             /**
@@ -28904,7 +29468,7 @@ export interface operations {
                     "application/json": components["schemas"]["CandidatesOut"];
                 };
             };
-            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -28979,7 +29543,7 @@ export interface operations {
                     "application/json": components["schemas"]["ActionOut"];
                 };
             };
-            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -29019,7 +29583,7 @@ export interface operations {
                     "application/json": components["schemas"]["ActionOut"];
                 };
             };
-            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -29063,7 +29627,7 @@ export interface operations {
                     "application/json": components["schemas"]["ActionOut"];
                 };
             };
-            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -29107,7 +29671,7 @@ export interface operations {
                     "application/json": components["schemas"]["ActionOut"];
                 };
             };
-            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -29147,7 +29711,7 @@ export interface operations {
                     "application/json": components["schemas"]["ActionOut"];
                 };
             };
-            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it. */
+            /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -31258,6 +31822,43 @@ export interface operations {
             };
         };
     };
+    list_payees_payees_get: {
+        parameters: {
+            query?: {
+                /** @description What has been typed: the start of the name or of a word in it, ignoring case, accents and punctuation. Empty lists the most used payees. */
+                q?: string;
+                /** @description An account id or path: payees used in it come first. */
+                account?: string | null;
+                limit?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PayeesOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     plaid_status_plaid_get: {
         parameters: {
             query?: never;
@@ -32497,6 +33098,42 @@ export interface operations {
             };
         };
     };
+    match_preview_schedules_match_preview_post: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MatchPreviewRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchPreview"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     materialize_schedules_materialize_post: {
         parameters: {
             query?: never;
@@ -33214,6 +33851,20 @@ export interface operations {
     search_transactions_transactions_get: {
         parameters: {
             query?: {
+                /** @description fill category_source from the audit trail on every row; without it only a pending bank row's is filled */
+                with_category_provenance?: boolean;
+                limit?: number;
+                offset?: number;
+                /** @description false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history */
+                include_total?: boolean;
+                /** @description the column the rows are ordered by, by the value each row shows: date (the register's own order, the default), amount (signed; the bare number, whatever the currency; with no account named a transfer sorts as money out, though its amount here is the amount moved), category (by name, ignoring case and accents; a split, any transfer (a split loan payment too) and an entry on one of Purser's own accounts, such as a value change, have none), cleared (not cleared, then pending at the bank, then every other row) or payee (ignoring case and accents). Ties are newest first in either direction, and a row with no value in the column comes last in either direction. balance stays the balance after the row in date order */
+                sort?: "date" | "amount" | "category" | "cleared" | "payee";
+                /** @description desc (the default: newest, largest or Z first) or asc */
+                direction?: "asc" | "desc";
+                /** @description a page's `next_cursor`: only the rows that follow that page. Reads as fast far down a long history as at its top, where a large offset does not, and rows added meanwhile neither repeat nor skip one. Keep the other filters the same. `offset` counts from there and `total` is null. The default order only: refused with any other `sort` or `direction` */
+                after?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
                 account?: string | null;
                 /** @description category subtree, e.g. expenses.dining */
                 category?: string | null;
@@ -33226,16 +33877,8 @@ export interface operations {
                 status?: string[] | null;
                 /** @description also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing */
                 include_voided?: boolean;
-                /** @description fill category_source from the audit trail on every row; without it only a pending bank row's is filled */
-                with_category_provenance?: boolean;
                 /** @description true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row */
                 needs_review?: boolean | null;
-                limit?: number;
-                offset?: number;
-                /** @description false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history */
-                include_total?: boolean;
-                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
-                withhold?: string[] | null;
                 /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
                 include_accounts?: string[] | null;
                 /** @description Repeated owning account UUIDs to exclude. */
@@ -33477,6 +34120,62 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TransactionDetail"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    selection_totals_transactions_selection_totals_post: {
+        parameters: {
+            query?: {
+                account?: string | null;
+                /** @description category subtree, e.g. expenses.dining */
+                category?: string | null;
+                payee?: string | null;
+                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
+                q?: string | null;
+                start?: string | null;
+                end?: string | null;
+                /** @description statuses to return (default pending and posted): pending, posted, expected, void, and three values that are views, not stored statuses. hand_entered: the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's row to match them (a manual import's uncleared rows are not among them). unmatched: the Not cleared view through today, including entries waiting for the bank and rows pending at the bank on an account whose online balance excludes them. With account naming a real account, only its side is considered. upcoming: plans and transactions dated after today. status=pending&status=posted&status=unmatched is All activity through today, status=unmatched is Not cleared and status=upcoming is Upcoming view. expected already includes every expected row. */
+                status?: string[] | null;
+                /** @description also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing */
+                include_voided?: boolean;
+                /** @description true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row */
+                needs_review?: boolean | null;
+                /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
+                include_accounts?: string[] | null;
+                /** @description Repeated owning account UUIDs to exclude. */
+                exclude_accounts?: string[] | null;
+                /** @description Repeated real account types. Omit for all or send one blank for none. */
+                include_account_types?: string[] | null;
+                /** @description Repeated real account types to exclude. */
+                exclude_account_types?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectionTotalsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectionTotalsOut"];
                 };
             };
             /** @description Validation Error */
@@ -34126,11 +34825,18 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["UserOut"];
+                    "application/json": components["schemas"]["UserCreated"];
                 };
             };
             /** @description Not admin scope, or an API token asked for `role: admin` (only an administrator's own sign-in makes someone an administrator). */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description A user has this email already. */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -34212,61 +34918,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The user signs in only through SSO, or is the caller (who uses `POST /auth/password` instead), or a code `purser reset-password` issued is outstanding for the user (only the host replaces or withdraws it). */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    cancel_password_reset_users__user_id__password_reset_delete: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                user_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        [key: string]: string;
-                    };
-                };
-            };
-            /** @description Not an administrator's own sign-in (an API token is refused whatever its scopes). */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description No such user, or no code is outstanding. */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description The user is the caller (a code for your own account is withdrawn by another administrator, or lapses), or the code was issued by `purser reset-password` on the host, which alone withdraws it before it lapses. */
+            /** @description The user signs in only through SSO, or is the caller (who uses `POST /auth/password` instead), or a code `purser reset-password` issued is outstanding for the user (only the host replaces it). */
             409: {
                 headers: {
                     [name: string]: unknown;

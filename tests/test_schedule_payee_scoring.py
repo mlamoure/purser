@@ -1,4 +1,4 @@
-"""A schedule's payee scores its occurrences that carry none (#1473,
+"""A schedule's payee is what its occurrences that carry none look for (#1473,
 decision 405).
 
 A transfer schedule's instances store no payee, so matching compared the
@@ -83,6 +83,17 @@ def _proposal(engine: Engine, expected_id: str) -> tuple[str, str | None, Decima
             {"e": expected_id},
         ).one_or_none()
     return None if row is None else (row[0], row[1], Decimal(row[2]))
+
+
+def _scheduled(engine: Engine, expected_id: str) -> Decimal:
+    with engine.connect() as conn:
+        return conn.execute(
+            text(
+                "SELECT p.amount FROM postings p JOIN accounts a ON a.id = p.account_id"
+                " WHERE p.transaction_id = :e AND a.path::text = :path"
+            ),
+            {"e": expected_id, "path": CHECKING},
+        ).scalar_one()
 
 
 def _unmatched(client: TestClient, expected_id: str) -> dict[str, Any]:
@@ -199,8 +210,9 @@ def test_a_one_word_transfer_payee_in_the_lender_s_text(
 ) -> None:
     """Decision 397's containment reaches a transfer schedule's payee
     (decision 405): "Payment" or "Loan" is in the lender's "LOAN PAYMENT
-    PRINCIPAL". Those rows are no candidates beside a fed paying account, so
-    the paying row, worded its own way, is the one asked about."""
+    PRINCIPAL". Those rows are no candidates beside a fed paying account. A
+    paying row with neither that word nor the scheduled amount is not
+    suggested; one of the scheduled amount is, as a question."""
     import tests.test_schedule_payee_scoring as here
 
     monkeypatch.setattr(here, "BANK_TEXT", payee)
@@ -211,9 +223,14 @@ def test_a_one_word_transfer_payee_in_the_lender_s_text(
     harness.sync(connection_id)
     assert client.post("/matching/run").status_code == 200
 
-    found = _proposal(migrated_engine, expected_id)
-    assert found is not None and found[2] == Decimal("-482.55")
+    assert _proposal(migrated_engine, expected_id) is None
+
+    scheduled = _scheduled(migrated_engine, expected_id)
+    exact = {**paying, "id": "chk-exact", "amount": str(scheduled)}
+    harness.use_payload(_payload([paying, exact], [PRINCIPAL, INTEREST]))
+    harness.sync(connection_id)
+    assert client.post("/matching/run").status_code == 200
+    assert _proposal(migrated_engine, expected_id) == ("proposed", "payee", scheduled)
     (card,) = client.get("/suggestions", params={"kind": "match"}).json()
-    assert card["draft"]["reason"] == "payee"
     # The question is asked by the schedule's payee, not the account name.
-    assert card["headline"].startswith(f"Is this {payee}? -482.55")
+    assert card["headline"].startswith(f"Is this {payee}? {scheduled:.2f}")

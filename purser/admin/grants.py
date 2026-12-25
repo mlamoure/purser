@@ -34,6 +34,7 @@ from purser.models import ApiToken, OAuthGrant, User
 # gets its grant from its own sign-in.
 WEB = "purser-web"
 LINUX = "purser-linux"
+MAC = "purser-mac"
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,7 @@ class Client:
 CLIENTS: dict[str, Client] = {
     WEB: Client(WEB, "Purser web app"),
     LINUX: Client(LINUX, "Purser for Linux", redirect_paths=("/callback",)),
+    MAC: Client(MAC, "Purser for Mac", redirect_paths=("/callback",)),
 }
 
 ACCESS_TOKEN_TTL = timedelta(minutes=15)

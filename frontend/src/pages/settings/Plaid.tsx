@@ -3,7 +3,7 @@
  * brokerage through Plaid's Hosted Link, and each linked Item's repair and
  * removal. SimpleFIN stays the default feed. The keys take admin scope (an
  * admin API token may set them too); linking needs an administrator's own
- * browser sign-in, which the web app is. The card is admin-only, so a member
+ * sign-in, which the web app has. The card is admin-only, so a member
  * session never calls /plaid.
  *
  * The Hosted Link address is a bearer link for one person's bank sign-in:

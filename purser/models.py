@@ -1,8 +1,9 @@
 """SQLAlchemy ORM models.
 
-The schema itself is owned by hand-written Alembic migrations (DESIGN.md §3 is
-authoritative); these models map the tables workstreams actually touch and
-grow incrementally with each issue.
+The hand-written Alembic migrations are the schema, SCHEMA.md is the reference
+generated from them, and DESIGN.md §3 says what the tables mean. These models
+map the tables workstreams actually touch and grow incrementally with each
+issue.
 """
 
 import uuid
@@ -412,14 +413,16 @@ class RawFetch(Base):
     """APPEND-ONLY (trigger-enforced). Never UPDATE or DELETE through this
     model — there is deliberately no code path that mutates it.
 
-    ``payload_enc`` is Fernet over the canonical plaintext — the sort_keys
-    JSON envelope for SimpleFIN fetches, the verbatim uploaded file for
-    manual QIF/CSV imports (#127, decision 53) — and ``content_hash`` is
-    SHA-256 over that same plaintext, so idempotency is independent of the
-    key. ``source`` discriminates; manual rows have no ``connection_id``
-    (CHECK-enforced both ways). Read a feed row's account set via
-    ``envelope.load``, which dispatches on ``source`` (#688); manual rows via
-    ``crypto.decrypt``.
+    ``payload_enc`` is Fernet over the canonical plaintext and
+    ``content_hash`` is SHA-256 over that same plaintext, so idempotency is
+    independent of the key. The plaintext of an uploaded file (QIF, CSV or a
+    lot CSV) is the file verbatim (#127, decision 53). Everything else is
+    JSON with sorted keys: a SimpleFIN answer, the bundle of one Plaid sync's
+    calls, what the reader took from a Quicken file, the request of a lot,
+    award or position-event capture. ``source`` discriminates; only a bank
+    feed's rows have a ``connection_id`` (CHECK-enforced both ways). Read a
+    feed row's account set via ``envelope.load``, which dispatches on
+    ``source`` (#688); any other row via ``crypto.decrypt``.
     """
 
     __tablename__ = "raw_fetches"
@@ -482,11 +485,12 @@ class CertificateAuthority(Base):
 
 class PasswordReset(Base):
     """An outstanding one-time password reset code (#785, decision 164): at
-    most one per user. An administrator issues it from Settings, Users, or
-    ``purser reset-password`` on the host; the person redeems it with a new
-    password at ``POST /auth/password/reset``, which deletes the row. Only a
-    SHA-256 digest of the normalized code is kept: the code is shown once, when
-    it is issued, and never read back."""
+    most one per user. An administrator issues it from Settings, Users (for a
+    new user or a reset, decision 423), or ``purser reset-password`` on the
+    host; the person redeems it with a password of their choice at ``POST
+    /auth/password/reset``, which deletes the row. Only a SHA-256 digest of
+    the normalized code is kept: the code is shown once, when it is issued,
+    and never read back."""
 
     __tablename__ = "password_resets"
 
@@ -608,13 +612,16 @@ class Schedule(Base):
     within_amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     within_percent: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
     match_days: Mapped[int] = mapped_column(SmallInteger, server_default="3")
-    # The bank payee rule (#1186, decision 224): automatic (payee similarity),
-    # or the bank's text named by the person: equals | contains, with the
-    # text (encrypted like every narrative field). A bank row that fails a
-    # set rule is no candidate for the schedule's occurrences. CHECK-enforced:
-    # the text is NULL exactly when the mode is automatic.
+    # The bank-text rule (#1186, #1622, decision 224): automatic (the payee),
+    # or the bank's texts named by the person: equals (one text) | contains
+    # (a list, any of them), each {"text", "anywhere"} and the list encrypted
+    # like every narrative field. A bank row that fails a set rule is no
+    # candidate for the schedule's occurrences. CHECK-enforced: the list is
+    # NULL exactly when the mode is automatic.
     payee_match: Mapped[str] = mapped_column(server_default="automatic")
-    payee_match_text: Mapped[str | None] = mapped_column("payee_match_text_enc", EncryptedText)
+    payee_match_texts: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        "payee_match_texts_enc", EncryptedJSON
+    )
     source: Mapped[str]
     status: Mapped[str] = mapped_column(server_default="active")
     ended_at: Mapped[datetime | None]
@@ -829,10 +836,6 @@ class TransactionVoid(Base):
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
     content_hash: Mapped[str | None]
     prior_status: Mapped[str]  # pending | posted
-    reason: Mapped[str | None]  # duplicate | information_only | other (required when posted)
-    duplicate_of: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
-    # The kept copy's bank hash: the refusal to void it too survives a purge.
-    duplicate_of_hash: Mapped[str | None]
     note: Mapped[str | None] = mapped_column("note_enc", EncryptedText)
     # What the void took out of the starting balance's stored posted and
     # pending-inclusive sums, and what its restore put back (decision 123;
@@ -895,7 +898,8 @@ class Merge(Base):
 
 
 class HistoricalEdit(Base):
-    """A retry receipt and the inverse operations for a reviewed edit."""
+    """A retry receipt and the inverse operations for a reviewed edit. ``id``
+    is the caller's retry key, the one id Purser does not make itself."""
 
     __tablename__ = "historical_edits"
 
@@ -1002,7 +1006,7 @@ class HoldingsSnapshot(Base):
     lot_id: Mapped[uuid.UUID | None]  # v2 hedge; always NULL in v1
     raw_fetch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("raw_fetches.id"))
     # Manually tracked holdings (#390, decision 88): ``feed`` rows come from
-    # SimpleFIN; ``manual`` rows are the projection of a position's events and
+    # the bank feed; ``manual`` rows are the projection of a position's events and
     # prices (purser.holdings.projection), one per (account, date, position),
     # carrying the close they used and its date. An account's rows are one
     # source at a time (accounts.holdings_source).
@@ -1016,9 +1020,12 @@ class HoldingsSnapshot(Base):
 
 
 class Position(Base):
-    """One symbol held in one manually tracked brokerage account (#390,
-    decision 88). Its share count is the history of its ``position_events``;
-    at most one OPEN position per (account, symbol) (partial unique index).
+    """One symbol held in one brokerage account (#390, decision 88). On a
+    hand-tracked account its share count is the history of its
+    ``position_events``; on an account whose holdings come from the feed the
+    feed's rows are the count, and the position, opened by the first lot
+    capture of the symbol, carries its lots (``purser.holdings.held``). At
+    most one OPEN position per (account, symbol) (partial unique index).
     ``opened_on`` is the earliest event date (a reversal never moves it
     later; the price job reads the held span from the effective events);
     ``closed_at`` is set only while the position holds nothing."""
@@ -1095,7 +1102,8 @@ class PositionEvent(Base):
 
 class HoldingsCapture(Base):
     """One applied observation of a broker's lots or awards (#393, decision
-    107). APPEND-ONLY (trigger). ``request_hash`` (keyed) is the exact
+    107), or one committed batch of position events (decision 368).
+    APPEND-ONLY (trigger). ``request_hash`` (keyed) is the exact
     request: a retry of it is a no-op. ``content_hash`` (keyed) is its
     economic content without the as-of, captured-at and source note: a later
     capture with the same content is a repeat observation (``repeat_of``),
@@ -1108,7 +1116,7 @@ class HoldingsCapture(Base):
         primary_key=True, server_default=text("gen_random_uuid()")
     )
     account_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("accounts.id"))
-    kind: Mapped[str]  # lots | awards
+    kind: Mapped[str]  # lots | awards | events
     as_of: Mapped[date]
     captured_at: Mapped[datetime]
     completeness: Mapped[str]  # complete | partial
@@ -1168,9 +1176,11 @@ class Lot(Base):
 
 class LotDisposition(Base):
     """Shares of one lot (``lot_id``) or of the unallocated remainder
-    (``lot_id`` NULL) leaving with one ``sell`` / ``transfer_out`` event.
+    (``lot_id`` NULL) leaving with one ``sell`` / ``transfer_out`` event, or
+    a closed lot a broker's capture reported (``capture_id``, decision 366;
+    ``lot_id`` NULL when Purser never held that lot).
     APPEND-ONLY (trigger): a reversed event's dispositions stay and count for
-    nothing."""
+    nothing; a broker's closed lot may be voided, once."""
 
     __tablename__ = "lot_dispositions"
 
@@ -1357,6 +1367,24 @@ class TargetMix(Base):
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
 
+class ClearingOpen(Base):
+    """A side of a live register row, on an account with a bank feed, whose
+    clearing is not settled (#1432, migration 0149): the only sides the
+    not-cleared set is read from. Triggers put a side in when anything its
+    clearing is read from changes, and give it a new ``version``;
+    ``purser.clearing_open.settle`` takes the settled ones out."""
+
+    __tablename__ = "clearing_open"
+
+    transaction_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("transactions.id", ondelete="CASCADE"), primary_key=True
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("accounts.id", ondelete="CASCADE"), primary_key=True
+    )
+    version: Mapped[int] = mapped_column(BigInteger, server_default=FetchedValue())
+
+
 class NetWorthDaily(Base):
     __tablename__ = "net_worth_daily"
 
@@ -1531,6 +1559,9 @@ class Account(Base):
     # /accounts listing; closed_at makes it read-only (no new postings).
     hidden_at: Mapped[datetime | None]
     closed_at: Mapped[datetime | None]
+    # A favorite of the household's (#1580, decision 428; migration 0145):
+    # listed first in its group. Display only, real accounts only (CHECK).
+    favorite_at: Mapped[datetime | None]
     # A loan secured by a hand-valued asset (a mortgage on a house, a car
     # loan; #567): the asset's equity is its value plus the loans pointing at
     # it (ledger sign). Loans only, pointing at a property account (service).
@@ -1787,10 +1818,6 @@ class Rule(Base):
     match_field: Mapped[str | None]
     match_mode: Mapped[str | None]
     match_text: Mapped[str | None] = mapped_column("match_text_enc", EncryptedText)
-    # Blind index over normalize_payee(pattern): duplicate-rule detection and
-    # the `equals` fast path without decrypting. prefix/contains need the
-    # plaintext, so the active set is decrypted once per pass.
-    match_text_bidx: Mapped[str | None]
     amount_exact: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     amount_min: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     amount_max: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
@@ -1942,7 +1969,7 @@ class Budget(Base):
         primary_key=True, server_default=text("gen_random_uuid()")
     )
     name: Mapped[str]
-    notes: Mapped[str | None]
+    notes: Mapped[str | None] = mapped_column("notes_enc", EncryptedText)
     # The first day of a month: monthly lines have no budget before it.
     starts_on: Mapped[date]
     is_active: Mapped[bool] = mapped_column(server_default=text("false"))

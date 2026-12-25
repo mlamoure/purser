@@ -1,7 +1,7 @@
 """A schedule can name the bank's payee text (issue #1186, DESIGN decision 224).
 
 ``payee_match`` is ``automatic`` (payee similarity, the default), ``equals``
-or ``contains`` with ``payee_match_text``. Bank text and rule text are
+or ``contains`` with ``payee_match_texts``. Bank text and rule text are
 compared normalized; ``equals`` is the row's payee or its description,
 ``contains`` a whole-word run in either. Once set the rule is mandatory: a
 bank row that fails it is no candidate for the schedule's occurrences (auto
@@ -24,7 +24,7 @@ from sqlalchemy import Engine, text
 
 from tests.conftest import today
 from tests.revision_rows import live_revision_id
-from tests.test_amount_option import OLD, PAYEE, _charge, _match_cards, _run, _schedule
+from tests.test_amount_option import NEW, OLD, PAYEE, _charge, _match_cards, _run, _schedule
 from tests.test_auto_match import _recommend
 from tests.test_matching import _imported
 from tests.test_mcp import LiveServer, _mcp_call
@@ -161,7 +161,7 @@ class TestTheFields:
         from purser.models import AuditLog
 
         schedule = _schedule(client)
-        _patch(client, schedule, payee_match="contains", payee_match_text="xstrm")
+        _patch(client, schedule, payee_match="contains", payee_match_texts=[{"text": "xstrm"}])
         with db.get_sessionmaker()() as session:
             entry = (
                 session.query(AuditLog)
@@ -171,13 +171,13 @@ class TestTheFields:
             )
             assert entry is not None
             change = entry.before_after
-        assert (change["before"]["payee_match"], change["before"]["payee_match_text"]) == (
+        assert (change["before"]["payee_match"], change["before"]["payee_match_texts"]) == (
             "automatic",
             None,
         )
-        assert (change["after"]["payee_match"], change["after"]["payee_match_text"]) == (
+        assert (change["after"]["payee_match"], change["after"]["payee_match_texts"]) == (
             "contains",
-            "xstrm",
+            [{"text": "xstrm", "anywhere": False}],
         )
 
     def test_a_proposal_carries_its_rule(self, seeded: None, client: TestClient) -> None:
@@ -191,7 +191,7 @@ class TestTheFields:
                 "amount": OLD,
                 "payee": PAYEE,
                 "payee_match": "contains",
-                "payee_match_text": "xstrm",
+                "payee_match_texts": [{"text": "xstrm"}],
                 "propose": True,
             },
         )
@@ -237,7 +237,7 @@ class TestARowThatPasses:
         mode: str,
         rule_text: str,
     ) -> None:
-        schedule = _schedule(client, payee_match=mode, payee_match_text=rule_text)
+        schedule = _schedule(client, payee_match=mode, payee_match_texts=[{"text": rule_text}])
         row = _bank(client, migrated_engine, schedule)
         stats = _run(client)
         assert (stats["auto_matched"], stats["proposed"]) == (1, 0), stats
@@ -254,7 +254,7 @@ class TestARowThatPasses:
             amount_type="estimated",
             estimate_basis="last",
             payee_match="contains",
-            payee_match_text="xstrm",
+            payee_match_texts=[{"text": "xstrm"}],
         )
         on = date.fromisoformat(schedule["instances"][0]["date"])
         row = _imported(client, migrated_engine, CHECKING, "-18.40", on, payee=BANK)
@@ -267,14 +267,14 @@ class TestARowThatPasses:
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         _recommend(client)
-        schedule = _schedule(client, payee_match="contains", payee_match_text="xstrm")
+        schedule = _schedule(client, payee_match="contains", payee_match_texts=[{"text": "xstrm"}])
         _bank(client, migrated_engine, schedule)
         assert _run(client)["proposed"] == 1
         (match,) = _matches(migrated_engine, _first(schedule))
         assert (match["state"], match["review_reason"]) == ("proposed", "recommend")
 
 
-class TestTheRuleIsMandatory:
+class TestARowTheRuleDoesNotName:
     @pytest.mark.parametrize(
         ("mode", "rule_text"),
         [
@@ -283,7 +283,7 @@ class TestTheRuleIsMandatory:
             ("contains", "example power"),
         ],
     )
-    def test_a_row_that_fails_it_is_no_candidate(
+    def test_it_is_a_question_at_the_scheduled_amount(
         self,
         seeded: None,
         client: TestClient,
@@ -292,13 +292,13 @@ class TestTheRuleIsMandatory:
         rule_text: str,
     ) -> None:
         """The bank row carries the schedule's very payee, amount and date:
-        automatic settles it, the rule that does not name it refuses it."""
-        schedule = _schedule(client, payee_match=mode, payee_match_text=rule_text)
+        automatic settles it, a rule that does not name it asks."""
+        schedule = _schedule(client, payee_match=mode, payee_match_texts=[{"text": rule_text}])
         _charge(client, migrated_engine, schedule, 0, OLD)
         stats = _run(client)
-        assert (stats["auto_matched"], stats["rule_confirmed"], stats["proposed"]) == (0, 0, 0)
-        assert _matches(migrated_engine, _first(schedule)) == []
-        assert _match_cards(client) == []
+        assert (stats["auto_matched"], stats["rule_confirmed"], stats["proposed"]) == (0, 0, 1)
+        (match,) = _matches(migrated_engine, _first(schedule))
+        assert (match["state"], match["review_reason"]) == ("proposed", "payee")
 
     def test_the_same_row_settles_under_automatic(
         self, seeded: None, client: TestClient, migrated_engine: Engine
@@ -307,7 +307,7 @@ class TestTheRuleIsMandatory:
         _charge(client, migrated_engine, schedule, 0, OLD)
         assert _run(client)["auto_matched"] == 1
 
-    def test_an_estimated_schedule_does_not_take_it_by_its_rule_path_either(
+    def test_an_estimated_schedule_does_not_take_it_at_another_amount(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         schedule = _schedule(
@@ -315,16 +315,16 @@ class TestTheRuleIsMandatory:
             amount_type="estimated",
             estimate_basis="last",
             payee_match="equals",
-            payee_match_text="Another Vendor",
+            payee_match_texts=[{"text": "Another Vendor"}],
         )
-        _charge(client, migrated_engine, schedule, 0, OLD)
+        _charge(client, migrated_engine, schedule, 0, "-18.40")
         stats = _run(client)
         assert (stats["rule_confirmed"], stats["proposed"], stats["unmatched"] > 0) == (0, 0, True)
 
     def test_it_takes_the_passing_row_and_leaves_the_likelier_looking_one(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
-        schedule = _schedule(client, payee_match="contains", payee_match_text="xstrm")
+        schedule = _schedule(client, payee_match="contains", payee_match_texts=[{"text": "xstrm"}])
         _charge(client, migrated_engine, schedule, 0, OLD)  # the schedule's payee, not the rule's
         named = _bank(client, migrated_engine, schedule)
         assert _run(client)["auto_matched"] == 1
@@ -334,19 +334,21 @@ class TestTheRuleIsMandatory:
     def test_a_row_it_refuses_is_no_rival_for_another_schedule(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
-        """Two schedules of one amount on one day with similar payees: under
+        """Two schedules of one amount on one day from one payee: under
         automatic each makes the other's row a review. Once the second names
-        its own bank text, the first schedule's row is not its candidate, so
-        it competes for nothing."""
+        its own bank text, it does not meet the first schedule's row, so it
+        competes for nothing."""
         first = _schedule(client)
-        second = _schedule(client, payee=f"{PAYEE} Plus")
+        second = _schedule(client, memo="Second plan")
         _charge(client, migrated_engine, first, 0, OLD)
         stats = _run(client)
         assert (stats["auto_matched"], stats["proposed"]) == (0, 1), stats
 
         # Naming the second schedule's bank text withdraws nothing of the
         # first's, and frees the first's row from the contest.
-        _patch(client, second, payee_match="equals", payee_match_text="Plus Media Group")
+        _patch(
+            client, second, payee_match="equals", payee_match_texts=[{"text": "Plus Media Group"}]
+        )
         _run(client)
         (match,) = [
             m for m in _matches(migrated_engine, _first(first)) if m["state"] == "confirmed"
@@ -383,7 +385,7 @@ class TestTransferPayeeRules:
         """A transfer between the schedule's two accounts carries no bank
         text to satisfy the explicit rule."""
         schedule = self._transfer_schedule(
-            client, payee_match="contains", payee_match_text="online banking transfer"
+            client, payee_match="contains", payee_match_texts=[{"text": "online banking transfer"}]
         )
         merged = client.post(
             "/transactions/transfer",
@@ -405,7 +407,7 @@ class TestTransferPayeeRules:
         self, seeded: None, client: TestClient, migrated_engine: Engine, matches_rule: bool
     ) -> None:
         schedule = self._transfer_schedule(
-            client, payee_match="contains", payee_match_text="payroll savings"
+            client, payee_match="contains", payee_match_texts=[{"text": "payroll savings"}]
         )
         on = date.fromisoformat(schedule["instances"][0]["date"])
         _imported(
@@ -425,30 +427,35 @@ class TestTransferPayeeRules:
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         schedule = self._transfer_schedule(
-            client, payee_match="contains", payee_match_text="online banking transfer"
+            client, payee_match="contains", payee_match_texts=[{"text": "online banking transfer"}]
         )
         on = date.fromisoformat(schedule["instances"][0]["date"])
         _imported(client, migrated_engine, CHECKING, "-200.00", on, payee="WEEKLY SAVING")
         stats = _run(client)
-        assert (stats["auto_matched"], stats["proposed"]) == (0, 0), stats
+        assert (stats["auto_matched"], stats["proposed"]) == (0, 1), stats
+        (asked,) = _matches(migrated_engine, _first(schedule))
+        assert asked["review_reason"] == "payee"
 
         named = _imported(
             client, migrated_engine, CHECKING, "-200.00", on, payee="ONLINE BANKING TRANSFER 77"
         )
         stats = _run(client)
         assert stats["auto_matched"] + stats["proposed"] == 1, stats
-        (match,) = _matches(migrated_engine, _first(schedule))
+        (match,) = (
+            m for m in _matches(migrated_engine, _first(schedule)) if m["state"] != "rejected"
+        )
         assert match["posted_id"] == named
 
 
 class TestSettingTheRuleReDecidesOpenProposals:
     def _proposed(
-        self, client: TestClient, engine: Engine, **fields: Any
+        self, client: TestClient, engine: Engine, amount: str = OLD, **fields: Any
     ) -> tuple[dict[str, Any], str, dict[str, Any]]:
         """An automatic schedule whose first occurrence holds a machine
         proposal on the bank's differently worded row."""
         schedule = _schedule(client, **fields)
-        row = _bank(client, engine, schedule)
+        on = date.fromisoformat(schedule["instances"][0]["date"])
+        row = _imported(client, engine, CHECKING, amount, on, payee=BANK)
         assert _run(client)["proposed"] == 1
         (match,) = _matches(engine, _first(schedule))
         assert (match["state"], match["posted_id"]) == ("proposed", row)
@@ -460,9 +467,21 @@ class TestSettingTheRuleReDecidesOpenProposals:
         from purser import db
         from purser.models import AuditLog
 
-        schedule, row, match = self._proposed(client, migrated_engine)
+        schedule, row, match = self._proposed(
+            client,
+            migrated_engine,
+            NEW,
+            payee_match="contains",
+            payee_match_texts=[{"text": "xstrm"}],
+        )
+        assert match["review_reason"] == "price_changed"
         assert len(_match_cards(client)) == 1
-        _patch(client, schedule, payee_match="equals", payee_match_text="Example Streaming")
+        _patch(
+            client,
+            schedule,
+            payee_match="equals",
+            payee_match_texts=[{"text": "Example Streaming"}],
+        )
 
         (withdrawn,) = _matches(migrated_engine, _first(schedule))
         # Withdrawn, not rejected by a person: no decider, no rejection memory.
@@ -480,12 +499,12 @@ class TestSettingTheRuleReDecidesOpenProposals:
                 .first()
             )
             assert audit is not None
-            assert audit.before_after["after"]["reason"] == "payee_rule"
-        # The row is free again, and stays no candidate for this schedule.
+            assert audit.before_after["after"]["reason"] == "criteria_not_met"
+        # The row is free again, and not suggested for this schedule.
         stats = _run(client)
         assert (stats["auto_matched"], stats["proposed"]) == (0, 0), stats
-        # Back on automatic it is proposed again: a withdrawal left no memory.
-        _patch(client, schedule, payee_match="automatic")
+        # Named again it is proposed again: a withdrawal left no memory.
+        _patch(client, schedule, payee_match="contains", payee_match_texts=[{"text": "xstrm"}])
         assert _run(client)["proposed"] == 1
         assert _matches(migrated_engine, _first(schedule))[-1]["posted_id"] == row
 
@@ -493,7 +512,9 @@ class TestSettingTheRuleReDecidesOpenProposals:
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         schedule, row, match = self._proposed(client, migrated_engine)
-        _patch(client, schedule, payee_match="contains", payee_match_text="xstrm media")
+        _patch(
+            client, schedule, payee_match="contains", payee_match_texts=[{"text": "xstrm media"}]
+        )
         (settled,) = _matches(migrated_engine, _first(schedule))
         assert (settled["id"], settled["state"], settled["posted_id"]) == (
             match["id"],
@@ -506,14 +527,42 @@ class TestSettingTheRuleReDecidesOpenProposals:
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         _recommend(client)
-        schedule, _row, match = self._proposed(client, migrated_engine)
-        _patch(client, schedule, payee_match="contains", payee_match_text="xstrm media")
+        schedule, _row, match = self._proposed(
+            client,
+            migrated_engine,
+            NEW,
+            payee_match="contains",
+            payee_match_texts=[{"text": "0042"}],
+        )
+        _patch(
+            client, schedule, payee_match="contains", payee_match_texts=[{"text": "xstrm media"}]
+        )
         (kept,) = _matches(migrated_engine, _first(schedule))
         assert (kept["id"], kept["state"]) == (match["id"], "proposed")
 
-        _patch(client, schedule, payee_match="equals", payee_match_text="Example Streaming")
+        _patch(
+            client,
+            schedule,
+            payee_match="equals",
+            payee_match_texts=[{"text": "Example Streaming"}],
+        )
         (gone,) = _matches(migrated_engine, _first(schedule))
         assert (gone["id"], gone["state"]) == (match["id"], "rejected")
+
+    def test_a_new_payee_alone_decides_the_waiting_proposal(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """ "Looks like the payee" compares the schedule's payee, so changing
+        it changes the criterion: the waiting proposal is matched at once."""
+        schedule, row, match = self._proposed(client, migrated_engine)
+        assert match["review_reason"] == "payee"
+        _patch(client, schedule, payee="Xstrm Media")
+        (settled,) = _matches(migrated_engine, _first(schedule))
+        assert (settled["id"], settled["state"], settled["posted_id"]) == (
+            match["id"],
+            "confirmed",
+            row,
+        )
 
     def test_a_withdrawn_occurrence_takes_the_row_the_rule_names_in_the_same_request(
         self, seeded: None, client: TestClient, migrated_engine: Engine
@@ -531,7 +580,7 @@ class TestSettingTheRuleReDecidesOpenProposals:
         (first,) = _matches(migrated_engine, _first(schedule))
         assert (first["posted_id"], first["state"]) == (other, "proposed")
 
-        _patch(client, schedule, payee_match="contains", payee_match_text="xstrm")
+        _patch(client, schedule, payee_match="contains", payee_match_texts=[{"text": "xstrm"}])
         states = {m["posted_id"]: m["state"] for m in _matches(migrated_engine, _first(schedule))}
         assert states == {other: "rejected", named: "proposed"}
 
@@ -550,7 +599,9 @@ class TestSettingTheRuleReDecidesOpenProposals:
         )
         assert (returned["state"], returned["review_reason"]) == ("proposed", "returned")
 
-        _patch(client, schedule, payee_match="equals", payee_match_text="Another Vendor")
+        _patch(
+            client, schedule, payee_match="equals", payee_match_texts=[{"text": "Another Vendor"}]
+        )
         (kept,) = _matches(
             migrated_engine, live_revision_id(reopened["transaction_id"], role="occurrence")
         )
@@ -738,7 +789,7 @@ def test_an_agent_sets_reads_and_clears_the_rule(
                     "category": "expenses.streaming",
                     "payee": PAYEE,
                     "payee_match": "contains",
-                    "payee_match_text": "xstrm media",
+                    "payee_match_texts": [{"text": "xstrm media"}],
                 },
             )
         ],
@@ -751,15 +802,22 @@ def test_an_agent_sets_reads_and_clears_the_rule(
             ("list_schedules", {}),
             (
                 "update_schedule",
-                {"schedule_id": created["id"], "payee_match": "equals", "payee_match_text": "--"},
+                {
+                    "schedule_id": created["id"],
+                    "payee_match": "equals",
+                    "payee_match_texts": [{"text": "--"}],
+                },
             ),
             ("update_schedule", {"schedule_id": created["id"], "payee_match": "automatic"}),
             ("list_schedules", {}),
         ],
     )
     (row,) = listed["result"] if isinstance(listed, dict) else listed
-    assert (row["payee_match"], row["payee_match_text"]) == ("contains", "xstrm media")
-    assert "payee_match_text" in refused["error"]
+    assert (row["payee_match"], row["payee_match_texts"]) == (
+        "contains",
+        [{"text": "xstrm media", "anywhere": False}],
+    )
+    assert "letters or digits" in refused["error"]
     assert updated["payee_match"] == "automatic"
     (row,) = relisted["result"] if isinstance(relisted, dict) else relisted
-    assert "payee_match" not in row and "payee_match_text" not in row
+    assert "payee_match" not in row and "payee_match_texts" not in row

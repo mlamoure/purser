@@ -16,8 +16,10 @@ importing only the ones listed before it:
 - reporting: account_balances, category_rollup, spending summary and baseline
 - tx_create: the create forms and the _persist_transaction funnel
 - lifecycle: close_account and reopen_account
+- tx_sort: the order of a register or search page (sort, direction)
 - tx_read: get_transaction, search_transactions and why a listed row is
   unmatched (unmatched_kinds)
+- tx_totals: what a selection of register rows adds up to
 - tx_update: edits, correction pairs, recategorize_posted, transition_status,
   and the row lock and corrected-row refusal every merge and correction runs
 
@@ -127,6 +129,8 @@ from purser.ledger.tx_read import (
     search_transactions,
     unmatched_kinds,
 )
+from purser.ledger.tx_sort import SortDirection, SortKey
+from purser.ledger.tx_totals import SelectionTotals, totals_of_filter, totals_of_rows
 from purser.ledger.tx_update import _flat_legs as _flat_legs
 from purser.ledger.tx_update import _specs_of as _specs_of
 from purser.ledger.tx_update import (
@@ -160,6 +164,9 @@ __all__ = [
     "PostingAccountFilters",
     "RowBusy",
     "RowChanged",
+    "SelectionTotals",
+    "SortDirection",
+    "SortKey",
     "account_balances",
     "account_by_path",
     "capital_account",
@@ -214,6 +221,8 @@ __all__ = [
     "spending_baseline",
     "spending_summary",
     "split_clearing_account",
+    "totals_of_filter",
+    "totals_of_rows",
     "trade_cash_lineage_ids",
     "trade_cash_lineage_set",
     "trade_chain_ids",

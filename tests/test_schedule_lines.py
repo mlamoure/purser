@@ -563,6 +563,158 @@ class TestUndo:
             (TAXES, Decimal("-500.00")),
         ]
 
+    @pytest.mark.parametrize("status", ["pending", "posted"])
+    def test_a_payee_a_person_chose_stays_and_the_lines_go(
+        self, seeded: None, client: TestClient, status: str
+    ) -> None:
+        schedule = _paycheck(client)
+        bank = _feed(status=status)
+        before = _postings(bank)
+        match_id = _match(client, _occurrence(client, schedule["id"]), bank)
+        assert client.get(f"/transactions/{_head(bank)}").json()["payee"] == "Acme Payroll"
+        resp = client.patch(f"/transactions/{_head(bank)}", json={"payee": "Day job"})
+        assert resp.status_code == 200, resp.text
+        assert len(_lines_of(client, bank)) == 3
+        resp = client.post(f"/matching/{match_id}/unmatch")
+        assert resp.status_code == 200, resp.text
+        assert _lines_of(client, bank) == []
+        assert _postings(bank) == before
+        assert client.get(f"/transactions/{_head(bank)}").json()["payee"] == "Day job"
+        _zero_sum()
+
+    @pytest.mark.parametrize("status", ["pending", "posted"])
+    @pytest.mark.parametrize("unsplit", [False, True])
+    def test_lines_a_person_changed_stay_and_the_payee_goes_back(
+        self, seeded: None, client: TestClient, status: str, unsplit: bool
+    ) -> None:
+        schedule = _paycheck(client)
+        bank = _feed(status=status)
+        match_id = _match(client, _occurrence(client, schedule["id"]), bank)
+        if unsplit:
+            resp = client.delete(f"/transactions/{_head(bank)}/split", params={"category": SALARY})
+        else:
+            lines = [
+                {"category": SALARY, "amount": "3000.00"},
+                {"category": TAXES, "amount": "-500.00"},
+            ]
+            resp = client.put(f"/transactions/{_head(bank)}/split", json={"lines": lines})
+        assert resp.status_code == 200, resp.text
+        before = _postings(bank)
+        lines_before = _lines_of(client, bank)
+        resp = client.post(f"/matching/{match_id}/unmatch")
+        assert resp.status_code == 200, resp.text
+        assert _postings(bank) == before
+        assert _lines_of(client, bank) == lines_before
+        assert client.get(f"/transactions/{_head(bank)}").json()["payee"] == "ACME"
+        _zero_sum()
+
+    def test_the_payee_goes_back_on_changed_lines_that_hold_a_merged_row(
+        self, seeded: None, client: TestClient
+    ) -> None:
+        schedule = _paycheck(client)
+        bank = _feed()
+        match_id = _match(client, _occurrence(client, schedule["id"]), bank)
+        savings_row = _feed("600.00", account=SAVINGS, payee="ACME TRANSFER")
+        resp = client.post(
+            "/merges",
+            json={"entries": [{"transaction_id": _head(bank)}], "row_ids": [savings_row]},
+        )
+        assert resp.status_code in (200, 201), resp.text
+        lines = client.get(f"/transactions/{_head(bank)}").json()["split"]["lines"]
+        (merged,) = [line for line in lines if line["backing_ids"]]
+        requested = [
+            {"category": SALARY, "amount": "3100.00"},
+            {
+                "category": merged["target"],
+                "amount": merged["amount"],
+                "backing_ids": merged["backing_ids"],
+            },
+        ]
+        resp = client.put(f"/transactions/{_head(bank)}/split", json={"lines": requested})
+        assert resp.status_code == 200, resp.text
+        lines_before, before = _lines_of(client, bank), _balances(client)
+        resp = client.post(f"/matching/{match_id}/unmatch")
+        assert resp.status_code == 200, resp.text
+        head = client.get(f"/transactions/{_head(bank)}").json()
+        assert head["payee"] == "ACME"
+        assert _lines_of(client, bank) == lines_before
+        assert any(line["backing_ids"] for line in head["split"]["lines"])
+        assert _balances(client) == before
+        _zero_sum()
+
+    @pytest.mark.parametrize("merged", [False, True])
+    def test_line_memos_a_reviewed_edit_wrote_stay_with_their_lines(
+        self, seeded: None, client: TestClient, merged: bool
+    ) -> None:
+        schedule = _paycheck(client)
+        bank = _feed()
+        match_id = _match(client, _occurrence(client, schedule["id"]), bank)
+        if merged:
+            row = _feed("600.00", account=SAVINGS, payee="ACME TRANSFER")
+            resp = client.post(
+                "/merges", json={"entries": [{"transaction_id": _head(bank)}], "row_ids": [row]}
+            )
+            assert resp.status_code in (200, 201), resp.text
+
+        def lines() -> list[dict[str, Any]]:
+            found: list[dict[str, Any]] = client.get(f"/transactions/{_head(bank)}").json()[
+                "split"
+            ]["lines"]
+            return found
+
+        body: dict[str, Any] = {
+            "account": CHECKING,
+            "lines": [
+                {
+                    "category": line["target"],
+                    "amount": line["amount"],
+                    "memo": line["memo"] if line["target"] == f"[{SAVINGS}]" else "My own words",
+                }
+                for line in lines()
+            ],
+        }
+        preview = client.post(f"/transactions/{_head(bank)}/edit-preview", json=body)
+        assert preview.status_code == 200, preview.text
+        body |= {
+            "preview_token": preview.json()["preview_token"],
+            "retry_key": str(uuid.uuid4()),
+        }
+        resp = client.post(f"/transactions/{_head(bank)}/edit-apply", json=body)
+        assert resp.status_code == 200, resp.text
+        edited = lines()
+        assert [line["memo"] for line in edited].count("My own words") == 2
+        resp = client.post(f"/matching/{match_id}/unmatch")
+        assert resp.status_code == 200, resp.text
+        assert [(line["target"], line["memo"]) for line in lines()] == [
+            (line["target"], line["memo"]) for line in edited
+        ]
+        assert client.get(f"/transactions/{_head(bank)}").json()["payee"] == "ACME"
+        _zero_sum()
+
+    def test_a_payee_chosen_on_the_pending_stays_when_it_posted(
+        self, seeded: None, client: TestClient
+    ) -> None:
+        from purser.feed import reconcile
+        from purser.models import Transaction
+
+        schedule = _paycheck(client)
+        pending = _feed(status="pending")
+        match_id = _match(client, _occurrence(client, schedule["id"]), pending)
+        resp = client.patch(f"/transactions/{pending}", json={"payee": "Day job"})
+        assert resp.status_code == 200, resp.text
+        posted = _feed()
+        with _session() as session:
+            old = session.get(Transaction, uuid.UUID(pending))
+            new = session.get(Transaction, uuid.UUID(posted))
+            assert old is not None and new is not None
+            reconcile.void_pending(session, old, successor=new)
+            session.commit()
+        assert len(_lines_of(client, posted)) == 3
+        resp = client.post(f"/matching/{match_id}/unmatch")
+        assert resp.status_code == 200, resp.text
+        assert _lines_of(client, posted) == []
+        assert client.get(f"/transactions/{_head(posted)}").json()["payee"] == "Day job"
+
 
 class TestUndoThenSettleAgain:
     def _live_merges(self) -> int:
@@ -691,7 +843,7 @@ class TestTheOneAutomaticSplit:
         match_id = _match(client, _occurrence(client, schedule["id"]), bank)
         with _session() as session:
             match = session.get_one(Match, uuid.UUID(match_id))
-            with pytest.raises(splits.SplitError, match="its match settled"):
+            with pytest.raises(splits.SplitError, match="its confirmed match"):
                 replacement.take(
                     session,
                     entry=session.get_one(Transaction, match.expected_id),

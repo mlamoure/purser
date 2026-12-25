@@ -100,7 +100,7 @@ def capture_terms(session: Session, schedule: Schedule, tx: Transaction) -> dict
         "within_percent": None if schedule.within_percent is None else str(schedule.within_percent),
         "match_days": schedule.match_days,
         "payee_match": schedule.payee_match,
-        "payee_match_text": schedule.payee_match_text,
+        "payee_match_texts": schedule.payee_match_texts,
         "estimated": schedule.amount_type == "estimated",
         "date_estimated": schedule.date_type == "estimated",
         "amount_adopted": False,
@@ -189,20 +189,55 @@ def _hold_line_accounts(session: Session, schedule: Schedule) -> None:
         )
 
 
+class MatchProposed(LedgerError):
+    """A planned occurrence holds a proposed match. The sentence is for a
+    person, so it names the bank row by its date; ``detail`` has the ids an
+    agent acts on: ``match_id`` to confirm or reject, ``posted_id`` to match."""
+
+    code = "match_proposed"
+
+    def __init__(self, match_id: UUID, posted_id: UUID, on: date) -> None:
+        super().__init__(
+            f"the bank transaction of {on.isoformat()} is proposed for this occurrence: confirm "
+            "that match, or reject it and then mark the occurrence paid"
+        )
+        self.ids = {"match_id": str(match_id), "posted_id": str(posted_id)}
+
+    @property
+    def detail(self) -> dict[str, str]:
+        return {"code": self.code, "message": str(self), **self.ids}
+
+
+def _live_match(session: Session, tx: Transaction) -> tuple[UUID, UUID, date] | None:
+    """The match that holds ``tx``: its id, its bank row and that row's date."""
+    from purser import matching
+
+    return (
+        session.execute(
+            select(Match.id, Match.posted_id, Transaction.date)
+            .join(Transaction, Transaction.id == Match.posted_id)
+            .where(Match.expected_id == tx.id, Match.state.in_(matching.LIVE_MATCH_STATES))
+        )
+        .tuples()
+        .first()
+    )
+
+
+def refuse_proposed(session: Session, tx: Transaction) -> None:
+    """Post and Mark paid refuse a planned occurrence that holds a proposed
+    match, as entry leaves it planned: the bank row proposed for it already
+    counts. The caller holds the row."""
+    if is_plan(tx) and (held := _live_match(session, tx)) is not None:
+        raise MatchProposed(*held)
+
+
 def _enter_locked(
     session: Session, tx: Transaction, schedule: Schedule, token: ApiToken | None
 ) -> bool:
-    from purser import matching, schedule_lines, schedules
+    from purser import schedule_lines, schedules
     from purser.ledger.accounts import _assert_accounts_open
 
-    if (
-        session.scalar(
-            select(Match.id).where(
-                Match.expected_id == tx.id, Match.state.in_(matching.LIVE_MATCH_STATES)
-            )
-        )
-        is not None
-    ):
+    if _live_match(session, tx) is not None:
         return False
     _hold_line_accounts(session, schedule)
     _assert_accounts_open(session, {p.account_id for p in tx.postings})

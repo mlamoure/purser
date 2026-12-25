@@ -28,14 +28,16 @@ loop.
 import uuid
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date as date_type
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select, text
+from sqlalchemy import ColumnElement, Date, DateTime, Uuid, and_, literal, select, text, tuple_
 from sqlalchemy.orm import Session
 
+from purser.db import id_in
 from purser.logging import get_logger
 from purser.models import AccountRunningBalance
 
@@ -62,6 +64,38 @@ def transaction_order_desc(transaction_model: Any) -> tuple[Any, Any, Any]:
         transaction_model.date.desc(),
         transaction_model.created_at.desc(),
         transaction_model.id.desc(),
+    )
+
+
+def transaction_order_asc(transaction_model: Any) -> tuple[Any, Any, Any]:
+    """Its exact reverse, oldest first: the order the running sum accumulates in."""
+    return (
+        transaction_model.date.asc(),
+        transaction_model.created_at.asc(),
+        transaction_model.id.asc(),
+    )
+
+
+@dataclass(frozen=True)
+class RegisterPosition:
+    """A row's place in the register's order: what a page's cursor holds."""
+
+    date: date_type
+    created_at: datetime
+    id: uuid.UUID
+
+
+def after_position(transaction_model: Any, position: RegisterPosition) -> ColumnElement[bool]:
+    """The rows that follow ``position`` in ``transaction_order_desc``."""
+    return and_(
+        # Implied by the row comparison; the index on date reads it.
+        transaction_model.date <= position.date,
+        tuple_(transaction_model.date, transaction_model.created_at, transaction_model.id)
+        < tuple_(
+            literal(position.date, Date),
+            literal(position.created_at, DateTime(timezone=True)),
+            literal(position.id, Uuid),
+        ),
     )
 
 
@@ -292,7 +326,7 @@ def balances_for_transactions(
     rows = session.execute(
         select(AccountRunningBalance.transaction_id, AccountRunningBalance.balance).where(
             AccountRunningBalance.account_id == account_id,
-            AccountRunningBalance.transaction_id.in_(list(transaction_ids)),
+            id_in(AccountRunningBalance.transaction_id, transaction_ids),
         )
     )
     return {transaction_id: Decimal(balance) for transaction_id, balance in rows}

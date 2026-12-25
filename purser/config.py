@@ -231,7 +231,8 @@ class Settings(BaseSettings):
     # calendar date is the ledger day — "today" for schedules, matching,
     # suggestions, the digest, net worth, reconciliation, holdings and
     # feed freshness. Instants (audit, fetches, sessions) stay UTC, and so do
-    # the scheduler's job times. UTC by default, so existing installs keep
+    # the scheduler's job times except the daily sync's and
+    # transactions.book_due's. UTC by default, so existing installs keep
     # the day they had. Runtime-editable (Config, Settings).
     timezone: str = "UTC"
     # Optional Grafana base URL for links.grafana deep links on tool

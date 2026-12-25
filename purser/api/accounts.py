@@ -151,6 +151,11 @@ class AccountOut(BaseModel):
     # closed_at makes it read-only. Both are always null for categories.
     hidden_at: datetime | None
     closed_at: datetime | None
+    favorite_at: datetime | None = Field(
+        description="When the account was made a favorite; null when it is not one. The apps "
+        "list a group's favorites first. The same for everyone who signs in; always null for "
+        "categories.",
+    )
     # Feed sync-from boundary (§7.1, decision 40) — a date, not an external
     # identifier, so it is not redacted.
     feed_start: date | None = None
@@ -267,6 +272,7 @@ class AccountOut(BaseModel):
             statement_close_day=a.statement_close_day,
             hidden_at=a.hidden_at,
             closed_at=a.closed_at,
+            favorite_at=a.favorite_at,
             feed_start=a.feed_start,
             feed_invert=a.feed_invert,
             drift_basis_override=_drift_basis(a.drift_basis_override),
@@ -359,8 +365,9 @@ class CategoryUpdate(BaseModel):
 
 
 class AccountUpdate(BaseModel):
-    """Rename / re-describe / hide / move a real account (DESIGN §3.4).
-    ``hidden`` toggles the display-only ``hidden_at`` timestamp; ``path``
+    """Rename / re-describe / hide / favorite / move a real account (DESIGN
+    §3.4). ``hidden`` toggles the display-only ``hidden_at`` timestamp and
+    ``favorite`` toggles ``favorite_at`` (#1580, decision 428); ``path``
     moves the account and everything beneath it (decision 72).
 
     ``feed_start`` (§7.1, decision 40) is admin-only: explicit null clears,
@@ -385,6 +392,12 @@ class AccountUpdate(BaseModel):
     )
     description: str | None = None
     hidden: bool | None = None
+    favorite: bool | None = Field(
+        default=None,
+        description="Make the account a favorite (true), which the apps list first in its "
+        "group, or stop (false); for everyone who signs in. Absent leaves it unchanged. "
+        "Write scope.",
+    )
     feed_start: date | None = None
     feed_invert: bool | None = None
     drift_basis_override: DriftBasis | None = Field(
@@ -519,9 +532,15 @@ class AccountUpdate(BaseModel):
 
 
 class CloseAccount(BaseModel):
-    # Optional: only needed when the account carries a nonzero live balance.
-    # Path or UUID of a category; the default path is auto-created if absent.
-    adjustment_category: str | None = None
+    adjustment_category: str | None = Field(
+        default=None,
+        description=(
+            "The category a closing adjustment books to: a path (created if it does not "
+            "exist) or an id. Needed when the account still has a balance, and there is no "
+            "default: such a close without it is refused. Not used for an asset or a loan, "
+            "whose leftover is recorded as a change in its value."
+        ),
+    )
     as_of: date | None = Field(
         default=None,
         description=(
@@ -1122,8 +1141,8 @@ def update_account(
     session: DbSession,
     background_tasks: BackgroundTasks,
 ) -> AccountOut:
-    """Rename / re-describe / hide / move a real account, change its thresholds, or change
-    its type among checking, savings and cash.
+    """Rename / re-describe / hide / favorite / move a real account, change its thresholds,
+    or change its type among checking, savings and cash.
 
     ``min_balance`` sets (or, with null, clears) the floor the nightly
     forecast scan checks. ``credit_limit`` sets or clears a card's limit. A new ``path`` moves the
@@ -1132,7 +1151,7 @@ def update_account(
     history are unaffected: transactions point at accounts by id."""
     # feed_start/feed_invert/drift_basis_override/holdings_source/feed_cost_basis are feed
     # configuration — admin, like connect/discovered/map (§7.1); rename/
-    # describe/hide stay write-scope. Field-conditional check because they
+    # describe/hide/favorite stay write-scope. Field-conditional check because they
     # ride the existing account-update surface (#154). holdings_source changes
     # what the importer writes (decision 88), exactly like feed_start.
     feed_start_set = "feed_start" in body.model_fields_set
@@ -1158,6 +1177,7 @@ def update_account(
             name=body.name,
             description=body.description,
             hidden=body.hidden,
+            favorite=body.favorite,
             feed_start=body.feed_start,
             feed_start_set=feed_start_set,
             feed_invert=body.feed_invert,
@@ -1569,8 +1589,10 @@ def update_category(
 
 @categories_router.delete("/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_category(category_id: uuid.UUID, token: WriteToken, session: DbSession) -> None:
-    """Delete an UNUSED category (no children, postings, schedule templates
-    or budget lines). Used categories are ledger history — rename instead."""
+    """Delete an UNUSED category (no children, postings, schedule templates,
+    budget lines or rules). 422 says what uses it, naming the budgets or the
+    rules. A deleted rule does not count: it loses its category. Used
+    categories are ledger history — rename instead."""
     try:
         ledger.delete_category(session, category_id=category_id, actor_token_id=token.id)
     except ledger.LedgerError as exc:

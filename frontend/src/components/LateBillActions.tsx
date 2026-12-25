@@ -21,6 +21,7 @@ import { api, errorDetail } from "../lib/api";
 import { ATTENTION_KEY } from "../lib/attention";
 import { addDays, formatDate } from "../lib/dates";
 import { formatMoney, negateMoney, sumMoney } from "../lib/money";
+import BankTextOffer, { type BankTextAnswer } from "./BankTextOffer";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "./Menu";
 import { Button, buttonVariants, ErrorText, Input, Label } from "./ui";
 
@@ -240,7 +241,8 @@ const reachText = (days: number, date: string) =>
 
 /* --------------------------------------------------------------- the hook */
 
-export type Notice = { id: string; text: string };
+/** What happened, and for a link the bank text to offer the schedule `name`. */
+export type Notice = { id: string; text: string; name?: string; bankText?: BankTextAnswer };
 
 export type BillActions = ReturnType<typeof useBillActions>;
 
@@ -267,8 +269,9 @@ export function useBillActions(entries = false) {
     for (const key of REFRESH) void qc.invalidateQueries({ queryKey: [key] });
     void qc.invalidateQueries({ queryKey: ATTENTION_KEY });
   };
-  const notify = (bill: Bill, text: string) => {
-    setNotices((was) => [...was.filter((n) => n.id !== bill.transaction_id), { id: bill.transaction_id, text }]);
+  const notify = (bill: Bill, text: string, bankText?: BankTextAnswer) => {
+    const notice = { id: bill.transaction_id, text, name: billName(bill, entries), bankText };
+    setNotices((was) => [...was.filter((n) => n.id !== notice.id), notice]);
     setAnnounced((n) => n + 1);
   };
 
@@ -296,7 +299,7 @@ export function useBillActions(entries = false) {
     onSuccess: (out, call) => {
       setActive(null);
       opener.current = null;
-      notify(call.bill, doneText(call, billName(call.bill, entries), out));
+      notify(call.bill, doneText(call, billName(call.bill, entries), out), out.bank_text);
       refresh();
     },
     onError: (error, call) => {
@@ -353,6 +356,7 @@ export function BillNotices({ actions }: { actions: BillActions }) {
           <Button size="sm" variant="ghost" onClick={() => actions.dismiss(n.id)}>
             Dismiss
           </Button>
+          <BankTextOffer answer={n.bankText} label={n.name ?? ""} />
         </div>
       ))}
     </div>

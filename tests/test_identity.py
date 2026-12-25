@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 import purser.config
 from purser.admin import security, service
 from tests.conftest import ADMIN_CREDENTIALS, ADMIN_SETUP, TEST_SETUP_CODE
+from tests.people import add_person
 
 
 def _setup_admin(client: TestClient) -> None:
@@ -163,9 +164,12 @@ class TestSignInRevealsNoAccount:
     def test_account_without_a_password_still_runs_the_password_hash(
         self, admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        # An invited or SSO-only user: no password hash at all.
+        # An SSO-only user: no password hash at all.
         assert (
-            admin_client.post("/users", json={"email": "sso-only@example.com"}).status_code == 201
+            admin_client.post(
+                "/users", json={"email": "sso-only@example.com", "sso_only": True}
+            ).status_code
+            == 201
         )
         admin_client.cookies.clear()
         checks = _count_password_checks(monkeypatch)
@@ -176,7 +180,10 @@ class TestSignInRevealsNoAccount:
         self, admin_client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         assert (
-            admin_client.post("/users", json={"email": "sso-only@example.com"}).status_code == 201
+            admin_client.post(
+                "/users", json={"email": "sso-only@example.com", "sso_only": True}
+            ).status_code
+            == 201
         )
         admin_client.cookies.clear()
         checks = _count_password_checks(monkeypatch)
@@ -423,7 +430,7 @@ class TestTokenManagementScope:
         session_id = _current_session_id(admin_client)
         reader_id, reader = _mint(admin_client, ["read"], "reader")
         sibling_id, _ = _mint(admin_client, ["read", "write"], "sibling")
-        assert admin_client.post("/users", json=MEMBER).status_code == 201
+        add_person(**MEMBER)
 
         listing = {t["id"] for t in admin_client.get("/tokens").json()}
         assert listing == {session_id, reader_id, sibling_id}
@@ -451,7 +458,7 @@ class TestTokenManagementScope:
     ) -> None:
         admin_session_id = _current_session_id(admin_client)
         agent_id, agent = _mint(admin_client, ["read"], "agent")
-        assert admin_client.post("/users", json=MEMBER).status_code == 201
+        add_person(**MEMBER)
 
         with _second_client(admin_client) as phone, _second_client(admin_client) as laptop:
             assert phone.post("/auth/login", json=MEMBER).status_code == 200
@@ -707,7 +714,12 @@ class TestAudit:
         _agent_token(admin_client, ["read", "write"])
         admin_client.post(
             "/users",
-            json={"email": "member@example.com", "password": "password123"},
+            json={"email": "member@example.com"},
         )
         actions = {row["action"] for row in admin_client.get("/audit").json()["items"]}
-        assert {"user.create", "auth.login", "token.create"} <= actions
+        assert {
+            "user.create",
+            "user.password_reset_issued",
+            "auth.login",
+            "token.create",
+        } <= actions

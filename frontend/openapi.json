@@ -486,6 +486,19 @@
             ],
             "title": "External Id"
           },
+          "favorite_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the account was made a favorite; null when it is not one. The apps list a group's favorites first. The same for everyone who signs in; always null for categories.",
+            "title": "Favorite At"
+          },
           "feed_balance_is_cash": {
             "default": false,
             "title": "Feed Balance Is Cash",
@@ -759,6 +772,7 @@
           "credit_limit",
           "hidden_at",
           "closed_at",
+          "favorite_at",
           "created_at",
           "bank_snapshot"
         ],
@@ -942,6 +956,19 @@
               }
             ],
             "title": "External Id"
+          },
+          "favorite_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the account was made a favorite; null when it is not one. The apps list a group's favorites first. The same for everyone who signs in; always null for categories.",
+            "title": "Favorite At"
           },
           "feed_balance_is_cash": {
             "default": false,
@@ -1205,6 +1232,7 @@
           "credit_limit",
           "hidden_at",
           "closed_at",
+          "favorite_at",
           "created_at"
         ],
         "title": "AccountOut",
@@ -1259,7 +1287,7 @@
         "type": "object"
       },
       "AccountUpdate": {
-        "description": "Rename / re-describe / hide / move a real account (DESIGN \u00a73.4).\n``hidden`` toggles the display-only ``hidden_at`` timestamp; ``path``\nmoves the account and everything beneath it (decision 72).\n\n``feed_start`` (\u00a77.1, decision 40) is admin-only: explicit null clears,\nabsent leaves unchanged (model_fields_set distinguishes the two).\n``feed_invert`` (\u00a77.1, decision 43) is admin-only feed configuration\ntoo; a plain bool, so absent/None simply leaves it unchanged.\n``drift_basis_override`` (\u00a77.3, decision 83) is admin-only as well, with\n``feed_start``'s explicit-null-clears rule. ``holdings_source`` (\u00a78,\ndecision 88), ``feed_balance_is_cash`` (\u00a77.3, decision 103) and\n``feed_cost_basis`` (\u00a78, decision 339) are admin-only too; absent/None\nleaves them unchanged. ``min_balance`` (\u00a73.4,\n#466) and ``credit_limit`` are write scope, with the explicit-null-clears rule.",
+        "description": "Rename / re-describe / hide / favorite / move a real account (DESIGN\n\u00a73.4). ``hidden`` toggles the display-only ``hidden_at`` timestamp and\n``favorite`` toggles ``favorite_at`` (#1580, decision 428); ``path``\nmoves the account and everything beneath it (decision 72).\n\n``feed_start`` (\u00a77.1, decision 40) is admin-only: explicit null clears,\nabsent leaves unchanged (model_fields_set distinguishes the two).\n``feed_invert`` (\u00a77.1, decision 43) is admin-only feed configuration\ntoo; a plain bool, so absent/None simply leaves it unchanged.\n``drift_basis_override`` (\u00a77.3, decision 83) is admin-only as well, with\n``feed_start``'s explicit-null-clears rule. ``holdings_source`` (\u00a78,\ndecision 88), ``feed_balance_is_cash`` (\u00a77.3, decision 103) and\n``feed_cost_basis`` (\u00a78, decision 339) are admin-only too; absent/None\nleaves them unchanged. ``min_balance`` (\u00a73.4,\n#466) and ``credit_limit`` are write scope, with the explicit-null-clears rule.",
         "properties": {
           "acquired_on": {
             "anyOf": [
@@ -1364,6 +1392,18 @@
             ],
             "description": "Pin the ledger basis the post-sync balance-drift check compares this account's bank balance on: `posted_only` (the bank leaves pending charges out of its balance) or `pending_inclusive`. An explicit null clears the pin and the basis is learned from the account's sync history again; absent leaves it unchanged. Admin scope; checking, savings, cash and credit-card accounts only (422 otherwise).",
             "title": "Drift Basis Override"
+          },
+          "favorite": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Make the account a favorite (true), which the apps list first in its group, or stop (false); for everyone who signs in. Absent leaves it unchanged. Write scope.",
+            "title": "Favorite"
           },
           "feed_balance_is_cash": {
             "anyOf": [
@@ -1621,6 +1661,17 @@
       },
       "ActionOut": {
         "properties": {
+          "bank_text": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MatchBankTextOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "link: whether the schedule looks for the bank's text, as POST /matching/match answers it; null when no schedule made the entry"
+          },
           "date": {
             "format": "date",
             "title": "Date",
@@ -6442,6 +6493,47 @@
           "status"
         ],
         "title": "BankSnapshot",
+        "type": "object"
+      },
+      "BankTextIn": {
+        "additionalProperties": false,
+        "description": "One text the bank writes on a schedule's transactions (#1622).",
+        "properties": {
+          "anywhere": {
+            "default": false,
+            "description": "contains only: also find the text inside a longer word; it then needs at least 4 letters or digits",
+            "title": "Anywhere",
+            "type": "boolean"
+          },
+          "text": {
+            "description": "needs letters or digits",
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "BankTextIn",
+        "type": "object"
+      },
+      "BankTextOut": {
+        "properties": {
+          "anywhere": {
+            "description": "also found inside a longer word",
+            "title": "Anywhere",
+            "type": "boolean"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "anywhere"
+        ],
+        "title": "BankTextOut",
         "type": "object"
       },
       "BatchItemOut": {
@@ -11300,6 +11392,7 @@
                 "type": "null"
               }
             ],
+            "description": "The category a closing adjustment books to: a path (created if it does not exist) or an id. Needed when the account still has a balance, and there is no default: such a close without it is refused. Not used for an asset or a loan, whose leftover is recorded as a change in its value.",
             "title": "Adjustment Category"
           },
           "as_of": {
@@ -11817,7 +11910,7 @@
                 "type": "null"
               }
             ],
-            "description": "An AI category guess below this confidence (0 to 1) is not applied: the row stays uncategorized. An [account] answer needs at least 0.85 as well.",
+            "description": "An AI category guess below this confidence (0 to 1) is not applied: the row stays uncategorized.",
             "title": "Ai Min Confidence"
           },
           "ai_model": {
@@ -11920,7 +12013,7 @@
                 "type": "null"
               }
             ],
-            "description": "When a bank row arrives for something Purser already recorded (the other side of a transfer, a scheduled bill, a manual transaction, a split entry): recommend = every match waits for approval; when_certain = a certain match settles on its own, listed with Undo. DELETE /config/auto_match returns to when_certain.",
+            "description": "When a bank row arrives for something Purser already recorded (the other side of a transfer, a scheduled bill, a manual transaction, a split entry): recommend = every match waits for approval; when_certain = a certain match is automatic, listed with Undo. DELETE /config/auto_match returns to when_certain.",
             "title": "Auto Match"
           },
           "entry_match_days": {
@@ -12195,7 +12288,7 @@
               }
             ],
             "deprecated": true,
-            "description": "Retired (#1042): a split entry settles as an ordinary match, automatically when certain. Setting it is refused.",
+            "description": "Retired (#1042): a split entry matches like any other, automatically when certain. Setting it is refused.",
             "title": "Split Backing Auto Attach"
           },
           "sync_schedule": {
@@ -13357,6 +13450,24 @@
         "title": "CsvPreviewRequest",
         "type": "object"
       },
+      "CurrencyTotalOut": {
+        "properties": {
+          "currency": {
+            "title": "Currency",
+            "type": "string"
+          },
+          "total": {
+            "title": "Total",
+            "type": "string"
+          }
+        },
+        "required": [
+          "currency",
+          "total"
+        ],
+        "title": "CurrencyTotalOut",
+        "type": "object"
+      },
       "Curve": {
         "properties": {
           "balance_grows": {
@@ -13668,7 +13779,7 @@
                 "type": "null"
               }
             ],
-            "description": "split_backing accepts: the split whose entry the rows settled, the rows, and the rule (create_rule) or whether the pattern repeats"
+            "description": "split_backing accepts: the split whose entry the rows matched, the rows, and the rule (create_rule) or whether the pattern repeats"
           },
           "split_transaction_id": {
             "anyOf": [
@@ -14829,7 +14940,7 @@
         "type": "object"
       },
       "EncryptionStatus": {
-        "description": "Read-only posture block (issue #123). Field-level Fernet encryption is\nmandatory (startup fails closed without a working key), so this mostly\nattests rather than warns. Since #137 the narrative layer (payee names,\ndescriptions, memos, schedule names, audit/event payloads) is encrypted\ntoo; only the numeric skeleton (amounts, dates, statuses, ltree paths, ids)\nand the readmodel v2 views over it stay plaintext by design (decision 36).\nStorage-level encryption remains a deployment concern the app can't attest.",
+        "description": "Read-only posture block (issue #123). Field-level Fernet encryption is\nmandatory (startup fails closed without a working key), so this mostly\nattests rather than warns. `encrypted_scopes` names, in plain words,\neverything that is encrypted. The rest stays readable in the database:\namounts, quantities, prices, dates and statuses; the names of accounts,\ncategories, budgets and securities; the bank's account ids, and a Plaid\nlink's bank name, account names and masks; people's names, email addresses\nand single sign-on ids; token and device names; webhook addresses;\nsettings that are not secret; and who did what kind of thing, and when.\nEncrypting the database's own files is up to the deployment, and Purser\ncannot attest to it.",
         "properties": {
           "canary_ok": {
             "title": "Canary Ok",
@@ -15701,7 +15812,7 @@
             "type": "boolean"
           },
           "open": {
-            "description": "still open for planned transaction actions",
+            "description": "still open for the actions here; false for an occurrence its schedule entered, which only a bank row can match (`can_match`)",
             "title": "Open",
             "type": "boolean"
           },
@@ -15743,7 +15854,7 @@
                 "type": "null"
               }
             ],
-            "description": "what settled it, once `open` is false"
+            "description": "what happened to it, once `open` is false"
           },
           "schedule_id": {
             "anyOf": [
@@ -16478,7 +16589,7 @@
         "type": "object"
       },
       "ForecastRangeOut": {
-        "description": "An estimated amount's band (#247, decision 85), in this account's\nsign: min/max of the schedule's newest settled amounts and this one.",
+        "description": "An estimated amount's band (#247, decision 85), in this account's\nsign: min/max of the schedule's newest matched amounts and this one.",
         "properties": {
           "high": {
             "title": "High",
@@ -17058,6 +17169,7 @@
       "HistoricalEditPreview": {
         "properties": {
           "affected": {
+            "description": "Every entry the edit reads and protects against a concurrent change, including other entries that share a match with the edited one. It is not the list of what changes: `deltas` holds the account balance changes and `remove_matches` the matches the edit removes.",
             "items": {
               "$ref": "#/components/schemas/EditEntryOut"
             },
@@ -21786,7 +21898,7 @@
             "type": "boolean"
           },
           "transaction_ids": {
-            "description": "the rows a link would join: two one-sided rows, a bank row and a transfer waiting for its other side, or a split and the bank row(s) that settle its entry",
+            "description": "the rows a link would join: two one-sided rows, a bank row and a transfer waiting for its other side, or a split and the bank row(s) that match its entry",
             "items": {
               "format": "uuid",
               "type": "string"
@@ -22957,7 +23069,7 @@
                 "type": "null"
               }
             ],
-            "description": "The order of slashed dates; YYYY-MM-DD always reads. Default: read from the file, where a part above 12 is the day; a file whose dates do not settle it is a 422 asking for date_format.",
+            "description": "The order of slashed dates; YYYY-MM-DD always reads. Default: read from the file, where a part above 12 is the day; a file whose dates do not show it is a 422 asking for date_format.",
             "title": "Date Format"
           },
           "dry_run": {
@@ -24368,6 +24480,39 @@
         "title": "MappedAccount",
         "type": "object"
       },
+      "MatchBankTextOut": {
+        "description": "Whether the bank's text agreed with the schedule (#1622), and what the\nschedule could look for next time when it did not.",
+        "properties": {
+          "accepted": {
+            "description": "the schedule's bank-text criterion took the transaction",
+            "title": "Accepted",
+            "type": "boolean"
+          },
+          "offer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "not accepted: the bank text to offer, a starting point to trim to the words that name the payee. Add it with PATCH /schedules/{schedule_id} {add_payee_match_text}. Null when there is nothing to offer: the text is all numbers, or the schedule has no occurrence left to match or no room for another",
+            "title": "Offer"
+          },
+          "schedule_id": {
+            "format": "uuid",
+            "title": "Schedule Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "accepted"
+        ],
+        "title": "MatchBankTextOut",
+        "type": "object"
+      },
       "MatchDraft": {
         "additionalProperties": false,
         "description": "The typed draft a match card carries (decision 86): the proposal's\ntwo rows as the card shows them, money as decimal strings when stored.\n``account`` is the account both rows were scored on (the expected's\nperspective leg), ``label`` the bill's payee or description, and the\namounts are each row's leg there; ``variance`` is posted - expected.\n\nNothing is editable: the pair IS the suggestion \u2014 picking another bank\nrow is ``match``, not an edit. Versioned like :class:`ScheduleDraft`.",
@@ -24525,6 +24670,23 @@
       },
       "MatchOut": {
         "properties": {
+          "asks_first": {
+            "default": false,
+            "description": "true: confirming does not split the row. It is recorded in recorded_category, and recorded_lines are what its split card then proposes",
+            "title": "Asks First",
+            "type": "boolean"
+          },
+          "bank_text": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MatchBankTextOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "on the answer to a match a person just made or confirmed; null when no schedule made the entry, and on every other read"
+          },
           "expected_amount": {
             "anyOf": [
               {
@@ -24595,6 +24757,18 @@
             ],
             "title": "Expected Payee"
           },
+          "expected_row_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "proposed only: the expected amount on the bank row's account, also where expected_amount is null (a transfer, a split with an account line)",
+            "title": "Expected Row Amount"
+          },
           "id": {
             "format": "uuid",
             "title": "Id",
@@ -24604,6 +24778,26 @@
             "format": "uuid",
             "title": "Posted Id",
             "type": "string"
+          },
+          "recorded_category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "proposed only: the category path the bank row is recorded in if the match is confirmed now; null when it is split (see recorded_lines) and for a transfer",
+            "title": "Recorded Category"
+          },
+          "recorded_lines": {
+            "description": "proposed only: the lines the bank row is recorded as if the match is confirmed now, the difference placed by the schedule's rule; they sum to the bank row's amount. Empty for a one-category row",
+            "items": {
+              "$ref": "#/components/schemas/RecordedLineOut"
+            },
+            "title": "Recorded Lines",
+            "type": "array"
           },
           "schedule_name": {
             "anyOf": [
@@ -24658,6 +24852,458 @@
           "state"
         ],
         "title": "MatchOut",
+        "type": "object"
+      },
+      "MatchPreview": {
+        "properties": {
+          "amount_high": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the highest amount it accepts; equal to amount_low when only one is",
+            "title": "Amount High"
+          },
+          "amount_low": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the lowest amount the amount criterion accepts; null for any amount",
+            "title": "Amount Low"
+          },
+          "expected_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the amount compared with: the fixed amount, or the estimate as it is now; null when there is none yet, and then the amount is not compared",
+            "title": "Expected Amount"
+          },
+          "expected_basis": {
+            "anyOf": [
+              {
+                "enum": [
+                  "fixed",
+                  "last",
+                  "rolling_avg_3",
+                  "rolling_avg_12",
+                  "counterparty_balance",
+                  "override",
+                  "statement",
+                  "statement_close",
+                  "cycle_projection",
+                  "statement_average",
+                  "same_cycle_last_year"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)",
+            "title": "Expected Basis"
+          },
+          "matched": {
+            "description": "how many of them match, listed or not",
+            "title": "Matched",
+            "type": "integer"
+          },
+          "rows": {
+            "description": "newest first, at most 50. When there are more, those that match are kept first, then those whose bank text agrees",
+            "items": {
+              "$ref": "#/components/schemas/MatchPreviewRow"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "scanned": {
+            "description": "the bank transactions compared: the account's last 180 days, at most the newest 500",
+            "title": "Scanned",
+            "type": "integer"
+          },
+          "transfer_text": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransferTextOut"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "a transfer with no payee: what payee_match=automatic looks for; else null"
+          }
+        },
+        "required": [
+          "rows",
+          "scanned",
+          "matched",
+          "expected_amount",
+          "expected_basis",
+          "amount_low",
+          "amount_high",
+          "transfer_text"
+        ],
+        "title": "MatchPreview",
+        "type": "object"
+      },
+      "MatchPreviewRequest": {
+        "additionalProperties": false,
+        "description": "The scheduled-transaction form as it stands, saved or not. The fields\nare those of a create; a form still being filled in is answered too: a\nblank bank text agrees with nothing, and with no amount yet the amount is\nnot compared.",
+        "properties": {
+          "account": {
+            "description": "account id or path",
+            "title": "Account",
+            "type": "string"
+          },
+          "amount": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the amount, or an estimate's fallback; negative = money out",
+            "title": "Amount"
+          },
+          "amount_match": {
+            "anyOf": [
+              {
+                "enum": [
+                  "exact",
+                  "within",
+                  "any"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "omitted: the amount kind's default",
+            "title": "Amount Match"
+          },
+          "amount_type": {
+            "default": "fixed",
+            "enum": [
+              "fixed",
+              "estimated"
+            ],
+            "title": "Amount Type",
+            "type": "string"
+          },
+          "counterparty_account": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "a transfer's other account",
+            "title": "Counterparty Account"
+          },
+          "dtstart": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "default today",
+            "title": "Dtstart"
+          },
+          "ends_on": {
+            "anyOf": [
+              {
+                "format": "date",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ends On"
+          },
+          "estimate_basis": {
+            "anyOf": [
+              {
+                "enum": [
+                  "last",
+                  "rolling_avg_3",
+                  "rolling_avg_12",
+                  "counterparty_balance"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Estimate Basis"
+          },
+          "later_estimate": {
+            "anyOf": [
+              {
+                "enum": [
+                  "statement_average",
+                  "same_cycle_last_year",
+                  "fixed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Later Estimate"
+          },
+          "later_window": {
+            "anyOf": [
+              {
+                "maximum": 24.0,
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Later Window"
+          },
+          "match_days": {
+            "anyOf": [
+              {
+                "maximum": 5.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "default 3",
+            "title": "Match Days"
+          },
+          "memo": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "stands in for the payee on a flat schedule that has none",
+            "title": "Memo"
+          },
+          "once": {
+            "default": false,
+            "title": "Once",
+            "type": "boolean"
+          },
+          "payee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payee"
+          },
+          "payee_match": {
+            "default": "automatic",
+            "enum": [
+              "automatic",
+              "equals",
+              "contains"
+            ],
+            "title": "Payee Match",
+            "type": "string"
+          },
+          "payee_match_texts": {
+            "items": {
+              "$ref": "#/components/schemas/BankTextIn"
+            },
+            "maxItems": 10,
+            "title": "Payee Match Texts",
+            "type": "array"
+          },
+          "payment_amount": {
+            "anyOf": [
+              {
+                "enum": [
+                  "statement_balance",
+                  "minimum_due",
+                  "fixed",
+                  "current_balance"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Payment Amount"
+          },
+          "rrule": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "omitted with once=true",
+            "title": "Rrule"
+          },
+          "schedule_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the schedule being edited: its matched history is what an estimate reads",
+            "title": "Schedule Id"
+          },
+          "within_amount": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Within Amount"
+          },
+          "within_percent": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "maximum": 100.0,
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Within Percent"
+          }
+        },
+        "required": [
+          "account"
+        ],
+        "title": "MatchPreviewRequest",
+        "type": "object"
+      },
+      "MatchPreviewRow": {
+        "properties": {
+          "amount": {
+            "description": "on this account; negative = money out",
+            "title": "Amount",
+            "type": "string"
+          },
+          "amount_agrees": {
+            "title": "Amount Agrees",
+            "type": "boolean"
+          },
+          "bank_text_agrees": {
+            "title": "Bank Text Agrees",
+            "type": "boolean"
+          },
+          "date": {
+            "format": "date",
+            "title": "Date",
+            "type": "string"
+          },
+          "date_agrees": {
+            "title": "Date Agrees",
+            "type": "boolean"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the bank's description",
+            "title": "Description"
+          },
+          "matches": {
+            "description": "all three agree",
+            "title": "Matches",
+            "type": "boolean"
+          },
+          "payee": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the bank's payee, as it was before any match",
+            "title": "Payee"
+          },
+          "transaction_id": {
+            "format": "uuid",
+            "title": "Transaction Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "transaction_id",
+          "date",
+          "payee",
+          "description",
+          "amount",
+          "bank_text_agrees",
+          "amount_agrees",
+          "date_agrees",
+          "matches"
+        ],
+        "title": "MatchPreviewRow",
         "type": "object"
       },
       "MaterialIcon": {
@@ -24908,7 +25554,7 @@
         "type": "object"
       },
       "MergeOut": {
-        "description": "A merge (or, with `dry_run`, what it would be): the account, the\nentries it settles, the rows that are its record and the record's date\n(the latest row's). `kind` is `feed_rows`, or `kept` for entries kept\nas they are.",
+        "description": "A merge (or, with `dry_run`, what it would be): the account, the\nentries it covers, the rows that are its record and the record's date\n(the latest row's). `kind` is `feed_rows`, or `kept` for entries kept\nas they are.",
         "properties": {
           "account": {
             "anyOf": [
@@ -25039,10 +25685,10 @@
         "type": "object"
       },
       "MergeRecordOut": {
-        "description": "Set on a bank row that is the record of a merge (#1042, decision\n185): the split entries it settles, which the account's register no\nlonger lists. `DELETE /merges/{merge_id}` undoes it.",
+        "description": "Set on a bank row that is the record of a merge (#1042, decision\n185): the split entries it covers, which the account's register no\nlonger lists. `DELETE /merges/{merge_id}` undoes it.",
         "properties": {
           "automatic": {
-            "description": "settled at import as a certain one-to-one match",
+            "description": "matched at import as a certain one-to-one match",
             "title": "Automatic",
             "type": "boolean"
           },
@@ -26590,6 +27236,63 @@
         "title": "PayeeMatchPreviewRow",
         "type": "object"
       },
+      "PayeeOut": {
+        "properties": {
+          "category": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "With `account`: the path of the category last chosen for this payee in that account, to offer when the payee is picked. Null when there is none, and without `account`.",
+            "title": "Category"
+          },
+          "count": {
+            "description": "Transactions with this payee, in every account. Voided and replaced rows, scheduled ones that have not happened, and the ones Purser makes itself (a balance adjustment, a change in value, a starting balance) are not counted.",
+            "title": "Count",
+            "type": "integer"
+          },
+          "last_used": {
+            "description": "The date of the latest of them.",
+            "format": "date",
+            "title": "Last Used",
+            "type": "string"
+          },
+          "payee": {
+            "description": "The payee's name, as the ledger spells it.",
+            "title": "Payee",
+            "type": "string"
+          }
+        },
+        "required": [
+          "payee",
+          "count",
+          "last_used",
+          "category"
+        ],
+        "title": "PayeeOut",
+        "type": "object"
+      },
+      "PayeesOut": {
+        "properties": {
+          "items": {
+            "description": "The most relevant first, at most `limit`.",
+            "items": {
+              "$ref": "#/components/schemas/PayeeOut"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "PayeesOut",
+        "type": "object"
+      },
       "PayoffOut": {
         "properties": {
           "account_id": {
@@ -28027,7 +28730,7 @@
         "type": "object"
       },
       "PlaidSessionOut": {
-        "description": "One Hosted Link session. ``state``: waiting, linked, repaired, exited,\nexpired, duplicate (the same login as a link Purser holds; not\nexchanged) or failed. ``url`` is the Hosted Link address, only for the\nsign-in that started the session and only while it waits.",
+        "description": "One Hosted Link session. ``state``: waiting, linked, repaired, exited,\nexpired, duplicate (the same login as a link Purser holds; not\nexchanged) or failed. ``url`` is the Hosted Link address, only for an\nadministrator's own sign-in and only while the session waits; the list in\nthe Plaid status never carries it.",
         "properties": {
           "accounts": {
             "anyOf": [
@@ -28974,7 +29677,7 @@
                 "type": "null"
               }
             ],
-            "description": "Unrealized gain of the line's open lots held a year or less (#1343). Null when the line has no open lots (a feed line, a position that tracks none: shares outside lots have no term) or one of those lots has no known gain.",
+            "description": "Unrealized gain of the line's open lots held a year or less (#1343). Null when the line has no open lots, when its lots do not hold exactly the shares the line does (shares outside lots have no term), or when one of those lots has no known gain. A line from the bank feed has lots once a lot capture recorded them.",
             "title": "Short Term Gain"
           },
           "source": {
@@ -29862,7 +30565,7 @@
                 "type": "null"
               }
             ],
-            "description": "Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may settle a bill; any other row is a 422.",
+            "description": "Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may match a bill; any other row is a 422.",
             "title": "Transaction Id"
           },
           "unallocated": {
@@ -30392,7 +31095,7 @@
                 "type": "null"
               }
             ],
-            "description": "Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may settle a bill; any other row is a 422.",
+            "description": "Link the trade's cash to this posted row on the account (one real leg, one category leg) instead of posting new cash: the row is re-booked to `equity.securities` through the reversal-pair correction. It must hold exactly the trade's cash (its net, to the cent, so the trade needs its `price`), dated from the trade to five days after the next business day (`settle_on` does not widen it), and no row of its correction chain may match a bill; any other row is a 422.",
             "title": "Transaction Id"
           },
           "unallocated": {
@@ -33452,6 +34155,50 @@
         "title": "Record",
         "type": "object"
       },
+      "RecordedLineOut": {
+        "properties": {
+          "amount": {
+            "description": "the line's share of the amount, in its sign",
+            "title": "Amount",
+            "type": "string"
+          },
+          "difference": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "on the one line that takes the difference from the scheduled lines: how much; null on every other line",
+            "title": "Difference"
+          },
+          "scheduled_amount": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "on the line that takes the difference: its amount before it; null when the line was added for the difference",
+            "title": "Scheduled Amount"
+          },
+          "target": {
+            "description": "category path, or [account path] for an account line",
+            "title": "Target",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target",
+          "amount"
+        ],
+        "title": "RecordedLineOut",
+        "type": "object"
+      },
       "Ref": {
         "additionalProperties": false,
         "properties": {
@@ -34122,7 +34869,7 @@
         "type": "object"
       },
       "ResolutionOut": {
-        "description": "What settled an expected row that is no longer open.",
+        "description": "What happened to an expected row that is no longer open.",
         "properties": {
           "amount": {
             "anyOf": [
@@ -34171,7 +34918,7 @@
             "title": "Description"
           },
           "kind": {
-            "description": "matched: a bank row settled it \u00b7 posted: it was recorded as paid (or counts as pending) \u00b7 skipped: an occurrence of a series was skipped \u00b7 cancelled: a one-time payment was cancelled or a hand entry deleted \u00b7 removed: its schedule changed and no longer plans it \u00b7 changed: anything else (a match undone since: its open copy is listed in its place)",
+            "description": "matched: a bank row matched it \u00b7 posted: it was recorded as paid (or counts as pending) \u00b7 skipped: an occurrence of a series was skipped \u00b7 cancelled: a one-time payment was cancelled or a hand entry deleted \u00b7 removed: its schedule changed and no longer plans it \u00b7 changed: anything else (a match undone since: its open copy is listed in its place)",
             "enum": [
               "matched",
               "posted",
@@ -34431,7 +35178,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
+            "description": "Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
           },
           "money_put_in": {
             "default": false,
@@ -34525,7 +35272,7 @@
                 "type": "null"
               }
             ],
-            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row."
+            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row."
           },
           "schedule_id": {
             "anyOf": [
@@ -34710,7 +35457,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
+            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
             "title": "Unmatched"
           },
           "value_change": {
@@ -35208,7 +35955,7 @@
         "type": "object"
       },
       "RuleConfirmedOut": {
-        "description": "A match a schedule's amount match settled on its own (#705,\ndecisions 142 and 186), from the schedule account's side.",
+        "description": "A scheduled transaction matched on its own at another amount than the\nscheduled one (#705, decisions 142 and 456), from the schedule account's\nside.",
         "properties": {
           "account_id": {
             "format": "uuid",
@@ -35575,7 +36322,7 @@
             "title": "Date"
           },
           "kind": {
-            "description": "merge: two one-sided rows became one transfer; absorb: a bank row joined a transfer waiting for it; split: a bank row settled a split entry",
+            "description": "merge: two one-sided rows became one transfer; absorb: a bank row joined a transfer waiting for it; split: a bank row matched a split entry",
             "enum": [
               "merge",
               "absorb",
@@ -36546,7 +37293,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
+            "description": "Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
           },
           "money_put_in": {
             "default": false,
@@ -36621,7 +37368,7 @@
                 "type": "null"
               }
             ],
-            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row."
+            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row."
           },
           "schedule_id": {
             "anyOf": [
@@ -36814,7 +37561,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
+            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
             "title": "Unmatched"
           },
           "value_change": {
@@ -36964,7 +37711,7 @@
         "type": "object"
       },
       "ScheduleBrief": {
-        "description": "The schedule a register row belongs to (#1485): the occurrence's own\nschedule, or the one whose occurrence the bank row settled.",
+        "description": "The schedule a register row belongs to (#1485): the occurrence's own\nschedule, or the one whose occurrence the bank row matched.",
         "properties": {
           "cadence": {
             "description": "how often it repeats, in words: 'monthly', 'every 2 weeks'",
@@ -37025,7 +37772,7 @@
                 "type": "null"
               }
             ],
-            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Omitted: the kind's default",
+            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Omitted: the kind's default",
             "title": "Amount Match"
           },
           "amount_type": {
@@ -37178,7 +37925,7 @@
                 "type": "null"
               }
             ],
-            "description": "split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a settled occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none",
+            "description": "split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a matched occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none",
             "title": "Lines"
           },
           "lines_from": {
@@ -37260,7 +38007,7 @@
                 "type": "null"
               }
             ],
-            "description": "when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would; default line",
+            "description": "when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would; default line",
             "title": "On Difference"
           },
           "once": {
@@ -37295,7 +38042,7 @@
                 "type": "null"
               }
             ],
-            "description": "how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row. Omitted: automatic",
+            "description": "how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row. Omitted: automatic",
             "title": "Payee Match"
           },
           "payee_match_text": {
@@ -37308,8 +38055,24 @@
                 "type": "null"
               }
             ],
-            "description": "the bank's text for payee_match equals or contains (required with them)",
+            "deprecated": true,
+            "description": "deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts",
             "title": "Payee Match Text"
+          },
+          "payee_match_texts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BankTextIn"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each (required with them)",
+            "title": "Payee Match Texts"
           },
           "payment_amount": {
             "anyOf": [
@@ -37406,7 +38169,7 @@
             "title": "Amount"
           },
           "amount_match": {
-            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)",
+            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)",
             "enum": [
               "exact",
               "within",
@@ -37557,7 +38320,7 @@
             "title": "Later Window"
           },
           "lines": {
-            "description": "split lines (#1079): the bank row a settled occurrence is split into; empty = none",
+            "description": "split lines (#1079): the bank row a matched occurrence is split into; empty = none",
             "items": {
               "$ref": "#/components/schemas/ScheduleLineOut"
             },
@@ -37609,7 +38372,7 @@
           },
           "on_difference": {
             "default": "line",
-            "description": "when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would",
+            "description": "when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would",
             "enum": [
               "line",
               "category",
@@ -37638,7 +38401,7 @@
           },
           "payee_match": {
             "default": "automatic",
-            "description": "how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row",
+            "description": "how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row",
             "enum": [
               "automatic",
               "equals",
@@ -37656,8 +38419,17 @@
                 "type": "null"
               }
             ],
-            "description": "the bank's text for payee_match equals or contains; null for automatic",
+            "deprecated": true,
+            "description": "deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts",
             "title": "Payee Match Text"
+          },
+          "payee_match_texts": {
+            "description": "the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; empty for automatic",
+            "items": {
+              "$ref": "#/components/schemas/BankTextOut"
+            },
+            "title": "Payee Match Texts",
+            "type": "array"
           },
           "payment_amount": {
             "anyOf": [
@@ -37865,7 +38637,7 @@
             "title": "Amount"
           },
           "amount_match": {
-            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)",
+            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)",
             "enum": [
               "exact",
               "within",
@@ -38009,7 +38781,7 @@
             "title": "Later Window"
           },
           "lines": {
-            "description": "split lines (#1079): the bank row a settled occurrence is split into; empty = none",
+            "description": "split lines (#1079): the bank row a matched occurrence is split into; empty = none",
             "items": {
               "$ref": "#/components/schemas/ScheduleLineOut"
             },
@@ -38053,7 +38825,7 @@
           },
           "on_difference": {
             "default": "line",
-            "description": "when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would",
+            "description": "when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would",
             "enum": [
               "line",
               "category",
@@ -38082,7 +38854,7 @@
           },
           "payee_match": {
             "default": "automatic",
-            "description": "how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row",
+            "description": "how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row",
             "enum": [
               "automatic",
               "equals",
@@ -38100,8 +38872,17 @@
                 "type": "null"
               }
             ],
-            "description": "the bank's text for payee_match equals or contains; null for automatic",
+            "deprecated": true,
+            "description": "deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts",
             "title": "Payee Match Text"
+          },
+          "payee_match_texts": {
+            "description": "the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; empty for automatic",
+            "items": {
+              "$ref": "#/components/schemas/BankTextOut"
+            },
+            "title": "Payee Match Texts",
+            "type": "array"
           },
           "payment_amount": {
             "anyOf": [
@@ -38182,6 +38963,19 @@
         "additionalProperties": false,
         "description": "Every field optional; only the fields sent change. A rule change\nresyncs live un-pinned instances; a new name or payee relabels live\ninstances whose label still equals the old one (see DESIGN \u00a76). A field\nthe API does not know is refused (#1047).",
         "properties": {
+          "add_payee_match_text": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "one more bank text the schedule accepts, as whole words: what a match answer's bank_text.offer names. The rule becomes contains with it added; automatic keeps the payee (on a transfer without one, the other account's name) as the first text and equals keeps its text. Not sent together with the other bank-text fields",
+            "title": "Add Payee Match Text"
+          },
           "amount": {
             "anyOf": [
               {
@@ -38210,7 +39004,7 @@
                 "type": "null"
               }
             ],
-            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The payee must agree too, no other bank row may be as likely, and the dates must be within match_days. A certain match settles on its own unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once. An edit that switches the amount kind and sends none takes the new kind's default",
+            "description": "how far a bank row's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once. An edit that switches the amount kind and sends none takes the new kind's default",
             "title": "Amount Match"
           },
           "amount_type": {
@@ -38378,7 +39172,7 @@
                 "type": "null"
               }
             ],
-            "description": "split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a settled occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none",
+            "description": "split lines (#1079, decision 189): two or more {category, amount, memo}, as split_transaction's lines; a matched occurrence's posted bank row is split into them. On a fixed-amount schedule sent without amount, the amount becomes their total. [] clears them; a transfer schedule takes none",
             "title": "Lines"
           },
           "lines_from": {
@@ -38447,7 +39241,7 @@
                 "type": "null"
               }
             ],
-            "description": "when a settled bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would",
+            "description": "when a matched bank row's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would",
             "title": "On Difference"
           },
           "once": {
@@ -38488,7 +39282,7 @@
                 "type": "null"
               }
             ],
-            "description": "how a bank row agrees on who (decision 224): automatic = the payee's similarity to the schedule's; equals = payee_match_text is the bank row's payee or its description; contains = payee_match_text is a whole-word run in either. Both sides are compared normalized (case, accents and punctuation ignored). Once set the rule is mandatory: a bank row that fails it is no candidate for this schedule's occurrences, and one that passes agrees on who. A merged transfer can match through the text of an original bank row. automatic clears the text. A change withdraws the schedule's open match proposals whose bank row fails the rule and decides those occurrences again",
+            "description": "how a bank row agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank row's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank row that does not agree never matches on its own; at the scheduled amount and date it is suggested. A merged transfer can match through the text of an original bank row. automatic clears the texts. A change withdraws the schedule's open match proposals whose bank row fails the rule and decides those occurrences again",
             "title": "Payee Match"
           },
           "payee_match_text": {
@@ -38501,8 +39295,24 @@
                 "type": "null"
               }
             ],
-            "description": "the bank's text for payee_match equals or contains; sent alone it replaces the current rule's text",
+            "deprecated": true,
+            "description": "deprecated: send and read payee_match_texts. Accepted as a list of this one text, and returned as the list's first text; not sent together with payee_match_texts",
             "title": "Payee Match Text"
+          },
+          "payee_match_texts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/BankTextIn"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; sent alone it replaces the current rule's texts",
+            "title": "Payee Match Texts"
           },
           "payment_amount": {
             "anyOf": [
@@ -38601,6 +39411,18 @@
             "title": "Limit",
             "type": "integer"
           },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "pass as `after` to read the rows that follow this page; null when none do, and under any order but the default",
+            "title": "Next Cursor"
+          },
           "offset": {
             "title": "Offset",
             "type": "integer"
@@ -38614,7 +39436,7 @@
                 "type": "null"
               }
             ],
-            "description": "every row the filters select; null with include_total=false",
+            "description": "every row the filters select; null with include_total=false or after",
             "title": "Total"
           }
         },
@@ -38622,6 +39444,7 @@
           "items",
           "total",
           "has_more",
+          "next_cursor",
           "limit",
           "offset"
         ],
@@ -38660,6 +39483,68 @@
           "answer_id"
         ],
         "title": "SeenIn",
+        "type": "object"
+      },
+      "SelectionTotalsIn": {
+        "additionalProperties": false,
+        "description": "The selection, when it is not every row the filters select.",
+        "properties": {
+          "excluded_ids": {
+            "description": "rows taken out of what the filters select (Select All, then some rows cleared); one the filters do not select changes nothing",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Excluded Ids",
+            "type": "array"
+          },
+          "transaction_ids": {
+            "anyOf": [
+              {
+                "items": {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "the selected rows, any number of them; the whole selection, so no filter but `account` goes with it",
+            "title": "Transaction Ids"
+          }
+        },
+        "title": "SelectionTotalsIn",
+        "type": "object"
+      },
+      "SelectionTotalsOut": {
+        "properties": {
+          "count": {
+            "description": "the rows selected",
+            "title": "Count",
+            "type": "integer"
+          },
+          "totals": {
+            "description": "the sum of the rows' amounts as GET /transactions shows them (with no `account`, a transfer as money out), one entry per currency, by currency code; empty when no selected row has an amount",
+            "items": {
+              "$ref": "#/components/schemas/CurrencyTotalOut"
+            },
+            "title": "Totals",
+            "type": "array"
+          },
+          "without_amount": {
+            "description": "selected rows counted but not added: void rows, which move nothing, and rows whose `amount` is null",
+            "title": "Without Amount",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "count",
+          "totals",
+          "without_amount"
+        ],
+        "title": "SelectionTotalsOut",
         "type": "object"
       },
       "SellEstimateAnchor": {
@@ -39407,7 +40292,7 @@
           },
           "resolution": {
             "$ref": "#/components/schemas/ResolutionOut",
-            "description": "what settled it, without payee, description or amount: GET /expected/{transaction_id} has them"
+            "description": "what happened to it, without payee, description or amount: GET /expected/{transaction_id} has them"
           }
         },
         "required": [
@@ -40155,7 +41040,7 @@
           },
           "unbacked": {
             "default": false,
-            "description": "an account line no bank row settles yet: a split entry, counted on its account until that account's own row settles it (#1042), as the detail's split line says (#1114); false on a category line",
+            "description": "an account line no bank row matches yet: a split entry, counted on its account until that account's own row matches it (#1042), as the detail's split line says (#1114); false on a category line",
             "title": "Unbacked",
             "type": "boolean"
           }
@@ -40265,7 +41150,7 @@
         "type": "object"
       },
       "SplitEntriesOut": {
-        "description": "One destination account's waiting split entries, the bank rows that\ncould settle them (for a merge made by hand) and the combinations the\nevidence supports (decision 227).",
+        "description": "One destination account's waiting split entries, the bank rows that\ncould match them (for a merge made by hand) and the combinations the\nevidence supports (decision 227).",
         "properties": {
           "account": {
             "title": "Account",
@@ -40484,7 +41369,7 @@
                 "type": "null"
               }
             ],
-            "description": "the merge that settles (or keeps) this account line (#1042); DELETE /merges/{merge_id} undoes it",
+            "description": "the merge that covers (or keeps) this account line (#1042); DELETE /merges/{merge_id} undoes it",
             "title": "Merge Id"
           },
           "merge_kind": {
@@ -40527,7 +41412,7 @@
           },
           "unbacked": {
             "default": false,
-            "description": "an account line no bank row settles yet: a split entry, counted on its account until that account's own row settles it (#1042)",
+            "description": "an account line no bank row matches yet: a split entry, counted on its account until that account's own row matches it (#1042)",
             "title": "Unbacked",
             "type": "boolean"
           }
@@ -41606,7 +42491,7 @@
             "type": "string"
           },
           "kind": {
-            "description": "schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer \u2014 the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept settles the entry with them, reject remembers they are not its row). A certain row is settled on its own, recorded already accepted, source automatic.",
+            "description": "schedule: a recurring bill or transfer to expect (draft = a schedule). transfer_link: retired (decision 241), listed as history only: it proposed a transfer_link rule after a manual transfer confirm; a link now creates its rule itself (create_rule). match: an open match proposal pairing an expected row with a bank row (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank rows of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank row from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer \u2014 the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank row (or one day's rows from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the rows; accept matches the entry to them, reject remembers they are not its row). A certain row is matched on its own, recorded already accepted, source automatic.",
             "enum": [
               "schedule",
               "transfer_link",
@@ -44492,7 +45377,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
+            "description": "Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
           },
           "money_put_in": {
             "default": false,
@@ -44567,7 +45452,7 @@
                 "type": "null"
               }
             ],
-            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row."
+            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row."
           },
           "schedule_id": {
             "anyOf": [
@@ -44752,7 +45637,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
+            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
             "title": "Unmatched"
           },
           "value_change": {
@@ -45042,7 +45927,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
+            "description": "Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
           },
           "money_put_in": {
             "default": false,
@@ -45110,7 +45995,7 @@
                 "type": "null"
               }
             ],
-            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row."
+            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row."
           },
           "schedule_id": {
             "anyOf": [
@@ -45260,7 +46145,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
+            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
             "title": "Unmatched"
           },
           "value_change": {
@@ -45385,6 +46270,7 @@
                 "type": "null"
               }
             ],
+            "description": "who was paid or paid you; null or empty takes the payee off, absent leaves it",
             "title": "Payee"
           },
           "securities_trade": {
@@ -45567,7 +46453,7 @@
           },
           "status": {
             "default": "pending",
-            "description": "expected: a transfer entered ahead of the bank, outside the balances until the matching engine settles it against the bank's row (\u00a75)",
+            "description": "expected: a transfer entered ahead of the bank, outside the balances until the matching engine matches it to the bank's row (\u00a75)",
             "enum": [
               "expected",
               "pending",
@@ -45733,6 +46619,27 @@
           "rows"
         ],
         "title": "TransferPartnersOut",
+        "type": "object"
+      },
+      "TransferTextOut": {
+        "description": "What `automatic` looks for in the bank's text on a transfer with no payee.",
+        "properties": {
+          "account_name": {
+            "description": "the other account, whose name the text must have",
+            "title": "Account Name",
+            "type": "string"
+          },
+          "transfer_words": {
+            "description": "true where the money arrives: a word such as payment or transfer is enough too",
+            "title": "Transfer Words",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "account_name",
+          "transfer_words"
+        ],
+        "title": "TransferTextOut",
         "type": "object"
       },
       "TrueUpOut": {
@@ -46133,7 +47040,7 @@
                 "type": "null"
               }
             ],
-            "description": "the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), or for an occurrence its schedule entered that still waits for its bank row past the same wait (#1453), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted",
+            "description": "the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), for a transfer recorded as pending from the day after its date (#1609), or for an occurrence its schedule entered that still waits for its bank row past the same wait (#1453), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted",
             "title": "Attention"
           },
           "connected": {
@@ -46592,6 +47499,7 @@
         "type": "object"
       },
       "UserCreate": {
+        "additionalProperties": false,
         "properties": {
           "display_name": {
             "anyOf": [
@@ -46609,28 +47517,134 @@
             "title": "Email",
             "type": "string"
           },
-          "password": {
-            "anyOf": [
-              {
-                "minLength": 8,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Password"
-          },
           "role": {
             "default": "member",
             "title": "Role",
             "type": "string"
+          },
+          "sso_only": {
+            "default": false,
+            "description": "Create an account with no Purser password and no code, for someone who signs in only through SSO.",
+            "title": "Sso Only",
+            "type": "boolean"
           }
         },
         "required": [
           "email"
         ],
         "title": "UserCreate",
+        "type": "object"
+      },
+      "UserCreated": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "display_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Display Name"
+          },
+          "email": {
+            "title": "Email",
+            "type": "string"
+          },
+          "expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the code lapses. Null with `sso_only`.",
+            "title": "Expires At"
+          },
+          "has_oidc": {
+            "title": "Has Oidc",
+            "type": "boolean"
+          },
+          "has_password": {
+            "title": "Has Password",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "oidc_issuer": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oidc Issuer"
+          },
+          "password_reset_expires_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Password Reset Expires At"
+          },
+          "reset_code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The one-time code the new person sets their password with, shown only in this response. Give it to them with `reset_url`; Purser keeps only a digest of it. Null with `sso_only`.",
+            "title": "Reset Code"
+          },
+          "reset_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where the person enters their email, the code and a password of their choice. Null with `sso_only`.",
+            "title": "Reset Url"
+          },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "display_name",
+          "role",
+          "has_password",
+          "has_oidc",
+          "created_at"
+        ],
+        "title": "UserCreated",
         "type": "object"
       },
       "UserOut": {
@@ -47304,7 +48318,7 @@
       },
       "VoidIn": {
         "additionalProperties": false,
-        "description": "Why a row should not count (decision 174). Required on a posted row;\noptional on a pending one; an expected row (a schedule instance) takes\nno body and is skipped.",
+        "description": "An optional note on the void (decisions 174 and 427); an expected row\n(a schedule instance) is skipped and takes none.",
         "properties": {
           "dry_run": {
             "default": false,
@@ -47313,16 +48327,8 @@
             "type": "boolean"
           },
           "duplicate_of": {
-            "anyOf": [
-              {
-                "format": "uuid",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "reason duplicate: the live row this one repeats (same account and amount, dated within 7 days)",
+            "deprecated": true,
+            "description": "Ignored. Sent by Purser for Linux 2026.12.7 and earlier.",
             "title": "Duplicate Of"
           },
           "note": {
@@ -47338,20 +48344,8 @@
             "title": "Note"
           },
           "reason": {
-            "anyOf": [
-              {
-                "enum": [
-                  "duplicate",
-                  "information_only",
-                  "other"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "duplicate (with duplicate_of), information_only (a row the bank lists only for information, already counted in another row), or other (with a note)",
+            "deprecated": true,
+            "description": "Ignored. Sent by Purser for Linux 2026.12.7 and earlier.",
             "title": "Reason"
           }
         },
@@ -47391,19 +48385,6 @@
             "description": "the token that voided it; null for a replay",
             "title": "By"
           },
-          "duplicate_of": {
-            "anyOf": [
-              {
-                "format": "uuid",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "reason duplicate: the live row this one repeated",
-            "title": "Duplicate Of"
-          },
           "note": {
             "anyOf": [
               {
@@ -47436,23 +48417,6 @@
             "title": "Prior Status",
             "type": "string"
           },
-          "reason": {
-            "anyOf": [
-              {
-                "enum": [
-                  "duplicate",
-                  "information_only",
-                  "other"
-                ],
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "null only on a voided pending given none",
-            "title": "Reason"
-          },
           "void_id": {
             "format": "uuid",
             "title": "Void Id",
@@ -47462,7 +48426,6 @@
         "required": [
           "void_id",
           "original_id",
-          "reason",
           "prior_status",
           "at",
           "by"
@@ -47656,7 +48619,7 @@
                 "type": "null"
               }
             ],
-            "description": "Set on a bank row that settles split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
+            "description": "Set on a bank row that matches split entries (a merge's record, #1042): what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it."
           },
           "money_put_in": {
             "default": false,
@@ -47731,7 +48694,7 @@
                 "type": "null"
               }
             ],
-            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match of the row settled. Filled by the list (GET /transactions); null elsewhere and on every other row."
+            "description": "The schedule this row belongs to (#1485): an occurrence's own (schedule_id), or, on a bank row, the schedule whose occurrence the row has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on every other row."
           },
           "schedule_id": {
             "anyOf": [
@@ -47916,7 +48879,7 @@
                 "type": "null"
               }
             ],
-            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not settled; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
+            "description": "Why the row is still waiting for the bank's row (decision 225; the rows status=unmatched selects): hand_entry, an entry a person or an agent made, dated on or before today, that the bank's row has not matched; transfer_side, a pending transfer a person or an agent made whose side on a bank-fed account no bank row backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for that account's own row. With `account` naming a real account, the waiting side or line is on that account. Filled by the list (GET /transactions); null elsewhere and on every other row.",
             "title": "Unmatched"
           },
           "value_change": {
@@ -48597,14 +49560,14 @@
     }
   },
   "info": {
-    "description": "Purser is a privately hosted finance back-end for your personal AI agent.\nIt is mostly headless: use the MCP endpoint at `/mcp` or these REST endpoints\nwith a Bearer token. The Purser UI covers setup, access and looking at your\nrecords.\nPurser stores records and performs calculations; your agent supplies the AI.\n\nConventions: amounts are decimal strings (negative = money out); accounts and\ncategories accept a UUID or an ltree path; posted transactions are immutable\n(edits become linked reversal pairs); writes need the `write` scope and are\naudited and reversible. Aggregate questions (spending, net worth,\nforecasts) have dedicated endpoints \u2014 never sum transaction rows client-side.\n\n## Transaction IDs\n\nA transaction keeps the same `id` when it is corrected, split, voided or\nrestored, or when its pending row posts in the same sync. If a posted row\nalready exists when a later sync links it, the posted ID survives and the\npending ID still works in requests. A saved revision ID resolves to the\ncurrent transaction. Use `GET /transactions/{transaction_id}/history` to\nsee exact revisions. Transaction detail no longer returns `reverses_id` or\n`superseded_by`, and history replaces `include_collapsed`.\n",
+    "description": "Purser is self-hosted personal finance software, built to work safely with\nyour own AI agent. Its apps are full clients, and this is the REST API they\nuse. An agent is optional: it connects over MCP at `/mcp`, or to these REST\nendpoints with a Bearer token you create.\n\nConventions: amounts are decimal strings (negative = money out); accounts and\ncategories accept a UUID or an ltree path; posted transactions are immutable\n(edits become linked reversal pairs); writes need the `write` scope and are\naudited and reversible. Aggregate questions (spending, net worth,\nforecasts) have dedicated endpoints \u2014 never sum transaction rows client-side.\n\n## Transaction IDs\n\nA transaction keeps the same `id` when it is corrected, split, voided or\nrestored, or when its pending row posts in the same sync. If a posted row\nalready exists when a later sync links it, the posted ID survives and the\npending ID still works in requests. A saved revision ID resolves to the\ncurrent transaction. Use `GET /transactions/{transaction_id}/history` to\nsee exact revisions. Transaction detail no longer returns `reverses_id` or\n`superseded_by`, and history replaces `include_collapsed`.\n",
     "license": {
       "identifier": "PolyForm-Noncommercial-1.0.0",
       "name": "PolyForm-Noncommercial-1.0.0"
     },
     "summary": "The privately hosted finance back-end, designed for use by your personal AI Agent.",
     "title": "Purser",
-    "version": "2026.12.7"
+    "version": "2026.12.8"
   },
   "openapi": "3.1.0",
   "paths": {
@@ -48862,7 +49825,7 @@
         }
       },
       "patch": {
-        "description": "Rename / re-describe / hide / move a real account, change its thresholds, or change\nits type among checking, savings and cash.\n\n``min_balance`` sets (or, with null, clears) the floor the nightly\nforecast scan checks. ``credit_limit`` sets or clears a card's limit. A new ``path`` moves the\naccount and every account beneath it, keeping their relative paths; the\nmove is audited (`account.move`) and emits `account.moved`. Balances and\nhistory are unaffected: transactions point at accounts by id.",
+        "description": "Rename / re-describe / hide / favorite / move a real account, change its thresholds,\nor change its type among checking, savings and cash.\n\n``min_balance`` sets (or, with null, clears) the floor the nightly\nforecast scan checks. ``credit_limit`` sets or clears a card's limit. A new ``path`` moves the\naccount and every account beneath it, keeping their relative paths; the\nmove is audited (`account.move`) and emits `account.moved`. Balances and\nhistory are unaffected: transactions point at accounts by id.",
         "operationId": "update_account_accounts__account_id__patch",
         "parameters": [
           {
@@ -53121,7 +54084,7 @@
     },
     "/auth/password": {
       "post": {
-        "description": "Change your own password from a signed-in device with role access.\nA native device signs in again after a successful change.\n\nNeeds the current password, checked under sign-in's throttle for your\nemail and address (decision 59: 429 + `Retry-After` before any check). A\nwrong one is 403 (`auth.password_change_failed`). On success every\nsign-in ends. A browser receives a fresh cookie. Outstanding reset\ncodes stay valid and API tokens keep working.\nAudited as `user.password_change`, without either password. An API token\ngets 403 whatever its scopes; an SSO-only account gets 409.\n\nA change, a reset or an issued code that lands while the current password\nis being checked wins: this request then changes nothing, with 401 when it\nended this sign-in and otherwise 403 as for a wrong current password.",
+        "description": "Change your own password from a signed-in device with role access.\nA native device signs in again after a successful change.\n\nNeeds the current password, checked under sign-in's throttle for your\nemail and address (decision 59: 429 + `Retry-After` before any check). A\nwrong one is 403 (`auth.password_change_failed`). On success every\nsign-in ends. A browser receives a fresh cookie. API tokens keep working.\nAudited as `user.password_change`, without either password. An API token\ngets 403 whatever its scopes; an SSO-only account gets 409.\n\nA change, a reset or an issued code that lands while the current password\nis being checked wins: this request then changes nothing, with 401 when it\nended this sign-in and otherwise 403 as for a wrong current password.",
         "operationId": "change_password_auth_password_post",
         "requestBody": {
           "content": {
@@ -53183,7 +54146,7 @@
     },
     "/auth/password/reset": {
       "post": {
-        "description": "Choose a new password with a one-time reset code (no credential;\nDESIGN decision 164). The code comes from an administrator (Settings,\nUsers) or from `purser reset-password` on the host.\n\nThrottled per client address with sign-in's backoff, apart from\nsign-in's own counts: 429 + `Retry-After` before the code is compared.\nThere is deliberately no per-email count: it would let anyone who knows\nan email block that person's recovery, and the code's 80 bits are what\nstop a guesser. Every refusal is the same 403, so the answer never says whether\nthe email has an account, a code, or which part was wrong; each is audited\nas `auth.password_reset_failed` (the first refusal of each lockout as\n`auth.password_reset_throttled`), with the email as entered, never the\ncode. The right code sets the password, ends every sign-in of the user,\nspends the code (`user.password_reset`) and signs this browser in. API\ntokens keep working.",
+        "description": "Choose a password with a one-time code (no credential; DESIGN decisions\n164 and 423). The code comes from an administrator, who added the person or\nreset their password (Settings, Users), or from `purser reset-password` on\nthe host.\n\nThrottled per client address with sign-in's backoff, apart from\nsign-in's own counts: 429 + `Retry-After` before the code is compared.\nThere is deliberately no per-email count: it would let anyone who knows\nan email block that person's recovery, and the code's 80 bits are what\nstop a guesser. Every refusal is the same 403, so the answer never says whether\nthe email has an account, a code, or which part was wrong; each is audited\nas `auth.password_reset_failed` (the first refusal of each lockout as\n`auth.password_reset_throttled`), with the email as entered, never the\ncode. The right code sets the password, ends every sign-in of the user,\nspends the code (`user.password_reset`) and signs this browser in. A\nsession cookie the request carried ends too, whoever's it was\n(`token.revoke`): the browser is now this account's. API tokens keep\nworking.",
         "operationId": "redeem_password_reset_auth_password_reset_post",
         "requestBody": {
           "content": {
@@ -54429,7 +55392,7 @@
     },
     "/categories/{category_id}": {
       "delete": {
-        "description": "Delete an UNUSED category (no children, postings, schedule templates\nor budget lines). Used categories are ledger history \u2014 rename instead.",
+        "description": "Delete an UNUSED category (no children, postings, schedule templates,\nbudget lines or rules). 422 says what uses it, naming the budgets or the\nrules. A deleted rule does not count: it loses its category. Used\ncategories are ledger history \u2014 rename instead.",
         "operationId": "delete_category_categories__category_id__delete",
         "parameters": [
           {
@@ -55136,7 +56099,7 @@
     },
     "/config/ai/test": {
       "post": {
-        "description": "Test connection (#640): reachable, authenticated, and the model\nanswers in the JSON shape Purser parses. At most two requests to the\nprovider; messages never contain the key or the provider's reply. The\nstored key is sent only to the saved provider and base URL (#667).",
+        "description": "Test connection (#640): reachable, authenticated, and the model\nanswers in the JSON shape Purser parses. Two requests to the provider\n(its model list, and one short question), or three the first time a model\nrefuses temperature 0 and is asked again without it. Messages never\ncontain the key or the provider's reply. The stored key is sent only to\nthe saved provider and base URL (#667).",
         "operationId": "ai_test_config_ai_test_post",
         "requestBody": {
           "content": {
@@ -56195,7 +57158,7 @@
     },
     "/expected/{transaction_id}": {
       "get": {
-        "description": "One expected row as its actions need it: what it is, which actions\nfit (`connected`, `one_time`, `recurring`), the series' `next_date`, the\nledger day, and once it is no longer open what settled it\n(`resolution`). Any row that counts (pending or posted) reads as\n`posted`.",
+        "description": "One expected row as its actions need it: what it is, which actions\nfit (`connected`, `one_time`, `recurring`), the series' `next_date`, the\nledger day, and once it is no longer open what happened to it\n(`resolution`). Any row that counts (pending or posted) reads as\n`posted`.",
         "operationId": "get_expected_expected__transaction_id__get",
         "parameters": [
           {
@@ -56267,7 +57230,7 @@
     },
     "/expected/{transaction_id}/candidates": {
       "get": {
-        "description": "The posted bank rows that could settle an open expected row, best\nfirst, for a person to compare and pick from: on one of its accounts, in\nthe same direction and currency, that nothing else has matched (the\nmatcher's own pool), dated at most `days` from it. A row of exactly the amount comes\nfirst, then the rows whose payee, amount and date agree best. Each says\nhow far it is from the expected row. A pure read; POST\n/expected/{transaction_id}/link settles against the one picked, at any\ndistance in date or amount. What settles on its own does not change.",
+        "description": "The posted bank rows that could match an open expected row, best\nfirst, for a person to compare and pick from: on one of its accounts, in\nthe same direction and currency, that nothing else has matched (the\nmatcher's own pool), dated at most `days` from it. A row of exactly the amount comes\nfirst, then the rows whose payee, amount and date agree best. Each says\nhow far it is from the expected row. A pure read; POST\n/expected/{transaction_id}/link matches it to the one picked, at any\ndistance in date or amount. What matches on its own does not change.",
         "operationId": "list_candidates_expected__transaction_id__candidates_get",
         "parameters": [
           {
@@ -56342,7 +57305,7 @@
                 }
               }
             },
-            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it."
+            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it."
           },
           "422": {
             "content": {
@@ -56413,7 +57376,7 @@
     },
     "/expected/{transaction_id}/link": {
       "post": {
-        "description": "Settle the expected row against the bank row a person picked (write\nscope): the explicit match of POST /matching/match, taken under the\nexpected row's lock. 409 when the row is no longer open; 422 when the\nbank row is not posted or was matched to something else meanwhile (read\nthe candidates again).",
+        "description": "Match the expected row to the bank row a person picked (write\nscope): the explicit match of POST /matching/match, taken under the\nexpected row's lock. 409 when the row is no longer open; 422 when the\nbank row is not posted or was matched to something else meanwhile (read\nthe candidates again).",
         "operationId": "link_expected_expected__transaction_id__link_post",
         "parameters": [
           {
@@ -56456,7 +57419,7 @@
                 }
               }
             },
-            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it."
+            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it."
           },
           "422": {
             "content": {
@@ -56510,7 +57473,7 @@
                 }
               }
             },
-            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it."
+            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it."
           },
           "422": {
             "content": {
@@ -56574,7 +57537,7 @@
                 }
               }
             },
-            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it."
+            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it."
           },
           "422": {
             "content": {
@@ -56595,7 +57558,7 @@
     },
     "/expected/{transaction_id}/settle": {
       "post": {
-        "description": "Record the expected row as paid with what was actually paid (write\nscope): Mark paid, Mark received and Record transfer on an account no\nbank feeds. `amount` and `date` replace the planned ones when they\ndiffer (both legs of a transfer move), then the row itself is posted,\nin one database transaction: once, whole, or not at all. 409 when the\nrow is no longer open. 422 on an account a bank feeds (find and link\nthe payment instead, or the bank's row would count it twice), for a\n`date` after the ledger day, and for an `amount` of the opposite sign.",
+        "description": "Record the expected row as paid with what was actually paid (write\nscope): Mark paid, Mark received and Record transfer on an account no\nbank feeds. `amount` and `date` replace the planned ones when they\ndiffer (both legs of a transfer move), then the row itself is posted,\nin one database transaction: once, whole, or not at all. 409 when the\nrow is no longer open. 422 on an account a bank feeds (find and link\nthe payment instead, or the bank's row would count it twice), for a\nplanned occurrence with a proposed match (`match_proposed`, with\n`match_id` and `posted_id`: confirm or reject it first), for a `date`\nafter the ledger day, and for an `amount` of the opposite sign.",
         "operationId": "settle_expected_expected__transaction_id__settle_post",
         "parameters": [
           {
@@ -56645,7 +57608,7 @@
                 }
               }
             },
-            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it."
+            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it."
           },
           "422": {
             "content": {
@@ -56699,7 +57662,7 @@
                 }
               }
             },
-            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what settled it."
+            "description": "The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it."
           },
           "422": {
             "content": {
@@ -56720,7 +57683,7 @@
     },
     "/forecast": {
       "get": {
-        "description": "Deterministic daily balance projection with annotated events \u2014\n'checking goes negative on the 19th' is answerable in this one call.\nInstances beyond the materialized horizon are expanded from the rules\n(`projected`), so `days` is honoured up to 365; `coverage` says what the\nline is made of. Every event names its `basis`; an estimated one carries\na `range` band (min/max of its schedule's newest settled amounts and its\nown), and then each day carries `low`/`high` \u2014 the balance with every\nranged event at its worst / best \u2014 and `pessimistic_low`/`optimistic_low`\ntheir minimums. `first_shortfall` stays on the point series.",
+        "description": "Deterministic daily balance projection with annotated events \u2014\n'checking goes negative on the 19th' is answerable in this one call.\nInstances beyond the materialized horizon are expanded from the rules\n(`projected`), so `days` is honoured up to 365; `coverage` says what the\nline is made of. Every event names its `basis`; an estimated one carries\na `range` band (min/max of its schedule's newest matched amounts and its\nown), and then each day carries `low`/`high` \u2014 the balance with every\nranged event at its worst / best \u2014 and `pessimistic_low`/`optimistic_low`\ntheir minimums. `first_shortfall` stays on the point series.",
         "operationId": "forecast_forecast_get",
         "parameters": [
           {
@@ -60807,7 +61770,7 @@
     },
     "/matching/auto-confirmed": {
       "get": {
-        "description": "What a schedule's amount match settled on its own lately (decisions\n142 and 186),\nnewest first: each scheduled amount against what the bank posted, so a\ndifference nobody reviewed is still in view. POST\n/matching/{match_id}/review sends one back to review.",
+        "description": "The scheduled transactions matched on their own lately at another\namount than the scheduled one (decisions 142 and 456), newest first: each\nscheduled amount against what the bank posted, so a difference nobody\nreviewed is still in view. A match at the scheduled amount is not listed. POST\n/matching/{match_id}/review sends one back to review.",
         "operationId": "list_auto_confirmed_matching_auto_confirmed_get",
         "parameters": [
           {
@@ -61725,7 +62688,7 @@
     },
     "/matching/{match_id}/review": {
       "post": {
-        "description": "Send a confirmed match back to review (write scope, #705): the\nsettlement is released as by unmatch, and the same pair is proposed\nagain with its card open in the suggestions inbox. The matcher leaves a\nreturned pair to the person, and a schedule rule never confirms that\noccurrence again. 422 when the bank row has moved on (unmatch instead).",
+        "description": "Send a confirmed match back to review (write scope, #705): the\nmatch is released as by unmatch, and the same pair is proposed\nagain with its card open in the suggestions inbox. The matcher leaves a\nreturned pair to the person, and an earlier rejection of it is\nforgotten. 422 when the bank row has moved on (unmatch instead).",
         "operationId": "return_to_review_matching__match_id__review_post",
         "parameters": [
           {
@@ -61769,6 +62732,7 @@
     },
     "/matching/{match_id}/unmatch": {
       "post": {
+        "description": "Undo a confirmed match (write scope): the entry is open again, and for\na scheduled transaction the pair is remembered as rejected, so the matcher\ndoes not make or suggest it again. Another bank transaction can still\nmatch. To be asked about the same pair, use /matching/{match_id}/review.",
         "operationId": "unmatch_matching__match_id__unmatch_post",
         "parameters": [
           {
@@ -61816,7 +62780,7 @@
     },
     "/merges": {
       "get": {
-        "description": "Every waiting split entry per destination account, with the bank rows\nthat could settle them: what the Merge action in a register offers.\n`combinations` are the merges the evidence supports (one bank row, two\nor more entries inside its row window, the same total exactly): Needs\nattention lists an account only when it has one, or a merge the bank's\nchange took back. An entry with `no_counterpart` is historical: the\naccount's reconciliation lists it, with Keep.",
+        "description": "Every waiting split entry per destination account, with the bank rows\nthat could match them: what the Merge action in a register offers.\n`combinations` are the merges the evidence supports (one bank row, two\nor more entries inside its row window, the same total exactly): Needs\nattention lists an account only when it has one, or a merge the bank's\nchange took back. An entry with `no_counterpart` is historical: the\naccount's reconciliation lists it, with Keep.",
         "operationId": "split_entries_merges_get",
         "parameters": [
           {
@@ -61897,7 +62861,7 @@
         }
       },
       "post": {
-        "description": "Settle split entries with the destination's bank rows (decision 185):\nthe rows become the record in the destination's register, on the\nbank's dates; the entries leave it and are listed on the record. The\nentries and the rows sum exactly the same. Several entries for one row\n(a paycheck and a bonus check paid the same day, one plan contribution)\nis always this explicit call; one entry for one row is usually settled\nby the matcher. `dry_run` checks everything and writes nothing. With\n`create_rule` it also creates the transfer_link rule that settles entries\nlike these on its own from now on (decision 241).",
+        "description": "Merge split entries with the destination's bank rows (decision 185):\nthe rows become the record in the destination's register, on the\nbank's dates; the entries leave it and are listed on the record. The\nentries and the rows sum exactly the same. Several entries for one row\n(a paycheck and a bonus check paid the same day, one plan contribution)\nis always this explicit call; one entry for one row is usually matched\nby the matcher. `dry_run` checks everything and writes nothing. With\n`create_rule` it also creates the transfer_link rule that matches entries\nlike these on its own from now on (decision 241).",
         "operationId": "create_merge_merges_post",
         "requestBody": {
           "content": {
@@ -61987,7 +62951,7 @@
     },
     "/merges/{merge_id}": {
       "delete": {
-        "description": "Undo a merge exactly: each row gets its category back and each split\nentry is back on the account, waiting again. A one-to-one match undone\nis remembered, so it is never settled automatically again. A kept\nrecord simply ends.",
+        "description": "Undo a merge exactly: each row gets its category back and each split\nentry is back on the account, waiting again. A one-to-one match undone\nis remembered, so it is never matched automatically again. A kept\nrecord simply ends.",
         "operationId": "unmerge_merges__merge_id__delete",
         "parameters": [
           {
@@ -62905,6 +63869,110 @@
         ]
       }
     },
+    "/payees": {
+      "get": {
+        "description": "Complete a payee from the ones the ledger already has. Payees used in\n`account` come first, then names that start with `q` before names with a\nlater word that does, then the most used and the latest. A payee merged\ninto another by a rename rule is listed once, under its new name. A name\nonly Purser's own entries carry is not listed. Made to\nbe called as someone types: wait for a pause of about 150 ms and drop the\nanswer to an earlier text.",
+        "operationId": "list_payees_payees_get",
+        "parameters": [
+          {
+            "description": "What has been typed: the start of the name or of a word in it, ignoring case, accents and punctuation. Empty lists the most used payees.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "default": "",
+              "description": "What has been typed: the start of the name or of a word in it, ignoring case, accents and punctuation. Empty lists the most used payees.",
+              "maxLength": 200,
+              "title": "Q",
+              "type": "string"
+            }
+          },
+          {
+            "description": "An account id or path: payees used in it come first.",
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "An account id or path: payees used in it come first.",
+              "title": "Account"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 8,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PayeesOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Payees",
+        "tags": [
+          "payees"
+        ],
+        "x-purser-live": {
+          "topics": [
+            "ledger"
+          ]
+        }
+      }
+    },
     "/plaid": {
       "get": {
         "description": "Whether Plaid keys are set (never the keys), the environment, Purser's\nestimated Item count, the links it holds and its latest link sessions\n(admin scope).",
@@ -63088,7 +64156,7 @@
     },
     "/plaid/links": {
       "post": {
-        "description": "Start a Hosted Link session: a new link (`confirm` required) or a\nrepair of an existing one (Plaid's update mode, no new Item). Returns the\nhosted URL to open in the administrator's own browser.",
+        "description": "Start a Hosted Link session: a new link (`confirm` required) or a\nrepair of an existing one (Plaid's update mode, no new Item). Takes an\nadministrator's own sign-in, never an API token. Returns the hosted URL\nto open in the administrator's own browser.",
         "operationId": "start_plaid_link_plaid_links_post",
         "requestBody": {
           "content": {
@@ -64310,7 +65378,7 @@
     },
     "/rules/preview": {
       "post": {
-        "description": "Dry-run a rule over history before creating it.\n\nWith a predicate: how many live rows it matches, plus a small sample.\nWith `pair_account_a` and `pair_account_b`: a transfer_link rule for that\npair (`amount_exact`, `effective_from` and `window_days` narrow or widen\nit, or `payee_scope_id` / a payee prefix narrow it) \u2014 `links` is exactly\nthe count activating such a rule (or, with `rule_id`, saving that rule as\nedited) would ask you to confirm, with a sample of the pairs it would\nlink; `split_entries` of them are split entries it would settle.",
+        "description": "Dry-run a rule over history before creating it.\n\nWith a predicate: how many live rows it matches, plus a small sample.\nWith `pair_account_a` and `pair_account_b`: a transfer_link rule for that\npair (`amount_exact`, `effective_from` and `window_days` narrow or widen\nit, or `payee_scope_id` / a payee prefix narrow it) \u2014 `links` is exactly\nthe count activating such a rule (or, with `rule_id`, saving that rule as\nedited) would ask you to confirm, with a sample of the pairs it would\nlink; `split_entries` of them are split entries it would match.",
         "operationId": "preview_rule_rules_preview_post",
         "requestBody": {
           "content": {
@@ -64920,6 +65988,72 @@
         ]
       }
     },
+    "/schedules/match-preview": {
+      "post": {
+        "description": "Which of the account's recent bank transactions a scheduled\ntransaction would match, before it is saved (read scope; nothing is\nstored). Each is compared criterion by criterion: the bank's text, the\namount, and the date against the nearest due date, on the repeat rule as\nif it had always run.",
+        "operationId": "match_preview_schedules_match_preview_post",
+        "parameters": [
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MatchPreviewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MatchPreview"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Match Preview",
+        "tags": [
+          "schedules"
+        ]
+      }
+    },
     "/schedules/materialize": {
       "post": {
         "description": "Materialize expected instances for all active schedules (idempotent).",
@@ -64948,7 +66082,8 @@
     },
     "/schedules/payee-match-preview": {
       "get": {
-        "description": "What a schedule's payee rule would take (decision 224): the bank rows\non the account from the last 180 days, grouped by payee and description,\neach marked with the rule's verdict. A read: nothing is stored, and the\nrule need not exist yet.",
+        "deprecated": true,
+        "description": "What a schedule's payee rule would take (decision 224): the bank rows\non the account from the last 180 days, grouped by payee and description,\neach marked with the rule's verdict. A read: nothing is stored, and the\nrule need not exist yet. Deprecated: `POST /schedules/match-preview`\nanswers for a list of texts, the amount and the date too.",
         "operationId": "payee_match_preview_schedules_payee_match_preview_get",
         "parameters": [
           {
@@ -66164,7 +67299,7 @@
     },
     "/suggestions/{suggestion_id}/decide": {
       "post": {
-        "description": "accept / edit_then_accept apply the draft: a schedule suggestion\ncreates the schedule (active, materialized); a trade_rule\nsuggestion creates its categorize rule as a DRAFT and returns\n`projected_matches` (activate it, then apply-history to mark history,\ndry run first). reject is\ndurable and scoped; snooze hides it until a date. Nothing ever\nauto-accepts, and nothing here activates a rule. A match suggestion's\naccept confirms the proposal and reject\nrejects it for good; it has nothing to edit. If its proposal is already\ngone the suggestion is withdrawn and the call answers 422. A\ntransfer_pair suggestion's accept confirms the transfer (as POST\n/matching/confirm-transfer does: `transfer` names the merged row, and\nwith `create_rule` the transfer_link rule it made) and reject remembers that the pair\nis not a transfer \u2014 the automatic link paths leave it alone too; nothing\nto edit, and a pair whose rows moved on withdraws it with a 422. A split\nsuggestion's accept splits the row with the draft's lines (or the\nedited `lines`, edit_then_accept) through PUT /transactions/{id}/split;\na row that stopped being splittable answers 422. A sign_change\nsuggestion's accept (or reject) acknowledges it; nothing else changes. A\nsplit_backing suggestion's accept settles the split entry with its rows\n(`split_backing`, with `create_rule` the rule too), reject remembers they\nare not its row (exactly); nothing to edit, and rows that moved on\nwithdraw it with a 422. `create_rule`, `link_earlier` and `confirm_links`\ngo with accepting a transfer_pair or split_backing card only (decision\n241).",
+        "description": "accept / edit_then_accept apply the draft: a schedule suggestion\ncreates the schedule (active, materialized); a trade_rule\nsuggestion creates its categorize rule as a DRAFT and returns\n`projected_matches` (activate it, then apply-history to mark history,\ndry run first). reject is\ndurable and scoped; snooze hides it until a date. Nothing ever\nauto-accepts, and nothing here activates a rule. A match suggestion's\naccept confirms the proposal and reject\nrejects it for good; it has nothing to edit. If its proposal is already\ngone the suggestion is withdrawn and the call answers 422. A\ntransfer_pair suggestion's accept confirms the transfer (as POST\n/matching/confirm-transfer does: `transfer` names the merged row, and\nwith `create_rule` the transfer_link rule it made) and reject remembers that the pair\nis not a transfer \u2014 the automatic link paths leave it alone too; nothing\nto edit, and a pair whose rows moved on withdraws it with a 422. A split\nsuggestion's accept splits the row with the draft's lines (or the\nedited `lines`, edit_then_accept) through PUT /transactions/{id}/split;\na row that stopped being splittable answers 422. A sign_change\nsuggestion's accept (or reject) acknowledges it; nothing else changes. A\nsplit_backing suggestion's accept matches the split entry to its rows\n(`split_backing`, with `create_rule` the rule too), reject remembers they\nare not its row (exactly); nothing to edit, and rows that moved on\nwithdraw it with a 422. `create_rule`, `link_earlier` and `confirm_links`\ngo with accepting a transfer_pair or split_backing card only (decision\n241).",
         "operationId": "decide_suggestions__suggestion_id__decide_post",
         "parameters": [
           {
@@ -66412,6 +67547,129 @@
         "operationId": "search_transactions_transactions_get",
         "parameters": [
           {
+            "description": "fill category_source from the audit trail on every row; without it only a pending bank row's is filled",
+            "in": "query",
+            "name": "with_category_provenance",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "fill category_source from the audit trail on every row; without it only a pending bank row's is filled",
+              "title": "With Category Provenance",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "Offset",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history",
+            "in": "query",
+            "name": "include_total",
+            "required": false,
+            "schema": {
+              "default": true,
+              "description": "false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history",
+              "title": "Include Total",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "the column the rows are ordered by, by the value each row shows: date (the register's own order, the default), amount (signed; the bare number, whatever the currency; with no account named a transfer sorts as money out, though its amount here is the amount moved), category (by name, ignoring case and accents; a split, any transfer (a split loan payment too) and an entry on one of Purser's own accounts, such as a value change, have none), cleared (not cleared, then pending at the bank, then every other row) or payee (ignoring case and accents). Ties are newest first in either direction, and a row with no value in the column comes last in either direction. balance stays the balance after the row in date order",
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "date",
+              "description": "the column the rows are ordered by, by the value each row shows: date (the register's own order, the default), amount (signed; the bare number, whatever the currency; with no account named a transfer sorts as money out, though its amount here is the amount moved), category (by name, ignoring case and accents; a split, any transfer (a split loan payment too) and an entry on one of Purser's own accounts, such as a value change, have none), cleared (not cleared, then pending at the bank, then every other row) or payee (ignoring case and accents). Ties are newest first in either direction, and a row with no value in the column comes last in either direction. balance stays the balance after the row in date order",
+              "enum": [
+                "date",
+                "amount",
+                "category",
+                "cleared",
+                "payee"
+              ],
+              "title": "Sort",
+              "type": "string"
+            }
+          },
+          {
+            "description": "desc (the default: newest, largest or Z first) or asc",
+            "in": "query",
+            "name": "direction",
+            "required": false,
+            "schema": {
+              "default": "desc",
+              "description": "desc (the default: newest, largest or Z first) or asc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "title": "Direction",
+              "type": "string"
+            }
+          },
+          {
+            "description": "a page's `next_cursor`: only the rows that follow that page. Reads as fast far down a long history as at its top, where a large offset does not, and rows added meanwhile neither repeat nor skip one. Keep the other filters the same. `offset` counts from there and `total` is null. The default order only: refused with any other `sort` or `direction`",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "a page's `next_cursor`: only the rows that follow that page. Reads as fast far down a long history as at its top, where a large offset does not, and rows added meanwhile neither repeat nor skip one. Keep the other filters the same. `offset` counts from there and `total` is null. The default order only: refused with any other `sort` or `direction`",
+              "title": "After"
+            }
+          },
+          {
+            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+            "in": "query",
+            "name": "withhold",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 3,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
+              "title": "Withhold"
+            }
+          },
+          {
             "in": "query",
             "name": "account",
             "required": false,
@@ -66547,18 +67805,6 @@
             }
           },
           {
-            "description": "fill category_source from the audit trail on every row; without it only a pending bank row's is filled",
-            "in": "query",
-            "name": "with_category_provenance",
-            "required": false,
-            "schema": {
-              "default": false,
-              "description": "fill category_source from the audit trail on every row; without it only a pending bank row's is filled",
-              "title": "With Category Provenance",
-              "type": "boolean"
-            }
-          },
-          {
             "description": "true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row",
             "in": "query",
             "name": "needs_review",
@@ -66574,64 +67820,6 @@
               ],
               "description": "true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row",
               "title": "Needs Review"
-            }
-          },
-          {
-            "in": "query",
-            "name": "limit",
-            "required": false,
-            "schema": {
-              "default": 50,
-              "maximum": 200,
-              "minimum": 1,
-              "title": "Limit",
-              "type": "integer"
-            }
-          },
-          {
-            "in": "query",
-            "name": "offset",
-            "required": false,
-            "schema": {
-              "default": 0,
-              "maximum": 9223372036854775807,
-              "minimum": 0,
-              "title": "Offset",
-              "type": "integer"
-            }
-          },
-          {
-            "description": "false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history",
-            "in": "query",
-            "name": "include_total",
-            "required": false,
-            "schema": {
-              "default": true,
-              "description": "false skips counting every row the filters select (total is null; has_more still says whether rows follow): a register page that does not show the count reads much faster on a long history",
-              "title": "Include Total",
-              "type": "boolean"
-            }
-          },
-          {
-            "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
-            "in": "query",
-            "name": "withhold",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "items": {
-                    "type": "string"
-                  },
-                  "maxItems": 3,
-                  "type": "array"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "description": "Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`.",
-              "title": "Withhold"
             }
           },
           {
@@ -67130,6 +68318,287 @@
             "schedules"
           ]
         }
+      }
+    },
+    "/transactions/selection/totals": {
+      "post": {
+        "description": "What a selection of transactions adds up to (#1590): the count, and the\ntotal per currency. Send `transaction_ids` for a list of rows, or send\n`{}` with the filters of `GET /transactions` as query parameters for every\nrow they select, with `excluded_ids` for the rows left out.\n\nA row counts once, by the `amount` `GET /transactions` gives it for the\nsame `account`: a split by its whole amount; a transfer by its signed side\non that account, and with no account as money out (negative), the way a\nlist across accounts shows it, though its `amount` there is positive. A\nread: nothing changes.",
+        "operationId": "selection_totals_transactions_selection_totals_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "account",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Account"
+            }
+          },
+          {
+            "description": "category subtree, e.g. expenses.dining",
+            "in": "query",
+            "name": "category",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "category subtree, e.g. expenses.dining",
+              "title": "Category"
+            }
+          },
+          {
+            "in": "query",
+            "name": "payee",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Payee"
+            }
+          },
+          {
+            "description": "search: words all found in payee, description or memo (\"a phrase\", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422.",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "search: words all found in payee, description or memo (\"a phrase\", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422.",
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "start",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Start"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "date",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "End"
+            }
+          },
+          {
+            "description": "statuses to return (default pending and posted): pending, posted, expected, void, and three values that are views, not stored statuses. hand_entered: the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's row to match them (a manual import's uncleared rows are not among them). unmatched: the Not cleared view through today, including entries waiting for the bank and rows pending at the bank on an account whose online balance excludes them. With account naming a real account, only its side is considered. upcoming: plans and transactions dated after today. status=pending&status=posted&status=unmatched is All activity through today, status=unmatched is Not cleared and status=upcoming is Upcoming view. expected already includes every expected row.",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "statuses to return (default pending and posted): pending, posted, expected, void, and three values that are views, not stored statuses. hand_entered: the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's row to match them (a manual import's uncleared rows are not among them). unmatched: the Not cleared view through today, including entries waiting for the bank and rows pending at the bank on an account whose online balance excludes them. With account naming a real account, only its side is considered. upcoming: plans and transactions dated after today. status=pending&status=posted&status=unmatched is All activity through today, status=unmatched is Not cleared and status=upcoming is Upcoming view. expected already includes every expected row.",
+              "title": "Status"
+            }
+          },
+          {
+            "description": "also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing",
+            "in": "query",
+            "name": "include_voided",
+            "required": false,
+            "schema": {
+              "default": false,
+              "description": "also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing",
+              "title": "Include Voided",
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row",
+            "in": "query",
+            "name": "needs_review",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "true = the rows that need review (decision 141: a bank-sync row with no category, an unaccepted reconciliation adjustment); false = every other row",
+              "title": "Needs Review"
+            }
+          },
+          {
+            "description": "Repeated account UUIDs. Omit for all or send one blank for none.",
+            "in": "query",
+            "name": "include_accounts",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repeated account UUIDs. Omit for all or send one blank for none.",
+              "title": "Include Accounts"
+            }
+          },
+          {
+            "description": "Repeated owning account UUIDs to exclude.",
+            "in": "query",
+            "name": "exclude_accounts",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repeated owning account UUIDs to exclude.",
+              "title": "Exclude Accounts"
+            }
+          },
+          {
+            "description": "Repeated real account types. Omit for all or send one blank for none.",
+            "in": "query",
+            "name": "include_account_types",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repeated real account types. Omit for all or send one blank for none.",
+              "title": "Include Account Types"
+            }
+          },
+          {
+            "description": "Repeated real account types to exclude.",
+            "in": "query",
+            "name": "exclude_account_types",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Repeated real account types to exclude.",
+              "title": "Exclude Account Types"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectionTotalsIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SelectionTotalsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Selection Totals",
+        "tags": [
+          "transactions"
+        ]
       }
     },
     "/transactions/transfer": {
@@ -67701,6 +69170,7 @@
     },
     "/transactions/{tx_id}/post": {
       "post": {
+        "description": "Post an expected or pending entry as it stands (write scope). 422 for\nan expected entry on an account a bank feeds, or an entry waiting for its\nbank row (match that row instead, or it would count the money twice), and\nfor a planned occurrence with a proposed match (`match_proposed`, with\n`match_id` and `posted_id`: confirm or reject it first).",
         "operationId": "post_transaction_transactions__tx_id__post_post",
         "parameters": [
           {
@@ -68126,7 +69596,7 @@
     },
     "/transactions/{tx_id}/void": {
       "post": {
-        "description": "Void a row so it no longer counts (decision 174).\n\n- **posted**: a correction to zero \u2014 the reversal plus a zero replacement\n  (the VOID row). The original stays in the ledger and keeps its bank\n  identity, so no sync, backfill or refetch brings it back. `reason` is\n  required. Refused (422, with what to do instead) on a transfer, a\n  split, a recorded trade's cash, a row marked as a securities trade, a\n  true-up, a starting balance, an asset value change, a corrected row\n  (void the row that stands now), a row a\n  match settles (reject or unmatch it first) and a closed account's row.\n- **pending**: voided; a match it held is settled as before. The reason\n  is optional. A manual transaction or occurrence waiting for its bank\n  row uses the expected-entry path with no body.\n- **expected**: skipped; the slot stays filled. No body.\n\nUndo with `POST /transactions/{id}/restore`.",
+        "description": "Void a row so it no longer counts (decision 174).\n\n- **posted**: a correction to zero \u2014 the reversal plus a zero replacement\n  (the VOID row). The original stays in the ledger and keeps its bank\n  identity, so no sync, backfill or refetch brings it back. Refused\n  (422, with what to do instead) on a transfer (unless a person, an\n  agent or a schedule entered it and no bank row backs it: then both\n  sides go to zero), a split, a recorded trade's cash, a row marked as a\n  securities trade, a true-up, a\n  starting balance, an asset value change, a corrected row (void the row\n  that stands now), a row a match holds (reject or unmatch it first) and\n  a closed account's row.\n- **pending**: voided; a match it held is released as before. A manual\n  transaction still waiting for its bank row, on an account with a bank\n  feed, is skipped like an expected entry instead and takes no note.\n- **expected**: skipped; the slot stays filled. No note.\n\n`note` is optional and is shown on the voided row and in its history.\n\nUndo with `POST /transactions/{id}/restore`.",
         "operationId": "void_transaction_transactions__tx_id__void_post",
         "parameters": [
           {
@@ -68209,7 +69679,7 @@
     },
     "/users": {
       "get": {
-        "description": "Every user (admin scope). `password_reset_expires_at` says when a\nuser's outstanding reset code lapses; it is always null on the caller's\nown row (DESIGN decision 164): only the person redeeming a code, another\nadministrator or the host acts on it, and whoever signs in with an\naccount's old password is not told that a reset is under way.",
+        "description": "Every user (admin scope). `password_reset_expires_at` says when a\nuser's unused one-time code lapses. In the past, the code expired unused:\nsomeone who cannot sign in needs a new one, while someone who uses SSO, or\nwhose code was issued before #1556, may be signing in without it. It is\nnull once they have used a code, and always null on the caller's own row\n(DESIGN decision 164): an administrator issues no code for themselves, so\nthere is nothing for them to act on.",
         "operationId": "list_users_users_get",
         "responses": {
           "200": {
@@ -68238,7 +69708,7 @@
         }
       },
       "post": {
-        "description": "Create a user (admin scope; audited as `user.create`).\n\nAny admin-scoped credential may create a member. Making someone an\nadministrator needs an administrator's own sign-in (DESIGN\ndecision 164): an API token of any scope gets 403 for `role: admin`.\nOtherwise an admin token could create an administrator with a password\nit chose, sign in as that person and take over any account through a\nreset code.",
+        "description": "Create a user (admin scope; audited as `user.create`).\n\nThe person chooses their own password: the response carries a one-time\ncode (`reset_code`, in this response only, audited without it as\n`user.password_reset_issued`) that works once, for 24 hours, at\n`reset_url`. Until then no password signs in to the account. An expired\nor lost code is replaced with `POST /users/{user_id}/password-reset`,\nwhich takes an administrator's own sign-in: an API token, which may add a\nmember here, gets 403 there. A request with a `password` is refused\n(422). `sso_only: true` creates an account without a password, for\nsomeone who signs in only through SSO, and\nno code.\n\nAny admin-scoped credential may create a member. Making someone an\nadministrator needs an administrator's own sign-in (DESIGN\ndecision 164): an API token of any scope gets 403 for `role: admin`.\nOtherwise an admin token could create an administrator, use its code to\nsign in as that person and take over any account through a reset code.",
         "operationId": "create_user_users_post",
         "requestBody": {
           "content": {
@@ -68255,7 +69725,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/UserOut"
+                  "$ref": "#/components/schemas/UserCreated"
                 }
               }
             },
@@ -68263,6 +69733,9 @@
           },
           "403": {
             "description": "Not admin scope, or an API token asked for `role: admin` (only an administrator's own sign-in makes someone an administrator)."
+          },
+          "409": {
+            "description": "A user has this email already."
           },
           "422": {
             "content": {
@@ -68326,63 +69799,8 @@
       }
     },
     "/users/{user_id}/password-reset": {
-      "delete": {
-        "description": "Withdraw another user's outstanding reset code (an administrator's own\nsign-in; audited as `user.password_reset_cancelled`). 404 for an unknown\nuser or when no code is outstanding; 409 for your own account, as when\nissuing: your current password keeps working until a code is redeemed, so\nwhoever knows it must not be able to withdraw a code an administrator or\nthe host command issued for you (DESIGN decision 164). Also 409 for a\ncode `purser reset-password` issued that is still outstanding, whoever\nasks: only the host withdraws it (`purser reset-password EMAIL --cancel`).",
-        "operationId": "cancel_password_reset_users__user_id__password_reset_delete",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "user_id",
-            "required": true,
-            "schema": {
-              "format": "uuid",
-              "title": "User Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "additionalProperties": {
-                    "type": "string"
-                  },
-                  "title": "Response Cancel Password Reset Users  User Id  Password Reset Delete",
-                  "type": "object"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "403": {
-            "description": "Not an administrator's own sign-in (an API token is refused whatever its scopes)."
-          },
-          "404": {
-            "description": "No such user, or no code is outstanding."
-          },
-          "409": {
-            "description": "The user is the caller (a code for your own account is withdrawn by another administrator, or lapses), or the code was issued by `purser reset-password` on the host, which alone withdraws it before it lapses."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Cancel Password Reset",
-        "tags": [
-          "users"
-        ]
-      },
       "post": {
-        "description": "Issue a one-time password reset code for another user (an\nadministrator's own sign-in only; DESIGN decision 164).\n\nThe code is in this response only; give it to the person with\n`reset_url`, where they choose a new password that you never see. It\nworks once, for 24 hours, and replaces any earlier code, except one that\n`purser reset-password` issued on the host and that is still outstanding\n(409: only the host replaces or withdraws it). The user's browser\nsign-ins end now; their current password keeps working until the code is\nused, and their API tokens keep working. Audited as\n`user.password_reset_issued`, without the code.",
+        "description": "Reset another user's password: end it and issue a one-time code to\nchoose a new one with (an administrator's own sign-in only; DESIGN\ndecisions 164 and 423).\n\nThe user's sign-ins and their old password end now, for good; a linked\nSSO sign-in and their API tokens keep working. The code is in this\nresponse only; give it to the person with `reset_url`, where they choose a\nnew password that you never see. It works once, for 24 hours, and replaces\nany earlier code, except one that `purser reset-password` issued on the\nhost and that is still outstanding (409: only the host replaces it).\nAudited as `user.password_reset_issued`, without the code.",
         "operationId": "issue_password_reset_users__user_id__password_reset_post",
         "parameters": [
           {
@@ -68414,7 +69832,7 @@
             "description": "No such user."
           },
           "409": {
-            "description": "The user signs in only through SSO, or is the caller (who uses `POST /auth/password` instead), or a code `purser reset-password` issued is outstanding for the user (only the host replaces or withdraws it)."
+            "description": "The user signs in only through SSO, or is the caller (who uses `POST /auth/password` instead), or a code `purser reset-password` issued is outstanding for the user (only the host replaces it)."
           },
           "422": {
             "content": {

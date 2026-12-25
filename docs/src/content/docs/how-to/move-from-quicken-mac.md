@@ -89,7 +89,7 @@ There are three ways in. All run the same import.
 **In the web app**, open **Import** and drop the `data` file there (the
 first-run wizard's import step is the same page). It previews the file, starts
 from the preview's `suggested_request`, and asks you only what that request
-cannot settle: a match to confirm, a Quicken type Purser does not know, a feed
+cannot decide: a match to confirm, a Quicken type Purser does not know, a feed
 account whose cutoff leaves money out, a category whose name cannot become
 one, an investment security without a ticker. Review shows what the commit
 will do, from a preview of the whole request, and the result checks every
@@ -607,7 +607,7 @@ Quicken account is closed is closed too, on Quicken's closing date (or the
 date of its last transaction, when that is later). An account is closed only
 when nothing is left on it. One with a balance, with rows still `expected`,
 or that several Quicken accounts were mapped into, stays open and is listed
-in `left_open` with the reason. Settle
+in `left_open` with the reason. Clear up
 what remains (post or void the expected rows, pay off or write off the
 balance), then close it from its register page or with
 `POST /accounts/{id}/close`, whose `as_of` closes it on Quicken's closing

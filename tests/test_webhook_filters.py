@@ -628,7 +628,7 @@ class TestCorrections:
             json={"event_types": ["transaction.posted", "transaction.voided"]},
         )
         tx = _row(book, "-20.00")
-        resp = book.post(f"/transactions/{tx}/void", json={"reason": "information_only"})
+        resp = book.post(f"/transactions/{tx}/void")
         assert resp.status_code == 200, resp.text
         _cycle(book)
         got = self._by_host(hook)["default.example.com"]
@@ -646,7 +646,7 @@ class TestCorrections:
             json={"event_types": ["transaction.posted", "transaction.restored"]},
         )
         tx = _row(book, "-20.00")
-        assert book.post(f"/transactions/{tx}/void", json={"reason": "information_only"}).is_success
+        assert book.post(f"/transactions/{tx}/void").is_success
         restored = book.post(f"/transactions/{tx}/restore")
         assert restored.status_code == 200, restored.text
         _cycle(book)
@@ -783,9 +783,7 @@ def test_corrections_property(
             heads.append(resp.json()["id"])
         elif op == "void" and heads:
             tx = heads.pop()
-            assert client.post(
-                f"/transactions/{tx}/void", json={"reason": "information_only"}
-            ).is_success
+            assert client.post(f"/transactions/{tx}/void").is_success
             voided.append(tx)
         elif op == "restore" and voided:
             tx = voided.pop()

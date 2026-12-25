@@ -1,7 +1,7 @@
 import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/schema";
-import { apiMock, mockApi, ok } from "../../test/api";
+import { apiMock, type CallInit, fail, mockApi, ok } from "../../test/api";
 import { accountOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import ScheduleForm from "./ScheduleForm";
@@ -32,7 +32,7 @@ const existing = (over: Partial<ScheduleOut> = {}): ScheduleOut => ({
   amount_match: "exact",
   match_days: 3,
   payee_match: "automatic",
-  payee_match_text: null,
+  payee_match_texts: [],
   on_difference: "line",
   lines: [],
   source: "manual",
@@ -41,8 +41,23 @@ const existing = (over: Partial<ScheduleOut> = {}): ScheduleOut => ({
   ...over,
 });
 
+type Preview = components["schemas"]["MatchPreview"];
+const PREVIEW_ROUTE = "POST /schedules/match-preview";
+
+const NO_ROWS: Preview = {
+  rows: [],
+  scanned: 0,
+  matched: 0,
+  expected_amount: "-40.0000",
+  expected_basis: "fixed",
+  amount_low: "-40.0000",
+  amount_high: "-40.0000",
+  transfer_text: null,
+};
+
 function routes() {
   mockApi({
+    [PREVIEW_ROUTE]: ok(NO_ROWS),
     "GET /categories": ok([
       accountOut({ id: "c-1", name: "Shopping", path: "expenses.shopping", type: "category_expense", is_virtual: true }),
     ]),
@@ -71,6 +86,21 @@ describe("ScheduleForm keeps the rule it does not edit (#1116)", () => {
     const body = patchBody();
     expect(body.amount).toBe("-45.00");
     expect(body).not.toHaveProperty("rrule");
+  });
+});
+
+describe("ScheduleForm opens a stored amount as a person would type it (#1622)", () => {
+  it("drops the trailing zeros the server stores, and keeps other decimals", () => {
+    routes();
+    const first = renderWithProviders(
+      <ScheduleForm accounts={accounts} existing={existing()} onDone={vi.fn()} onCancel={vi.fn()} />,
+    );
+    expect(first.getByLabelText("Amount (negative = money out)")).toHaveValue("-40.00");
+    first.unmount();
+    const second = renderWithProviders(
+      <ScheduleForm accounts={accounts} existing={existing({ amount: "-40.1250" })} onDone={vi.fn()} onCancel={vi.fn()} />,
+    );
+    expect(second.getByLabelText("Amount (negative = money out)")).toHaveValue("-40.125");
   });
 });
 
@@ -128,6 +158,7 @@ describe("Ends on (#1116) and Once (#1117)", () => {
         accountOut({ id: "c-1", name: "Shopping", path: "expenses.shopping", type: "category_expense", is_virtual: true }),
       ]),
       "GET /accounts": ok(accounts),
+      [PREVIEW_ROUTE]: ok(NO_ROWS),
       "PATCH /schedules/{schedule_id}": ok(existing()),
       "POST /schedules": ok(existing(), 201),
     });
@@ -230,162 +261,359 @@ describe("Ends on (#1116) and Once (#1117)", () => {
   });
 });
 
-describe("ScheduleForm Advanced: the bank's payee (#1186, decision 224)", () => {
-  const PREVIEW = {
-    rows: [
-      { payee: "Example Gym", description: "EXAMPLE GYM 0042 MEMBERSHIP", last_date: "2026-11-02", count: 3, matches: true },
-      { payee: "Example Store", description: "Example Store", last_date: "2026-10-28", count: 1, matches: false },
-      { payee: null, description: "ATM WITHDRAWAL", last_date: "2026-10-20", count: 2, matches: false },
-    ],
-    scanned: 6,
-    matched: 3,
-  };
-  const noVerdict = { ...PREVIEW, rows: PREVIEW.rows.map((r) => ({ ...r, matches: null })), matched: 0 };
+const savings = accountOut({ id: "a-2", name: "Savings", path: "assets.savings", type: "savings" });
+const rewards = accountOut({
+  id: "a-3", name: "Rewards Card", path: "liabilities.rewards", type: "credit_card", statement_close_day: 24,
+});
+const everyAccount = [...accounts, savings, rewards];
 
-  function open(over: Partial<ScheduleOut> = {}, fresh = false, bankPayeeText?: string) {
-    routes();
-    mockApi({
-      "POST /schedules": ok(existing()),
-      "GET /schedules/payee-match-preview": (init) =>
-        ok((init.params?.query as { text?: string }).text ? PREVIEW : noVerdict),
-    });
-    return renderWithProviders(
-      <ScheduleForm
-        accounts={accounts}
-        existing={fresh ? undefined : existing(over)}
-        bankPayeeText={bankPayeeText}
-        onDone={vi.fn()}
-        onCancel={vi.fn()}
-      />,
-    );
-  }
-  const previewQueries = () =>
-    apiMock.GET.mock.calls
-      .filter(([path]) => path === "/schedules/payee-match-preview")
-      .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
-
-  it("is closed by default, asks nothing, and saves the automatic rule with no text", async () => {
-    const { user } = open();
-    const advanced = screen.getByRole("button", { name: "Advanced" });
-    expect(advanced).toHaveAttribute("aria-expanded", "false");
-    expect(screen.queryByLabelText("Match the bank's payee")).not.toBeInTheDocument();
-    expect(previewQueries()).toEqual([]);
-
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(patchBody()).toMatchObject({ payee_match: "automatic", payee_match_text: null });
+function open(over: Partial<ScheduleOut> | null = {}, preview: Preview | ((init: CallInit) => Preview) = NO_ROWS) {
+  routes();
+  mockApi({
+    "GET /accounts": ok(everyAccount),
+    "POST /schedules": ok(existing(), 201),
+    [PREVIEW_ROUTE]: (init) => ok(typeof preview === "function" ? preview(init) : preview),
   });
+  return renderWithProviders(
+    <ScheduleForm
+      accounts={everyAccount}
+      existing={over === null ? undefined : existing(over)}
+      onDone={vi.fn()}
+      onCancel={vi.fn()}
+    />,
+  );
+}
 
-  it("opens on a schedule that already has a rule, with its text", async () => {
-    open({ payee_match: "contains", payee_match_text: "example gym" });
-    expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByLabelText("Match the bank's payee")).toHaveValue("contains");
-    expect(screen.getByLabelText("Bank payee text (required)")).toHaveValue("example gym");
-    await waitFor(() => expect(previewQueries().at(-1)).toEqual({ account: "a-1", mode: "contains", text: "example gym" }));
-  });
+const group = (name: string) => within(screen.getByRole("region", { name }));
+const matching = () => group("How Purser matches it to a transaction");
+const asked = () =>
+  apiMock.POST.mock.calls
+    .filter(([path]) => path === "/schedules/match-preview")
+    .map(([, init]) => (init as { body: Record<string, unknown> }).body);
+const created = () =>
+  (apiMock.POST.mock.calls.filter(([path]) => path === "/schedules").at(-1)?.[1] as { body: Record<string, unknown> })
+    .body;
 
-  it("opens at contains with a payee card's bank text, saving nothing until Save (decision 397)", async () => {
-    const { user } = open({}, false, "EXAMPLE GYM MEMBERSHIP");
-    expect(screen.getByRole("button", { name: "Advanced" })).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByLabelText("Match the bank's payee")).toHaveValue("contains");
-    expect(screen.getByLabelText("Bank payee text (required)")).toHaveValue("EXAMPLE GYM MEMBERSHIP");
-    await waitFor(() =>
-      expect(previewQueries().at(-1)).toEqual({ account: "a-1", mode: "contains", text: "EXAMPLE GYM MEMBERSHIP" }),
-    );
-    expect(apiMock.PATCH).not.toHaveBeenCalled();
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(patchBody()).toMatchObject({ payee_match: "contains", payee_match_text: "EXAMPLE GYM MEMBERSHIP" });
-  });
-
-  it("lists the account's recent bank descriptions with no verdict while the rule is automatic", async () => {
-    const { user } = open();
-    await user.click(screen.getByRole("button", { name: "Advanced" }));
-    expect(screen.getByLabelText("Match the bank's payee")).toHaveValue("automatic");
-    expect(
-      within(screen.getByLabelText("Match the bank's payee")).getAllByRole("option").map((o) => o.textContent),
-    ).toEqual(["Automatic", "Bank payee equals", "Bank payee contains"]);
-    expect(screen.queryByLabelText("Bank payee text (required)")).not.toBeInTheDocument();
-    // What a rule does is visible help.
-    expect(
-      screen.getByText(/only\s+bank rows whose payee or bank text pass it can match this schedule; case, accents and\s+punctuation are ignored/),
-    ).toBeInTheDocument();
-
-    const preview = screen.getByRole("region", { name: "Recent bank text on this account" });
-    const rows = await within(preview).findAllByRole("listitem");
-    expect(previewQueries()).toEqual([{ account: "a-1", mode: "automatic" }]);
-    // Payee, the description when it differs, the last date and the count.
-    expect(rows.map((r) => r.textContent)).toEqual([
-      "Example GymEXAMPLE GYM 0042 MEMBERSHIPlast Nov 2, 2026 · 3 rows",
-      "Example Storelast Oct 28, 2026 · 1 row",
-      "ATM WITHDRAWALlast Oct 20, 2026 · 2 rows",
+describe("ScheduleForm: three groups, everything in sight (#1622)", () => {
+  it("draws the groups in order, with no Advanced panel", () => {
+    open(null);
+    expect(screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)).toEqual([
+      "What it is",
+      "When it happens",
+      "How Purser matches it to a transaction",
     ]);
-    expect(within(preview).queryByText("matches")).not.toBeInTheDocument();
-    expect(within(preview).queryByText(/The rule takes/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Advanced" })).not.toBeInTheDocument();
+    expect(group("What it is").getByText("What the transaction is called once it is matched.")).toBeInTheDocument();
+    expect(group("What it is").getByRole("button", { name: "Split…" })).toBeInTheDocument();
+    for (const label of ["Repeats", "Day of month (1–28)", "Starts from", "Ends", "Date certainty"])
+      expect(group("When it happens").getByLabelText(label)).toBeInTheDocument();
+    expect(group("When it happens").getByLabelText("Enter automatically on the due date")).toBeChecked();
+    for (const label of ["Bank text", "Amount", "Date"])
+      expect(matching().getByLabelText(label)).toBeInTheDocument();
   });
 
-  it("requires the text of an equals or contains rule, and marks the descriptions the rule takes", async () => {
-    const { user } = open();
-    await user.click(screen.getByRole("button", { name: "Advanced" }));
-    await user.selectOptions(screen.getByLabelText("Match the bank's payee"), "contains");
-    const text = screen.getByLabelText("Bank payee text (required)");
-    expect(text).toBeRequired();
-    expect(text).toBeInvalid();
-    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
-    expect(screen.getByText(/Enter the bank payee text to save/)).toBeInTheDocument();
-
-    await user.type(text, "example gym");
-    expect(screen.getByRole("button", { name: "Save" })).toBeEnabled();
-    // One read once typing pauses, not one per keystroke.
-    await waitFor(() => expect(previewQueries().at(-1)).toEqual({ account: "a-1", mode: "contains", text: "example gym" }));
-    expect(previewQueries().filter((q) => q.text !== undefined)).toHaveLength(1);
-
-    const preview = screen.getByRole("region", { name: "Recent bank text on this account" });
-    expect(await within(preview).findByText("The rule takes 3 of the 6 recent bank rows.")).toBeInTheDocument();
-    const rows = within(preview).getAllByRole("listitem");
-    expect(within(rows[0]).getByText("matches")).toBeInTheDocument();
-    expect(within(rows[1]).queryByText("matches")).not.toBeInTheDocument();
-    expect(within(rows[1]).getByText("does not match")).toHaveClass("sr-only");
-
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(patchBody()).toMatchObject({ payee_match: "contains", payee_match_text: "example gym" });
-  });
-
-  it("sends the rule when a schedule is created, and null text once it is back to automatic", async () => {
-    const { user } = open({}, true);
+  it("shows the custom rule's field where the choice is made", async () => {
+    const { user } = open(null);
+    await user.selectOptions(screen.getByLabelText("Repeats"), screen.getByRole("option", { name: "Custom rule" }));
+    const rule = group("When it happens").getByLabelText("Rule (RFC 5545 RRULE)");
+    expect(rule).toHaveValue("");
+    expect(screen.getByText("Repeats by the rule you write.")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Payee"), "Example Gym");
-    await user.type(screen.getByLabelText("Amount (negative = money out)"), "-40.00");
-    await user.click(screen.getByRole("button", { name: "Advanced" }));
-    await user.selectOptions(screen.getByLabelText("Match the bank's payee"), "equals");
-    await user.type(screen.getByLabelText("Bank payee text (required)"), "  EXAMPLE GYM 0042 ");
-    await user.click(screen.getByRole("button", { name: "Create" }));
-    const created = () =>
-      (apiMock.POST.mock.calls.filter(([path]) => path === "/schedules").at(-1)?.[1] as { body: Record<string, unknown> }).body;
-    expect(created()).toMatchObject({ payee_match: "equals", payee_match_text: "EXAMPLE GYM 0042" });
-
-    await user.selectOptions(screen.getByLabelText("Match the bank's payee"), "automatic");
-    await user.click(screen.getByRole("button", { name: "Create" }));
-    expect(created()).toMatchObject({ payee_match: "automatic", payee_match_text: null });
+    expect(screen.getByText("Enter the repeat rule to save.")).toBeInTheDocument();
+    await user.type(rule, "FREQ=DAILY;INTERVAL=10");
+    expect(screen.getByText("Repeats every 10 days")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Create" })).toBeEnabled();
   });
 
-  it("offers the same control on a transfer schedule", async () => {
-    const savings = accountOut({ id: "a-2", name: "Savings", path: "assets.savings", type: "savings" });
-    routes();
-    mockApi({ "GET /accounts": ok([...accounts, savings]), "GET /schedules/payee-match-preview": ok(noVerdict) });
-    const { user } = renderWithProviders(
-      <ScheduleForm
-        accounts={[...accounts, savings]}
-        existing={existing({ payee: null, category_path: null, counterparty_account_id: "a-2" })}
-        onDone={vi.fn()}
-        onCancel={vi.fn()}
-      />,
+  it("sizes a payment to a credit card, with no payee and no split", async () => {
+    const { user } = open(null);
+    await screen.findByRole("option", { name: "Transfer to Rewards Card" });
+    await user.selectOptions(screen.getByLabelText("Category, or transfer to"), "[liabilities.rewards]");
+    const what = group("What it is");
+    expect(what.queryByLabelText("Payee")).not.toBeInTheDocument();
+    expect(what.queryByRole("button", { name: "Split…" })).not.toBeInTheDocument();
+    await user.selectOptions(what.getByLabelText("Card payment"), "statement_balance");
+    expect(what.getByText("Sized from the statement that closes on day 24.")).toBeInTheDocument();
+    expect(what.getByLabelText("Later payments")).toHaveValue("statement_average");
+    expect(what.getByLabelText("Statements to average")).toHaveValue(6);
+    // Sized from its statement, it is an estimate: any amount.
+    expect(matching().getByLabelText("Amount")).toHaveValue("any");
+    await user.selectOptions(what.getByLabelText("Amount"), "estimated");
+    expect(within(what.getByLabelText("Estimate basis")).getAllByRole("option").at(-1)).toHaveTextContent(
+      "Pay the other account's balance",
     );
-    await user.click(screen.getByRole("button", { name: "Advanced" }));
-    await user.selectOptions(screen.getByLabelText("Match the bank's payee"), "equals");
-    await user.type(screen.getByLabelText("Bank payee text (required)"), "TRANSFER TO SAVINGS");
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(patchBody()).toMatchObject({
-      counterparty_account: "assets.savings",
-      payee_match: "equals",
-      payee_match_text: "TRANSFER TO SAVINGS",
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    expect(created()).toMatchObject({
+      counterparty_account: "liabilities.rewards",
+      category: null,
+      payment_amount: "statement_balance",
+      later_estimate: "statement_average",
+      later_window: 6,
+      payee_match: "automatic",
+      payee_match_texts: [],
     });
+  });
+
+  it("completes the payee from the schedule's account and leaves the category alone (#1591)", async () => {
+    const { user } = open(null);
+    mockApi({ "GET /payees": ok({ items: [{ payee: "Example Gym", count: 4, last_used: "2026-11-02", category: "expenses.fitness" }] }) });
+    const category = screen.getByLabelText("Category, or transfer to");
+    const before = (category as HTMLSelectElement).value;
+    await user.type(screen.getByLabelText("Payee"), "gym");
+    await user.click(await screen.findByRole("option", { name: "Example Gym" }));
+    expect(screen.getByLabelText("Payee")).toHaveValue("Example Gym");
+    expect(category).toHaveValue(before);
+    expect(apiMock.GET).toHaveBeenCalledWith("/payees", expect.objectContaining({
+      params: { query: { q: "gym", limit: 8, account: "assets.checking" } },
+    }));
+  });
+});
+
+describe("ScheduleForm: the bank text (#1622)", () => {
+  it("looks like the payee by default, says which words, and follows the payee", async () => {
+    const { user } = open(null);
+    expect(matching().getByLabelText("Bank text")).toHaveValue("automatic");
+    expect(within(matching().getByLabelText("Bank text")).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Looks like the payee",
+      "Contains any of",
+      "Is exactly",
+    ]);
+    await user.type(screen.getByLabelText("Memo"), "family plan");
+    expect(matching().getByText(/The bank's text has the words/)).toHaveTextContent("family plan.");
+    await user.type(screen.getByLabelText("Payee"), "Example Gym");
+    expect(matching().getByText(/The bank's text has the words/)).toHaveTextContent(
+      "The bank's text has the words Example Gym.",
+    );
+  });
+
+  it("takes several texts, one of them also inside a longer word", async () => {
+    const { user } = open(null);
+    await user.type(screen.getByLabelText("Payee"), "City Water");
+    await user.selectOptions(matching().getByLabelText("Bank text"), "contains");
+    expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+    expect(screen.getByText("Enter a bank text to save, or choose Looks like the payee.")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Bank text 1"), " CITY WATER ");
+    await user.click(screen.getByRole("button", { name: "Add text" }));
+    await user.type(screen.getByLabelText("Bank text 2"), "CTY");
+    await user.click(screen.getByRole("checkbox", { name: "Also inside a longer word, bank text 2" }));
+    expect(screen.getByRole("button", { name: "Create" })).toBeDisabled();
+    expect(
+      screen.getByText("A text looked for inside a longer word needs at least four letters or digits."),
+    ).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Bank text 2"), "WTR");
+    // A blank text is left out.
+    await user.click(screen.getByRole("button", { name: "Add text" }));
+    await user.click(screen.getByRole("button", { name: "Create" }));
+    const texts = [
+      { text: "CITY WATER", anywhere: false },
+      { text: "CTYWTR", anywhere: true },
+    ];
+    expect(created()).toMatchObject({ payee_match: "contains", payee_match_texts: texts });
+    expect(created()).not.toHaveProperty("payee_match_text");
+    await waitFor(() => expect(asked().at(-1)).toMatchObject({ payee_match: "contains", payee_match_texts: texts }));
+
+    await user.click(screen.getByRole("button", { name: "Remove bank text 1" }));
+    expect(screen.getByLabelText("Bank text 1")).toHaveValue("CTYWTR");
+  });
+
+  it("stops at ten texts", () => {
+    open({
+      payee_match: "contains",
+      payee_match_texts: Array.from({ length: 10 }, (_, i) => ({ text: `WORD ${i}`, anywhere: false })),
+    });
+    expect(screen.getByRole("button", { name: "Add text" })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("takes one exact text, and none once it looks like the payee again", async () => {
+    const { user } = open({ payee_match: "equals", payee_match_texts: [{ text: "EXAMPLE GYM 0042", anywhere: false }] });
+    expect(screen.getByLabelText("Bank text, exactly")).toHaveValue("EXAMPLE GYM 0042");
+    await user.selectOptions(matching().getByLabelText("Bank text"), "automatic");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    expect(patchBody()).toMatchObject({ payee_match: "automatic", payee_match_texts: [] });
+  });
+
+  it("saves the criteria of an edit that changes nothing as they were", async () => {
+    const { user } = open({
+      amount_match: "within",
+      within_percent: "25.00",
+      match_days: 2,
+      payee_match: "contains",
+      payee_match_texts: [{ text: "example gym", anywhere: true }],
+    });
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const body = patchBody();
+    expect(body).toMatchObject({
+      amount_match: "within",
+      within_amount: null,
+      within_percent: "25.00",
+      match_days: 2,
+      payee_match: "contains",
+      payee_match_texts: [{ text: "example gym", anywhere: true }],
+    });
+    for (const untouched of ["rrule", "ends_on", "once", "lines", "payee_match_text", "add_payee_match_text"])
+      expect(body).not.toHaveProperty(untouched);
+  });
+
+  it("names the other account on a transfer with no payee", async () => {
+    const transfer = { payee: null, category_path: null, counterparty_account_id: "a-2" };
+    const answer = { ...NO_ROWS, transfer_text: { account_name: "Savings", transfer_words: false } };
+    const first = open(transfer, answer);
+    expect(within(matching().getByLabelText("Bank text")).getAllByRole("option")[0]).toHaveTextContent(
+      "Names the other account",
+    );
+    expect(await matching().findByText(/The bank's text has the name/)).toHaveTextContent(
+      "The bank's text has the name Savings.",
+    );
+    expect(asked().at(-1)).toMatchObject({ counterparty_account: "assets.savings", payee: null });
+    first.unmount();
+
+    const receiving = open(transfer, { ...answer, transfer_text: { account_name: "Savings", transfer_words: true } });
+    expect(await matching().findByText(/The bank's text has the name/)).toHaveTextContent(
+      "The bank's text has the name Savings, or a word such as payment or transfer.",
+    );
+    receiving.unmount();
+
+    // One an agent gave a payee is found by it.
+    open({ ...transfer, payee: "Example Savings Plan" });
+    expect(matching().getByText(/The bank's text has the words/)).toHaveTextContent("Example Savings Plan");
+    expect(within(matching().getByLabelText("Bank text")).getAllByRole("option")[0]).toHaveTextContent(
+      "Looks like the payee",
+    );
+  });
+});
+
+describe("ScheduleForm: the amount in figures (#1622)", () => {
+  const result = () => matching().getByTestId("amount-result");
+  const range = (low: string | null, high: string | null, expected: string | null = "-86.0000"): Preview => ({
+    ...NO_ROWS,
+    expected_amount: expected,
+    amount_low: low,
+    amount_high: high,
+  });
+  const byMode = (init: CallInit): Preview => {
+    const { amount_match, amount } = init.body as { amount_match: string; amount: string | null };
+    if (amount === null) return range(null, null, null);
+    if (amount_match === "any") return range(null, null);
+    return amount_match === "within" ? range("-107.5000", "-64.5000") : range("-86.0000", "-86.0000");
+  };
+
+  it("says what a fixed amount matches", async () => {
+    const { user } = open(null, byMode);
+    await waitFor(() => expect(result()).toHaveTextContent("Enter the amount above."));
+    await user.type(screen.getByLabelText("Amount (negative = money out)"), "-86.00");
+    await waitFor(() => expect(result()).toHaveTextContent("Matches only −$86.00"));
+    await user.selectOptions(matching().getByLabelText("Amount"), "within");
+    await user.type(screen.getByLabelText("Payee"), "City Water");
+    expect(screen.getByText("Enter an amount or a percent to save.")).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Give or take, as a percent"), "25");
+    await waitFor(() => expect(result()).toHaveTextContent("Matches −$107.50 to −$64.50"));
+    expect(asked().at(-1)).toMatchObject({ within_percent: "25", within_amount: null, amount: "-86.00" });
+    await user.selectOptions(matching().getByLabelText("Amount"), "any");
+    expect(result()).toHaveTextContent("The amount above is not compared.");
+  });
+
+  it("says what an estimate matches now, and switching the kind sets the option", async () => {
+    const { user } = open(null, byMode);
+    await user.selectOptions(group("What it is").getByLabelText("Amount"), "estimated");
+    expect(matching().getByLabelText("Amount")).toHaveValue("any");
+    await user.type(screen.getByLabelText("Fallback amount"), "-86.00");
+    await user.selectOptions(matching().getByLabelText("Amount"), "exact");
+    await waitFor(() => expect(result()).toHaveTextContent("Matches the estimate only, now −$86.00"));
+    await user.selectOptions(matching().getByLabelText("Amount"), "within");
+    await user.type(screen.getByLabelText("Give or take, as an amount"), "21.50");
+    await waitFor(() => expect(result()).toHaveTextContent("Around the estimate, now −$107.50 to −$64.50"));
+    await user.selectOptions(group("What it is").getByLabelText("Amount"), "fixed");
+    expect(matching().getByLabelText("Amount")).toHaveValue("exact");
+  });
+
+  it("asks with no amount while what is typed is not one yet", async () => {
+    const { user } = open(null, byMode);
+    await user.type(screen.getByLabelText("Amount (negative = money out)"), "-");
+    await waitFor(() => expect(asked().length).toBeGreaterThan(0));
+    expect(asked().every((body) => body.amount === null)).toBe(true);
+  });
+});
+
+describe("ScheduleForm: recent bank transactions (#1622)", () => {
+  const row = (id: string, over: Partial<Preview["rows"][number]> = {}): Preview["rows"][number] => ({
+    transaction_id: id,
+    date: "2026-12-15",
+    payee: null,
+    description: "CITY WATER UTIL PMT",
+    amount: "-84.2000",
+    bank_text_agrees: true,
+    amount_agrees: true,
+    date_agrees: true,
+    matches: true,
+    ...over,
+  });
+  const miss = (id: string, text: boolean, amount: boolean, date: boolean) =>
+    row(id, { bank_text_agrees: text, amount_agrees: amount, date_agrees: date, matches: false });
+  const PREVIEW: Preview = {
+    ...NO_ROWS,
+    scanned: 61,
+    matched: 1,
+    rows: [
+      row("t-1", { payee: "City Water" }),
+      miss("t-2", false, true, true),
+      miss("t-3", true, false, true),
+      miss("t-4", true, true, false),
+      miss("t-5", true, false, false),
+      miss("t-6", false, false, true),
+      miss("t-7", false, true, false),
+      miss("t-8", false, false, false),
+    ],
+  };
+  const region = () => within(screen.getByRole("region", { name: "Recent bank transactions on this account" }));
+
+  it("marks each one, or says which criteria differ, and counts them", async () => {
+    open({ id: "s-1" }, PREVIEW);
+    expect(await region().findByText("1 of 61 match")).toBeInTheDocument();
+    const rows = region().getAllByRole("row").slice(1);
+    expect(rows[0]).toHaveTextContent("Dec 15, 2026City Water CITY WATER UTIL PMT−$84.20matches");
+    expect(rows.slice(1).map((r) => within(r).getAllByRole("cell").at(-1)?.textContent)).toEqual([
+      "bank text differs",
+      "amount differs",
+      "date differs",
+      "amount and date differ",
+      "bank text and amount differ",
+      "bank text and date differ",
+      "bank text, amount and date differ",
+    ]);
+    expect(asked()[0]).toMatchObject({
+      account: "assets.checking",
+      schedule_id: "s-1",
+      once: false,
+      rrule: "FREQ=MONTHLY;BYMONTHDAY=2",
+      payee: "Example Store",
+    });
+  });
+
+  it("asks once typing pauses, and keeps the last answer meanwhile", async () => {
+    const { user } = open({}, PREVIEW);
+    await region().findByText("1 of 61 match");
+    const before = asked().length;
+    await user.type(screen.getByLabelText("Memo"), "family plan");
+    expect(region().getByText("1 of 61 match")).toBeInTheDocument();
+    await waitFor(() => expect(asked().at(-1)).toMatchObject({ memo: "family plan" }));
+    expect(asked()).toHaveLength(before + 1);
+    expect(apiMock.PATCH).not.toHaveBeenCalled();
+  });
+
+  it("compares a one-time schedule with its day", async () => {
+    const { user } = open(null, PREVIEW);
+    await user.selectOptions(screen.getByLabelText("Repeats"), "once");
+    await waitFor(() => expect(asked().at(-1)).toMatchObject({ once: true }));
+    expect(asked().at(-1)).not.toHaveProperty("rrule");
+  });
+
+  it("says when there are none, and when they could not be compared", async () => {
+    const none = open();
+    expect(await region().findByText("None in the last 180 days.")).toBeInTheDocument();
+    none.unmount();
+    routes();
+    mockApi({ [PREVIEW_ROUTE]: fail(422, "rrule is not a repeat rule") });
+    renderWithProviders(<ScheduleForm accounts={accounts} existing={existing()} onDone={vi.fn()} onCancel={vi.fn()} />);
+    expect(await region().findByText("Could not compare them: rrule is not a repeat rule")).toBeInTheDocument();
   });
 });

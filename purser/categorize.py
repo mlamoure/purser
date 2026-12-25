@@ -27,7 +27,7 @@ under the row's lock only if the row still reads as it was sent.
 """
 
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from decimal import Decimal
@@ -49,13 +49,14 @@ from sqlalchemy import (
     select,
     text,
 )
-from sqlalchemy.dialects.postgresql import ARRAY, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID, distinct_on
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from purser import ai_providers, appsettings, audit, clock, inert, lineage, voids
 from purser import rules as rules_service
 from purser.config import Settings
 from purser.core import rules as core_rules
+from purser.db import id_in
 from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
 from purser.ledger import BALANCE_ADJUSTMENTS_PATH, CATEGORY_TYPES, LedgerError
 from purser.logging import get_logger
@@ -140,6 +141,32 @@ def _choice_time() -> ColumnElement[Any]:
     )
 
 
+def _remembered() -> tuple[ColumnElement[bool], ...]:
+    """SQL: the enclosing query's ``transactions`` row and ``postings`` leg
+    are a category payee memory reads: an accepted flat row as it stands."""
+    categories = _account_ids(
+        Account.is_virtual.is_(True),
+        # Categories only: a trade's cash leg on a system account
+        # (equity.securities, decision 103) is not what a payee is spent on.
+        Account.type.in_(CATEGORY_TYPES),
+        Account.path.not_in(UNCATEGORIZED_PATHS),
+        # A balance adjustment (#983) is how a line was booked, not what the
+        # payee is: a later fee of that payee would be born outside spending
+        # and never asked about (#1006).
+        not_balance_adjustment(),
+    )
+    return (
+        Transaction.status == "posted",
+        # The row as it stands: a correction's original and its reversal
+        # are history, and a void's zero row and the row it voided say
+        # nothing (decision 174).
+        lineage.chain_head_clause(),
+        ~voids.voided_clause(),
+        Transaction.split_account_id.is_(None),
+        Posting.account_id == any_(categories),
+    )
+
+
 def payee_memory(
     session: Session, payee_id: uuid.UUID, *, account: Account, inflow: bool
 ) -> uuid.UUID | None:
@@ -160,17 +187,6 @@ def payee_memory(
     suggestions nobody has confirmed. A split row says what the parts of
     one row are, not what the payee is (#1077)."""
     real_leg = aliased(Posting)
-    categories = _account_ids(
-        Account.is_virtual.is_(True),
-        # Categories only: a trade's cash leg on a system account
-        # (equity.securities, decision 103) is not what a payee is spent on.
-        Account.type.in_(CATEGORY_TYPES),
-        Account.path.not_in(UNCATEGORIZED_PATHS),
-        # A balance adjustment (#983) is how a line was booked, not what the
-        # payee is: a later fee of that payee would be born outside spending
-        # and never asked about (#1006).
-        not_balance_adjustment(),
-    )
     same_type = _account_ids(Account.is_virtual.is_(False), Account.type == account.type)
     category_id = session.execute(
         select(Posting.account_id)
@@ -181,14 +197,7 @@ def payee_memory(
             # several raw payees at one friendly payee, and memory reads all
             # of their rows.
             Transaction.payee_id.in_(rules_service.alias_group(session, payee_id)),
-            Transaction.status == "posted",
-            # The row as it stands: a correction's original and its reversal
-            # are history, and a void's zero row and the row it voided say
-            # nothing (decision 174).
-            lineage.chain_head_clause(),
-            ~voids.voided_clause(),
-            Transaction.split_account_id.is_(None),
-            Posting.account_id == any_(categories),
+            *_remembered(),
             # A flat row's one real leg: on this account or one of its type,
             # moving money the same way.
             real_leg.account_id == any_(same_type),
@@ -202,6 +211,31 @@ def payee_memory(
         .limit(1)
     ).scalar()
     return category_id
+
+
+def last_categories(
+    session: Session, payee_ids: Collection[uuid.UUID], account: Account
+) -> dict[uuid.UUID, tuple[datetime, str]]:
+    """``{payee id: (when, category path)}``: the category last chosen for
+    each payee on ``account`` itself, money in or out, for completing a payee
+    before an amount is known (#1591). The rows ``payee_memory`` reads and its
+    order; one entry per id, so a caller with merged payees keeps the latest."""
+    real_leg = aliased(Posting)
+    chosen = _choice_time()
+    rows = session.execute(
+        select(Transaction.payee_id, chosen, Account.path)
+        .ext(distinct_on(Transaction.payee_id))
+        .join(Posting, Posting.transaction_id == Transaction.id)
+        .join(Account, Account.id == Posting.account_id)
+        .join(real_leg, real_leg.transaction_id == Transaction.id)
+        .where(
+            id_in(Transaction.payee_id, payee_ids),
+            *_remembered(),
+            real_leg.account_id == account.id,
+        )
+        .order_by(Transaction.payee_id, chosen.desc(), Transaction.date.desc())
+    )
+    return {payee_id: (when, path) for payee_id, when, path in rows if payee_id is not None}
 
 
 def _uncategorized_conditions(

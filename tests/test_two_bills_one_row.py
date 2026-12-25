@@ -68,12 +68,20 @@ def _bill(amount: str, payee: str, days: int = 0) -> uuid.UUID:
         return bill
 
 
-def _bank(amount: str, payee: str, days: int = 0, *, on: date | None = None) -> uuid.UUID:
+def _bank(
+    amount: str,
+    payee: str,
+    days: int = 0,
+    *,
+    on: date | None = None,
+    account: str = CHECKING,
+    category: str = BILLS,
+) -> uuid.UUID:
     with _session() as session:
         tx = ledger.create_flat_transaction(
             session,
-            account_ref=CHECKING,
-            category_ref=BILLS,
+            account_ref=account,
+            category_ref=category,
             amount=Decimal(amount),
             date=(on or today()) + timedelta(days=days),
             payee_name=payee,
@@ -99,6 +107,7 @@ def _pass_in(session: Session, order: list[uuid.UUID]) -> None:
     """One matching pass deciding the open bills in ``order``: what
     ``run_matching`` does, with the order set by the test."""
     claimed = ledger.trade_cash_lineage_set(session)
+    matching.withdraw_held_proposals(session, actor_token_id=None)
     for bill in order:
         expected = session.get(Transaction, bill)
         if expected is not None and due_entries.is_open(expected):
@@ -169,41 +178,36 @@ def test_the_stood_back_bill_takes_its_own_row_when_it_arrives(clean_db: None) -
     assert {p for e, p, _ in live if e == gas} == {gas_row}
 
 
-def test_a_proposal_left_on_another_bill_s_row_stays_until_a_person_rejects_it(
+def test_a_card_on_another_bill_s_row_is_withdrawn_and_the_right_bill_takes_it(
     clean_db: None,
 ) -> None:
-    """A machine proposal already on a row another bill outranks (an older
-    version's state, or a bill entered after its row was proposed elsewhere)
-    is left to a person: no bill withdraws another's proposal. Once a person
-    rejects it, the right bill takes the row at the next pass."""
-    bills = Bills()
+    """A machine's card on a row the bill neither matches nor would be
+    suggested for (an earlier matcher's, or a criterion changed since) is
+    withdrawn, and the bill the row belongs to takes it, in either order."""
+    Bills()
     gas = _bill("-45.00", "Example Gas")
     streaming = _bill("-15.99", "Example Streaming")
     row = _bank("-15.99", "Example Streaming")
     with _session() as session:
-        proposal = matching.propose_pair(
+        matching.propose_pair(
             session,
             expected=matching._load_tx(session, gas),
             posted=matching._load_tx(session, row),
             reason="ambiguous",
             actor_token_id=None,
             via="test",
-        ).id
+        )
         session.commit()
     for order in ([gas, streaming], [streaming, gas]):
-        assert _end_state(order, until_settled=True) == {(gas, row, "proposed")}, order
-    with _session() as session:
-        matching.reject_match(session, match_id=proposal, token=_token(session, bills.token_id))
-        session.commit()
-    for order in ([gas, streaming], [streaming, gas]):
-        assert _end_state(order) == {(streaming, row, "confirmed")}, order
+        assert _end_state(order, until_settled=True) == {(streaming, row, "confirmed")}, order
 
 
 def test_a_competitor_that_rejected_the_row_does_not_outrank(clean_db: None) -> None:
     """The streaming bill's person rejected the row for it: the streaming
-    bill is no claim on the row, so the gas bill is not held back by it."""
+    bill is no claim on the row, so the other bill from that payee, at
+    another amount, is not held back by it."""
     bills = Bills()
-    gas = _bill("-45.00", "Example Gas")
+    lower = _bill("-14.99", "Example Streaming")
     streaming = _bill("-15.99", "Example Streaming")
     row = _bank("-15.99", "Example Streaming")
     with _session() as session:
@@ -217,20 +221,49 @@ def test_a_competitor_that_rejected_the_row_does_not_outrank(clean_db: None) -> 
         ).id
         matching.reject_match(session, match_id=proposal, token=_token(session, bills.token_id))
         session.commit()
-    for order in ([gas, streaming], [streaming, gas]):
+    for order in ([lower, streaming], [streaming, lower]):
         state = _end_state(order)
-        assert {(e, p) for e, p, _ in state} == {(gas, row)}, order
+        assert {(e, p) for e, p, _ in state} == {(lower, row)}, order
 
 
-@pytest.mark.parametrize("gas_first", [True, False])
-def test_a_bill_holding_a_match_elsewhere_is_no_competitor(clean_db: None, gas_first: bool) -> None:
+@pytest.mark.parametrize("first_decided_first", [True, False])
+def test_a_bill_that_rejected_the_row_makes_no_other_bill_ambiguous(
+    clean_db: None, first_decided_first: bool
+) -> None:
+    """Two bills score one bank row the same, so the pass asks which one it
+    paid. A person says it is not the first one's: the question is answered,
+    and the second bill settles with the row (#1609)."""
+    bills = Bills()
+    first = _bill("-15.99", "Example Streaming")
+    second = _bill("-15.99", "Example Streaming")
+    row = _bank("-15.99", "Example Streaming")
+    order = [first, second] if first_decided_first else [second, first]
+    assert {state for _, _, state in _end_state(order)} == {"proposed"}
+    with _session() as session:
+        proposal = matching.propose_pair(
+            session,
+            expected=matching._load_tx(session, first),
+            posted=matching._load_tx(session, row),
+            reason="ambiguous",
+            actor_token_id=None,
+            via="test",
+        ).id
+        matching.reject_match(session, match_id=proposal, token=_token(session, bills.token_id))
+        session.commit()
+    assert _end_state(order) == {(second, row, "confirmed")}
+
+
+@pytest.mark.parametrize("lower_first", [True, False])
+def test_a_bill_holding_a_match_elsewhere_is_no_competitor(
+    clean_db: None, lower_first: bool
+) -> None:
     """The streaming bill holds a proposal a person sent back to review, on a
     streaming charge three days late, so it will not move; a second
     streaming charge posts on the day. The streaming bill is no claim on it,
-    so the gas bill takes it, as an ``ambiguous`` card (the streaming bill
-    scores it within the margin), whichever bill is decided first."""
+    so another bill from that payee takes it, as an ``ambiguous`` card (it
+    meets every criterion of the streaming bill), whichever is decided first."""
     Bills()
-    gas = _bill("-45.00", "Example Gas")
+    lower = _bill("-14.99", "Example Streaming")
     streaming = _bill("-15.99", "Example Streaming")
     late = _bank("-15.99", "Example Streaming", 3)
     with _session() as session:
@@ -244,30 +277,30 @@ def test_a_bill_holding_a_match_elsewhere_is_no_competitor(clean_db: None, gas_f
         )
         session.commit()
     on_day = _bank("-15.99", "Example Streaming")
-    _commit_pass([gas, streaming] if gas_first else [streaming, gas])
+    _commit_pass([lower, streaming] if lower_first else [streaming, lower])
     with _session() as session:
-        assert _live(session) == {(streaming, late, "proposed"), (gas, on_day, "proposed")}
+        assert _live(session) == {(streaming, late, "proposed"), (lower, on_day, "proposed")}
         (reason,) = session.execute(
-            select(Match.review_reason).where(Match.expected_id == gas)
+            select(Match.review_reason).where(Match.expected_id == lower)
         ).scalars()
     assert reason == "ambiguous"
 
 
 def test_a_bill_holding_a_machine_proposal_is_decided_first(clean_db: None) -> None:
     """Under Recommend the streaming bill waits on the matcher's proposal of a
-    charge three days late; the gas bill is due the day before, so by date
-    alone it would be decided first. A second streaming charge posts on the
+    charge five days late; another bill from that payee is due the day before,
+    so by date alone it would be decided first. A second streaming charge posts on the
     day: the pass decides the holder first, #1136 moves it to the on-day
-    charge, and the gas bill has nothing (run through ``run_matching``)."""
+    charge, and the other bill has nothing (run through ``run_matching``)."""
     from purser import appsettings
 
     Bills()
     with _session() as session:
         appsettings.set_values(session, {"auto_match": "recommend"}, actor_token_id=None)
         session.commit()
-    gas = _bill("-45.00", "Example Gas", -1)
+    lower = _bill("-14.99", "Example Streaming", -1)
     streaming = _bill("-15.99", "Example Streaming")
-    late = _bank("-15.99", "Example Streaming", 3)
+    late = _bank("-15.99", "Example Streaming", 5)
     with _session() as session:
         matching.run_matching(session)
         session.commit()
@@ -277,7 +310,7 @@ def test_a_bill_holding_a_machine_proposal_is_decided_first(clean_db: None) -> N
         matching.run_matching(session)
         session.commit()
         assert {(e, p) for e, p, _ in _live(session)} == {(streaming, on_day)}
-        bill = session.get(Transaction, gas)
+        bill = session.get(Transaction, lower)
         assert bill is not None and bill.status == "pending"
 
 

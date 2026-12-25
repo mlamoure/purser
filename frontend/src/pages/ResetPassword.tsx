@@ -7,10 +7,17 @@ import { Button, Card, CardTitle, ErrorText, Input, Label } from "../components/
 /** The rule a new password meets, the same as when a user is created. */
 export const PASSWORD_MIN_LENGTH = 8;
 
-/** "Forgot your password?" (#785): say how to get a reset code, then take the
- * email, the code and a new password. The person types the password here, on
- * Purser's own page; whoever handed over the code never learns it. */
-export default function ResetPassword({ onReset }: { onReset: () => void }) {
+/** Where the browser goes once the password is set: a whole page load, so
+ * nothing read as an earlier account stays; a seam for tests. */
+export const afterReset = { go: () => window.location.assign("/") };
+
+/** Set a password with a one-time code (#785, #1556): for someone who forgot
+ * theirs and for someone new who never had one. It takes the email, the code
+ * and a password, and says where a code comes from. The person types the
+ * password here, on Purser's own page; whoever handed over the code never
+ * learns it. `signedInAs` is the account this browser is signed in to, if
+ * any: using a code replaces that sign-in. */
+export default function ResetPassword({ signedInAs }: { signedInAs?: string }) {
   const [email, setEmail] = useState("");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
@@ -26,11 +33,11 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
       return data;
     },
   });
-  // Why "Set new password" is disabled, so it never disables silently.
+  // Why "Set password" is disabled, so it never disables silently.
   const hint = !email.trim()
     ? "Enter your email."
     : !code.trim()
-      ? "Enter the reset code."
+      ? "Enter the one-time code."
       : password.length < PASSWORD_MIN_LENGTH
         ? `The new password needs at least ${PASSWORD_MIN_LENGTH} characters.`
         : password !== again
@@ -40,9 +47,19 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
   return (
     <div className="flex min-h-screen items-center justify-center p-4">
       <Card className="w-full max-w-md">
-        <CardTitle className="text-2xl tracking-tight">Forgot your password?</CardTitle>
+        <CardTitle className="text-2xl tracking-tight">Set your password</CardTitle>
         <div className="mb-4 space-y-2 text-sm text-muted-foreground">
-          <p>You need a one-time reset code. Get one from either:</p>
+          {signedInAs && (
+            <p className="text-foreground">
+              This browser is signed in as {signedInAs}; setting a password here signs it in as the
+              account the code is for.
+            </p>
+          )}
+          <p>
+            Enter your email, the one-time code you were given and a password of your choice. Nobody
+            else sees the password.
+          </p>
+          <p>No code yet, or it has expired? Get one from either:</p>
           <ul className="list-disc space-y-1 pl-5">
             <li>an administrator of this Purser (Settings, Users, Reset password), or</li>
             <li>
@@ -53,7 +70,6 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
             </li>
           </ul>
           <p>
-            Your data is safe either way.{" "}
             {methods.data?.forgot_password_url && (
               <a
                 href={methods.data.forgot_password_url}
@@ -78,7 +94,7 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
             });
             setBusy(false);
             if (err) setError(errorDetail(err));
-            else onReset();
+            else afterReset.go();
           }}
         >
           <div className="space-y-1">
@@ -92,7 +108,7 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
             />
           </div>
           <div className="space-y-1">
-            <Label htmlFor={`${id}-code`}>Reset code</Label>
+            <Label htmlFor={`${id}-code`}>One-time code</Label>
             <Input
               id={`${id}-code`}
               autoComplete="one-time-code"
@@ -127,7 +143,7 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
             disabled={!!hint || busy}
             aria-describedby={hint ? `${id}-hint` : undefined}
           >
-            {busy ? "Saving…" : "Set new password"}
+            {busy ? "Saving…" : "Set password"}
           </Button>
           {hint && (
             <p id={`${id}-hint`} className="text-xs text-muted-foreground">
@@ -136,12 +152,12 @@ export default function ResetPassword({ onReset }: { onReset: () => void }) {
           )}
           <ErrorText>{error}</ErrorText>
           <p className="text-xs text-muted-foreground">
-            This signs you in and signs out your other browsers. Your API tokens keep working.
+            This signs you in here and signs you out everywhere else. API tokens keep working.
           </p>
         </form>
         <p className="mt-4 text-sm">
           <Link to="/" className="font-medium text-primary hover:underline">
-            Back to sign in
+            {signedInAs ? "Back to Purser" : "Back to sign in"}
           </Link>
         </p>
       </Card>

@@ -470,7 +470,7 @@ class TestBacking:
             ("sum", "sum to"),
             ("twice", "back one line only"),
             ("category_line", "only an [Account] line is backed"),
-            ("matched", "settles a scheduled transaction"),
+            ("matched", "has a match with a scheduled transaction"),
             ("manual", "not a bank row"),
             ("split", "is a split"),
         ],

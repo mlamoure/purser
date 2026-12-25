@@ -78,6 +78,10 @@ READ_POSTS = {
     "/import/quicken/investments/preview",
     "/import/quicken/preview",
     "/transactions/present",
+    # A selection's count and totals (#1590): aggregates only.
+    "/transactions/selection/totals",
+    # What a schedule's criteria would match (#1622): the form is the body.
+    "/schedules/match-preview",
     # What if I sell (#1347): a read with a body, the lots named.
     "/positions/{position_id}/sell-estimate",
 }
@@ -478,7 +482,7 @@ def voided(seeded: dict[str, Any], admin_client: TestClient) -> dict[str, str]:
     resp = admin_client.post(
         f"/transactions/{original}/void",
         params={"withhold": "description"},
-        json={"reason": "other", "note": VOID_NOTE},
+        json={"note": VOID_NOTE},
     )
     assert resp.status_code == 200, resp.text
     assert VOID_MEMO not in resp.text and VOID_DESCRIPTION not in resp.text, resp.text
@@ -924,6 +928,7 @@ def _urls(
         "/schedules/payee-match-preview": (
             "/schedules/payee-match-preview?account=assets.checking&mode=contains&text=canary"
         ),
+        "/schedules/match-preview": "/schedules/match-preview",
         "/schedules/{schedule_id}": f"/schedules/{schedule}",
         "/schedules/instances/{transaction_id}/certainty": (
             f"/schedules/instances/{seeded['instance']}/certainty"
@@ -964,6 +969,8 @@ def _urls(
         # Payee groups (#819): names are withheld by value; group totals are
         # aggregates (AGGREGATE_KEYS below).
         "/spending/summary": "/spending/summary?group_by=payee",
+        # Every seeded payee with a use, to complete one (#1591).
+        "/payees": "/payees?limit=50",
         # The year's sales across the taxable accounts (#1346): the closed
         # lots' drawn and own sales and the cash-in-lieu sale, and the same
         # year as a CSV, which refuses withholding (NON_JSON below).
@@ -986,7 +993,21 @@ def _sales_year() -> int:
 
 # Reads with a body (READ_POSTS) the walk posts: what if one seeded share is
 # sold by first in (#1347), so a lot piece carries its basis and plan.
-POST_BODIES = {"/positions/{position_id}/sell-estimate": {"quantity": "1", "method": "fifo"}}
+POST_BODIES: dict[str, dict[str, str]] = {
+    "/positions/{position_id}/sell-estimate": {"quantity": "1", "method": "fifo"},
+    # What a new schedule on the seeded account would match (#1622).
+    "/schedules/match-preview": {
+        "account": "assets.checking",
+        "rrule": "FREQ=WEEKLY",
+        "payee": "canary",
+        "amount": "-1.00",
+    },
+}
+# What each answers with, so an empty one never passes for a scrubbed one.
+POST_ROWS = {
+    "/positions/{position_id}/sell-estimate": "lots",
+    "/schedules/match-preview": "rows",
+}
 
 
 # Reads whose answer is not JSON (#1346): DisclosureMiddleware scrubs JSON
@@ -1124,7 +1145,7 @@ class TestCanary:
                 r = admin_client.post(
                     f"{url}{sep}withhold={ALL}", json=POST_BODIES[path], headers=_bearer(seeded)
                 )
-                assert r.status_code == 200 and r.json()["lots"], (path, r.text)
+                assert r.status_code == 200 and r.json()[POST_ROWS[path]], (path, r.text)
             else:
                 r = admin_client.get(f"{url}{sep}withhold={ALL}", headers=_bearer(seeded))
             if path in NON_JSON:
@@ -1384,11 +1405,11 @@ class TestCanary:
         # The void, then the memo the fixture set before it (decision 413).
         void, memo = admin_client.get(url).json()["changes"]
         assert memo["label"] == "Memo added"
-        assert void["action"] == "voided" and void["detail"] == f"Other: {VOID_NOTE}"
+        assert void["action"] == "voided" and void["detail"] == VOID_NOTE
         r = admin_client.get(f"{url}?withhold=description", headers=_bearer(seeded))
         assert r.status_code == 200, r.text
         body = r.json()
-        assert body["changes"][0]["detail"] == "Other: note withheld"
+        assert body["changes"][0]["detail"] == "note withheld"
         assert body["withheld"] == ["description"]
         assert not _leaks(url, r.text, extra_texts=VOID_TEXTS)
         call = next(

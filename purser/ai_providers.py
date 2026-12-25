@@ -588,9 +588,10 @@ def check_connection(
     resolve: Resolver | None = None,
 ) -> ConnectionReport:
     """Test connection (#640): is the server reachable, does authentication
-    work, does the model answer in the shape Purser parses. Two requests at
-    most: the model list (where the server has one) and one tiny completion
-    through the same path categorization uses. Every message is built from
+    work, does the model answer in the shape Purser parses. Two requests: the
+    model list (where the server has one) and one tiny completion through
+    the same path categorization uses, which asks once more the first time a
+    model refuses ``temperature: 0``. Every message is built from
     status codes, exception types and the host name, never from the key or
     the provider's response body."""
     from purser import inert

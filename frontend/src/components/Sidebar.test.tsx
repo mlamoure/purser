@@ -51,7 +51,7 @@ beforeEach(() => {
 afterEach(() => window.localStorage.clear());
 
 describe("Sidebar", () => {
-  it("lists the sections, then Import and Settings, in order", async () => {
+  it("lists the sections, then Import, Settings and your account, in order", async () => {
     renderShell();
     await within(sidebar()).findByRole("link", { name: /Everyday Checking/ });
     const sections = within(sidebar())
@@ -69,6 +69,7 @@ describe("Sidebar", () => {
       "All accounts",
       "Import",
       "Settings",
+      "pat@example.test",
     ]);
     const href = (name: string) => within(sidebar()).getByRole("link", { name }).getAttribute("href");
     expect(href("Overview")).toBe("/");
@@ -117,6 +118,25 @@ describe("Sidebar", () => {
     expect(apiMock.GET).toHaveBeenCalledWith("/accounts", {
       params: { query: { include_balances: true, include_hidden: false, include_closed: false } },
     });
+  });
+
+  it("lists a group's favorites first, each with its star, a subgroup's too (#1580)", async () => {
+    const at = "2026-12-24T12:00:00Z";
+    const ira = { type: "brokerage", investment_group: "retirement" } as const;
+    renderShell("/", ok([
+      ...ACCOUNTS.map((a) => (a.id === "a-sav" ? { ...a, favorite_at: at } : a)),
+      accountOut({ id: "i-tax", name: "Example Brokerage", type: "brokerage", investment_group: "brokerage", path: "assets.b", balance: "1.00" }),
+      accountOut({ id: "i-1", name: "First IRA", ...ira, path: "assets.i1", balance: "2.00" }),
+      accountOut({ id: "i-2", name: "Second IRA", ...ira, path: "assets.i2", balance: "3.00", favorite_at: at }),
+    ]));
+    await within(sidebar()).findByRole("link", { name: "Favorite, Rainy Day Savings, $1,200.00" });
+    const links = (name: string) =>
+      within(within(sidebar()).getByRole("list", { name })).getAllByRole("link").map((l) => l.textContent);
+    expect(links("Banking")).toEqual(["Favorite, Rainy Day Savings, $1,200.00", "Everyday Checking, $6,730.83"]);
+    expect(links("Retirement")).toEqual(["Favorite, Second IRA, $3.00", "First IRA, $2.00"]);
+    // Nothing else in the sidebar carries a star, and the subtotal is the same.
+    expect(within(sidebar()).getAllByText("Favorite,")).toHaveLength(2);
+    expect(within(sidebar()).getByRole("button", { name: "Banking, $7,930.83" })).toBeInTheDocument();
   });
 
   it("puts investment accounts under Brokerage, Retirement and Other when they span groups (#1343)", async () => {
@@ -207,11 +227,11 @@ describe("Sidebar", () => {
   it("shows the signed-in email and logs out", async () => {
     mockApi({ "POST /auth/logout": ok(null) });
     const { user } = renderShell();
-    const email = await within(sidebar()).findByText("pat@example.test");
-    // Cut off when long, it shows whole in a Hint that Tab reaches (#1114).
-    const tip = await focusTip(email);
-    expect(tip).toHaveTextContent("pat@example.test");
-    expect(tip).toHaveAttribute("aria-hidden", "true");
+    const email = await within(sidebar()).findByRole("link", { name: "pat@example.test" });
+    expect(email).toHaveAttribute("href", "/settings/account");
+    // Cut off when long, it shows whole in a Hint that Tab reaches (#1114),
+    // with what the link opens (#1556).
+    expect(await focusTip(email)).toHaveTextContent("Your account: pat@example.test");
     await user.click(within(sidebar()).getByRole("button", { name: "Log out" }));
     await waitFor(() => expect(apiMock.POST).toHaveBeenCalledWith("/auth/logout"));
   });

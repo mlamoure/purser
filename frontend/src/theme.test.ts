@@ -60,6 +60,10 @@ const TEXT_PAIRS: [string, string][] = [
   ["agent-glyph", "agent-tile"],
   // Badges: <Badge variant="green|amber|red">.
   ["success", "success-soft"],
+  // The line that takes a match's difference (SplitCard.tsx).
+  ["foreground", "warning-soft"],
+  ["muted-foreground", "warning-soft"],
+  ["success", "warning-soft"],
   ["warning", "warning-soft"],
   ["destructive", "destructive-soft"],
 ];

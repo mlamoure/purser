@@ -107,8 +107,9 @@ class DiscoveredOut(BaseModel):
     # The last characters of the account number, where the provider states
     # them apart from the name (Plaid's `mask`, #961), so two accounts with
     # one name can be told apart while mapping. Only an administrator's own
-    # browser sign-in gets it: null for every API token, whatever its scopes
-    # (decision 100). A SimpleFIN bank puts its digits in the name instead.
+    # sign-in gets it, in the browser or on a device approved for that role
+    # (decision 438): null for every API token, whatever its scopes. A
+    # SimpleFIN bank puts its digits in the name instead.
     mask: str | None = None
     # The bank login's name (v2 connection name; v1 org name).
     org: str | None
@@ -137,8 +138,8 @@ class DiscoveredOut(BaseModel):
     # only, plus a hand-tracked brokerage account whose feed_balance_is_cash
     # is on (decision 103). Tri-state: both None = not applicable (unmapped /
     # moved-to-the-balance or holdings-driven type); ledger_balance set + drift None =
-    # clean (either basis matched); both set = drifting, drift is the signed
-    # delta string.
+    # clean (the reported balance equals the ledger on drift_basis); both set =
+    # drifting, drift is the signed delta string.
     ledger_balance: str | None = None
     drift: str | None = None
     # Set whenever ledger_balance is: the ledger basis this account's bank
@@ -670,7 +671,9 @@ def discovered_accounts(
     except service.FeedError as exc:
         raise _wrap(exc) from exc
     if token.kind != "session":
-        # The mask is for the person mapping accounts in the browser (#961).
+        # The mask is for the person mapping accounts (#961), in the browser
+        # or on a device they approved as administrator; both are sessions.
+        # A device without that approval never gets here (AdminToken).
         rows = [{**r, "mask": None} for r in rows]
     return [DiscoveredOut(**r) for r in rows]
 

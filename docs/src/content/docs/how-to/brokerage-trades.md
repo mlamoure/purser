@@ -132,8 +132,7 @@ the feed. It skips the adjustment in these cases:
 - the broker reports a cash amount that disagrees with the balance minus
   the value of the holdings;
 - the account uses a different currency from `equity.securities`;
-
-- the balance has no date, is dated after the holdings, or is older than the
+- the broker reports no balance, or the balance has no date, is dated after the holdings, or is older than the
   feed-stale threshold (`feed_stale_days`, see
   [configuration](../../reference/configuration/));
 - the holdings are missing, list a symbol twice, or include a fund with no
@@ -150,10 +149,10 @@ the feed. It skips the adjustment in these cases:
   the broker shows the money only once its row arrives, so the waiting
   entries' amount is held back, while any other difference is still adjusted
   (when nothing else is left the sync records `split_entries_waiting`). When
-  the row settles the entry the account is in step. A split you make by
+  the row matches the entry the account is in step. A split you make by
   editing a file-imported transaction follows the same rule. **Keep** an
   entry whose row will never come and the next sync can adjust it (see
-  [Split a transaction](../../how-to/split-transactions/#settle-an-account-line));
+  [Split a transaction](../../how-to/split-transactions/#match-an-account-line));
 - the same sync already adjusted the account.
 
 Each adjustment is audited (`account.balance_true_up`), emits an
@@ -185,5 +184,5 @@ off stops future adjustments; past ones stay in the register. Switching the
 account's holdings to entered in Purser turns it off; switching back to the
 feed turns it on again.
 
-For the design, see decision 119 in
-[DESIGN.md](https://github.com/mlamoure/purser/blob/main/DESIGN.md).
+For the design, see
+[DESIGN.md section 8](https://github.com/mlamoure/purser/blob/main/DESIGN.md).

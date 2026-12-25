@@ -32,7 +32,8 @@ worker`` process writes are seen too):
   in one transaction) and re-read when it moves; a row seen posted or void
   is frozen for good.
 - **Payees** are only ever inserted, never renamed or deleted; new ones are
-  picked up by id when the table's (count, newest ``xmin``) moves.
+  picked up by id when the table's (count, newest ``xmin``) moves. Their names
+  are kept as spelled too, to complete one as it is typed (``purser.payees``).
 - **Row memos** (``transaction_memos``, decision 413) change on posted rows
   too, so they are held apart from the rows: a folded memo per public
   identity (``stable_id``), with the slots of the rows that carry it. The
@@ -77,6 +78,7 @@ from purser.core.search_query import (
     is_word,
     one_edit_away,
     within_one_edit,
+    word_start,
 )
 from purser.logging import get_logger
 
@@ -273,6 +275,7 @@ class SearchText:
         self._slot_payee: array[int] = array("i")  # payee index per slot, -1 none
         self._payee_index: dict[uuid.UUID, int] = {}
         self._payee_names: list[str] = []
+        self._payee_spelled: list[str] = []  # the name as stored, for payee_starts
         self._payee_slots: list[array[int]] = []
         self._payee_state: tuple[int, int | None] = (0, None)
         self._payee_refs: dict[str, uuid.UUID] = {}  # py_ reference -> id
@@ -312,8 +315,10 @@ class SearchText:
                 continue
             self._payee_index[payee_id] = len(self._payee_names)
             self._payee_refs[crypto.payee_ref(payee_id)] = payee_id
-            name = form(crypto.decrypt(name_enc) if name_enc else None)
+            spelled = crypto.decrypt(name_enc) if name_enc else ""
+            name = form(spelled)
             self._payee_names.append(name)
+            self._payee_spelled.append(spelled)
             self._learn(name)
             self._payee_slots.append(array("I"))
 
@@ -614,6 +619,19 @@ class SearchText:
             self._refresh(session)
             return self._payee_refs.get(ref)
 
+    def payee_starts(self, session: Session, typed: str) -> dict[uuid.UUID, tuple[str, int]]:
+        """After a refresh: ``{payee id: (its name as stored, word_start)}``
+        for every payee a word of whose name starts ``typed`` (folded)."""
+        with self._lock:
+            self._refresh(session)
+            found = {}
+            for payee_id, name, spelled in zip(
+                self._payee_index, self._payee_names, self._payee_spelled, strict=True
+            ):
+                if (at := word_start(name, typed)) is not None:
+                    found[payee_id] = (spelled, at)
+            return found
+
     # -- reconcile -----------------------------------------------------------
 
     def consistent(self, session: Session) -> bool:
@@ -674,6 +692,7 @@ class SearchText:
             + self._memo.nbytes()
             + 4 * slots * 2  # slot payee + payee slot lists
             + sum(len(n) for n in self._payee_names)
+            + sum(sys.getsizeof(n) for n in self._payee_spelled)
         )
         return {
             "rows": self._live,

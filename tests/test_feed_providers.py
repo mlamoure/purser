@@ -80,9 +80,10 @@ def test_the_importer_takes_identity_from_the_provider(migrated_engine: Engine) 
 
 # A read of a fetch's ciphertext: the attribute read anywhere but on the left
 # of a plain assignment (``==`` is a read). The events table has its own
-# ``payload_enc`` column, excluded by its literal spelling only.
+# ``payload_enc`` column, excluded by its two literal spellings only: the ORM
+# column, and its quoted name in the Security page's list (#1598).
 _FETCH_READ = re.compile(r"(?<!raw_fetches)\.payload_enc\b(?!\s*=[^=])")
-_EVENTS_COLUMN = "Event.__table__.c.payload_enc"
+_EVENTS_COLUMN = ("Event.__table__.c.payload_enc", '"events.payload_enc"')
 # A manual upload (qif/csv) is not a feed fetch and is read with
 # ``crypto.decrypt`` (models.RawFetch): such a line says so with this marker.
 MANUAL_UPLOAD_MARKER = "# not a feed fetch:"
@@ -91,7 +92,9 @@ MANUAL_UPLOAD_MARKER = "# not a feed fetch:"
 def _reads_a_fetch(line: str) -> bool:
     if MANUAL_UPLOAD_MARKER in line:
         return False
-    return bool(_FETCH_READ.search(line.replace(_EVENTS_COLUMN, "")))
+    for spelling in _EVENTS_COLUMN:
+        line = line.replace(spelling, "")
+    return bool(_FETCH_READ.search(line))
 
 
 @pytest.mark.parametrize(
@@ -103,6 +106,7 @@ def _reads_a_fetch(line: str) -> bool:
         "text = crypto.decrypt(raw.payload_enc)",
         "column = RawFetch.__table__.c.payload_enc",
         "if raw.payload_enc == other.payload_enc:",
+        "enc = events.payload_enc",
         "payload = crypto.decrypt_json(bytes(fetch.payload_enc))",
     ],
 )
@@ -116,7 +120,8 @@ def test_the_scan_catches_a_fetch_read(line: str) -> None:
         "payload_enc=crypto.encrypt(canonical),",
         "raw.payload_enc = token",
         '("raw_fetches", "payload_enc"),',
-        '"raw bank envelopes (raw_fetches.payload_enc)",',
+        '"every answer from your bank feed": ("raw_fetches.payload_enc",),',
+        '"the content of events": ("events.payload_enc",),',
         '_RAW = type_coerce(Event.__table__.c.payload_enc, LargeBinary).label("payload_raw")',
         "text = crypto.decrypt(raw.payload_enc)  # not a feed fetch: a qif/csv upload",
     ],

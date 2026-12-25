@@ -370,7 +370,11 @@ class TestRecordStatement:
         tid, slot = first["transaction_id"], first["occurrence_date"]
         closed = (today() - timedelta(days=20)).isoformat()
         recorded = _record(
-            client, transaction_id=tid, statement_balance="300.00", statement_date=closed
+            client,
+            transaction_id=tid,
+            statement_balance="300.00",
+            minimum_due="35.00",
+            statement_date=closed,
         )
         assert recorded.status_code == 200, recorded.text
 
@@ -412,11 +416,13 @@ class TestRecordStatement:
         )
         assert (clone["statement_balance"], clone["statement_date"]) == ("300.0000", closed)
         assert clone["statement_source"] == "human"
+        assert clone["minimum_due"] == "35.0000"
 
         match_id, _pending = pay_with_a_pending()
         assert client.post(f"/matching/{match_id}/unmatch").status_code == 200
         reopened = {i["occurrence_date"]: i for i in _instances(client, sid)}[slot]
         assert (reopened["pinned"], reopened["statement_balance"]) == (False, "300.0000")
+        assert reopened["minimum_due"] == "35.0000"
         client.post("/schedules/materialize")
         reopened = {i["occurrence_date"]: i for i in _instances(client, sid)}[slot]
         assert (reopened["amount"], reopened["basis"]) == ("-300.0000", "statement")

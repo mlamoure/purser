@@ -43,7 +43,7 @@ import re
 import uuid
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date as date_type
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -332,41 +332,14 @@ def _entry_receipt_fits(
     *,
     paired_with: Transaction | None = None,
 ) -> bool:
-    rule = matching._occurrence_amount_rule(session, transfer)
-    expected = matching._occurrence_input(session, transfer, account_id)
-    payee_rule = matching._payee_rule(session, transfer)
-    receipt = matching._candidate_input(
-        session, row, account_id, payee_rule, matching._payee_name(session, transfer)
-    )
-    if receipt is not None and paired_with is not None:
-        other_leg = matching._real_leg(paired_with)
-        assert other_leg is not None
-        # Both bank legs have already been selected for the transfer. Score
-        # its accounts and date as the merged row would be scored, while
-        # still checking explicit payee text on the original receipt.
-        receipt = replace(
-            receipt,
-            counterparty_account_id=other_leg.account_id,
-            date=min(receipt.date, paired_with.date),
-        )
-    if (
-        rule is None
-        or expected is None
-        or receipt is None
-        or not core_matching.compatible(expected, receipt)
-    ):
+    """Whether a one-sided bank row meets every criterion of a scheduled
+    transfer on ``account_id``. With ``paired_with``, the row the transfer's
+    other account sent, the two are judged as the transfer they will be."""
+    wanted = matching._wanted(session, transfer, account_id)
+    if wanted is None:
         return False
-    if abs((receipt.date - expected.date).days) > rule.days:
-        return False
-    if transfer.entry_terms is not None:
-        expected = replace(
-            expected,
-            amount_estimated=bool(transfer.entry_terms["estimated"]),
-            date_estimated=bool(transfer.entry_terms["date_estimated"]),
-        )
-    score = core_matching.score(expected, receipt)
-    slot_rule = matching._slot_rule(session, transfer) if paired_with is not None else rule
-    return core_matching.certain(score, rule, slot_rule)
+    scored = matching._judge(session, wanted, row, linked_with=paired_with)
+    return scored is not None and scored.tier is core_matching.Tier.AUTO
 
 
 def _takes_first_receipt(transfer: Transaction, *, backed: bool) -> bool:
@@ -572,7 +545,7 @@ def plan_for_bank_pair(
         raise ledger_service.RowBusy("the transfer schedule is held by another writer")
     plan = ledger_service.lock_transaction(session, plan.id, skip_locked=skip_locked)
     if not due_entries.is_plan(plan) or owner.status != "active" or not fits(plan):
-        raise ledger_service.RowChanged("the transfer plan changed before settlement")
+        raise ledger_service.RowChanged("the transfer plan changed before it matched")
     return plan
 
 
@@ -876,8 +849,9 @@ class _Instance:
     to_account_id: uuid.UUID
     amount: Decimal  # the transfer amount, positive
     date: date_type
-    payee_rule: tuple[str, str] | None
+    payee_rule: core_matching.PayeeRule | None
     estimated: bool
+    option: core_matching.AmountMatch
 
 
 def _transfer_schedules(session: Session) -> dict[uuid.UUID, Schedule]:
@@ -899,6 +873,8 @@ def _as_instance(tx: Transaction, active: Mapping[uuid.UUID, Schedule]) -> _Inst
         return None
     outgoing, incoming = sorted(tx.postings, key=lambda p: Decimal(p.amount))
     schedule = active[tx.schedule_id]
+    option = matching.amount_match_rule(schedule)
+    assert option is not None  # it has a schedule
     return _Instance(
         expected_id=tx.id,
         schedule_id=tx.schedule_id,
@@ -907,9 +883,8 @@ def _as_instance(tx: Transaction, active: Mapping[uuid.UUID, Schedule]) -> _Inst
         amount=Decimal(incoming.amount),
         date=tx.date,
         estimated=schedule.amount_type == "estimated",
-        payee_rule=(schedule.payee_match, schedule.payee_match_text)
-        if schedule.payee_match != "automatic" and schedule.payee_match_text
-        else None,
+        payee_rule=matching.schedule_payee_rule(schedule),
+        option=option,
     )
 
 
@@ -954,11 +929,11 @@ def _vouching_instance(
     outgoing: Transaction,
     incoming: Transaction,
     days: int,
-    estimated_holds: Collection[uuid.UUID],
 ) -> _Instance | None:
     """The first instance that covers this pair, or None: the same two
-    accounts in the same direction, exactly the instance's amount, and both
-    legs inside the transfer window (``days``) of the instance's date.
+    accounts in the same direction, the instance's amount (for an estimated
+    one, any its amount option accepts), and both legs inside the transfer
+    window (``days``) of the instance's date.
 
     Like a transfer_link rule it replaces only the name-signal test (the
     pool, posted-only and unlink suppression still apply); unlike one it
@@ -974,14 +949,19 @@ def _vouching_instance(
             and instance.to_account_id == in_leg.account_id
             and (
                 instance.amount == amount
-                or (instance.estimated and instance.expected_id in estimated_holds)
+                or (
+                    instance.estimated
+                    and core_matching.within_tolerance(
+                        instance.option, instance.amount, amount - instance.amount
+                    )
+                )
             )
             and abs(instance.date - outgoing.date) <= window
             and abs(instance.date - incoming.date) <= window
             and (
                 instance.payee_rule is None
-                or matching.passes_payee_rule(*instance.payee_rule, outgoing)
-                or matching.passes_payee_rule(*instance.payee_rule, incoming)
+                or matching.passes_payee_rule(instance.payee_rule, outgoing)
+                or matching.passes_payee_rule(instance.payee_rule, incoming)
             )
         ):
             return instance
@@ -1779,9 +1759,6 @@ def _plan_merges(
             outgoing=outgoing,
             incoming=incoming,
             days=days,
-            estimated_holds={
-                holds[r.id].expected.id for r in (outgoing, incoming) if r.id in holds
-            },
         )
         if rule_id is not None:
             signal = f"rule:{rule_id}"
@@ -2912,15 +2889,16 @@ def entered_bank_offsets(
 
 
 def hand_made_unbacked(session: Session, rows: list[Transaction]) -> set[uuid.UUID]:
-    """The ids of the ``rows`` that are hand-made transfers no bank row backs
+    """The ids of the ``rows`` that are entered transfers no bank row backs
     (decision 230): live (expected, pending or posted, the current row of its
-    correction chain), made by a person or an agent, PLAIN (two real legs, no
+    correction chain), made by a person or an agent or entered from a
+    schedule (``entry_terms`` set), PLAIN (two real legs, no
     split), with no linked original and no converted bank line behind either
     side. Such a transfer is edited from either account and both legs move
     together: in place while expected or pending (``set_amount_in_place``),
     through the reviewed correction once posted (``historical_edits``). One
     answer for a register page, in a fixed number of queries, none when the
-    page holds no hand-made transfer. ``rows`` are loaded with their postings
+    page holds no such transfer. ``rows`` are loaded with their postings
     and accounts."""
     live = (core.Status.EXPECTED.value, core.Status.PENDING.value, core.Status.POSTED.value)
     made = [

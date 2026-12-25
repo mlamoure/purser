@@ -135,14 +135,20 @@ def attention_of(
     (``waiting``: ``due_entries.waiting_for_bank``) past the same window
     as an entry recorded after the fact, the entry match window plus 2 days
     (#1453, decision 398); one no bank row can come for (no bank feed) is
-    never listed."""
+    never listed.
+
+    A pending manual transfer (``matching._pending_transfer``) is an
+    Unmatched entry from the day after its date (#1609): it already counts
+    on both accounts, so its bank row is what is missing, not a payment."""
     if proposed or reminded(tx, today):
         return None
     if tx.entry_terms is not None:
         return UNMATCHED_ENTRY if waiting and entered_late(tx, today) else None
     if not hand_entries.is_late(tx, today):
         return None
-    return UNMATCHED_ENTRY if hand_entries.waits_for_the_bank(tx) else LATE_BILL
+    if hand_entries.waits_for_the_bank(tx) or matching._pending_transfer(tx):
+        return UNMATCHED_ENTRY
+    return LATE_BILL
 
 
 def entered_late(tx: Transaction, today: date_type) -> bool:
@@ -152,8 +158,11 @@ def entered_late(tx: Transaction, today: date_type) -> bool:
     return (today - tx.date).days > hand_entries.grace_days()
 
 
-def is_open(tx: Transaction) -> bool:
-    return due_entries.is_open(tx)
+def is_open(session: Session, tx: Transaction) -> bool:
+    """Open for the actions here: open for the matcher (``matching.is_open``,
+    a pending manual transfer with no bank row behind it included), and not
+    an occurrence its schedule entered, which only a bank row can match."""
+    return tx.entry_terms is None and matching.is_open(session, tx)
 
 
 def flow_of(tx: Transaction, leg: Posting | None) -> str:
@@ -169,6 +178,15 @@ def connected(tx: Transaction) -> bool:
     """Whether a bank's row can come for it: one of its accounts has a bank
     feed. With none, the person settles it by saying what was paid."""
     return any(p.account.connection_id is not None for p in matching._real_legs(tx))
+
+
+def refuse_bank_fed(tx: Transaction) -> None:
+    """Mark paid and Post refuse an entry one of whose accounts has a bank
+    feed (#1609): its bank row will come, and would count the money twice."""
+    if connected(tx):
+        raise LedgerError(
+            "one of this entry's accounts has a bank feed; find and link its payment instead"
+        )
 
 
 def one_time(schedule: Schedule | None) -> bool:
@@ -222,7 +240,7 @@ def resolution(session: Session, tx: Transaction) -> dict[str, Any] | None:
     schedule changed and released the slot) or ``changed`` (anything else,
     such as a match that was undone since: the open copy is listed in its
     place)."""
-    if is_open(tx) and tx.entry_terms is None:
+    if is_open(session, tx):
         return None
     if tx.status != core.Status.VOID.value:
         leg = matching.listed_leg(session, tx)
@@ -279,7 +297,7 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
     schedule = session.get(Schedule, tx.schedule_id) if tx.schedule_id else None
     leg = matching.listed_leg(session, tx)
     others = [p for p in matching._real_legs(tx) if leg is None or p.id != leg.id]
-    open_ = is_open(tx) and tx.entry_terms is None
+    open_ = is_open(session, tx)
     can_match = matching.is_open(session, tx)
     # An entered occurrence: only finding its bank row applies (#1453).
     entered = can_match and tx.entry_terms is not None
@@ -360,8 +378,8 @@ def candidates(session: Session, *, tx_id: uuid.UUID, days: int | None = None) -
     the same direction and currency, and for a transfer between compatible
     accounts: exactly the rows ``link`` can settle it against. Dated at most
     ``days`` from the row (default: the automatic window, ``automatic_days``;
-    at most ``SEARCH_MAX_DAYS``). A rejected proposal's row and a row that
-    fails the schedule's bank payee rule are listed too: both keep a row
+    at most ``SEARCH_MAX_DAYS``). A rejected proposal's row and a row without
+    the schedule's bank text are listed too: both keep a row
     from settling on its own, and neither binds a person's own choice.
 
     Ranked for a person to compare (``core.matching.search_rank``): a row of
@@ -393,7 +411,7 @@ def candidates(session: Session, *, tx_id: uuid.UUID, days: int | None = None) -
             ci = matching._match_input(row, leg.account_id)
             if ci is None or not core_matching.compatible(ei, ci):
                 continue
-            if payee_rule is not None and matching.passes_payee_rule(*payee_rule, row):
+            if payee_rule is not None and matching.passes_payee_rule(payee_rule, row):
                 ci = replace(ci, payee_agreed=True)
             rank = core_matching.search_rank(ei, ci, window_days=max(days, 1))
             if row.id in ranked and ranked[row.id][0] <= rank:
@@ -456,9 +474,7 @@ def _open(
             due_entries.lock_entry_accounts(session, candidate)
         due_entries.lock_schedule(session, candidate.schedule_id)
     tx = ledger_service.lock_transaction(session, tx_id)
-    open_for_action = (
-        matching.is_open(session, tx) if allow_entered else is_open(tx) and tx.entry_terms is None
-    )
+    open_for_action = matching.is_open(session, tx) if allow_entered else is_open(session, tx)
     if not open_for_action:
         found = resolution(session, tx)
         assert found is not None
@@ -502,14 +518,14 @@ def settle(
     request finds the row no longer open.
 
     Refused in words (422): a row on an account a bank feeds (its payment is
-    found and linked, or the bank's row would count it twice), a date after
-    the ledger day (it has not been paid yet), and an amount that would turn
-    a payment into a deposit or the reverse."""
+    found and linked, or the bank's row would count it twice), a planned
+    occurrence with a proposed match (decided first), a date after the
+    ledger day (it has not been paid yet), and an amount that would turn a
+    payment into a deposit or the reverse."""
     tx = _open(
         session, tx_id, token, "posting a transaction", edits_date=date is not None, enters=True
     )
-    if connected(tx):
-        raise LedgerError("this account has a bank feed; find and link its payment")
+    refuse_bank_fed(tx)
     if (date or tx.date) > clock.ledger_today():
         raise LedgerError("the actual payment date must be today or earlier")
     leg = matching.listed_leg(session, tx)
