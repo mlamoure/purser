@@ -372,8 +372,7 @@ def test_encryption_status_block(admin_client: TestClient, db_session: Session) 
     assert enc["canary_ok"] is True
     assert enc["key_fingerprint"] == crypto.key_fingerprint()
     assert enc["key_acknowledged_at"] is None
-    # 4 pre-#137 scopes + 6 narrative/keyed-hash entries.
-    assert len(enc["encrypted_scopes"]) == 10
+    assert enc["encrypted_scopes"]
 
     assert admin_client.post("/auth/encryption-key/ack").status_code == 200
     try:
@@ -383,3 +382,25 @@ def test_encryption_status_block(admin_client: TestClient, db_session: Session) 
         # the canary row is session-scoped shared state — leave it pristine
         db_session.execute(text("UPDATE encryption_canary SET key_acknowledged_at = NULL"))
         db_session.commit()
+
+
+def test_the_security_page_names_every_kind_of_secret_and_text(admin_client: TestClient) -> None:
+    """The kinds the page left out (#1598)."""
+    listed = " ".join(admin_client.get("/config").json()["encryption"]["encrypted_scopes"]).lower()
+    for word in ("plaid", "memos", "suggestions", "ask your agent", "certificate authority"):
+        assert word in listed, word
+    assert "keyed" in listed  # content hashes: not encrypted, but not plain either
+
+
+def test_every_encrypted_column_is_described() -> None:
+    """A new encrypted column fails here until the Security page says in plain
+    words what it holds: ``fernet_columns`` is the complete list (it is what
+    key rotation rewrites), read from the models."""
+    from purser.admin.rotate_key import fernet_columns
+    from purser.api.config import ENCRYPTED_COLUMNS
+
+    described = [column for columns in ENCRYPTED_COLUMNS.values() for column in columns]
+    assert len(described) == len(set(described)), "a column is described twice"
+    encrypted = {f"{table}.{column}" for table, column, _pk in fernet_columns()}
+    assert encrypted - set(described) == set(), "describe these in ENCRYPTED_COLUMNS"
+    assert set(described) - encrypted == set(), "these are not encrypted columns"

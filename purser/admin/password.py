@@ -1,20 +1,22 @@
-"""Changing and resetting passwords (issue #785, decision 164).
+"""Changing and resetting passwords (issues #785, #1556; decisions 164, 423).
 
-Three paths, one rule for the new password (``MIN_LENGTH``, as when a user is
-created), and none of them ever lets anyone but the person know it:
+Three paths, one rule for the new password (``MIN_LENGTH``, as at first-run
+setup), and none of them ever lets anyone but the person know it:
 
 - **Change.** A person signed in to the web app changes their own password,
   with the current one (``change``). Their other sign-ins end; the browser
-  they are using gets a fresh session in place of its old one. An
-  outstanding reset code is not touched.
-- **Reset code.** An administrator (Settings, Users) or whoever runs ``purser
+  they are using gets a fresh session in place of its old one.
+- **Reset.** An administrator (Settings, Users) or whoever runs ``purser
   reset-password`` on the host issues a one-time code for a user
   (``issue_reset``); the person enters their email, the code and a new
   password on Purser's reset page (``redeem``). The issuer learns a code, never
-  the password. Issuing ends the user's sign-ins; the current password keeps
-  working until the code is used, so a reset issued by mistake locks no one
-  out. Redeeming sets the password, ends every sign-in again and spends the
-  code.
+  the password. Issuing ends the user's sign-ins and their old password for
+  good, so the code is what gets them back in. A code that expired or got lost
+  is replaced by issuing another; there is nothing to cancel, since the old
+  password is gone either way. Redeeming sets the password, ends every sign-in
+  again and spends the code.
+- **New user.** ``create_user`` makes the account with no usable password and
+  the same kind of code, so whoever adds a person never knows their password.
 - API tokens survive every path. They are separate credentials, each listed
   with its own revoke on Settings, Agents & API; a changed or forgotten
   password is no sign that one leaked, and ending them would cut off the
@@ -53,8 +55,8 @@ from purser import audit
 from purser.admin import grants, security, service, setup_code
 from purser.models import ApiToken, OAuthGrant, PasswordReset, User
 
-# The rule a new password meets, the same as when a user is created
-# (``SetupRequest`` and ``UserCreate``).
+# The rule a new password meets, the same as at first-run setup
+# (``SetupRequest``).
 MIN_LENGTH = 8
 
 # How long a code works. An administrator may hand it over later in the day;
@@ -69,20 +71,16 @@ SSO_ONLY = (
     "{email} signs in only through SSO and has no Purser password, so there is nothing to "
     "reset. Fix the sign-in at the identity provider."
 )
-OWN_ACCOUNT = "Use Change password (Settings, Agents & API, Sign-ins) for your own account."
+OWN_ACCOUNT = "Use Change password (Settings, Your account) for your own account."
 HOST_CODE = (
     "A reset of {email} was started on the server Purser runs on (purser reset-password), "
-    "so it is finished or withdrawn there: the person uses that code, or whoever runs Purser "
-    "withdraws it with purser reset-password {email} --cancel. It lapses within an hour."
-)
-OWN_CODE = (
-    "A reset code for your own account cannot be withdrawn from that account: another "
-    "administrator can withdraw it, or it lapses."
+    "so only the server can replace its code: the person uses that code, or whoever runs "
+    "Purser runs the command again. The code lapses within an hour."
 )
 # One answer for every refused code: a wrong email, a wrong, used or expired
 # code. Nothing in it says which.
 REFUSED = (
-    "That email and reset code do not match an outstanding reset, or the code has expired. "
+    "That email and code do not match, or the code was used, replaced or has expired. "
     "Ask an administrator for a new code, or run purser reset-password on the host."
 )
 WRONG_CURRENT = "The current password is not right."
@@ -103,8 +101,8 @@ class SessionEnded(PasswordError):
 
 
 class HostCodeOutstanding(PasswordError):
-    """An administrator tried to withdraw or replace a code the host command
-    issued, which is still outstanding: only the host ends it (#870)."""
+    """An administrator tried to replace a code the host command issued, which
+    is still outstanding: only the host replaces it (#870)."""
 
 
 class PasswordSuperseded(PasswordError):
@@ -210,10 +208,10 @@ def change(
     Every session ends. Return the count of other sessions ended and, for
     a browser only, the replacement cookie. An app must sign in again.
 
-    An outstanding reset code is left alone: it stays valid until it is used,
-    withdrawn or expires. The current password keeps working until a code is
-    redeemed (by design), so whoever knows it must not be able to kill a
-    reset an administrator or the host command started."""
+    It meets no outstanding reset code, since issuing one replaced the hash
+    this change would have to verify. The one exception lasts at most 24
+    hours after the upgrade that brought #1556: a code issued before it left
+    the old password working, and stays valid after a change."""
     new_hash = _new_hash(new_password)
     locked = service.lock_password_hash(session, user.id, for_write=True)
     session.refresh(token)  # a fresh read, after the lock
@@ -279,29 +277,67 @@ def record_change_refused(
 def issue_reset(
     session: Session, *, user: User, via: str, actor_token_id: uuid.UUID | None
 ) -> IssuedReset:
-    """Issue a one-time reset code for ``user``, replacing any outstanding one.
+    """Reset a user's password: end the old one and issue a one-time code to
+    choose a new one with, replacing any outstanding code.
 
     ``via`` is ``admin`` (an administrator's session, ``actor_token_id``) or
     ``host`` (``purser reset-password``, unattributed: whoever controls the
-    host controls the installation). Ends the user's sessions now; the
-    current password keeps working until the code is used. Refuses a user
-    without a password (SSO only). The caller commits and shows the code.
+    host controls the installation). In the caller's one transaction the
+    user's sessions end and their password hash becomes that of a discarded
+    secret (``security.unusable_password_hash``), so the old password is
+    refused like any wrong one while the account still counts as one with a
+    password and can be issued another code. Refuses a user without a
+    password (SSO only). The caller commits and shows the code.
 
-    Locks the user's row first (``service.lock_password_hash``): sessions are
-    ended under it, so a sign-in finishing at the same moment either commits
-    first and is ended here, or commits after this and is a sign-in with the
-    password that, by design, still works.
+    The replacement is hashed first, then the user's row is locked
+    (``service.lock_password_hash``): a sign-in finishing at the same moment
+    either commits first and is ended here, or waits, finds the hash it
+    verified gone and is refused.
 
     An administrator (``via="admin"``) cannot replace an outstanding code the
     host issued (``HostCodeOutstanding``, #870): the host is where recovery
-    is rooted, and someone who knows an administrator's old password could
-    otherwise make a second administrator and use it to replace the owner's
-    code with one it redeems itself. The host replaces any code."""
+    is rooted, and an administrator someone else made could otherwise replace
+    the owner's code with one it redeems itself. The host replaces any code."""
+    unusable = security.unusable_password_hash()
     locked = service.lock_password_hash(session, user.id, for_write=True)
     if locked is None or not locked.password_hash:
         raise PasswordError(SSO_ONLY.format(email=user.email))
     if via == "admin" and _host_code_outstanding(session, user.id):
         raise HostCodeOutstanding(HOST_CODE.format(email=user.email))
+    user.password_hash = unusable
+    return _issue_code(session, user=user, via=via, actor_token_id=actor_token_id)
+
+
+def create_user(
+    session: Session,
+    *,
+    email: str,
+    display_name: str | None,
+    role: str,
+    actor_token_id: uuid.UUID,
+) -> tuple[User, IssuedReset]:
+    """Add a person who chooses their own password (#1556): the account, with
+    no usable password, and the one-time code to set one with, valid as long
+    as one an administrator issues. Audits ``user.create`` and
+    ``user.password_reset_issued``. The caller commits and shows the code."""
+    unusable = security.unusable_password_hash()
+    user = service.create_user(
+        session,
+        email=email,
+        password=None,
+        display_name=display_name,
+        role=role,
+        actor_token_id=actor_token_id,
+    )
+    user.password_hash = unusable
+    return user, _issue_code(session, user=user, via="admin", actor_token_id=actor_token_id)
+
+
+def _issue_code(
+    session: Session, *, user: User, via: str, actor_token_id: uuid.UUID | None
+) -> IssuedReset:
+    """Store a new code for ``user``, end their sessions and audit it. The
+    caller has made the password unusable."""
     code = setup_code.generate()
     expires_at = datetime.now(UTC) + RESET_TTL[via]
     values: dict[str, object] = {
@@ -341,55 +377,17 @@ def issue_reset(
     return IssuedReset(code=code, expires_at=expires_at, sessions_ended=ended)
 
 
-def cancel_reset(
-    session: Session, *, user: User, actor_token_id: uuid.UUID | None, via: str = "admin"
-) -> bool:
-    """Withdraw a user's outstanding code; ``False`` when there was none.
-
-    ``via`` is ``admin`` (an administrator's session) or ``host``
-    (``purser reset-password --cancel``). An administrator cannot withdraw an
-    outstanding code the host issued (``HostCodeOutstanding``, #870); an
-    expired one is inert and goes like any other. The one ``DELETE`` decides:
-    a host code issued while it waits is re-checked against its condition
-    and stays."""
-    stmt = delete(PasswordReset).where(PasswordReset.user_id == user.id)
-    if via == "admin":
-        stmt = stmt.where(
-            or_(
-                PasswordReset.issued_via != "host",
-                PasswordReset.expires_at <= datetime.now(UTC),
-            )
-        )
-    if not session.execute(stmt).rowcount:  # type: ignore[attr-defined]
-        if via == "admin" and _host_code_outstanding(session, user.id):
-            raise HostCodeOutstanding(HOST_CODE.format(email=user.email))
-        return False
-    after: dict[str, object] | None = None
-    if via == "host":
-        after = {"via": "host", "command": "purser reset-password --cancel"}
-    audit.record(
-        session,
-        actor_token_id=actor_token_id,
-        action="user.password_reset_cancelled",
-        entity_type="user",
-        entity_id=user.id,
-        after=after,
-    )
-    return True
-
-
-def pending_resets(session: Session) -> dict[uuid.UUID, datetime]:
-    """Each user's outstanding, unexpired code: when it lapses."""
-    now = datetime.now(UTC)
-    rows = session.execute(
-        select(PasswordReset.user_id, PasswordReset.expires_at).where(
-            PasswordReset.expires_at > now
-        )
-    )
+def unused_resets(session: Session) -> dict[uuid.UUID, datetime]:
+    """Each user's code nobody has used yet: when it lapses, or lapsed. A
+    lapsed one counts too, since the password it replaced is gone and only a
+    new code gets the person in."""
+    rows = session.execute(select(PasswordReset.user_id, PasswordReset.expires_at))
     return {user_id: expires_at for user_id, expires_at in rows}
 
 
-def redeem(session: Session, *, email: str, code: str, new_password: str) -> User | None:
+def redeem(
+    session: Session, *, email: str, code: str, new_password: str, browser_cookie: str | None = None
+) -> User | None:
     """Spend a reset code: the user whose new password is now set, or ``None``.
 
     Every refusal looks the same from outside: one query (the email's
@@ -399,18 +397,24 @@ def redeem(session: Session, *, email: str, code: str, new_password: str) -> Use
     of the user ends and ``user.password_reset`` is audited. The caller
     commits.
 
+    ``browser_cookie`` is the session cookie the request carried, if any. The
+    browser is about to hold the code's account instead, so that sign-in ends
+    too, whoever's it is (``token.revoke``, as signing out does): another tab
+    would otherwise go on showing the previous account while its writes go out
+    as this one. Only a session ends this way, never an API token, and only
+    when the code was right.
+
     The code is spent by one ``DELETE ... WHERE`` its digest still matches
     and it has not expired, ``RETURNING`` the row. The statement locks the
     row: of two redemptions racing with one code the second waits, finds the
-    row gone and is refused, and a code withdrawn or replaced while a
-    redemption runs cannot set the password either. Nothing changes unless
+    row gone and is refused, and a code replaced while a redemption runs
+    cannot set the password either. Nothing changes unless
     that statement returns a row.
 
     Before it, the user's row is locked (``service.lock_password_hash``; the
     user's row before its reset row, the order issuing takes them in), so a
-    sign-in or a change that verified the old password while this runs is
-    refused or ended, never left with a session or allowed to write its own
-    hash over this one (#870)."""
+    sign-in that verified an earlier password while this runs is refused,
+    never left with a session (#870)."""
     found = session.execute(
         select(PasswordReset.user_id, PasswordReset.code_hash).where(
             PasswordReset.user_id.in_(select(User.id).where(service.email_matches(email)))
@@ -447,6 +451,11 @@ def redeem(session: Session, *, email: str, code: str, new_password: str) -> Use
         entity_id=user.id,
         after={"issued_via": spent, "sessions_ended": ended},
     )
+    previous = (
+        service.authenticate_token(session, browser_cookie, touch=False) if browser_cookie else None
+    )
+    if previous is not None and previous.kind == "session":
+        service.revoke_token(session, token=previous, actor_token_id=previous.id)
     return user
 
 
@@ -470,11 +479,10 @@ def record_reset_refused(
 # --------------------------------------------------------------------------
 
 
-def reset_password_command(email: str, *, cancel: bool = False) -> int:
+def reset_password_command(email: str) -> int:
     """``purser reset-password EMAIL``: issue a host reset code and print it
-    with where to use it. Returns the exit status. With ``cancel``
-    (``--cancel``), withdraw the account's outstanding code instead, whoever
-    issued it: the only way to end a host-issued code before it lapses.
+    with where to use it. Returns the exit status. Run again, it replaces the
+    account's outstanding code, whoever issued it.
 
     Written with ``typer.echo`` to this command's own output, never through
     the logger: under ``docker compose exec`` or ``kubectl exec`` that output
@@ -501,15 +509,6 @@ def reset_password_command(email: str, *, cancel: bool = False) -> int:
                 for address, role in with_password:
                     typer.echo(f"  {address} ({role})", err=True)
             return 1
-        if cancel:
-            if not cancel_reset(session, user=user, actor_token_id=None, via="host"):
-                typer.echo(f"No reset code is outstanding for {user.email}.")
-                return 0
-            session.commit()
-            typer.echo(
-                f"Withdrew the reset code for {user.email}. The current password keeps working."
-            )
-            return 0
         try:
             issued = issue_reset(session, user=user, via="host", actor_token_id=None)
         except PasswordError as exc:
@@ -526,7 +525,7 @@ def reset_password_command(email: str, *, cancel: bool = False) -> int:
         "minutes."
     )
     typer.echo(
-        f"Signed out {issued.sessions_ended} browser session(s). The current password works "
-        "until the code is used; API tokens keep working."
+        f"The old password no longer works, and {issued.sessions_ended} signed-in device(s) "
+        "were signed out. API tokens keep working."
     )
     return 0

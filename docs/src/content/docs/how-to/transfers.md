@@ -12,7 +12,7 @@ single interest/fee posting (see
 [Confirm a split loan payment](../../how-to/transfers/#confirm-a-split-loan-payment)).
 
 If you have already split a bank row, its individual lines stay with the split.
-To settle an account line against a bank row, use **Merge** on the split entry.
+To match an account line to a bank row, use **Merge** on the split entry.
 
 ## Deterministic auto-linking
 
@@ -91,12 +91,12 @@ accounts, with the released side uncleared. Use Void if the transfer did
 not happen.
 
 When the occurrence is still planned and its other account has no bank
-feed, the fed account's bank row settles it by becoming the transfer: the
+feed, the fed account's bank row matches it by becoming the transfer: the
 row moves the money to the account without a feed, at the bank's amount, so
 both balances change. Undoing that match gives the bank row its earlier
 category back and the occurrence is planned again; if a row on the other
 account was joined to the transfer since, unlink it first. A bank row whose
-category you chose yourself is proposed rather than settled on its own;
+category you chose yourself is proposed rather than matched on its own;
 accepting the proposal makes it the transfer.
 
 While the occurrence is still planned, the
@@ -117,14 +117,17 @@ when only the amount and date agree, matched outright when the description
 agrees too. That leg stays linkable: a bank row matched to an expected
 transfer still pairs with a row on that transfer's other account (never with
 anything else), so the pair links whichever side posts first. Either way the
-instance ends up **settled once, by the merged transfer**: a confirmed match
+instance ends up **matched once, to the merged transfer**: a confirmed match
 moves onto the merge, a proposal is replaced by an automatic match on it, and
 an instance that was still open is matched to the merge at link time. The
 merged transfer is then matched, so no other expectation can claim it. A bank
 row matched to an ordinary bill is never pulled into a transfer this way.
 
-When an estimated instance is off — the card statement says 8,347.00, not the
-balance the schedule estimated — override the instance to the statement amount
+An estimated instance links any two bank rows whose amount its
+[amount match](../../how-to/schedules-and-bills/#how-much-the-amount-may-differ)
+allows (any amount, unless you set a limit). When a fixed instance, or one with a
+limit, is off (the card statement says 8,347.00, not the amount on the
+schedule), override the instance to the statement amount
 ([Rules and instances](../../how-to/schedules-and-bills/#rules-and-instances)). Both
 of its legs move, and an instance at exactly the bank's amount is a signal
 again, so the payment links when its bank rows arrive.
@@ -251,9 +254,11 @@ automatically. **Recommend** leaves it for you to approve. When a row has
 two fits in the window, the Purser UI offers both. A rule can
 still record the other side on an account with no feed.
 
-Before a scheduled payment enters the register, its first bank row can wait
-for the second. If more than one schedule fits, review the match proposal.
-After entry, each bank row can clear its side independently. Under
+A scheduled payment between two accounts with bank feeds matches the
+first bank row that fits the schedule, from either account, before or after
+it enters the register; the other bank's row joins it when it arrives (see
+[Schedules and bills](../schedules-and-bills/)). If more than one schedule
+fits, review the match proposal. Under
 **Recommend**, when both banks have reported a scheduled payment that was
 already entered, the two bank rows are one card: accepting it records both
 as that payment, once on each account.
@@ -321,7 +326,7 @@ own from now on: **Link as transfer** (the register, an inbox card, Needs
 attention), **Transfer to X** when it pairs with a row X already has,
 **Match to the split entry** on a split's card, and a merge of one split
 entry with one bank row (a merge of several offers no rule: those are never
-settled on their own).
+matched on their own).
 Before you link, the dialog shows the `transfer_link` rule it would make, as
 a sentence: the two accounts (in either direction), the payee on the rows,
 the window the pair needed, and the pair's date as its start. Tick **Link
@@ -478,8 +483,7 @@ this way: unlink them so their bank rows come back as separate transactions.
 ## Edit a transfer you entered yourself
 
 A transfer you or an agent typed, with no bank row behind either side, can be
-edited from either account's register: its amount, date, payee and
-description. Both sides change together, so the two registers never disagree.
+edited from either account's register: its amount, date and payee. Both sides change together, so the two registers never disagree.
 In the register, choose **More actions → Edit transaction…** on the row. While
 the transfer is expected or pending a small form changes it in place (the
 amount is this account's side, negative for money out); once it is posted the
@@ -490,7 +494,7 @@ the row (`GET /transactions`, `GET /transactions/{id}`).
 
 - **Expected or pending**: `PATCH /transactions/{id}`, with `account` naming
   the side an `amount` is for. The row changes in place. The MCP tool
-  `update_transaction` does the same for the amount, payee and description.
+  `update_transaction` does the same for the amount and payee.
 - **Posted**: a posted row is never changed in place, so the edit is a
   reviewed correction. Send the change to
   `POST /transactions/{id}/edit-preview`, again with `account` naming the side
@@ -500,8 +504,7 @@ the row (`GET /transactions`, `GET /transactions/{id}`).
   a fresh UUID `retry_key`. Purser writes a reversal of the transfer and a
   replacement between the same two accounts; the answer names the replacement
   and an `edit_id`, and `POST /transactions/edits/{edit_id}/undo` takes the
-  edit back. A changed payee or description alone needs no preview: `PATCH`
-  takes it.
+  edit back. A changed payee alone needs no preview: `PATCH` takes it.
 
 For example, a 100.00 transfer from checking to savings that should have been
 125.00, corrected from the savings side:
@@ -545,9 +548,9 @@ the row is another register line, not the bank's copy of the transfer.
 **Unlink** undoes a link —
 the merged transfer splits back into its one-sided originals (with their
 content hashes moved onto the resurrected rows) and a `transfer.unlinked`
-event fires. If the transfer settled an expectation, such as a scheduled
-transfer's instance, that settlement goes with it: the instance is due again
-in its slot and the next matching run decides what settles it — it is never
+event fires. If the transfer matched an expectation, such as a scheduled
+transfer's instance, that match goes with it: the instance is due again
+in its slot and the next matching run decides what matches it — it is never
 brought back as a posted copy. A pair you explicitly unlinked is suppressed
 from the **auto** paths only, and from the candidate list; an explicit confirm
 or convert can always relink it. The resurrected rows are your bank rows

@@ -82,7 +82,9 @@ describe("What if I sell (#1347)", () => {
     renderWithProviders(<SellEstimateDialog scope={{}} onClose={() => {}} />);
     const dialog = await screen.findByRole("dialog", { name: "What if I sell" });
     expect(await within(dialog).findByRole("button", { name: "VTI · Index Brokerage" })).toHaveAttribute("aria-pressed", "true");
-    expect(await within(dialog).findByLabelText("Shares")).toHaveValue("20");
+    // The field is there at once; the first answer fills it.
+    const shares = await within(dialog).findByLabelText("Shares");
+    await vi.waitFor(() => expect(shares).toHaveValue("20"));
     const tiles = await within(dialog).findByRole("region", { name: "Estimate" });
     expect(tiles).toHaveTextContent("Proceeds$450.00at $30.00 a share");
     expect(tiles).toHaveTextContent("Short-term gain+$50.00");

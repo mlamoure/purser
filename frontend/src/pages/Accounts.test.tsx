@@ -74,6 +74,20 @@ describe("Accounts page (#542)", () => {
     expect(rows[4]).toContain("Example IRA");
   });
 
+  it("lists a group's favorites first, each with its star (#1580)", async () => {
+    mockApi({
+      "GET /accounts": ok([
+        accountOut({ id: "a-1", name: "Bills", path: "assets.bills" }),
+        accountOut({ id: "a-2", name: "Vacation", path: "assets.vacation", favorite_at: "2026-12-24T12:00:00Z" }),
+      ]),
+    });
+    renderWithProviders(<Accounts />);
+    const group = await screen.findByRole("rowgroup", { name: "Banking" });
+    expect(within(group).getAllByRole("link").map((l) => l.textContent)).toEqual(["Vacation", "Bills"]);
+    const star = within(group).getByText("Favorite,");
+    expect(star.closest("tr")).toBe(screen.getByRole("link", { name: "Vacation" }).closest("tr"));
+  });
+
   it("loads hidden and closed accounts only when asked, and badges them", async () => {
     mockApi({
       "GET /accounts": (init) => {

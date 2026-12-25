@@ -57,7 +57,8 @@ def _pay(harness: FeedHarness, how: str) -> None:
         }
     else:
         body = {
-            "name": "EXAMPLE MORTGAGE",
+            "name": "Example mortgage",
+            "payee": "EXAMPLE MORTGAGE",
             "account": CHECKING,
             "counterparty_account": LOAN,
             "amount": "-900.00",

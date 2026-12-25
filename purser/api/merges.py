@@ -101,7 +101,7 @@ class MergeRowOut(BaseModel):
 
 class MergeOut(BaseModel):
     """A merge (or, with `dry_run`, what it would be): the account, the
-    entries it settles, the rows that are its record and the record's date
+    entries it covers, the rows that are its record and the record's date
     (the latest row's). `kind` is `feed_rows`, or `kept` for entries kept
     as they are."""
 
@@ -166,7 +166,7 @@ class UndoneOut(BaseModel):
 
 class SplitEntriesOut(BaseModel):
     """One destination account's waiting split entries, the bank rows that
-    could settle them (for a merge made by hand) and the combinations the
+    could match them (for a merge made by hand) and the combinations the
     evidence supports (decision 227)."""
 
     account_id: uuid.UUID
@@ -234,14 +234,14 @@ _MERGE_RECEIPT: dict[int | str, dict[str, Any]] = {
 
 @router.post("", response_model=MergeOut, responses=_MERGE_RECEIPT)
 def create_merge(body: MergeIn, token: WriteToken, session: DbSession) -> MergeOut | Response:
-    """Settle split entries with the destination's bank rows (decision 185):
+    """Merge split entries with the destination's bank rows (decision 185):
     the rows become the record in the destination's register, on the
     bank's dates; the entries leave it and are listed on the record. The
     entries and the rows sum exactly the same. Several entries for one row
     (a paycheck and a bonus check paid the same day, one plan contribution)
-    is always this explicit call; one entry for one row is usually settled
+    is always this explicit call; one entry for one row is usually matched
     by the matcher. `dry_run` checks everything and writes nothing. With
-    `create_rule` it also creates the transfer_link rule that settles entries
+    `create_rule` it also creates the transfer_link rule that matches entries
     like these on its own from now on (decision 241)."""
     from purser import link_rules
 
@@ -326,7 +326,7 @@ def unmerge(
 ) -> MergeOut | Response:
     """Undo a merge exactly: each row gets its category back and each split
     entry is back on the account, waiting again. A one-to-one match undone
-    is remembered, so it is never settled automatically again. A kept
+    is remembered, so it is never matched automatically again. A kept
     record simply ends."""
     can_read = _merge_readback(token, dry_run=dry_run)
     try:
@@ -375,7 +375,7 @@ def split_entries(
     ] = None,
 ) -> list[SplitEntriesOut]:
     """Every waiting split entry per destination account, with the bank rows
-    that could settle them: what the Merge action in a register offers.
+    that could match them: what the Merge action in a register offers.
     `combinations` are the merges the evidence supports (one bank row, two
     or more entries inside its row window, the same total exactly): Needs
     attention lists an account only when it has one, or a merge the bank's

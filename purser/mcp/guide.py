@@ -8,8 +8,11 @@ CONVENTIONS = """\
 ## Conventions
 
 - Amounts are decimal strings; negative = money out of the account.
-- Transaction lifecycle: expected -> pending -> posted -> void. Posted rows
-  are immutable; corrections become linked reversal+replacement pairs.
+- Transaction lifecycle: expected -> pending -> posted. An expected or pending
+  row that is skipped, voided or taken over by its bank row becomes void, and
+  so does a row joined into a transfer. Posted rows are immutable: a
+  correction, or voiding one, adds a linked reversal+replacement pair and the
+  original stays posted.
 - Manual transactions and scheduled bills and income on one account count
   as pending from their date. When a bank row matches, it takes over from
   the pending transaction. An exact amount match applies a manual transaction's
@@ -17,11 +20,10 @@ CONVENTIONS = """\
   category.
 - A bank row that should not count at all (the bank delivered one charge
   twice, or lists a row only for information) is voided:
-  void_transaction(transaction_id, reason="duplicate", duplicate_of=<the row
-  it repeats>), reason="information_only", or reason="other" with a note. A
-  posted row is corrected to zero and no sync brings it back; restore=true
-  undoes it. A real row in the wrong category is recategorized instead, and
-  a balance gap with no wrong row is a reconciliation, never a void.
+  void_transaction(transaction_id), with a note if it helps. A posted row is
+  corrected to zero and no sync brings it back; restore=true undoes it. A
+  real row in the wrong category is recategorized instead, and a balance gap
+  with no wrong row is a reconciliation, never a void.
 - Writes take the write scope, and you act with the user's authority:
   write directly when carrying out the user's request. When acting on your
   own initiative (a pattern you noticed, a rule you think would help),
@@ -72,8 +74,8 @@ CONVENTIONS = """\
   update_occurrence_certainty changes only the dimensions supplied for that one
   occurrence: state, source, as_of, note, optional value. History cannot confirm
   an obligation; a statement confirms only what it establishes. Confirmation
-  never posts cash or confirms future cycles. A certain match settles on its
-  own unless the household chose Recommend in Settings (then every match waits
+  never posts cash or confirms future cycles. A certain match is automatic
+  unless the household chose Recommend in Settings (then every match waits
   as a card). A match waits for review when it is ambiguous, or when the
   amount is one the schedule's amount_match does not cover
   (update_schedule: exact, within an amount or percent, any; set it only when
@@ -189,7 +191,7 @@ CONVENTIONS = """\
 - Splits (Quicken style): split_transaction spreads one bank row over
   category lines and [account] lines that add up to the row's amount (a
   paycheck: gross, taxes, [401k]). An [account] line is a split entry: it
-  counts on that account at once, until the account's own bank row settles
+  counts on that account at once, until the account's own bank row matches
   it; then the row is the record there, on the bank's date. One exact row
   for one entry is matched by Purser itself when certain (whats_new
   splits_backed), else a kind='split_backing' suggestion asks. One row for

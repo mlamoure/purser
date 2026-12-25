@@ -1002,7 +1002,7 @@ def accept_card(session: Session, card: Suggestion, *, token: ApiToken) -> Trans
             session, card, actor_token_id=token.id, reason="no_longer_eligible"
         )
         raise suggestions_service.SuggestionWithdrawn(
-            "this row no longer fits the split entry — the entry was settled or changed, or a "
+            "this row no longer fits the split entry — the entry was matched or changed, or a "
             "row was linked, matched, corrected or voided; the suggestion is withdrawn"
         )
     try:
@@ -1175,7 +1175,7 @@ def undo_card(session: Session, card: Suggestion, *, token: ApiToken) -> Suggest
         record = _merge_of_card(session, card)
         if record is None:
             raise suggestions_service.SuggestionError(
-                "these rows no longer settle that split entry; nothing to undo"
+                "these rows are no longer matched to that split entry; nothing to undo"
             )
         try:
             merges.unmerge(session, merge_id=record.id, token=token, reason=merges.REASON_UNDO)

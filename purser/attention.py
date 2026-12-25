@@ -114,7 +114,7 @@ LEVELS: tuple[Level, ...] = (
         "done",
         "Done for you",
         False,
-        "Settled for you. Nothing to decide; send one to review if it looks wrong.",
+        "Matched for you. Nothing to decide; send one to review if it looks wrong.",
     ),
 )
 LEVEL_KEYS = tuple(level.key for level in LEVELS)
@@ -252,8 +252,7 @@ TYPES: tuple[AttentionType, ...] = (
         "confirmed_automatically",
         "Confirmed automatically",
         "done",
-        "Settled by a schedule's rule, or matched to its split entry, in the last 7 days. "
-        "Nothing to decide.",
+        "Matched by a schedule's rule, or to a split entry, in the last 7 days. Nothing to decide.",
         source=AUTO_CONFIRMED,
     ),
 )

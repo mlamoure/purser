@@ -2,6 +2,8 @@
 
 import uuid
 from collections import defaultdict
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import date as date_type
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -33,6 +35,7 @@ from purser.db import id_in, id_not_in
 from purser.ledger.accounts import CATEGORY_TYPES, resolve_account
 from purser.ledger.errors import LedgerError, NotFoundError, check_path
 from purser.ledger.reporting import PostingAccountFilters, category_legs
+from purser.ledger.tx_sort import RegisterOrder, SortDirection, SortKey, register_order
 from purser.lineage import chain_head_clause
 from purser.models import Account, Payee, Posting, Transaction, TransactionMemo
 
@@ -68,7 +71,18 @@ def get_transaction(session: Session, tx_id: uuid.UUID) -> Transaction:
     return tx
 
 
-def search_transactions(
+@dataclass(frozen=True)
+class _Selected:
+    """The rows a register filter selects, but for its text clauses, which
+    SQL cannot match: the caller does, with ``store`` when it is ready."""
+
+    stmt: Select[Transaction]
+    text: tuple[search_query.Text, ...]
+    store: "SearchText | None"
+    perspective: Account | None
+
+
+def _selected(
     session: Session,
     *,
     account_ref: str | None = None,
@@ -81,21 +95,12 @@ def search_transactions(
     needs_review: bool | None = None,
     include_voided: bool = False,
     posting_accounts: PostingAccountFilters | None = None,
-    limit: int = 50,
-    offset: int = 0,
     today: date_type | None = None,
     snapshot_read: bool = False,
     text_store: SearchText | None = None,
-    with_total: bool = True,
-) -> tuple[list[Transaction], int | None]:
-    """Flat view: reversal chains collapsed, void hidden, and the zero head
-    of a live void hidden too (it moves nothing, decision 174) unless
-    ``include_voided``.
-
-    ``q`` is the search grammar (``core.search_query``, decision 135): its
-    structured clauses AND with the explicit parameters in SQL, and its text
-    clauses are matched against the decrypted payee, description and memos —
-    in memory when the search text cache is ready, row by row otherwise."""
+) -> _Selected | None:
+    """The one reading of the register's filters: the list and the totals of
+    a selection (#1590) both build on it. None selects nothing."""
     today = today if today is not None else clock.ledger_today()
     all_activity = set(statuses or ()) == {"pending", "posted", UNMATCHED}
     query = None
@@ -105,17 +110,17 @@ def search_transactions(
         except search_query.QueryError as exc:
             raise LedgerError(str(exc)) from None
         if query.never:
-            return [], 0
+            return None
         if query.statuses is not None:
             wanted = set(statuses) & query.statuses if statuses else query.statuses
             if not wanted:
-                return [], 0
+                return None
             statuses = sorted(wanted)
         start = _later(start, query.start)
         end = _earlier(end, query.end)
         if query.needs_review is not None:
             if needs_review is not None and needs_review != query.needs_review:
-                return [], 0
+                return None
             needs_review = query.needs_review
 
     perspective: Account | None = None
@@ -213,30 +218,100 @@ def search_transactions(
 
         store = text_store if snapshot_read else textcache.ready()
         stmt = _structured(session, stmt, query, perspective, store)
+    return _Selected(stmt, query.text if query is not None else (), store, perspective)
+
+
+def search_transactions(
+    session: Session,
+    *,
+    account_ref: str | None = None,
+    category_subtree: str | None = None,
+    payee: str | None = None,
+    q: str | None = None,
+    start: date_type | None = None,
+    end: date_type | None = None,
+    statuses: list[str] | None = None,
+    needs_review: bool | None = None,
+    include_voided: bool = False,
+    posting_accounts: PostingAccountFilters | None = None,
+    limit: int = 50,
+    offset: int = 0,
+    today: date_type | None = None,
+    snapshot_read: bool = False,
+    text_store: SearchText | None = None,
+    with_total: bool = True,
+    sort: SortKey = "date",
+    direction: SortDirection = "desc",
+    after: balances.RegisterPosition | None = None,
+) -> tuple[list[Transaction], int | None]:
+    """Flat view: reversal chains collapsed, void hidden, and the zero head
+    of a live void hidden too (it moves nothing, decision 174) unless
+    ``include_voided``.
+
+    ``q`` is the search grammar (``core.search_query``, decision 135): its
+    structured clauses AND with the explicit parameters in SQL, and its text
+    clauses are matched against the decrypted payee, description and memos —
+    in memory when the search text cache is ready, row by row otherwise.
+
+    ``after`` keeps only the rows that follow that place in the register's
+    order (#1434): the rows an offset would have to read and drop are never
+    read. A total then counts the rows that follow.
+
+    ``sort`` and ``direction`` order the rows (``tx_sort``); which rows are
+    selected, their total and each row's stored balance do not change. A place
+    is one in the default order, so ``after`` is refused under any other."""
+    today = today if today is not None else clock.ledger_today()
+    if after is not None and (sort, direction) != ("date", "desc"):
+        raise LedgerError(
+            "after pages the default order only (sort=date, direction=desc); "
+            "use offset with another sort"
+        )
+    selected = _selected(
+        session,
+        account_ref=account_ref,
+        category_subtree=category_subtree,
+        payee=payee,
+        q=q,
+        start=start,
+        end=end,
+        statuses=statuses,
+        needs_review=needs_review,
+        include_voided=include_voided,
+        posting_accounts=posting_accounts,
+        today=today,
+        snapshot_read=snapshot_read,
+        text_store=text_store,
+    )
+    if selected is None:
+        return [], 0
+    stmt, store = selected.stmt, selected.store
+    if after is not None:
+        stmt = stmt.where(balances.after_position(Transaction, after))
 
     # The balance total order (decision 37), newest first — from the same
     # place the stored running sum takes it, so page order and the Balance
     # column can never disagree. id is the final tiebreak: created_at is
     # transaction_timestamp, identical across an import batch.
-    ordered = stmt.order_by(*balances.transaction_order_desc(Transaction))
+    order = register_order(session, sort, direction, perspective=selected.perspective, today=today)
+    ordered = order.apply(stmt, Transaction)
 
-    if query is not None and query.text:
+    if selected.text:
         # Descriptions, memos and payee names are encrypted (decision 36):
         # SQL cannot match them.
         if store is not None:
             # Cache first: the in-memory text gives the matching ids (or,
             # with only exclusions, the ids to leave out); SQL keeps every
             # other filter, the order, the exact total and the page.
-            ids, excluded = store.match(session, query.text)
+            ids, excluded = store.match(session, selected.text)
             if ids is not None:
-                return _page_of(session, stmt, ids, limit, offset)
+                return _page_of(session, stmt, ids, limit, offset, order)
             stmt = _without(stmt, excluded)
-            ordered = stmt.order_by(*balances.transaction_order_desc(Transaction))
+            ordered = order.apply(stmt, Transaction)
         else:
             # Cold path, until the cache is built (and in processes that
             # never build one), in two phases (#141): stream the narrowed,
             # ordered set's text, match it, then load the page's rows.
-            return _cold_page(session, ordered, query.text, limit, offset)
+            return _cold_page(session, ordered, selected.text, limit, offset)
 
     # ``with_total=False`` (a register page that does not show the count,
     # #1434) skips the COUNT: on a 50,000-row account it was most of the read.
@@ -247,6 +322,12 @@ def search_transactions(
         if with_total
         else None
     )
+    if not order.is_default:
+        # Sort ids, not whole rows, then load the page.
+        page_ids = session.scalars(
+            ordered.with_only_columns(Transaction.id).limit(limit).offset(offset)
+        ).all()
+        return _load_page(session, page_ids), total
     rows = session.execute(ordered.options(*_EAGER).limit(limit).offset(offset)).scalars().all()
     return list(rows), total
 
@@ -319,17 +400,9 @@ def _status_clause(
             clauses.append(hand_entries.hand_entry_clause())
         elif UNMATCHED in wanted and {"pending", "posted"} <= stored:
             # The pending hand entries are listed already: what the actual
-            # hand entries add is the open ones (#1434; without the
-            # correlated leg count of ``_actual_hand_entry_clause``). Without
-            # both stored statuses the waiting set below lists every actual
-            # hand entry.
-            clauses.append(
-                and_(
-                    Transaction.status == "expected",
-                    hand_entries.hand_entry_clause(),
-                    Transaction.date <= today,
-                )
-            )
+            # hand entries add is the open ones (#1434). Without both stored
+            # statuses the waiting set below lists every actual hand entry.
+            clauses.append(and_(hand_entries.open_hand_entry_clause(), Transaction.date <= today))
         if UPCOMING in wanted:
             clauses.append(
                 and_(
@@ -613,11 +686,19 @@ def _cold_page(
     limit: int,
     offset: int,
 ) -> tuple[list[Transaction], int]:
-    """Decrypt-and-filter in two phases: stream (id, description, payee,
-    memos) of the narrowed, ordered set, keep the rows whose folded text
-    satisfies every clause (``search_query.text_matches``, the semantics the
-    cache's scan equals), then load full rows for the page alone. Fields no
-    clause reads are not fetched."""
+    """Decrypt-and-filter in two phases: the ids of the narrowed, ordered set
+    whose text matches (``_cold_ids``), then full rows for the page alone."""
+    hits = _cold_ids(session, ordered, clauses)
+    return _load_page(session, hits[offset : offset + limit]), len(hits)
+
+
+def _cold_ids(
+    session: Session, stmt: Select[Transaction], clauses: tuple[search_query.Text, ...]
+) -> list[uuid.UUID]:
+    """Stream (id, description, payee, memos) of ``stmt``'s rows, in its
+    order, and keep the ids of those whose folded text satisfies every clause
+    (``search_query.text_matches``, the semantics the cache's scan equals).
+    Fields no clause reads are not fetched."""
     fields = {c.field for c in clauses}
     want_payee = bool(fields & {"any", "payee"})
     want_memo = bool(fields & {"any", "memo"})
@@ -657,7 +738,7 @@ def _cold_page(
         return payee_names[payee_id]
 
     hits = []
-    probe = ordered.with_only_columns(*columns).execution_options(yield_per=_PROBE_BATCH)
+    probe = stmt.with_only_columns(*columns).execution_options(yield_per=_PROBE_BATCH)
     for row in session.execute(probe):
         memos = (
             [search_query.fold(crypto.decrypt(m)) for m in (*(row[3] or ()), row[4]) if m]
@@ -671,14 +752,18 @@ def _cold_page(
             memos=memos,
         ):
             hits.append(row[0])
-    page_ids = hits[offset : offset + limit]
+    return hits
+
+
+def _load_page(session: Session, page_ids: Sequence[uuid.UUID]) -> list[Transaction]:
+    """The page's rows, loaded in full, in the order of ``page_ids``."""
     if not page_ids:
-        return [], len(hits)
+        return []
     loaded = session.execute(
         select(Transaction).options(*_EAGER).where(Transaction.id.in_(page_ids))
     ).scalars()
     by_id = {t.id: t for t in loaded}
-    return [by_id[i] for i in page_ids], len(hits)
+    return [by_id[i] for i in page_ids]
 
 
 def _page_of(
@@ -687,8 +772,9 @@ def _page_of(
     ids: list[uuid.UUID],
     limit: int,
     offset: int,
+    order: RegisterOrder,
 ) -> tuple[list[Transaction], int]:
-    """One page of ``stmt`` restricted to ``ids``, in the register order, with
+    """One page of ``stmt`` restricted to ``ids``, in ``order``, with
     the exact total: one id query with a window count, then full rows for
     the page alone (as the two-phase path loads them)."""
     if not ids:
@@ -706,14 +792,19 @@ def _page_of(
     )
     hit = (
         stmt.where(Transaction.id == matched_ids.c.id)
-        .with_only_columns(Transaction.id, Transaction.date, Transaction.created_at)
+        .with_only_columns(
+            Transaction.id,
+            Transaction.date,
+            Transaction.created_at,
+            Transaction.payee_id,
+            Transaction.split_account_id,
+        )
         .limit(1)
         .lateral("hit")
     )
     matched = select(hit.c.id).select_from(matched_ids).join(hit, true())
     page = session.execute(
-        matched.add_columns(func.count().over().label("total"))
-        .order_by(*balances.transaction_order_desc(hit.c))
+        order.apply(matched.add_columns(func.count().over().label("total")), hit.c)
         .limit(limit)
         .offset(offset)
     ).all()
@@ -724,12 +815,7 @@ def _page_of(
                 select(func.count()).select_from(matched.subquery())
             ).scalar_one()
         return [], total
-    page_ids = [row.id for row in page]
-    loaded = session.execute(
-        select(Transaction).options(*_EAGER).where(Transaction.id.in_(page_ids))
-    ).scalars()
-    by_id = {t.id: t for t in loaded}
-    return [by_id[i] for i in page_ids], page[0].total
+    return _load_page(session, [row.id for row in page]), page[0].total
 
 
 def did_you_mean(

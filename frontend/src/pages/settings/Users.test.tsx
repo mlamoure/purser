@@ -3,9 +3,12 @@ import { describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/schema";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
+import { useLocation } from "react-router-dom";
+import { meQuery } from "../../lib/me";
 import Users from "./Users";
 
 import { rowMenuItems } from "../../test/rowMenu";
+import { focusTip } from "../../test/tooltip";
 /** Choose `item` from the ⋯ menu of the row named `name` (#1498). */
 async function choose(user: ReturnType<typeof renderWithProviders>["user"], name: string, item: string) {
   await user.click(await screen.findByRole("button", { name: `More actions for ${name}` }));
@@ -14,6 +17,12 @@ async function choose(user: ReturnType<typeof renderWithProviders>["user"], name
 
 
 type UserOut = components["schemas"]["UserOut"];
+
+const CODE = {
+  reset_code: "K7QM-2XPA-9TDW-4HRC",
+  expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+  reset_url: "http://localhost:8000/reset-password",
+};
 
 const userRow = (over: Partial<UserOut> = {}): UserOut => ({
   id: "u-1",
@@ -27,10 +36,14 @@ const userRow = (over: Partial<UserOut> = {}): UserOut => ({
   ...over,
 });
 
+/** The router's current path, for asserting where an action lands. */
+function Where() {
+  return <output data-testid="where">{useLocation().pathname}</output>;
+}
+
 function addUserForm() {
   return {
     email: screen.getByLabelText("Email"),
-    password: screen.getByLabelText("Password"),
     role: screen.getByLabelText("Role"),
     submit: screen.getByRole("button", { name: "Add user" }),
   };
@@ -47,34 +60,42 @@ describe("Users", () => {
     expect(within(row).getByText("oidc")).toBeInTheDocument();
   });
 
-  it("adds a user, then refreshes the list and clears the form", async () => {
+  it("adds a user and shows the code they choose their password with", async () => {
     const users = [userRow()];
     mockApi({
       "GET /users": () => ok([...users]),
       "POST /users": ({ body }) => {
         const { email, role } = body as { email: string; role: string };
-        const created = userRow({ id: "u-2", email, role });
-        users.push(created);
-        return ok(created, 201);
+        users.push(userRow({ id: "u-2", email, role, password_reset_expires_at: CODE.expires_at }));
+        return ok({ ...userRow({ id: "u-2", email, role }), ...CODE }, 201);
       },
     });
     const { user } = renderWithProviders(<Users />);
     await screen.findByText("admin@example.test");
+    // Nobody but the person chooses a password (#1556).
+    expect(screen.queryByLabelText(/password/i)).not.toBeInTheDocument();
     const form = addUserForm();
 
     await user.type(form.email, "member@example.test");
-    await user.type(form.password, "short");
-    expect(form.submit).toBeDisabled(); // passwords need 8+ characters
-    expect(form.submit).toHaveAccessibleDescription("The password needs at least 8 characters.");
-    await user.type(form.password, "-enough");
     await user.click(form.submit);
 
-    expect(await screen.findByText("member@example.test")).toBeInTheDocument();
+    const shown = await screen.findByRole("status");
     expect(apiMock.POST).toHaveBeenCalledWith("/users", {
-      body: { email: "member@example.test", password: "short-enough", role: "member" },
+      body: { email: "member@example.test", role: "member", sso_only: false },
     });
+    expect(shown).toHaveTextContent("One-time code for member@example.test, shown once:");
+    expect(shown).toHaveTextContent(CODE.reset_code);
+    expect(shown).toHaveTextContent("They have no password until they use this code.");
+    expect(shown).toHaveTextContent(`Give them this code and this address: ${CODE.reset_url}`);
+    expect(shown).not.toHaveTextContent(/old password/);
     expect(form.email).toHaveValue("");
-    expect(form.password).toHaveValue("");
+
+    const row = (await screen.findByRole("cell", { name: "member@example.test" })).closest("tr")!;
+    expect(within(row).getByText("code not used yet")).toBeInTheDocument();
+    expect(within(row).queryByText("password")).not.toBeInTheDocument();
+
+    await user.click(within(shown).getByRole("button", { name: "Done" }));
+    expect(screen.queryByText(CODE.reset_code)).not.toBeInTheDocument();
   });
 
   it("says why Add user is disabled", async () => {
@@ -107,7 +128,6 @@ describe("Users", () => {
     const form = addUserForm();
 
     await user.type(form.email, "admin@example.test");
-    await user.type(form.password, "long-enough");
     await user.click(form.submit);
 
     expect(await screen.findByText("email already exists")).toBeInTheDocument();
@@ -178,7 +198,7 @@ describe("Users", () => {
     confirm.mockRestore();
   });
 
-  it("issues a reset code behind a confirm and shows it once with the address", async () => {
+  it("resets a password behind a confirm and shows the code once with the address", async () => {
     let pending: string | null = null;
     mockApi({
       "GET /users": () =>
@@ -193,20 +213,8 @@ describe("Users", () => {
           userRow({ id: "u-3", email: "sso@example.test", has_password: false, has_oidc: true }),
         ]),
       "POST /users/{user_id}/password-reset": () => {
-        pending = "2026-01-06T12:00:00Z";
-        return ok(
-          {
-            reset_code: "K7QM-2XPA-9TDW-4HRC",
-            expires_at: pending,
-            reset_url: "http://localhost:8000/reset-password",
-            sessions_ended: 1,
-          },
-          201,
-        );
-      },
-      "DELETE /users/{user_id}/password-reset": () => {
-        pending = null;
-        return ok({ status: "cancelled" });
+        pending = CODE.expires_at;
+        return ok({ ...CODE, sessions_ended: 1 }, 201);
       },
     });
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
@@ -215,26 +223,65 @@ describe("Users", () => {
     const row = (await screen.findByText("member@example.test")).closest("tr")!;
     // No reset for an SSO-only user: they have no password.
     const ssoRow = screen.getByText("sso@example.test").closest("tr")!;
-    await user.click(within(ssoRow).getByRole("button", { name: "More actions for sso@example.test" }));
-    expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual(["Unlink SSO…"]);
-    await user.keyboard("{Escape}");
+    expect(await rowMenuItems(user, ssoRow)).toEqual(["Unlink SSO…"]);
 
     await choose(user, "member@example.test", "Reset password…");
+    expect(confirm.mock.calls[0][0]).toMatch(/old password stops working and they are signed out everywhere/);
     expect(confirm.mock.calls[0][0]).toMatch(/API tokens keep working/);
     expect(apiMock.POST).toHaveBeenCalledWith("/users/{user_id}/password-reset", {
       params: { path: { user_id: "u-2" } },
     });
     const shown = await screen.findByRole("status");
-    expect(shown).toHaveTextContent("Reset code for member@example.test, shown once:");
-    expect(shown).toHaveTextContent("K7QM-2XPA-9TDW-4HRC");
-    expect(shown).toHaveTextContent("http://localhost:8000/reset-password");
+    expect(shown).toHaveTextContent("One-time code for member@example.test, shown once:");
+    expect(shown).toHaveTextContent(CODE.reset_code);
+    expect(shown).toHaveTextContent(
+      "Their old password no longer works, and they were signed out everywhere.",
+    );
+    expect(shown).toHaveTextContent(`Give them this code and this address: ${CODE.reset_url}`);
     expect(within(shown).getByRole("button", { name: "Copy code" })).toBeInTheDocument();
-    expect(await within(row).findByText("reset code out")).toBeInTheDocument();
-
-    await choose(user, "member@example.test", "Cancel reset code");
-    await waitFor(() => expect(within(row).queryByText("reset code out")).toBeNull());
-    expect(screen.queryByText("K7QM-2XPA-9TDW-4HRC")).toBeNull();
+    expect(await within(row).findByText("code not used yet")).toBeInTheDocument();
+    // A code is replaced by another, never cancelled (#1556).
+    expect(await rowMenuItems(user, row)).toEqual(["Reset password…"]);
     confirm.mockRestore();
+  });
+
+  it("says a code expired unused, and leads to a new one", async () => {
+    mockApi({
+      "GET /users": ok([
+        userRow(),
+        userRow({
+          id: "u-2",
+          email: "member@example.test",
+          role: "member",
+          password_reset_expires_at: new Date(Date.now() - 60_000).toISOString(),
+        }),
+      ]),
+    });
+    const { user } = renderWithProviders(<Users />);
+    const row = (await screen.findByText("member@example.test")).closest("tr")!;
+    const badge = within(row).getByText("code expired");
+    expect(within(row).queryByText("password")).not.toBeInTheDocument();
+    expect(within(row).queryByText("code not used yet")).not.toBeInTheDocument();
+    expect(await focusTip(badge)).toHaveTextContent(
+      "Their last one-time code expired unused. If they cannot sign in, choose Reset password… for a new one.",
+    );
+    expect(await rowMenuItems(user, row)).toEqual(["Reset password…"]);
+  });
+
+  it("leads your own row to Change password, never to a reset", async () => {
+    mockApi({ "GET /users": ok([userRow(), userRow({ id: "u-2", email: "member@example.test" })]) });
+    const { user, queryClient } = renderWithProviders(
+      <>
+        <Users />
+        <Where />
+      </>,
+    );
+    queryClient.setQueryData(meQuery.queryKey, { user: { id: "u-1" }, scopes: ["read", "write", "admin"] });
+
+    const own = (await screen.findByText("admin@example.test")).closest("tr")!;
+    await waitFor(async () => expect(await rowMenuItems(user, own)).toEqual(["Change password…"]));
+    await choose(user, "admin@example.test", "Change password…");
+    expect(screen.getByTestId("where")).toHaveTextContent("/settings/account");
   });
 
   it("shows why the server refused a reset", async () => {

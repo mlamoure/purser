@@ -197,7 +197,6 @@ _FIELDS = frozenset(
         "original_id",
         "voided_id",
         "restored_id",
-        "duplicate_of",
         "outgoing_id",
         "incoming_id",
         "transfer_id",

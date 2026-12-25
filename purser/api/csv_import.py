@@ -12,7 +12,7 @@ generic parse error.
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
 
-from purser import import_mapping, networth
+from purser import clearing_open, import_mapping, networth
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import (
@@ -160,4 +160,5 @@ def import_csv(
     session.commit()
     # Same as /import/qif: backdated history dirties net_worth_daily.
     background_tasks.add_task(networth.consume_watermark)
+    background_tasks.add_task(clearing_open.settle)
     return ImportResult.model_validate(stats)

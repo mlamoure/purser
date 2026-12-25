@@ -9,6 +9,7 @@ import io
 import json
 import logging
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,10 @@ import structlog
 from sqlalchemy import Engine
 from typer.testing import CliRunner
 
+from purser.config import get_settings
 from purser.logging import configure_logging
 from tests import quicken_dataset as dataset
+from tests.conftest import TEST_ENCRYPTION_KEY
 
 
 def test_a_log_line_after_the_configuring_stream_closed_goes_to_stdout(
@@ -75,6 +78,17 @@ class _Configured(Exception):
     pass
 
 
+@pytest.fixture
+def encryption_key(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Every command checks the key before it starts. Set it here, not by
+    whichever test first starts the database in this process (#1439)."""
+    monkeypatch.setenv("PURSER_ENCRYPTION_KEY", TEST_ENCRYPTION_KEY)
+    get_settings.cache_clear()
+    yield
+    monkeypatch.undo()
+    get_settings.cache_clear()
+
+
 @pytest.mark.parametrize(
     ("command", "to_stderr"),
     [
@@ -86,7 +100,7 @@ class _Configured(Exception):
     ],
 )
 def test_only_serve_and_worker_log_to_stdout(
-    command: list[str], to_stderr: bool, monkeypatch: pytest.MonkeyPatch
+    command: list[str], to_stderr: bool, encryption_key: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from purser import cli
 

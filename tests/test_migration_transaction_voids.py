@@ -82,7 +82,7 @@ def test_upgrade_downgrade_upgrade(scratch_db: tuple[Config, sa.Engine]) -> None
             requested_status=core.Status.POSTED,
             token=token,
         )
-        voided = voids.void(session, tx_id=row.id, token=token, reason="information_only")
+        voided = voids.void(session, tx_id=row.id, token=token)
         session.commit()
         token_id = token.id
     with pytest.raises(sa.exc.DBAPIError, match="holds live voids") as refused:
@@ -109,8 +109,81 @@ def test_upgrade_downgrade_upgrade(scratch_db: tuple[Config, sa.Engine]) -> None
         )
     assert "transaction_voids" not in tables
     command.upgrade(cfg, revision)
+    assert {
+        "bank_row_id",
+        "duplicate_of_hash",
+        "starting_given_pending",
+        "starting_taken_posted",
+    } <= _void_columns(engine)
+
+
+def test_dropping_the_reasons_keeps_every_void(scratch_db: tuple[Config, sa.Engine]) -> None:
+    """Migration 0144 (#1574, decision 427): the reason columns go, each void
+    and its note stay, and the downgrade gives a posted void a reason the
+    older checks accept."""
+    cfg, engine = scratch_db
+    command.upgrade(cfg, "0143")
+    account, kept_copy = uuid.uuid4(), uuid.uuid4()
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text(
+                "INSERT INTO accounts (id, name, type, path) "
+                "VALUES (:a, 'Checking', 'checking', 'assets.checking')"
+            ),
+            {"a": account},
+        )
+        conn.execute(
+            sa.text(
+                "INSERT INTO transactions (id, stable_id, date, status, origin) "
+                "VALUES (:t, :t, :d, 'void', 'system')"
+            ),
+            {"t": kept_copy, "d": today()},
+        )
+        # One void of each reason (as a purge leaves them) and a voided pending.
+        for reason, note, other, posted in (
+            ("duplicate", None, kept_copy, True),
+            ("information_only", None, None, True),
+            ("other", b"note", None, True),
+            (None, None, None, False),
+        ):
+            conn.execute(
+                sa.text(
+                    "INSERT INTO transaction_voids (account_id, content_hash, prior_status, "
+                    "reason, duplicate_of, duplicate_of_hash, note_enc) "
+                    "VALUES (:a, :h, :p, :r, :o, :oh, :n)"
+                ),
+                {
+                    "a": account,
+                    "h": f"hash-{reason}",
+                    "p": "posted" if posted else "pending",
+                    "r": reason,
+                    "o": other,
+                    "oh": "kept" if other else None,
+                    "n": note,
+                },
+            )
+    kept = sa.text(
+        "SELECT content_hash, prior_status, note_enc FROM transaction_voids ORDER BY content_hash"
+    )
     with engine.connect() as conn:
-        columns = set(
+        before = conn.execute(kept).all()
+    command.upgrade(cfg, "0144")
+    with engine.connect() as conn:
+        assert conn.execute(kept).all() == before and len(before) == 4
+    assert not {"reason", "duplicate_of", "duplicate_of_hash"} & _void_columns(engine)
+    command.downgrade(cfg, "0143")
+    with engine.connect() as conn:
+        assert conn.execute(kept).all() == before
+        reasons = conn.execute(
+            sa.text("SELECT prior_status, reason FROM transaction_voids GROUP BY 1, 2 ORDER BY 1")
+        ).all()
+    assert [tuple(r) for r in reasons] == [("pending", None), ("posted", "information_only")]
+    command.upgrade(cfg, "0144")
+
+
+def _void_columns(engine: sa.Engine) -> set[str]:
+    with engine.connect() as conn:
+        return set(
             conn.execute(
                 sa.text(
                     "SELECT column_name FROM information_schema.columns "
@@ -118,12 +191,6 @@ def test_upgrade_downgrade_upgrade(scratch_db: tuple[Config, sa.Engine]) -> None
                 )
             ).scalars()
         )
-    assert {
-        "bank_row_id",
-        "duplicate_of_hash",
-        "starting_given_pending",
-        "starting_taken_posted",
-    } <= columns
 
 
 def _token(session: Session) -> ApiToken:

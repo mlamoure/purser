@@ -43,7 +43,7 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'Purser',
           description:
-            'Self-hosted personal finance software, built to work safely with your own AI agent. Use the web app or the Linux preview, and connect your own agent over MCP or REST with permissions you choose.',
+            'Self-hosted personal finance software, built to work safely with your own AI agent. Use the web app or the Linux app, and connect your own agent over MCP or REST with permissions you choose.',
         }),
         starlightMdTxt({ format: '.md.txt' }),
         starlightLinksValidator({ errorOnRelativeLinks: false }),

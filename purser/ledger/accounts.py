@@ -188,13 +188,18 @@ def check_credit_limit(account_type: str, value: Decimal | None) -> None:
 # System virtual accounts (#390 phase 1b, decision 103): virtual like a
 # category — a balancing leg outside net worth and the running balances — but
 # NOT a category. Nothing a person or an agent chooses books to one: no
-# category picker, rule, schedule, classifier or flat-form write may name it.
-# Only Purser's own securities-trade cash does, through the holdings service.
+# category picker, schedule, classifier or flat-form write may name it.
 SYSTEM_TYPES = core.SYSTEM_ACCOUNT_TYPES
+# The other side of a securities trade's cash. The holdings service books here
+# (a recorded trade), and so do a row a person, an agent or a rule marks as a
+# securities trade, the balance true-up, a feed that states its trades and the
+# Quicken investment import.
 SECURITIES_PATH = "equity.securities"
 # The other side of a change in a hand-valued asset's value (#566, decision
-# 113): a property account is a ledger, and a rise or fall in its value is an
-# entry between it and this account. Only the asset service books here.
+# 113) or a loan's balance (decision 190): such an account is a ledger, and a
+# rise or fall is an entry between it and this account. A recorded value
+# change, a reconcile, a feed's reported balance and the close of such an
+# account book here.
 REVALUATION_PATH = "equity.revaluation"
 # The other side of money put into an asset that no tracked account paid (the
 # purchase before Purser's records, an improvement paid in cash; #567): kept
@@ -530,14 +535,15 @@ def refuse_trade_cash_lineage(
 
 
 def refuse_system_account(account: Account) -> None:
-    """A user-supplied category must be a category: a system account (the
-    other side of a securities trade's cash, or of a change in an asset's
-    value) is refused, naming why."""
+    """A user-supplied category must be a category: a system account is
+    refused, naming what books to it."""
     if is_system_account(account):
         if account.path in ASSET_ENTRY_PATHS:
             what = "an asset's value entries book to it (record_value_change)"
         elif account.path == OPENING_PATH:
             what = "an account's starting balance books to it (set_starting_balance)"
+        elif account.path == SPLIT_CLEARING_PATH:
+            what = "a matched split entry's money waits in it for the date of its bank row"
         else:
             what = "securities trades book their cash to it"
         raise LedgerError(
@@ -848,6 +854,7 @@ def update_account(
     name: str | None = None,
     description: str | None = None,
     hidden: bool | None = None,
+    favorite: bool | None = None,
     feed_start: date_type | None = None,
     feed_start_set: bool = False,
     feed_invert: bool | None = None,
@@ -871,9 +878,10 @@ def update_account(
     account_type: str | None = None,
     actor_token_id: uuid.UUID | None,
 ) -> Account:
-    """Rename / re-describe / hide / move a REAL account (DESIGN §3.4);
-    categories rename through PATCH /categories and keep their paths.
-    ``hidden`` maps to ``hidden_at`` (set now / clear). ``feed_start`` (§7.1,
+    """Rename / re-describe / hide / favorite / move a REAL account (DESIGN
+    §3.4); categories rename through PATCH /categories and keep their paths.
+    ``hidden`` maps to ``hidden_at`` and ``favorite`` to ``favorite_at``
+    (decision 428), both set now / clear. ``feed_start`` (§7.1,
     decision 40) applies only when ``feed_start_set`` — None can't be the
     sentinel for a clearable date, so the API layer passes the explicit-null
     signal separately (model_fields_set). ``feed_invert`` (§7.1, decision 43)
@@ -1016,6 +1024,7 @@ def update_account(
         "type": account.type,
         "description": account.description,
         "hidden_at": account.hidden_at.isoformat() if account.hidden_at else None,
+        "favorite_at": account.favorite_at.isoformat() if account.favorite_at else None,
         "feed_start": account.feed_start.isoformat() if account.feed_start else None,
         "feed_invert": account.feed_invert,
         "drift_basis_override": account.drift_basis_override,
@@ -1040,6 +1049,12 @@ def update_account(
                 account.hidden_at = datetime.now(UTC)
         else:
             account.hidden_at = None
+    if favorite is not None:
+        if favorite:
+            if account.favorite_at is None:
+                account.favorite_at = datetime.now(UTC)
+        else:
+            account.favorite_at = None
     if feed_start_set:
         account.feed_start = feed_start
     if feed_invert is not None:
@@ -1093,6 +1108,7 @@ def update_account(
             "type": account.type,
             "description": account.description,
             "hidden_at": account.hidden_at.isoformat() if account.hidden_at else None,
+            "favorite_at": account.favorite_at.isoformat() if account.favorite_at else None,
             "feed_start": account.feed_start.isoformat() if account.feed_start else None,
             "feed_invert": account.feed_invert,
             "drift_basis_override": account.drift_basis_override,
@@ -1424,8 +1440,9 @@ def delete_category(
     session: Session, *, category_id: uuid.UUID, actor_token_id: uuid.UUID | None
 ) -> None:
     """Delete an UNUSED category: no children, no postings, no schedule
-    templates, no budget lines (#706: the refusal names the budget). Used
-    categories are history — rename them instead."""
+    templates, no budget lines (#706) and no rules (#1609); the last two
+    refusals name them. A deleted rule does not count: it loses its category.
+    Used categories are history — rename them instead."""
     account = get_account(session, category_id)
     if not account.is_virtual:
         raise LedgerError(f"{account.path} is not a category")
@@ -1460,6 +1477,14 @@ def delete_category(
             f"{account.path} has a line in budget {named}: remove the line (or delete the "
             "budget) first"
         )
+    from purser import rules  # function-local: rules imports this package
+
+    if live := rules.live_rules_filing_to(session, account.id):
+        named = ", ".join(repr(name) for name in live)
+        raise LedgerError(
+            f"{account.path} is the category of rule {named}: give the rule another category first"
+        )
+    rules.clear_deleted_category(session, account, actor_token_id=actor_token_id)
     audit.record(
         session,
         actor_token_id=actor_token_id,

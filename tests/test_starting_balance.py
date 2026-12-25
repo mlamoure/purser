@@ -461,9 +461,7 @@ class TestBasis:
         # balance's creation moment, so the void's own accounting reads it
         # as counted.
         assert done.adjustment_tx_id is not None
-        voids.void(
-            db_session, tx_id=done.adjustment_tx_id, token=token, reason="other", note="test"
-        )
+        voids.void(db_session, tx_id=done.adjustment_tx_id, token=token, note="test")
         assert reconciliation.last_reconciled(db_session, [account.id]) == {}
         switched = starting_balance.get(db_session, account.id)
         assert switched is not None and switched.basis == drift.POSTED_ONLY

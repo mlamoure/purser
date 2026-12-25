@@ -188,12 +188,20 @@ def test_a_proposal_names_what_confirming_gives_the_row(seeded: None, client: Te
     by_posted = {m["posted_id"]: m for m in resp.json()}
     split = by_posted[bank]
     assert split["schedule_name"] == "Acme Payroll"
-    assert split["expected_category"] is None
+    # What released clients read keeps its meaning (decisions 312, 426): the
+    # schedule's own lines, or the occurrence's category.
+    assert (split["expected_category"], split["expected_amount"]) == (None, "2500.0000")
     assert [(line["target"], Decimal(line["amount"])) for line in split["expected_lines"]] == [
         (line["category"], Decimal(line["amount"])) for line in LINES
     ]
+    assert split["recorded_category"] is None
+    assert [(line["target"], Decimal(line["amount"])) for line in split["recorded_lines"]] == [
+        (SALARY, Decimal("4003.12")),
+        *((line["category"], Decimal(line["amount"])) for line in LINES[1:]),
+    ]
     one = by_posted[other]
-    assert (one["schedule_name"], one["expected_category"], one["expected_lines"]) == (
+    assert (one["expected_category"], one["expected_lines"]) == (TAXES, [])
+    assert (one["schedule_name"], one["recorded_category"], one["recorded_lines"]) == (
         "Example Tax",
         TAXES,
         [],
@@ -222,8 +230,12 @@ def test_an_entered_occurrence_names_its_own_lines_not_its_schedule_s(
     bank = _feed("2500.00")
     _propose(occurrence, bank)
     (proposal,) = [m for m in client.get("/matching/proposed").json() if m["posted_id"] == bank]
-    lines = sorted((line["target"], Decimal(line["amount"])) for line in proposal["expected_lines"])
-    assert lines == sorted((line["category"], Decimal(line["amount"])) for line in LINES)
+    for field in ("expected_lines", "recorded_lines"):
+        lines = sorted((line["target"], Decimal(line["amount"])) for line in proposal[field])
+        assert lines == sorted((line["category"], Decimal(line["amount"])) for line in LINES)
+    # Null where the entry has a leg on a second account, as before.
+    assert proposal["expected_amount"] is None
+    assert Decimal(proposal["expected_row_amount"]) == Decimal("2500.00")
 
 
 def test_the_match_s_own_card_stays_when_it_is_confirmed(seeded: None, client: TestClient) -> None:

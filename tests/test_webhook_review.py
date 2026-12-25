@@ -219,9 +219,7 @@ class TestCorrectionsPerSubscription:
             ledger, url="https://dining.example.com/h", filters={"category": "expenses.dining"}
         )
         _subscribe(ledger, url="https://all.example.com/h")
-        assert ledger.post(
-            f"/transactions/{voided}/void", json={"reason": "information_only"}
-        ).is_success
+        assert ledger.post(f"/transactions/{voided}/void").is_success
         for tx in old:
             assert ledger.patch(
                 f"/transactions/{tx}", json={"category": "expenses.dining"}
@@ -310,9 +308,7 @@ class TestCorrectionsPerSubscription:
         _subscribe(ledger, filters={"max_amount": "1.00"})
         tx = _row(ledger, "-50.00")
         _cycle(ledger)
-        assert ledger.post(
-            f"/transactions/{tx}/void", json={"reason": "information_only"}
-        ).is_success
+        assert ledger.post(f"/transactions/{tx}/void").is_success
         _cycle(ledger)
         assert hook.received == []
 

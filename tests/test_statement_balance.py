@@ -34,6 +34,7 @@ from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     seeded_tokens,
 )
 from tests.test_mcp_apps import _mcp_call_raw, _read_resource
+from tests.test_schedule_lines import _head
 from tests.test_schedules import (  # noqa: F401 (fixture re-export)
     _card_purchase,
     _import_row,
@@ -370,7 +371,11 @@ class TestRecordStatement:
         tid, slot = first["transaction_id"], first["occurrence_date"]
         closed = (today() - timedelta(days=20)).isoformat()
         recorded = _record(
-            client, transaction_id=tid, statement_balance="300.00", statement_date=closed
+            client,
+            transaction_id=tid,
+            statement_balance="300.00",
+            minimum_due="35.00",
+            statement_date=closed,
         )
         assert recorded.status_code == 200, recorded.text
 
@@ -412,11 +417,13 @@ class TestRecordStatement:
         )
         assert (clone["statement_balance"], clone["statement_date"]) == ("300.0000", closed)
         assert clone["statement_source"] == "human"
+        assert clone["minimum_due"] == "35.0000"
 
         match_id, _pending = pay_with_a_pending()
         assert client.post(f"/matching/{match_id}/unmatch").status_code == 200
         reopened = {i["occurrence_date"]: i for i in _instances(client, sid)}[slot]
         assert (reopened["pinned"], reopened["statement_balance"]) == (False, "300.0000")
+        assert reopened["minimum_due"] == "35.0000"
         client.post("/schedules/materialize")
         reopened = {i["occurrence_date"]: i for i in _instances(client, sid)}[slot]
         assert (reopened["amount"], reopened["basis"]) == ("-300.0000", "statement")
@@ -933,3 +940,42 @@ def test_migration_0031_round_trips(database_url: str) -> None:
         assert "instance_statements" in tables()
     finally:
         engine.dispose()
+
+
+def test_an_edited_payment_keeps_its_statement(
+    with_card: None, client: TestClient, migrated_engine: Engine
+) -> None:
+    """Posted, then edited twice and undone: the payment still answers with the
+    statement it was sized from, which stays on its first row (#1604)."""
+    from purser import schedules
+    from purser.db import get_sessionmaker
+    from purser.models import Transaction
+    from tests.test_register_schedule import _edit
+
+    _card_purchase(client, "-340.00")
+    row = str(_instances(client, _pay_the_card(client))[0]["transaction_id"])
+    resp = _record(
+        client,
+        transaction_id=row,
+        statement_balance="300.00",
+        statement_date=(today() - timedelta(days=20)).isoformat(),
+    )
+    assert resp.status_code == 200, resp.text
+    assert client.post(f"/transactions/{row}/post").status_code == 200
+
+    def shown() -> tuple[Any, Decimal | None]:
+        certainty = client.get(f"/schedules/instances/{row}/certainty").json()
+        with get_sessionmaker()() as session:
+            head = session.get_one(Transaction, uuid.UUID(_head(row)))
+            held = schedules.statements_for(session, [head]).get(head.id)
+            return certainty, None if held is None else held.statement_balance
+
+    before = shown()
+    assert before[0]["amount"]["source"] == "statement" and before[1] == Decimal("300.00")
+    _edit(client, row, payee="First Edit")
+    assert shown() == before
+    second = _edit(client, row, payee="Second Edit")
+    assert shown() == before
+    assert client.post(f"/transactions/edits/{second['edit_id']}/undo").status_code == 200
+    assert shown() == before
+    assert set(_statement_rows(migrated_engine)) == {row}

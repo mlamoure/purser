@@ -12,9 +12,8 @@ row is voided by the status funnel as before (``transition_status``); its
 restore resurrects a clone with the hash MOVED onto it (decision 29's unlink
 precedent), so the next fetch sees an open pending again.
 
-``transaction_voids`` records each void: the reason (``duplicate`` naming the
-live row it duplicates, ``information_only``, ``other`` with a note), who and
-when, and the account plus the original's keyed hash, so a guarded purge with
+``transaction_voids`` records each void: an optional note, who and when, and
+the account plus the original's keyed hash, so a guarded purge with
 ``--include-corrections`` keeps the record and ``replay-archive`` voids the
 re-landed row again (:func:`reapply_on_import`).
 
@@ -39,7 +38,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import ColumnElement, and_, or_, select, union_all
+from sqlalchemy import ColumnElement, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from purser.db import id_in
@@ -48,14 +47,7 @@ from purser.models import Account, Posting, Transaction, TransactionVoid
 if TYPE_CHECKING:
     from purser.models import ApiToken
 
-REASON_DUPLICATE = "duplicate"
-REASON_INFORMATION_ONLY = "information_only"
-REASON_OTHER = "other"
-REASONS = (REASON_DUPLICATE, REASON_INFORMATION_ONLY, REASON_OTHER)
 NOTE_MAX = 500
-# A duplicate is the same account and amount within the window the pending
-# lifecycle uses to pair a pending with its posted row (decision 174, option 7).
-DUPLICATE_WINDOW_DAYS = 7
 VOIDED_SUFFIX = " (voided)"
 RESTORE_REMEDY = (
     "restore it first (void_transaction with restore=true, or POST /transactions/{id}/restore)"
@@ -134,7 +126,7 @@ def close_posted(
     posted pending does (``lineage`` walks it), and the void is closed as
     posted, not restored. The person is told once: ``transaction.void_posted``
     and its ``whats_new`` line name the posted row; if it is a duplicate after
-    all, they void the posted row as a duplicate of the other posted one."""
+    all, they void the posted row."""
     from sqlalchemy import func
 
     from purser import audit, events
@@ -150,7 +142,7 @@ def close_posted(
         action="transaction.void_posted",
         entity_type="transaction",
         entity_id=pending.id,
-        after={"void_id": str(record.id), "posted_id": str(posted.id), "reason": record.reason},
+        after={"void_id": str(record.id), "posted_id": str(posted.id)},
     )
     events.emit(
         session,
@@ -160,7 +152,6 @@ def close_posted(
         payload={
             "original_id": str(pending.id),
             "void_id": str(record.id),
-            "reason": record.reason,
             "date": posted.date.isoformat(),
         },
     )
@@ -205,8 +196,6 @@ class VoidInfo:
 
     void_id: uuid.UUID
     original_id: uuid.UUID | None
-    reason: str | None
-    duplicate_of: uuid.UUID | None
     note: str | None
     amount: Decimal | None  # the original's real-leg amount: what the void took out
     prior_status: str
@@ -244,8 +233,6 @@ def describe(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, Vo
         info = VoidInfo(
             void_id=r.id,
             original_id=r.original_id,
-            reason=r.reason,
-            duplicate_of=r.duplicate_of,
             note=r.note,
             amount=amounts.get(r.original_id) if r.original_id else None,
             prior_status=r.prior_status,
@@ -273,8 +260,6 @@ class VoidOutcome:
     voided_id: uuid.UUID | None
     void_id: uuid.UUID | None  # the record; None for an expected (skipped) row or a dry run
     prior_status: str
-    reason: str | None
-    duplicate_of: uuid.UUID | None
     dry_run: bool
 
 
@@ -291,101 +276,6 @@ def _own_leg(tx: Transaction) -> Posting:
 
         raise LedgerError(f"transaction {tx.id} posts to no real account")
     return min(legs, key=lambda p: (Decimal(p.amount), str(p.account_id)))
-
-
-def _check_reason(
-    session: Session,
-    tx: Transaction,
-    *,
-    reason: str | None,
-    duplicate_of: uuid.UUID | None,
-    note: str | None,
-    required: bool,
-) -> tuple[str | None, str | None]:
-    """Validate the reason fields; returns (reason, note) normalized."""
-    from purser.ledger import LedgerError
-
-    note = note.strip() if note is not None else None
-    if note == "":
-        note = None
-    if note is not None and len(note) > NOTE_MAX:
-        raise LedgerError(f"note is at most {NOTE_MAX} characters")
-    if reason is None:
-        if required:
-            raise LedgerError(
-                "voiding a posted row needs a reason: duplicate (with duplicate_of, the row it "
-                "duplicates), information_only (a row the bank lists only for information, "
-                "already counted in another row), or other (with a note)"
-            )
-        if duplicate_of is not None:
-            raise LedgerError("duplicate_of goes with reason=duplicate")
-        return None, note
-    if reason not in REASONS:
-        raise LedgerError(f"reason must be one of: {', '.join(REASONS)}")
-    if reason != REASON_DUPLICATE and duplicate_of is not None:
-        raise LedgerError("duplicate_of goes with reason=duplicate")
-    if reason == REASON_OTHER and note is None:
-        raise LedgerError("reason=other needs a note saying why the row should not count")
-    if reason == REASON_DUPLICATE:
-        if duplicate_of is None:
-            raise LedgerError(
-                "reason=duplicate needs duplicate_of: the live row on the same account, for the "
-                "same amount, that this one repeats"
-            )
-        _check_duplicate_of(session, tx, duplicate_of)
-    return reason, note
-
-
-def _check_duplicate_of(session: Session, tx: Transaction, duplicate_of: uuid.UUID) -> None:
-    """``duplicate_of`` is a live, unvoided chain head on the same account,
-    for the same amount, dated within ``DUPLICATE_WINDOW_DAYS``, not ``tx``
-    nor a row of its chain (decision 174)."""
-    from purser import lineage
-    from purser.ledger import LedgerError
-
-    other = session.get(Transaction, duplicate_of)
-    if other is None:
-        raise LedgerError(f"duplicate_of: transaction {duplicate_of} not found")
-    if other.id == tx.id or other.id in lineage.correction_ancestry(session, [tx.id])[tx.id]:
-        raise LedgerError("duplicate_of names the row itself; name the row it repeats")
-    # A reversal always has its replacement pointing at it, so "nothing
-    # points at it" leaves out reversals and corrected rows alike.
-    later = session.execute(
-        select(Transaction.id).where(Transaction.reverses_id == other.id)
-    ).first()
-    if other.status not in ("pending", "posted") or other.superseded_by is not None or later:
-        raise LedgerError(
-            f"duplicate_of: transaction {other.id} is not a live row (it was voided, "
-            "corrected or merged); name the row that stands now"
-        )
-    if voided_ids(session, [other.id]):
-        raise LedgerError(f"duplicate_of: transaction {other.id} is itself voided")
-    if tx.status == "posted" and other.status == "pending":
-        # The posted row may be that pending charge posting: voiding it would
-        # leave the charge counted only by a pending the next sync voids as
-        # vanished (its posted successor is the voided row), so the charge
-        # would count zero times.
-        raise LedgerError(
-            f"duplicate_of: transaction {other.id} is pending, and a posted row of the same "
-            "amount is usually that charge posting. Leave both: the next sync pairs a pending "
-            "with its posted row and voids the pending. If the pending is the one that should "
-            "not count, void the pending instead"
-        )
-    leg = _own_leg(tx)
-    same = [
-        p for p in other.postings if not p.account.is_virtual and p.account_id == leg.account_id
-    ]
-    if not same or Decimal(same[0].amount) != Decimal(leg.amount):
-        raise LedgerError(
-            f"duplicate_of: transaction {other.id} is not on the same account for the same "
-            "amount as this row; for any other row use reason=other with a note"
-        )
-    if abs((other.date - tx.date).days) > DUPLICATE_WINDOW_DAYS:
-        raise LedgerError(
-            f"duplicate_of: transaction {other.id} is dated {other.date.isoformat()}, more "
-            f"than {DUPLICATE_WINDOW_DAYS} days from {tx.date.isoformat()}; for a row that far "
-            "apart use reason=other with a note"
-        )
 
 
 def _is_reversal_leg(session: Session, tx: Transaction) -> bool:
@@ -460,8 +350,8 @@ def _posted_refusal(session: Session, tx: Transaction) -> str | None:
     match = trade_cash.live_match_on_chain(session, tx)
     if match is not None:
         return (
-            f"this row settles expected {match.expected_id} (the matcher paired its bank line "
-            f"with a bill or a deposit): {trade_cash.match_remedy(match)} first, then void it"
+            f"this row has a match with expected {match.expected_id} (the matcher paired its bank "
+            f"line with a bill or a deposit): {trade_cash.match_remedy(match)} first, then void it"
         )
     return None
 
@@ -519,8 +409,6 @@ def _emit_voided(session: Session, record: TransactionVoid, tx: Transaction) -> 
         payload={
             "voided_id": str(record.head_id) if record.head_id else None,
             "void_id": str(record.id),
-            "reason": record.reason,
-            "duplicate_of": str(record.duplicate_of) if record.duplicate_of else None,
             "prior_status": record.prior_status,
             "date": tx.date.isoformat(),
         },
@@ -548,20 +436,18 @@ def void(
     *,
     tx_id: uuid.UUID,
     token: ApiToken,
-    reason: str | None = None,
-    duplicate_of: uuid.UUID | None = None,
     note: str | None = None,
     dry_run: bool = False,
     addressed_as: uuid.UUID | None = None,
 ) -> VoidOutcome:
     """Void a row (write scope, checked by the caller's route or tool).
 
-    - ``expected``: today's skip (the slot stays filled); takes no reason.
-    - ``pending``: the status funnel voids it; the reason is optional.
-    - ``posted``: a correction to zero (the reason is required), refused on a
-      row that is not a bank row of its own, with the remedy in the message.
+    - ``expected``: today's skip (the slot stays filled); takes no note.
+    - ``pending``: the status funnel voids it.
+    - ``posted``: a correction to zero, refused on a row that is not a bank
+      row of its own, with the remedy in the message.
     """
-    from purser import due_entries, ledger, lineage, locks, transaction_identity
+    from purser import due_entries, ledger, locks, transaction_identity
     from purser.core import ledger as core
     from purser.ledger import LedgerError
 
@@ -570,11 +456,8 @@ def void(
         tx.entry_terms is None and tx.id in due_entries.waiting_for_bank(session, [tx])
     ):
         prior = tx.status
-        if reason is not None or duplicate_of is not None or note is not None:
-            raise LedgerError(
-                "an expected row is skipped, not voided with a reason: leave reason, "
-                "duplicate_of and note out"
-            )
+        if note is not None:
+            raise LedgerError("an expected row is skipped, not voided: leave note out")
         if not dry_run:
             tx = ledger.transition_status(
                 session,
@@ -588,8 +471,6 @@ def void(
             voided_id=None if dry_run else tx.id,
             void_id=None,
             prior_status=prior,
-            reason=None,
-            duplicate_of=None,
             dry_run=dry_run,
         )
     _refuse_voided(session, tx)
@@ -636,36 +517,9 @@ def void(
         refusal = _posted_refusal(session, tx)
         if refusal is not None:
             raise LedgerError(refusal.replace("{id}", str(tx.id)))
-    reason, note = _check_reason(
-        session, tx, reason=reason, duplicate_of=duplicate_of, note=note, required=posted
-    )
-    # The row a live void names as its duplicate_of (by id, or by its bank
-    # hash, which a purge and replay keep) is not voided too: neither would
-    # count.
-    line_hash = _bank_hash(session, tx)
-    named_by: ColumnElement[bool] = TransactionVoid.duplicate_of.in_(
-        [tx.id, *lineage.correction_ancestry(session, [tx.id])[tx.id]]
-    )
-    if line_hash is not None:
-        named_by = or_(
-            named_by,
-            and_(
-                TransactionVoid.duplicate_of_hash == line_hash,
-                TransactionVoid.account_id == _own_leg(tx).account_id,
-            ),
-        )
-    named = session.execute(
-        select(TransactionVoid.id, TransactionVoid.original_id).where(
-            TransactionVoid.restored_at.is_(None), named_by
-        )
-    ).first()
-    if named is not None:
-        voided_copy = named.original_id or "a row a purge removed"
-        raise LedgerError(
-            f"transaction {voided_copy} was voided as a duplicate of this row (void "
-            f"{named.id}); voiding this one too would leave neither counted. Restore "
-            "that void first if this is the row that should not count"
-        )
+    note = (note or "").strip() or None
+    if note is not None and len(note) > NOTE_MAX:
+        raise LedgerError(f"note is at most {NOTE_MAX} characters")
     prior = tx.status
     leg = _own_leg(tx)
     counted = None
@@ -687,27 +541,21 @@ def void(
             voided_id=None,
             void_id=None,
             prior_status=prior,
-            reason=reason,
-            duplicate_of=duplicate_of,
             dry_run=True,
         )
     bank_row = _bank_row(session, tx)
-    duplicate_row = session.get(Transaction, duplicate_of) if duplicate_of else None
     record = TransactionVoid(
         original_id=tx.id,
         bank_row_id=bank_row.id,
         account_id=leg.account_id,
-        content_hash=line_hash,
+        content_hash=_bank_hash(session, tx),
         prior_status=prior,
-        reason=reason,
-        duplicate_of=duplicate_of,
-        duplicate_of_hash=_bank_hash(session, duplicate_row) if duplicate_row else None,
         note=note,
         created_by=token.id,
     )
     voided: Transaction
     if posted:
-        voided = _correct_to_zero(session, tx, token=token, record_reason=reason)
+        voided = _correct_to_zero(session, tx, token=token)
         record.head_id = voided.id
     else:
         voided = ledger.transition_status(
@@ -727,8 +575,6 @@ def void(
             "void_id": str(record.id),
             "voided_id": str(voided.id),
             "prior_status": prior,
-            "reason": reason,
-            "duplicate_of": str(duplicate_of) if duplicate_of else None,
             "note": note,
         },
     )
@@ -748,15 +594,11 @@ def void(
         voided_id=voided.id,
         void_id=record.id,
         prior_status=prior,
-        reason=reason,
-        duplicate_of=duplicate_of,
         dry_run=False,
     )
 
 
-def _correct_to_zero(
-    session: Session, tx: Transaction, *, token: ApiToken | None, record_reason: str | None
-) -> Transaction:
+def _correct_to_zero(session: Session, tx: Transaction, *, token: ApiToken | None) -> Transaction:
     """The correction to zero: the reversal of ``tx`` and a replacement with
     the row's own account and its category at ``0.0000`` in its currency —
     ``holdings.cash.undo``'s shape (decision 103). ``token=None`` is the
@@ -776,7 +618,7 @@ def _correct_to_zero(
         description=f"{tx.description or 'Transaction'}{VOIDED_SUFFIX}",
         origin=None if token is not None else core.Origin.SYSTEM,
         action="transaction.void",
-        audit_extra={"reason": record_reason or "replay"},
+        audit_extra={"reason": "replay"} if token is None else None,
     )
 
 
@@ -916,8 +758,7 @@ def restore(
             successor = ledger.get_transaction(session, posted.posted_id)
             raise LedgerError(
                 f"the bank posted this charge as transaction {successor.stable_id}, which counts "
-                "now; if it should not, void that row (as a duplicate of the other posted row, "
-                "if it is one)"
+                "now; if it should not, void that row"
             )
         restored = session.execute(
             select(TransactionVoid.id)
@@ -958,8 +799,7 @@ def restore(
     if record.posted_id is not None:
         raise LedgerError(
             f"the bank posted this charge as transaction {record.posted_id}, which counts "
-            "now; if it should not, void that row (as a duplicate of the other posted row, "
-            "if it is one)"
+            "now; if it should not, void that row"
         )
     if record.restored_at is not None:
         raise LedgerError(f"transaction {tx_id} was already restored")
@@ -1081,12 +921,7 @@ def orphan_records(session: Session, doomed: Collection[uuid.UUID]) -> int:
     session.execute(
         update(TransactionVoid)
         .where(touched)
-        .values(original_id=None, head_id=None, bank_row_id=None, duplicate_of=None, posted_id=None)
-    )
-    session.execute(
-        update(TransactionVoid)
-        .where(id_in(TransactionVoid.duplicate_of, ids))
-        .values(duplicate_of=None)
+        .values(original_id=None, head_id=None, bank_row_id=None, posted_id=None)
     )
     return len(kept)
 
@@ -1140,7 +975,7 @@ def reapply_on_import(session: Session, tx: Transaction, account: Account) -> bo
     if record is None or record.prior_status != tx.status:
         return False
     if tx.status == core.Status.POSTED.value:
-        head = _correct_to_zero(session, tx, token=None, record_reason=None)
+        head = _correct_to_zero(session, tx, token=None)
         record.head_id = head.id
     else:
         ledger.transition_status(session, tx_id=tx.id, new_status=core.Status.VOID, token=None)

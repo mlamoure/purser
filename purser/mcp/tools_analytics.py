@@ -446,7 +446,7 @@ async def forecast_balance(
     the schedule's own (fixed or an estimate — later card payments sized
     from the cycle are the average of past statements). An estimated event
     may carry range {low, high}: the min and max of its schedule's newest
-    six settled amounts and its own; opening_shortfall (present only when
+    six matched amounts and its own; opening_shortfall (present only when
     true) says today's opening balance is already below the floor, which
     the low on day 0 can hide when a deposit is due today;
     low.range {low, high, low_date} is the projected low with every ranged
@@ -739,7 +739,7 @@ async def whats_new(
     should not),
     the active budget's spending lines that went over or are projected to
     (budget: a count and the largest overages, each with its period), bank
-    rows the import matched on its own to the split entry they settle
+    rows the import matched on its own to a split entry
     (splits_backed: a count and the largest, each with the split's
     transaction_id; get_transaction names the merge, unmerge undoes a wrong
     one), automatic matches taken back because the row turned out to be one
@@ -848,7 +848,7 @@ async def whats_new(
             )
         backed = payload["splits_backed"]
         if backed["count"]:
-            parts.append(f"{backed['count']} bank row(s) matched to the split entry they settle")
+            parts.append(f"{backed['count']} bank row(s) matched to a split entry")
         unattached = payload["splits_unattached"]
         if unattached["count"]:
             parts.append(

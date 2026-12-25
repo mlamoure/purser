@@ -28,7 +28,7 @@ Purser uses five virtual accounts under `equity` to balance transactions.
 - `equity.opening_balances`, the other side of an account's
   [starting balance](../../how-to/starting-balance/);
 - `equity.split_clearing`, which tracks money between the date of a split
-  entry and the date of the bank transaction that settles it.
+  entry and the date of the bank transaction that matches it.
 
 Only `equity.split_clearing` counts toward net worth. Its balance goes back
 to zero for that entry once both dates have passed. None of these accounts
@@ -68,7 +68,9 @@ Every category carries a one-line **description**, in Purser's own words,
 written for the AI classifier and surfaced in **Settings -> Categories**.
 
 The set is **finite by design**. You may rename, re-describe, and add categories,
-and delete any that are unused, but re-parenting and path renames are not
+and delete any that are unused (no transactions, subcategories, schedules,
+budget lines or rules; the refusal says what uses it, and a deleted rule does
+not count), but re-parenting and path renames are not
 supported in v1. The AI classifier picks a category from the existing tree
 or answers `transfer`, which leaves the category as it was. Agents have no tool that creates a category: a person adds one in
 the Purser UI (**Settings -> Categories**) or over REST (`POST /categories`),
@@ -131,8 +133,8 @@ spending summary, a category rollup and a budget's report, and a line under the
 Spending page's tiles and the budget table. Ask for the category itself
 (`category=expenses.reconciliation_adjustments`) to list it like any other.
 You can still give one of its transactions another category when you find
-what it really was; a budget line on it is refused. Purser never files a new
-row there on its own: payee memory does not learn it and the AI categorizer is
+what it really was; a budget line on it is refused. Apart from those loan
+payment rows, Purser never files a new row there on its own: payee memory does not learn it and the AI categorizer is
 not offered it, so a lender whose adjustments you imported does not send its
 next fee there.
 

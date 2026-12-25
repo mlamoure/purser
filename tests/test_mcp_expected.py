@@ -28,6 +28,7 @@ from tests.test_expected_actions import (  # noqa: F401 (fixture re-export)
 )
 from tests.test_matching import _imported
 from tests.test_mcp import LiveServer, _mcp_call, live_server  # noqa: F401 (fixture re-export)
+from tests.test_recommended_split import _propose
 
 
 @pytest.fixture
@@ -211,6 +212,23 @@ def test_mark_paid_move_and_remind_on_an_account_with_no_feed(
         [("settle_expected", {"transaction_id": paid, "amount": "-57.25", "date": yesterday})],
     )
     assert "no longer open" in again["error"] and "recorded as posted" in again["error"]
+
+
+def test_mark_paid_with_a_proposed_match_gives_an_agent_its_ids(
+    seeded: TestClient,  # noqa: F811
+    migrated_engine: Engine,
+    tokens: dict[str, str],
+    live_server: LiveServer,  # noqa: F811
+) -> None:
+    late = _once(seeded, account=WALLET, amount="-55.00")
+    bank = _imported(seeded, migrated_engine, WALLET, "-55.00", today())
+    match_id = _propose(late, bank)
+    (refused,) = _mcp_call(
+        live_server.url, tokens["my-agent"], [("settle_expected", {"transaction_id": late})]
+    )
+    assert "match_proposed: the bank transaction of" in refused["error"]
+    assert f"(match_id: {match_id}, posted_id: {bank})" in refused["error"]
+    assert _row(late).status == "expected"
 
 
 def test_a_read_only_token_cannot_act(

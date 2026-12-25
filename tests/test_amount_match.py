@@ -1,13 +1,12 @@
 """Confirm a scheduled transaction automatically within a tolerance (issue
 #705, DESIGN decision 142), and the review card's undo paths.
 
-A schedule's ``amount_match`` rule settles a bank row the matcher would
-otherwise only propose because the occurrence is an estimate: ``within`` an
-amount or a percent, or ``any`` amount, and the dates within
-``match_days``. It never settles an ambiguous pair or one whose payee
-disagrees. A rule confirmation is listed under "Confirmed automatically" and
-can be sent back to review; a slot a person sent back is never
-rule-confirmed again. A decided match card can be undone.
+A schedule's ``amount_match`` says which amounts agree: ``within`` an amount or
+a percent, or ``any`` amount. With the bank's text and the date (within
+``match_days``) agreeing too, the row matches on its own unless something
+competes. A match at another amount is listed under "Confirmed automatically" and
+can be sent back to review; a pair a person sent back is never
+confirmed on its own again. A decided match card can be undone.
 
 Synthetic data only. Schedule instances materialize from the test clock's
 today (``tests.conftest.today``).
@@ -114,6 +113,13 @@ def _open_cards(client: TestClient) -> list[dict[str, Any]]:
     return list(resp.json())
 
 
+def _suggestion_events(engine: Engine) -> int:
+    with engine.connect() as conn:
+        return conn.execute(
+            text("SELECT count(*) FROM events WHERE type LIKE 'suggestion.%'")
+        ).scalar_one()
+
+
 def _decide(client: TestClient, card_id: str, decision: str) -> Any:
     return client.post(f"/suggestions/{card_id}/decide", json={"decision": decision})
 
@@ -123,20 +129,16 @@ def _decide(client: TestClient, card_id: str, decision: str) -> Any:
 # --------------------------------------------------------------------------
 
 
-def _scored(**overrides: Any) -> core.Scored:
-    fields: dict[str, Any] = {
-        "expected_id": uuid4(),
-        "candidate_id": uuid4(),
-        "score": 0.8,
-        "variance": Decimal("-6.00"),
-        "tier": core.Tier.PROPOSED,
-        "payee": 1.0,
-        "date_gap": 1,
-        "expected_amount": Decimal("-180.00"),
-        "estimated": True,
-    }
-    fields.update(overrides)
-    return core.Scored(**fields)
+def _scored(agreement: core.Agreement, *, ambiguous: bool = False) -> core.Scored:
+    return core.Scored(
+        expected_id=uuid4(),
+        candidate_id=uuid4(),
+        score=0.8,
+        variance=Decimal("-6.00"),
+        tier=core.Tier.PROPOSED,
+        agreement=agreement,
+        ambiguous=ambiguous,
+    )
 
 
 class TestTheRule:
@@ -163,20 +165,13 @@ class TestTheRule:
         rule = core.AmountMatch(mode="within", amount=abs(variance))
         assert core.within_tolerance(rule, expected, variance)
 
-    def test_only_a_sure_pair_inside_the_rule_confirms(self) -> None:
-        rule = core.AmountMatch(mode="any", days=3)
-        assert core.certain(_scored(), rule, rule)
-        assert not core.certain(_scored(), rule, None)
-        assert not core.certain(_scored(ambiguous=True), rule, rule)
-        assert not core.certain(_scored(payee=0.79), rule, rule)
-        assert not core.certain(_scored(date_gap=4), rule, rule)
-        assert not core.certain(_scored(tier=core.Tier.NONE), rule, rule)
-
     def test_the_review_reason_names_the_first_cause(self) -> None:
-        assert core.review_reason(_scored(ambiguous=True, payee=0.2)) == "ambiguous"
-        assert core.review_reason(_scored(payee=0.6)) == "payee"
-        assert core.review_reason(_scored()) == "estimate"
-        assert core.review_reason(_scored(estimated=False)) == "difference"
+        everything = core.Agreement(bank_text=True, amount=True, date=True)
+        nothing = core.Agreement(bank_text=False, amount=False, date=False)
+        assert core.review_reason(_scored(everything, ambiguous=True)) == "ambiguous"
+        assert core.review_reason(_scored(nothing)) == "payee"
+        assert core.review_reason(_scored(core.Agreement(True, False, False))) == "price_changed"
+        assert core.review_reason(_scored(core.Agreement(True, True, False))) == "difference"
 
 
 # --------------------------------------------------------------------------
@@ -193,8 +188,8 @@ class TestTheMatcher:
         posted = _bank(client, migrated_engine, "-195.00", due + timedelta(days=1))
 
         assert _run(client)["proposed"] == 1
-        # Payee and date are certain by the schedule's path; only the amount
-        # fails "exact", so the card says the amount changed (decision 197).
+        # The bank's text and the date agree; only the amount fails "exact",
+        # so the card says the amount changed (decision 197).
         assert _match_row(migrated_engine, posted).review_reason == "price_changed"
         (card,) = _open_cards(client)
         draft = card["draft"]
@@ -438,6 +433,71 @@ class TestBackToReview:
         _run(client)
         assert [c["id"] for c in _open_cards(client)] == [card["id"]]
 
+    @pytest.mark.parametrize("had_card", [True, False])
+    def test_an_undone_match_can_be_asked_about_again(
+        self, seeded: None, client: TestClient, migrated_engine: Engine, had_card: bool
+    ) -> None:
+        """Undoing the match rejects the pair and opens the slot as a new
+        row; undoing that rejection finds the new row and opens the card."""
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        amount = "-195.00" if had_card else "-180.00"
+        posted = _bank(client, migrated_engine, amount, due + timedelta(days=1))
+        _run(client)
+        if had_card:
+            (card,) = _open_cards(client)
+            assert _decide(client, card["id"], "accept").status_code == 200
+        before = _suggestion_events(migrated_engine)
+        match = _match_row(migrated_engine, posted)
+        assert client.post(f"/matching/{match.id}/unmatch").status_code == 200
+        if not had_card:  # nothing was open, so nothing says it was
+            assert _suggestion_events(migrated_engine) == before
+        _run(client)
+        assert _open_cards(client) == []
+        (rejected,) = client.get(
+            "/suggestions", params={"kind": "match", "status": "rejected"}
+        ).json()
+
+        resp = client.post(f"/suggestions/{rejected['id']}/undo")
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["status"] == "open"
+        assert (
+            resp.json()["draft"]["expected_id"]
+            == _instances(client, schedule["id"])[0]["transaction_id"]
+        )
+        _run(client)
+        (card,) = _open_cards(client)
+        assert card["id"] == resp.json()["id"]
+        params = {"kind": "match", "status": "rejected"}
+        assert client.get("/suggestions", params=params).json() == []
+        assert _decide(client, card["id"], "accept").status_code == 200
+
+    def test_a_pair_undone_then_matched_by_hand_can_go_back_to_review(
+        self, seeded: None, client: TestClient, migrated_engine: Engine
+    ) -> None:
+        """The later decision wins: matching the two by hand forgets that the
+        undo rejected them, so the card can open again."""
+        schedule = _schedule(client)
+        due = _due(client, schedule["id"])
+        posted = _bank(client, migrated_engine, "-180.00", due)
+        _run(client)
+        undone = client.post(f"/matching/{_match_row(migrated_engine, posted).id}/unmatch")
+        assert undone.status_code == 200, undone.text
+        again = client.post(
+            "/matching/match",
+            json={"expected_id": undone.json()["recreated_expected_id"], "posted_id": posted},
+        )
+        assert again.status_code == 200, again.text
+        params = {"kind": "match", "status": "rejected"}
+        assert client.get("/suggestions", params=params).json() == []
+
+        resp = client.post(f"/matching/{again.json()['id']}/review")
+        assert resp.status_code == 200, resp.text
+        (card,) = _open_cards(client)
+        assert card["id"] == resp.json()["suggestion_id"]
+        _run(client)
+        assert [c["id"] for c in _open_cards(client)] == [card["id"]]
+
     def test_undo_is_refused_once_the_rows_moved_on(
         self, seeded: None, client: TestClient, migrated_engine: Engine
     ) -> None:
@@ -498,7 +558,7 @@ class TestBackToReview:
 
         resp = client.post(f"/suggestions/{card['id']}/undo")
         assert resp.status_code == 422, resp.text
-        assert other.json()["id"] in resp.json()["detail"]
+        assert "has another match since" in resp.json()["detail"]
         assert client.get(f"/suggestions/{card['id']}").json()["status"] == "rejected"
         assert _open_cards(client) == []
         with migrated_engine.connect() as conn:

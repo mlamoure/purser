@@ -21,6 +21,7 @@ from sqlalchemy import Engine, text
 
 from tests.conftest import reset_db, today
 from tests.test_hand_entry_settlement import CHECKING, SAVINGS, _connect, _session
+from tests.test_recommended_split import _propose
 from tests.test_schedule_lines import (
     BONUS,
     LINES,
@@ -509,6 +510,44 @@ class TestMarkPaid:
         assert _amounts(_lines_of(client, occurrence)) == EXPECTED_LINES
         assert _balances(client) == {CHECKING: Decimal("2500.00"), SAVINGS: SAVINGS_LINE}
         assert client.get(f"/schedules/{schedule['id']}").json()["next_due"] > today().isoformat()
+        _zero_sum()
+
+    @pytest.mark.parametrize("path", ["/transactions/{}/post", "/expected/{}/settle"])
+    @pytest.mark.parametrize(
+        "fields", [{}, {"lines": None, "amount": "2500.00"}], ids=["split", "one category"]
+    )
+    def test_one_with_a_proposed_match_is_refused_until_it_is_decided(
+        self, seeded: None, client: TestClient, path: str, fields: dict[str, Any]
+    ) -> None:
+        """The proposed bank row already counts, so posting the occurrence
+        beside it would count the payment twice, and it was posted without
+        its split (#1609). It stays planned, as with Enter; once the match is
+        rejected it posts with its lines."""
+        schedule = _paycheck(client, **fields)
+        occurrence, _ = _today_occurrence(schedule["id"])
+        bank = _feed()
+        match_id = _propose(occurrence, bank)
+        for body in (None, {"amount": "2400.00"}):
+            resp = client.post(path.format(occurrence), json=body)
+            assert resp.status_code == 422, resp.text
+            # A person reads the sentence, so the ids are beside it.
+            assert resp.json()["detail"] == {
+                "code": "match_proposed",
+                "message": f"the bank transaction of {today().isoformat()} is proposed for this "
+                "occurrence: confirm that match, or reject it and then mark the occurrence paid",
+                "match_id": match_id,
+                "posted_id": bank,
+            }
+        assert _today_occurrence(schedule["id"]) == (occurrence, "expected")
+        assert _balances(client)[CHECKING] == Decimal("2500.00")
+        (proposal,) = client.get("/matching/proposed").json()
+        assert proposal["id"] == match_id
+
+        assert client.post(f"/matching/{match_id}/reject").status_code == 200
+        resp = client.post(path.format(occurrence))
+        assert resp.status_code == 200, resp.text
+        assert client.get(f"/transactions/{occurrence}").json()["status"] == "posted"
+        assert _amounts(_lines_of(client, occurrence)) == ([] if fields else EXPECTED_LINES)
         _zero_sum()
 
     def test_a_posted_split_settles_each_account_line(

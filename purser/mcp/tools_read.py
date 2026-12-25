@@ -118,7 +118,12 @@ async def describe() -> dict[str, Any]:
                     "= forecast_balance(account, days). Never reconstruct a "
                     "balance series by walking transactions."
                 ),
-                "lifecycle": "expected -> pending -> posted -> void; posted is immutable",
+                "lifecycle": (
+                    "expected -> pending -> posted; an expected or pending row that is "
+                    "skipped, voided or taken over by its bank row becomes void, as does "
+                    "a row joined into a transfer; posted is immutable (a correction or a "
+                    "void adds a reversal and a replacement)"
+                ),
                 "writes": (
                     "write scope: you act with the user's authority, so write "
                     "directly for the user's request; on your own initiative "
@@ -165,6 +170,7 @@ async def describe() -> dict[str, Any]:
                     "currency": a.currency.strip(),
                     "balance": _amount(_balance_of(reported.get(a.id))),
                     "hidden": a.hidden_at is not None,
+                    "favorite": a.favorite_at is not None,
                     "closed": a.closed_at is not None,
                     # key present only on overlay-valued accounts (token budget)
                     **_method_field(reported.get(a.id), with_as_of=False),
@@ -269,6 +275,7 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
                 # Omitted for agents unless included (#437; scrubbed centrally).
                 "external_id": a.external_id,
                 "hidden": a.hidden_at is not None,
+                "favorite": a.favorite_at is not None,
                 "closed": a.closed_at is not None,
                 **({"credit_limit": _amount(a.credit_limit)} if a.type == "credit_card" else {}),
                 **(
@@ -473,8 +480,8 @@ async def search_transactions(
     agent's or a reconcile's mark rather than the bank's (mark_cleared).
 
     include_voided=true also lists the zero rows voids left (void_transaction;
-    each carries `voided` with its reason); they are hidden by default
-    because they move nothing."""
+    each carries `voided: true`); they are hidden by default because they
+    move nothing."""
     from purser import privacy
 
     withheld = privacy.current_withheld.get() or set()
@@ -582,9 +589,7 @@ async def search_transactions(
                     # Present only on split rows (decision 87).
                     **({"split": splits} if splits else {}),
                     # Present only on a void's zero row (decision 174).
-                    **(
-                        {"voided": void_info[t.id].reason or "pending"} if t.id in void_info else {}
-                    ),
+                    **({"voided": True} if t.id in void_info else {}),
                     **(
                         {"remainder": _amount(virtual[0].amount)}
                         if shape is core.TransferShape.SPLIT
@@ -635,15 +640,15 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
     amount, memo?, backing_ids?} — the shape split_transaction takes, so an
     edit can start from it; backing_ids are the bank rows merged into an
     account line). A voided row carries `void` ({void_id, original_id,
-    reason, duplicate_of?, note?, amount}: the zero row a void left and the
-    row it took out both carry it); void_transaction with restore=true
-    undoes it. A split's account line is a split entry: one no bank row
-    settles yet says unbacked: true (and suggestion_id when a split_backing
-    suggestion offers a row for it; no_counterpart: true when it is
-    history its account's bank rows no longer fit, alone or combined:
-    keep_split_entries when the person says so); a settled one names its merge_id
-    (backed_automatically, a date, when Purser matched it on its own), a
-    kept one kept: true. A bank row that settles split entries carries
+    note?, amount}: the zero row a void left and the row it took out both
+    carry it); void_transaction with restore=true undoes it. A split's
+    account line is a split entry: one no bank row matches yet says unbacked:
+    true (and suggestion_id when a split_backing suggestion offers a row for
+    it; no_counterpart: true when it is history its account's bank rows no
+    longer fit, alone or combined: keep_split_entries when the person says so);
+    a matched one names its merge_id (backed_automatically, a date, when Purser
+    matched it on its own), a
+    kept one kept: true. A bank row that matches split entries carries
     `merge` ({merge_id, covers: [{transaction_id, date, line, amount}]}):
     unmerge undoes it."""
 
@@ -713,8 +718,6 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                 "void": {
                     "void_id": str(info.void_id),
                     "original_id": str(info.original_id) if info.original_id else None,
-                    "reason": info.reason,
-                    **({"duplicate_of": str(info.duplicate_of)} if info.duplicate_of else {}),
                     **({"note": info.note} if info.note else {}),
                     "amount": _amount(info.amount) if info.amount is not None else None,
                 }
@@ -872,7 +875,7 @@ def _cadence_out(rrule: str) -> dict[str, Any]:
     emits=Emits(
         payee=True,
         narrative=True,
-        description=("[].name", "[].memo", "[].lines[].memo", "[].payee_match_text"),
+        description=("[].name", "[].memo", "[].lines[].memo", "[].payee_match_texts[].text"),
         amount=("[].amount", "[].lines[].amount"),
     ),
 )
@@ -883,8 +886,8 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
     lines also carries lines, on_difference and difference_target; one with
     an end carries ends_on (the last day an occurrence can fall on), and a
     one-time schedule once: true. One that names the bank's text carries
-    payee_match (equals | contains) and payee_match_text. autopost_policy
-    says whether occurrences enter the pending ledger on their due dates."""
+    payee_match (equals | contains) and payee_match_texts ({text, anywhere}).
+    autopost_policy says whether occurrences enter the pending ledger on their due dates."""
 
     def op(session: Session) -> list[dict[str, Any]]:
         from purser import schedule_lines
@@ -934,7 +937,7 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
                 "autopost_policy": s.autopost_policy,
                 "amount_match": s.amount_match,
                 **(
-                    {"payee_match": s.payee_match, "payee_match_text": s.payee_match_text}
+                    {"payee_match": s.payee_match, "payee_match_texts": s.payee_match_texts}
                     if s.payee_match != "automatic"
                     else {}
                 ),
@@ -957,15 +960,15 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
 )
 async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
     """Unmatched report with aging. direction=expected includes expected and
-    due pending rows awaiting settlement. Late rows have late=true. A manual
+    due pending rows awaiting a bank row. Late rows have late=true. A manual
     transaction recorded after the fact is late once its date is further back
     than the household's entry match window, 5 days unless changed, plus 2
     for the bank row to arrive. Filter using late.
     direction=posted -> unexpected spend to triage. A late row
     needs_attention lists today carries attention: late_bill, or
-    unmatched_entry for an entry recorded after the fact or a scheduled
-    occurrence entered on its date that its bank row has not confirmed after
-    the same wait; one left out until
+    unmatched_entry for an entry recorded after the fact, a late transfer
+    recorded as pending or a scheduled occurrence entered on its date that
+    its bank row has not confirmed after the same wait; one left out until
     tomorrow (remind_tomorrow) carries remind_on instead. An expected row the
     matcher has proposed a bank row for carries has_proposed_match,
     proposed_posted_id (that bank row's id) and proposal_id (the proposal's

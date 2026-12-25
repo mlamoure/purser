@@ -41,7 +41,14 @@ from sqlalchemy.orm import Session
 from starlette.datastructures import UploadFile
 from starlette.formparsers import MultiPartException
 
-from purser import import_mapping, networth, qif_import, quicken_import, quicken_investments
+from purser import (
+    clearing_open,
+    import_mapping,
+    networth,
+    qif_import,
+    quicken_import,
+    quicken_investments,
+)
 from purser.admin import grants
 from purser.admin.auth import WriteToken, require_read
 from purser.api.disclosure import NOTHING, disclose
@@ -748,4 +755,5 @@ async def import_quicken(
             path.unlink(missing_ok=True)
     # Backdated history dirties net_worth_daily, as for /import/qif.
     background_tasks.add_task(networth.consume_watermark)
+    background_tasks.add_task(clearing_open.settle)
     return QuickenImportResult.model_validate(result)

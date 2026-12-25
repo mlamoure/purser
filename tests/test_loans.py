@@ -7,6 +7,7 @@ from time import perf_counter
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import Response
 from sqlalchemy import text
 
 from purser import db, ledger
@@ -62,6 +63,17 @@ def _category_payment(client: TestClient, on: date, amount: D, category: str = I
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+def _timed_payoff(client: TestClient, url: str, params: dict[str, str]) -> tuple[Response, float]:
+    """The payoff and the shortest of three reads: a pause of the machine or of a
+    long test process lands on one read, a slow payoff on all of them."""
+    durations = []
+    for _ in range(3):
+        begin = perf_counter()
+        response = client.get(url, params=params)
+        durations.append(perf_counter() - begin)
+    return response, min(durations)
 
 
 def test_payoff_tracks_the_dedicated_category_and_approved_comparisons(
@@ -125,9 +137,10 @@ def test_payoff_tracks_the_dedicated_category_and_approved_comparisons(
         },
     )
     assert schedule.status_code == 201, schedule.text
-    begin = perf_counter()
-    result = client.get(root + "/payoff", params={"once_amount": "10000", "once_on": "2027-03-01"})
-    assert perf_counter() - begin < 1
+    result, duration = _timed_payoff(
+        client, root + "/payoff", {"once_amount": "10000", "once_on": "2027-03-01"}
+    )
+    assert duration < 1, f"payoff took {duration:.3f}s"
     assert result.status_code == 200, result.text
     payoff = result.json()
     assert payoff["projected_payoff_on"] == "2047-01-01"
@@ -171,9 +184,7 @@ def test_payoff_tracks_the_dedicated_category_and_approved_comparisons(
     tx = _category_payment(client, today(), D(5))
     increased = client.get(root + "/payoff").json()
     assert D(increased["interest_paid_ytd"]) == D("27241.71")
-    assert client.post(
-        f"/transactions/{tx}/void", json={"reason": "other", "note": "Removed example"}
-    ).is_success
+    assert client.post(f"/transactions/{tx}/void", json={"note": "Removed example"}).is_success
     assert D(client.get(root + "/payoff").json()["interest_paid_ytd"]) == D("27236.71")
 
 
@@ -565,9 +576,7 @@ def test_payoff_is_a_short_read_with_ten_years_of_history(admin_client: TestClie
     root = f"/accounts/{loan}"
     saved = client.put(root + "/loan-terms", json=_terms(started, interest_category_id=interest))
     assert saved.is_success, saved.text
-    begin = perf_counter()
-    payoff = client.get(root + "/payoff", params={"extra": "250"})
-    duration = perf_counter() - begin
+    payoff, duration = _timed_payoff(client, root + "/payoff", {"extra": "250"})
     assert payoff.is_success, payoff.text
     assert D(payoff.json()["balance_owed"]) == D("390000")
     assert len(payoff.json()["history"]) >= 120

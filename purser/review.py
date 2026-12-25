@@ -50,6 +50,7 @@ from typing import Any
 from sqlalchemy import ColumnElement, Select, and_, case, func, literal, select, true
 from sqlalchemy.orm import Session, aliased
 
+from purser.db import id_in
 from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
 from purser.lineage import chain_head_clause
 from purser.models import Account, AccountReconciliation, Match, Posting, Transaction
@@ -134,7 +135,7 @@ def review_rows(
         .group_by(Transaction.id)
     )
     if ids is not None:
-        candidates = candidates.where(Transaction.id.in_(list(ids)))
+        candidates = candidates.where(id_in(Transaction.id, ids))
     if account_id is not None:
         candidates = candidates.where(
             Transaction.id.in_(

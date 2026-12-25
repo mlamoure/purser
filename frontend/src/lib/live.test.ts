@@ -119,6 +119,23 @@ it.each(["not_live", "too_large"])("falls back to HTTP after %s, and remembers i
   expect(live.socket.sent).toHaveLength(2);
 });
 
+it("refreshes a query that reads with a POST on each row notice, when it asks for that", async () => {
+  await connect();
+  const run = vi.fn(async () => {
+    liveBridge.refreshOnChange();
+    return "a total";
+  });
+  const observer = new QueryObserver(client, { queryKey: ["totals"], queryFn: run });
+  unsubscribers.push(observer.subscribe(() => {}));
+  await tick(1);
+  live.changed({ entities: [{ type: "transaction", id: "t-1" }] });
+  await tick(50);
+  expect(run).toHaveBeenCalledTimes(2);
+  live.changed({ bulk: true });
+  await tick(50);
+  expect(run).toHaveBeenCalledTimes(3);
+});
+
 it("re-subscribes with ETags after a reconnect and on a refetch notice", async () => {
   live.bodies.set("/accounts", [1]);
   await connect();
@@ -233,4 +250,23 @@ it("refreshes HTTP-only reads in the update batch, without cancelling one under 
   live.changed({ bulk: true });
   await tick(50);
   expect(invalidate).not.toHaveBeenCalled();
+});
+
+it("asks over HTTP when the socket's own session ended, never taking its 401 for the browser's", async () => {
+  // A password change replaces this browser's cookie; the socket still open is
+  // the old session's until the server closes it (#1556).
+  live.bodies.set("/auth/me", { user: "pat" });
+  await connect();
+  const me = observe("me", ["/auth/me"]);
+  await tick(1);
+  vi.spyOn(live, "handle").mockImplementation((socket, frame) => {
+    socket.receive({
+      type: "snapshot", id: String(frame.id), etag: "refused", status: 401,
+      body: { detail: "invalid or expired credentials" },
+    });
+  });
+  await client.invalidateQueries();
+  await tick(1);
+  expect(live.httpReads).toEqual(["/auth/me"]);
+  expect(me.observer.getCurrentResult().data).toEqual([{ user: "pat" }]);
 });

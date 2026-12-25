@@ -283,7 +283,7 @@ def test_a_different_figure_for_the_same_date_posts_the_remaining_difference(
 
     # The owner's path instead: void both, reconcile once.
     for tx in (typo["adjustment_tx_id"], fixed.json()["adjustment_tx_id"]):
-        voided = client.post(f"/transactions/{tx}/void", json={"reason": "other", "note": "typo"})
+        voided = client.post(f"/transactions/{tx}/void", json={"note": "typo"})
         assert voided.status_code == 200, voided.text
     assert _account(client, checking)["last_reconciled_on"] is None
     clean = _reconcile(client, checking, statement_balance="102.00").json()
@@ -301,7 +301,7 @@ def test_reconcile_void_then_reconcile_again(seeded: dict[str, str], client: Tes
     assert _account(client, checking)["last_reconciled_on"] == _statement().isoformat()
 
     plug = first["adjustment_tx_id"]
-    voided = client.post(f"/transactions/{plug}/void", json={"reason": "other", "note": "x"})
+    voided = client.post(f"/transactions/{plug}/void", json={"note": "x"})
     assert voided.status_code == 200, voided.text
     assert "reconciliation_affected" not in voided.json()
     assert _account(client, checking)["last_reconciled_on"] == _opened().isoformat()
@@ -311,7 +311,7 @@ def test_reconcile_void_then_reconcile_again(seeded: dict[str, str], client: Tes
     assert restored.status_code == 200, restored.text
     assert _account(client, checking)["last_reconciled_on"] == _statement().isoformat()
     head = restored.json()["id"]
-    again_voided = client.post(f"/transactions/{head}/void", json={"reason": "other", "note": "x"})
+    again_voided = client.post(f"/transactions/{head}/void", json={"note": "x"})
     assert again_voided.status_code == 200, again_voided.text
     assert _account(client, checking)["last_reconciled_on"] == _opened().isoformat()
 
@@ -516,7 +516,7 @@ def test_loan_and_property_reconcile_and_undo_by_reversing(
     assert detail["description"] == (
         f"Reconciled to 1000.00 on {_statement().isoformat()} (Lender statement)"
     )
-    refused = client.post(f"/transactions/{tx}/void", json={"reason": "other", "note": "try"})
+    refused = client.post(f"/transactions/{tx}/void", json={"note": "try"})
     assert refused.status_code == 422 and "reverse_value_change" in str(refused.json()["detail"])
     assert _account(client, loan)["last_reconciled_on"] == _statement().isoformat()
     undone = client.post(f"/value-changes/{tx}/reverse")
@@ -918,7 +918,7 @@ class TestReconcileProperties:
             tx_id = entries[op[1] % len(entries)]
             head = lineage.current_rows(db_session, [tx_id])[tx_id]
             if op[0] == "void" and tx_id not in voided:
-                voids.void(db_session, tx_id=head, token=token, reason="other", note="test")
+                voids.void(db_session, tx_id=head, token=token, note="test")
                 voided.add(tx_id)
             elif op[0] == "restore" and tx_id in voided:
                 voids.restore(db_session, tx_id=head, token=token)
@@ -1231,12 +1231,12 @@ def test_migration_0102_keeps_every_balance_and_the_marker(
         reconciliation.accept_adjustment(session, tx_id=accepted.adjustment_tx_id, token=token)
         plug = reconcile(steady, d2, "80.00")
         assert plug.adjustment_tx_id is not None
-        voids.void(session, tx_id=plug.adjustment_tx_id, token=token, reason="other", note="x")
+        voids.void(session, tx_id=plug.adjustment_tx_id, token=token, note="x")
         reconcile(steady, d3, "75.00")
         reconcile(voided_last, d1, "100.00")
         last = reconcile(voided_last, d2, "90.00")
         assert last.adjustment_tx_id is not None
-        voids.void(session, tx_id=last.adjustment_tx_id, token=token, reason="other", note="x")
+        voids.void(session, tx_id=last.adjustment_tx_id, token=token, note="x")
         session.commit()
         ids = {"steady": steady.id, "voided_last": voided_last.id, "never": never.id}
     points = [(i, on) for i in ids.values() for on in (_opened(), d1, d2, d3, today())]
@@ -1523,7 +1523,7 @@ def test_an_adjustment_is_voided_and_restored_like_any_entry(
 
     voided = client.post(
         f"/transactions/{adjustment}/void",
-        json={"reason": "other", "note": "the dividend is recorded now"},
+        json={"note": "the dividend is recorded now"},
     )
     assert voided.status_code == 200, voided.text
     assert _balance_on(client, checking, _statement()) == Decimal("220.00")
@@ -1627,7 +1627,6 @@ class TestVoidAndRestoreAnAdjustment:
             db_session,
             tx_id=done.adjustment_tx_id,
             token=token,
-            reason="other",
             note="synthetic",
         )
         after_void = state()

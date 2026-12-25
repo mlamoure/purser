@@ -99,7 +99,7 @@ function MatchingCard({ initial }: { initial: ConfigOut }) {
         The other side of a transfer, a scheduled bill, a transaction you entered by hand, a split
         entry. A match is certain when nothing else reads the row another way: for a transfer, the
         exact opposite amount with a transfer word or a rule; for a scheduled bill, the payee, the
-        date and an amount the schedule&apos;s &quot;Amount may differ&quot; allows (the exact
+        date and an amount the schedule&apos;s own Amount setting allows (the exact
         amount for a fixed bill unless you change it, any amount for an estimate); for a
         transaction you entered by hand, exactly its amount inside the days set below, when the
         entry and the row are each other&apos;s only fit (its payee plays no part). Anything else
@@ -174,7 +174,7 @@ function MatchingCard({ initial }: { initial: ConfigOut }) {
         </Button>
       </div>
       <p id={`${entryId}-help`} className="mt-2 text-sm text-muted-foreground">
-        A manual entry settles against the only bank row on its account with exactly its amount
+        A manual entry matches the only bank row on its account with exactly its amount
         inside this many days (0 to {ENTRY_MATCH_MAX_DAYS}; 5 by default).
       </p>
       <Saved visible={save.isSuccess} />

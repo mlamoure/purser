@@ -447,7 +447,8 @@ async def needs_attention(
     imported row), unmatched_entries (a manual transaction recorded after the
     fact, or a schedule's occurrence entered on its date, that no bank row
     has matched, only the entry match window plus 2 days past it (7 by
-    default): for a manual transaction nothing is owed, its bank row is what
+    default), and a transfer recorded as pending from the day after its date:
+    for a manual transaction or transfer nothing is owed, its bank row is what
     is missing; for a scheduled one ask whether it was paid, paid from
     another account or came in at another amount),
     reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
@@ -535,8 +536,8 @@ async def needs_attention(
     payment" (a one-time one), and "Remind me tomorrow" (remind_tomorrow:
     off this list until the next day, nothing else changes). An unmatched
     entry has "Find transaction" (or the Mark paid call where no bank feeds
-    its account). A row settled since this read is refused, saying what
-    settled it. A decision missing from actions (editing a draft first,
+    its account). A row no longer open is refused, saying what
+    happened to it. A decision missing from actions (editing a draft first,
     activating a draft rule, undo) is made through url.
 
     account (id or path) narrows every type to one account; kind keeps one

@@ -82,6 +82,7 @@ def update_transaction(
       rows; ``transfers.posted_edit_refusal`` names the step
     - a schedule instance is pinned by an amount, date or category edit;
       description and payee are labels and leave it unpinned (decision 79)
+    - ``payee_name`` None leaves the payee, "" takes it off
 
     Category carries the transfer sugar (DESIGN §3.3): '[account]' converts
     the row to a transfer to that account; a plain category on a
@@ -206,7 +207,7 @@ def _edit_transaction(
             impact = historical_edits._inspect(session, tx.id, fields)
             if impact.remove:
                 raise LedgerError(
-                    "this edit would unlink a transfer, unmerge a split or release a settlement; "
+                    "this edit would unlink a transfer, unmerge a split or undo a match; "
                     f"preview it with POST /transactions/{tx.stable_id}/edit-preview, then confirm "
                     "with edit-apply"
                 )
@@ -325,7 +326,7 @@ def _edit_transaction(
     if description is not None:
         tx.description = description
     if payee_name is not None:
-        tx.payee = resolve_payee(session, payee_name)
+        tx.payee = resolve_payee(session, payee_name) if payee_name else None
     if certainty_row is not None:
         evidence = occurrences.Evidence(
             state="estimated",
@@ -562,6 +563,9 @@ def _reverse_and_replace(
         date=date,
         payee_name=payee_name,
         description=description,
+        # A person can name the category a rule or the AI already picked:
+        # identical postings alone cannot tell that from a label edit.
+        audit_extra={"category_selected": bool(category_ref)},
     )
 
 
@@ -638,6 +642,10 @@ def reverse_and_replace_with_specs(
         stable_id=tx.stable_id,
         correction={"part": "replacement", "corrects": str(tx.id)},
         entry_terms=tx.entry_terms,
+        # The corrected row is still the occurrence it was: without its
+        # schedule it reads as a manual transaction everywhere (#1604).
+        schedule_id=tx.schedule_id,
+        occurrence_date=tx.occurrence_date,
         split_account_id=split_account_id,
         split_line_date=(split_line_date or tx.split_line_date)
         if split_account_id is not None
@@ -768,6 +776,11 @@ def transition_status(
             raise LedgerError("posting a transaction requires write scope")
         if tx.id in due_entries.waiting_for_bank(session, [tx]):
             raise LedgerError("this entry is waiting for its bank row; find and match that row")
+        if old == core.Status.EXPECTED:
+            from purser import expected  # function-local: expected imports this package
+
+            expected.refuse_bank_fed(tx)
+            due_entries.refuse_proposed(session, tx)
         if (
             enters
             and schedule is not None

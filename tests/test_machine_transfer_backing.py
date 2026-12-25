@@ -127,7 +127,7 @@ def _recommendation_to_transfer(client: TestClient) -> str:
 
 @pytest.mark.parametrize("mode", ["when_certain", "recommend"])
 @pytest.mark.parametrize("first", ["card", "checking", "pending", "misleading", "estimate"])
-def test_scheduled_payment_waits_for_both_bank_rows(
+def test_scheduled_payment_settles_on_its_first_fitting_bank_row(
     card_feed: tuple[Harness, str],
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -135,13 +135,16 @@ def test_scheduled_payment_waits_for_both_bank_rows(
     mode: str,
     first: str,
 ) -> None:
+    """Decision 422 (amending 244): under When certain the first posted
+    bank row that meets the schedule's criteria settles it, from either
+    account, and is held for the other bank's row. A bank-pending row, a row
+    whose text does not name the transfer and a row under Recommend wait as
+    a proposal. An AI answer never names the funding account in either
+    case."""
+    settles = mode == "when_certain" and first in ("card", "checking")
     harness, connection_id = card_feed
     assert client.put("/config", json={"auto_match": mode}).status_code == 200
-    estimate = (
-        {"amount_type": "estimated", "amount": "-1180.00", "amount_match": "any"}
-        if first == "estimate"
-        else {}
-    )
+    estimate = {"amount_type": "estimated", "amount_match": "any"} if first == "estimate" else {}
     expected_id = _schedule_card_payment(client, **estimate)
     debit, credit = OUT, CREDIT
     if first in ("misleading", "estimate"):
@@ -151,6 +154,7 @@ def test_scheduled_payment_waits_for_both_bank_rows(
             "description": "EXAMPLE CARD B" if first == "misleading" else "EXAMPLE WEB CREDIT",
         }
     if first == "checking":
+        debit = {**OUT, "description": "EXAMPLE AUTOPAY CARD_A"}
         harness.use_payload(_payload(outgoing=[debit]))
         bank, absent = CHECKING, CARD_A
     else:
@@ -159,17 +163,19 @@ def test_scheduled_payment_waits_for_both_bank_rows(
         bank, absent = CARD_A, CHECKING
     harness.sync(connection_id)
     matches = _matches(migrated_engine, expected_id)
-    assert [state for _, state, _ in matches] == ["proposed"]
-    assert _confirmed_events_for(migrated_engine, expected_id) == 0
+    assert [state for _, state, _ in matches] == ["confirmed" if settles else "proposed"]
+    assert _confirmed_events_for(migrated_engine, expected_id) == int(settles)
     with get_sessionmaker()() as session:
         upcoming = digest._upcoming(session, date(2026, 6, 19))["items"]
-        assert any(item["transaction_id"] == expected_id for item in upcoming) == (bank == CARD_A)
+        assert any(item["transaction_id"] == expected_id for item in upcoming) == (
+            bank == CARD_A and not settles
+        )
         for path in (CHECKING, CARD_A):
             account = session.query(Account).filter_by(path=path).one()
             excluded = matching.proposed_settlements(
                 session, account_id=account.id, expected_ids=[UUID(expected_id)]
             )
-            assert (UUID(expected_id) in excluded) == (bank == path)
+            assert (UUID(expected_id) in excluded) == (bank == path and not settles)
 
     asked = []
 
@@ -192,7 +198,8 @@ def test_scheduled_payment_waits_for_both_bank_rows(
         harness.sync(connection_id)
         (row,) = _rows(client, CARD_A)
         assert row["status"] == "posted"
-        assert _confirmed_events_for(migrated_engine, expected_id) == 0
+        # Posted, it settles the payment on its own under When certain.
+        assert _confirmed_events_for(migrated_engine, expected_id) == int(mode == "when_certain")
 
     harness.use_payload(_payload(outgoing=[debit], incoming=[credit]))
     harness.sync(connection_id)
@@ -332,9 +339,15 @@ def test_competing_payment_schedules_are_offered_for_review(
     )
     assert rejected.status_code == 200, rejected.text
     _nightly()
-    second = proposal()
-    assert {first["draft"]["expected_id"], second["draft"]["expected_id"]} == expected
-    assert all(_confirmed_events_for(migrated_engine, value) == 0 for value in expected)
+    # The rejected schedule no longer competes (#1609), so the row is the
+    # other one's alone: matched, or proposed when Purser only recommends.
+    (other,) = expected - {first["draft"]["expected_id"]}
+    assert _confirmed_events_for(migrated_engine, first["draft"]["expected_id"]) == 0
+    if mode == "when_certain":
+        assert _confirmed_events_for(migrated_engine, other) == 1
+    else:
+        assert proposal()["draft"]["expected_id"] == other
+        assert _confirmed_events_for(migrated_engine, other) == 0
 
 
 @pytest.mark.parametrize("mode", ["when_certain", "recommend"])
@@ -515,7 +528,9 @@ def test_later_schedule_conflict_surfaces_the_existing_hold(
             )
 
     first = make_schedule("First example payment")
-    harness.use_payload(_payload(incoming=[CREDIT]))
+    # Bank-pending, so it is held through a proposal (decision 422): a
+    # posted row would settle the only schedule there is.
+    harness.use_payload(_payload(incoming=[{**CREDIT, "pending": True}]))
     harness.sync(connection_id)
     assert [state for _, state, _ in _matches(migrated_engine, first)] == ["proposed"]
     query = {"kind": "match", "status": "open"}
@@ -749,10 +764,10 @@ def test_posting_a_pending_bank_transfer_by_hand_does_not_clear_its_bank_side(
         tx_date: date,
         amount: Decimal,
         description: str,
-    ) -> set[UUID]:
+    ) -> dict[UUID, Transaction]:
         matched_ids = masked_duplicates(session, account, tx_date, amount, description)
         if description == masked_description:
-            assert matched_ids == {UUID(transfer["id"])}
+            assert set(matched_ids) == {UUID(transfer["id"])}
             client.post(f"/transactions/{transfer['id']}/post").raise_for_status()
         return matched_ids
 

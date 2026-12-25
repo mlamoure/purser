@@ -2,13 +2,15 @@
 
 import uuid
 from collections.abc import Collection
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import and_, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import or_, select
+from sqlalchemy.orm import Session, selectinload
 
 from purser import hand_entries
+from purser.db import id_in
 from purser.ledger.accounts import closed_account_path
 from purser.ledger.errors import LedgerError
 from purser.models import Account, ApiToken, AuditLog, Merge, Payee, Posting, Transaction
@@ -16,6 +18,7 @@ from purser.models import Account, ApiToken, AuditLog, Merge, Payee, Posting, Tr
 if TYPE_CHECKING:
     from purser.matching import LiveMatch
     from purser.models import Match
+    from purser.schedule_lines import Line, Placement
 
 
 class ClosedSplitSettlement(LedgerError):
@@ -44,7 +47,7 @@ def _require_open_split_destinations(session: Session, ids: Collection[uuid.UUID
     closed_path = closed_account_path(session, ids)
     if closed_path is not None:
         raise ClosedSplitSettlement(
-            f"{closed_path} is closed; reopen it to release its split settlement"
+            f"{closed_path} is closed; reopen it to unmerge its split entry"
         )
 
 
@@ -66,23 +69,58 @@ def release_source_merges(session: Session, source: Transaction) -> None:
 
 
 def _settling_row(session: Session, bank_row: Transaction) -> Transaction | None:
-    """The live row that carries ``bank_row``'s bank line: the row itself,
+    """:func:`_settling_rows` for one row."""
+    return _settling_rows(session, [bank_row])[bank_row.id]
+
+
+def _settling_rows(
+    session: Session, bank_rows: Collection[Transaction]
+) -> dict[uuid.UUID, Transaction | None]:
+    """The live row that carries each bank row's bank line: the row itself,
     or for a corrected original (a proposal decided after the categorize
     pass corrected its row, #824 round 3) the chain's current row, which
     takes the category while the match stays on the original. None when the
     line has no live row."""
-    if bank_row.status == "posted" and session.scalar(
-        select(Transaction.id).where(Transaction.reverses_id == bank_row.id).limit(1)
-    ):
+    posted = [row.id for row in bank_rows if row.status == "posted"]
+    corrected = (
+        set(
+            session.scalars(
+                select(Transaction.reverses_id).where(id_in(Transaction.reverses_id, posted))
+            )
+        )
+        if posted
+        else set()
+    )
+    current: dict[uuid.UUID, uuid.UUID] = {}
+    heads: dict[uuid.UUID, Transaction] = {}
+    if corrected:
         from purser import lineage
 
-        head = session.get(Transaction, lineage.current_rows(session, [bank_row.id])[bank_row.id])
-        if head is None or head.id == bank_row.id:
-            return None
-        bank_row = head
-    if bank_row.status not in ("pending", "posted") or bank_row.superseded_by is not None:
-        return None
-    return bank_row
+        current = lineage.current_rows(session, [i for i in posted if i in corrected])
+        heads = {
+            tx.id: tx
+            for tx in session.scalars(
+                select(Transaction)
+                .options(
+                    selectinload(Transaction.postings).selectinload(Posting.account),
+                    selectinload(Transaction.payee),
+                )
+                .where(id_in(Transaction.id, set(current.values())))
+            )
+        }
+    out: dict[uuid.UUID, Transaction | None] = {}
+    for bank_row in bank_rows:
+        row: Transaction | None = bank_row
+        if bank_row.id in current:
+            row = heads.get(current[bank_row.id])
+            if row is bank_row:
+                row = None
+        if row is not None and (
+            row.status not in ("pending", "posted") or row.superseded_by is not None
+        ):
+            row = None
+        out[bank_row.id] = row
+    return out
 
 
 def unfed_side(entry: Transaction) -> Posting | None:
@@ -182,10 +220,10 @@ def _take_transfer(
             earlier = {key: given_before.get(key) for key in earlier}
         if (
             hand_entries.payee_chosen_by_person(session, previous_receipt)
-            and previous_receipt.payee is not None
             and previous_receipt.payee_id != row.payee_id
         ):
-            payee = previous_receipt.payee.name
+            # "" when the person took it off.
+            payee = previous_receipt.payee.name if previous_receipt.payee else ""
     provenance = {**provenance, **earlier, "transfer_account_id": str(target.id)}
     amount = Decimal(real.amount)
     if row.status == "posted":
@@ -206,7 +244,7 @@ def _take_transfer(
             audit_extra={
                 **provenance,
                 "category": f"[{target.path}]",
-                **({"payee": payee} if payee is not None else {}),
+                **({"payee": payee or None} if payee is not None else {}),
             },
         )
     else:
@@ -214,7 +252,7 @@ def _take_transfer(
         before = {"category": str(category_leg.account.path)}
         category_leg.account = target  # relationship, not FK (expire_on_commit=False)
         if payee is not None:
-            row.payee = ledger_service.resolve_payee(session, payee)
+            row.payee = ledger_service.resolve_payee(session, payee) if payee else None
         session.flush()
         balances.mark_dirty(session, row.date)  # the unfed account gains this row
         audit.record(
@@ -237,35 +275,16 @@ def _take_transfer(
 
 def match_conversion(session: Session, row: Transaction, match_id: uuid.UUID) -> AuditLog | None:
     """The audit row of ``_take_transfer`` for ``match_id`` when it is still
-    the latest change to ``row``'s legs (a description edit does not count):
-    the record ``undo`` restores the earlier category from. None when the row
-    was never so converted, or someone changed it since."""
-    from purser import audit
-
-    entries = session.scalars(
-        select(AuditLog)
-        .where(
-            or_(
-                and_(
-                    AuditLog.entity_id == row.id,
-                    AuditLog.action.in_(
-                        ("transaction.categorize", "transaction.update", "transfer.convert")
-                    ),
-                ),
-                and_(
-                    AuditLog.replacement_id == row.id,
-                    AuditLog.action.in_(
-                        ("transaction.categorize", "transaction.correct", "transfer.convert")
-                    ),
-                ),
-            )
-        )
-        .order_by(*audit.latest_first())
-    )
-    for entry in entries:
+    the latest change to ``row``'s legs (an edit of another field, or one
+    that was undone, does not count): the record ``undo`` restores the
+    earlier category from. None when the row was never so converted, or
+    someone changed it since."""
+    for entry in hand_entries.line_history(session, row):
+        if entry.action in hand_entries._GIVES_BACK:
+            continue
         change = entry.before_after or {}
         after = change.get("after") or {}
-        if entry.action == "transaction.update" and hand_entries._posting_accounts(
+        if entry.action != "transaction.categorize" and hand_entries._posting_accounts(
             change.get("before")
         ) == hand_entries._posting_accounts(after):
             continue
@@ -402,6 +421,168 @@ def _give_back_transfer(
     return head
 
 
+@dataclass(frozen=True)
+class _Taking:
+    """The live ``bank_row`` that takes ``entry``'s categorization, and whose
+    choice decides it. ``kind`` and ``decided``: a person's category on the
+    row itself (``hand_entries._category_choice``). ``chosen``: one on the
+    pending it posted from. ``category``: the entry's own, None when it gives
+    none or is a split (``explicit_split``, with its ``lines``)."""
+
+    bank_row: Transaction
+    real: Posting
+    bank_category: Posting
+    category: Account | None
+    explicit_split: bool
+    lines: "list[Line]"
+    kind: str | None
+    decided: AuditLog | None
+    chosen: tuple[Transaction, AuditLog, Account] | None
+
+
+def _takings(
+    session: Session,
+    pairs: Collection[tuple[Transaction, Transaction]],
+    *,
+    settles: bool,
+    gives_category: bool = True,
+    described: dict[uuid.UUID, list[dict[str, Any]]] | None = None,
+) -> list[_Taking | None]:
+    """The reads ``take`` and ``preview`` decide on for each (entry, bank
+    row), writing nothing, in a number of reads that does not grow with the
+    pairs. None: the bank row takes nothing. ``settles``: a match settles the
+    entry (else a pending carries to its posted row). ``described``: the
+    split entries' ``splits.describe_lines_many``, when the caller read it."""
+    from purser import schedule_lines, splits
+    from purser.categorize import UNCATEGORIZED_PATHS
+
+    entry_legs = {entry.id: hand_entries.flat_category(entry) for entry, _ in pairs}
+    lines = schedule_lines.entry_lines_many(
+        session, [entry for entry, _ in pairs if entry_legs[entry.id] is None], described
+    )
+    settling = _settling_rows(session, [bank_row for _, bank_row in pairs])
+    choices = hand_entries._category_choices(
+        session, [row for row in settling.values() if row is not None]
+    )
+    pending: dict[uuid.UUID, tuple[Transaction, AuditLog]] = {}
+    if settles:
+        undecided = {
+            row.id: row
+            for entry, bank_row in pairs
+            if entry_legs[entry.id] is not None
+            and (row := settling[bank_row.id]) is not None
+            and hand_entries.flat_category(row) is not None
+            and choices[row.id][0] is None
+        }
+        pending = hand_entries._pending_choices(session, undecided.values())
+
+    def taking(entry: Transaction, bank_row: Transaction) -> _Taking | None:
+        legs = entry_legs[entry.id]
+        category: Account | None = None
+        if legs is None:
+            entry_real = splits.own_leg(entry)
+            if entry_real is None or not lines[entry.id]:
+                return None
+        else:
+            entry_real, entry_category = legs
+            if gives_category and not (
+                entry_category.account.path in UNCATEGORIZED_PATHS and entry.schedule_id is None
+            ):
+                category = entry_category.account
+        row = settling[bank_row.id]
+        bank_legs = hand_entries.flat_category(row) if row is not None else None
+        if row is None or bank_legs is None:
+            return None  # a transfer, a split, a trade's cash: not a category to move
+        real, bank_category = bank_legs
+        if real.account_id != entry_real.account_id or real.account.closed_at is not None:
+            return None
+        if category is not None and real.currency.strip() != category.currency.strip():
+            return None
+        kind, decided = choices[row.id]
+        chosen = None
+        if kind is None and legs is not None and row.id in pending:
+            pending_legs = hand_entries.flat_category(pending[row.id][0])
+            assert pending_legs is not None  # hand_entries._category_choices read a category leg
+            chosen = (*pending[row.id], pending_legs[1].account)
+        return _Taking(
+            row,
+            real,
+            bank_category,
+            category,
+            legs is None,
+            lines.get(entry.id, []),
+            kind,
+            decided,
+            chosen,
+        )
+
+    return [taking(entry, bank_row) for entry, bank_row in pairs]
+
+
+def preview(
+    session: Session,
+    pairs: Collection[tuple[Transaction, Transaction]],
+    *,
+    described: dict[uuid.UUID, list[dict[str, Any]]],
+) -> "list[tuple[Account | None, Placement | None]]":
+    """What confirming a proposed match of each (entry, bank row) makes of its
+    bank row now (decision 426), writing and locking nothing: the category it
+    is recorded in, or the lines of its split. With ``Placement.ask`` both:
+    the row takes the category and its split card proposes the lines. Neither
+    when the match changes no category (a transfer, a row already split).
+    ``described``: the split entries' ``splits.describe_lines_many``."""
+    from purser import schedule_lines
+    from purser.categorize import UNCATEGORIZED_PATHS
+
+    given = [
+        (entry, bank_row)
+        for entry, bank_row in pairs
+        if unfed_side(entry) is None and hand_entries.gives_categorization(entry)
+    ]
+    takings = {
+        (entry.id, bank_row.id): (entry, taking)
+        for (entry, bank_row), taking in zip(
+            given, _takings(session, given, settles=True, described=described), strict=True
+        )
+        if taking is not None
+    }
+    with_lines = {
+        key: (entry, taking.bank_row, taking.lines)
+        for key, (entry, taking) in takings.items()
+        if taking.kind is None
+        and taking.chosen is None
+        and (entry.schedule_id is not None or taking.explicit_split)
+    }
+    made = dict(zip(with_lines, schedule_lines.preview(session, with_lines.values()), strict=True))
+
+    def previewed(
+        key: tuple[uuid.UUID, uuid.UUID],
+    ) -> "tuple[Account | None, Placement | None]":
+        if key not in takings:
+            return None, None
+        _, taking = takings[key]
+        own = taking.bank_category.account
+        if taking.kind is not None:
+            return own, None
+        category, placement = taking.category, None
+        if taking.chosen is not None:
+            category = taking.chosen[2]
+            if taking.real.currency.strip() != category.currency.strip():
+                return own, None
+        result = made.get(key)
+        if isinstance(result, Account):
+            category = result
+        elif result is not None:
+            if not result.ask:
+                return None, result
+            placement = result
+        if category is None or category.path in UNCATEGORIZED_PATHS:
+            category = own
+        return category, placement
+
+    return [previewed((entry.id, bank_row.id)) for entry, bank_row in pairs]
+
+
 def take(
     session: Session,
     *,
@@ -426,7 +607,7 @@ def take(
         or match.expected_id != entry.id
         or match.posted_id != bank_row.id
     ):
-        raise splits.SplitError("a replacement applies only to the bank row its match settled")
+        raise splits.SplitError("a replacement applies only to the bank row of its confirmed match")
     if match is not None:
         from purser import memos
 
@@ -459,9 +640,13 @@ def take(
             "pending_id": str(entry.id),
             "reason": f"the categorization of the pending row {entry.id}",
         }
-        latest = (
-            schedule_lines._latest_lines_change(session, entry) if entry.split_account_id else None
-        )
+        # Lines or a category a match gave the pending are still that match's
+        # on the posted row, so undoing it finds them here.
+        latest = None
+        if entry.split_account_id is not None:
+            latest = schedule_lines._latest_lines_change(session, entry)
+        elif source in hand_entries.ENTRY_SOURCES:
+            latest = hand_entries._category_choice(session, entry)[1]
         if latest is not None:
             prior = (latest.before_after or {}).get("after") or {}
             if prior.get("match_id"):
@@ -487,33 +672,17 @@ def take(
         if given is None:
             return None
         provenance, token, origin = given
-    entry_legs = hand_entries.flat_category(entry)
-    if entry_legs is None:
-        entry_real = splits.own_leg(entry)
-        if entry_real is None or not schedule_lines.entry_lines(session, entry):
-            return None
-        category = None
-    else:
-        entry_real, entry_category = entry_legs
-        category = entry_category.account
-        if (category.path in UNCATEGORIZED_PATHS and entry.schedule_id is None) or (
-            match is None and source not in (*hand_entries.PERSON_SOURCES, "ai")
-        ):
-            category = None
-    settling = _settling_row(session, bank_row)
-    if settling is None:
+    (taking,) = _takings(
+        session,
+        [(entry, bank_row)],
+        settles=match is not None,
+        gives_category=match is not None or source in (*hand_entries.PERSON_SOURCES, "ai"),
+    )
+    if taking is None:
         return None
-    bank_row = settling
-    bank_legs = hand_entries.flat_category(bank_row)
-    if bank_legs is None:
-        return None  # a transfer, a split, a trade's cash: not a category to move
-    real, bank_category = bank_legs
-    if real.account_id != entry_real.account_id or real.account.closed_at is not None:
-        return None
-    if category is not None and real.currency.strip() != category.currency.strip():
-        return None
-    kind, decided = hand_entries._category_choice(session, bank_row)
-    explicit_split = entry_legs is None
+    bank_row, real, bank_category = taking.bank_row, taking.real, taking.bank_category
+    category, explicit_split = taking.category, taking.explicit_split
+    kind, decided, chosen = taking.kind, taking.decided, taking.chosen
     # What undoing the match gives back (decision 189): the category the row
     # carries now and the source automation recorded for it.
     previous_source = hand_entries.SOURCE_PERSON if kind == "kept" else kind
@@ -537,10 +706,12 @@ def take(
     }
     carries_payee = match is not None or own_payee or provenance.get("match_id") is not None
     payee = entry.payee.name if carries_payee and entry.payee else None
+    if match is None and own_payee and entry.payee is None:
+        payee = ""  # taken off on the pending, so off on its posted row
     if hand_entries.payee_chosen_by_person(session, bank_row):
         payee = None
     prior_name = bank_row.payee.name if bank_row.payee else None
-    if payee == prior_name:
+    if payee == (prior_name or ""):
         payee = None
     if payee is not None:
         provenance["previous_payee_id"] = str(bank_row.payee_id) if bank_row.payee_id else None
@@ -549,19 +720,11 @@ def take(
             return None
         category = bank_category.account
         provenance["source"] = previous_source
-    chosen = (
-        None
-        if kind is not None or explicit_split or match is None
-        else hand_entries._pending_choice(session, bank_row)
-    )
     if chosen is not None:
         # A person's choice on the pending this row posted from is theirs
         # for this row too: it wins over the entry's, and the row records it
         # as the person's, by the person.
-        pending, choice = chosen
-        pending_legs = hand_entries.flat_category(pending)
-        assert pending_legs is not None  # hand_entries._category_choice read a category leg
-        category = pending_legs[1].account
+        pending, choice, category = chosen
         if choice.actor_token_id is not None:
             token = session.get(ApiToken, choice.actor_token_id)
         if token is not None:
@@ -578,7 +741,13 @@ def take(
             return None
     elif kind is None and (entry.schedule_id is not None or explicit_split):
         split = schedule_lines.settle(
-            session, entry=entry, bank_row=bank_row, token=token, provenance=provenance, payee=payee
+            session,
+            entry=entry,
+            bank_row=bank_row,
+            lines=taking.lines,
+            token=token,
+            provenance=provenance,
+            payee=payee,
         )
         if isinstance(split, Transaction):
             return split
@@ -624,11 +793,11 @@ def take(
     ledger_service.lock_rows(session, [bank_row])
     before = {
         "category": bank_category.account.path,
-        **({"payee": None} if payee is not None else {}),
+        **({"payee": prior_name} if payee is not None else {}),
     }
     bank_category.account = category  # relationship, not FK (expire_on_commit=False)
     if payee is not None:
-        bank_row.payee = ledger_service.resolve_payee(session, payee)
+        bank_row.payee = ledger_service.resolve_payee(session, payee) if payee else None
     session.flush()
     audit.record(
         session,
@@ -639,7 +808,7 @@ def take(
         before=before,
         after={
             "category": category.path,
-            **({"payee": payee} if payee is not None else {}),
+            **({"payee": payee or None} if payee is not None else {}),
             **provenance,
         },
     )
@@ -653,36 +822,23 @@ def undo(
     actor_token_id: uuid.UUID | None,
     reopened: Transaction | None = None,
 ) -> Transaction | None:
-    """Undoing ``match`` gives its bank row back the category it had before
-    the match gave it one (decision 189, amending 177): the category the
-    entry's categorization recorded (``previous_category_id``, so a rename
-    or a move since does not lose it), through the
-    ledger's own recategorization (a pending row in place, a posted one by
-    reversal and replacement of origin ``rule``, automation's), audited
-    ``transaction.categorize`` by whoever undid the match with the source
-    automation had recorded (``previous_source``, else
-    ``hand_entries.SOURCE_MATCH_UNDONE``), ``restored: true`` and the ``match_id``. A
-    category that was already the entry's (``provenance_only``) changes
-    nothing in the ledger: the audit row alone records it as automation's
-    again.
+    """Undoing ``match`` gives its bank row back what the match changed: the
+    category or lines, and the payee. Each is decided on its own, and one a
+    person or an agent chose stays (decision 450): the category or lines by
+    ``_give_back_category``, ``_give_back_transfer`` or
+    ``schedule_lines.give_back``, the payee by ``_earlier_payee``. Both go
+    back in one write when both do.
 
-    Nothing is given back when a person or an agent changed the category
-    after the match (the row's latest category decision is not this match's
-    entry), when the category came from a person's choice on the pending
-    (source ``person``), when the categorization recorded no earlier
-    category (one written before decision 189), or when the line's row is no
-    longer live (voided, taken back by the bank). The caller holds the bank
-    line (``matching.lock_bank_line``) before the match row, the lock order,
-    so the category read here is the one written. Returns the row that
-    carries the category now, or None when nothing changed in the ledger."""
-    from purser import audit, lineage
+    Nothing is given back when the line's row is no longer live (voided,
+    taken back by the bank). The caller holds the bank line
+    (``matching.lock_bank_line``) before the match row, the lock order, so
+    what is read here is what is written. Returns the row that carries the
+    bank line now, or None when nothing changed in the ledger."""
     from purser import ledger as ledger_service
-    from purser.core import ledger as core
+    from purser import lineage, merges, schedule_lines, splits
 
     head_id = lineage.current_rows(session, [match.posted_id])[match.posted_id]
     head = session.get(Transaction, head_id)
-    from purser import merges, schedule_lines
-
     if head is None:
         return None
     if head.status == "void" and reopened is not None and reopened.split_account_id is not None:
@@ -712,30 +868,155 @@ def undo(
         return None
     schedule_lines.withdraw_card(session, head=head, match=match, actor_token_id=actor_token_id)
     # The split card confirming the match withdrew comes back (#1486).
-    from purser import splits
-
     splits.reopen_after_unmatch(
         session, head=head, match_id=match.id, actor_token_id=actor_token_id
     )
-    if head.split_account_id is None and hand_entries.flat_category(head) is None:
-        # A transfer: only one this match made of the bank row has a
-        # category to give back (#1299).
-        return _give_back_transfer(session, head=head, match=match, actor_token_id=actor_token_id)
+    payee = _earlier_payee(session, head=head, match=match)
     if head.split_account_id is not None:
         # A schedule's split takes its own way back (decision 189).
-        return schedule_lines.give_back(
-            session, head=head, match=match, actor_token_id=actor_token_id, reopened=reopened
+        row = schedule_lines.give_back(
+            session,
+            head=head,
+            match=match,
+            actor_token_id=actor_token_id,
+            payee=payee,
+            reopened=reopened,
         )
-    _kind, decided = hand_entries._category_choice(session, head)
-    if decided is None or decided.action != "transaction.categorize":
+    elif hand_entries.flat_category(head) is None:
+        # A transfer: only one this match made of the bank row has a
+        # category to give back (#1299), and such a match gives no payee.
+        row = _give_back_transfer(session, head=head, match=match, actor_token_id=actor_token_id)
+    else:
+        row = _give_back_category(
+            session, head=head, match=match, actor_token_id=actor_token_id, payee=payee
+        )
+    if row is None and payee is not None:
+        return _give_back_payee(
+            session, head=head, match=match, actor_token_id=actor_token_id, payee=payee
+        )
+    return row
+
+
+def _earlier_payee(session: Session, *, head: Transaction, match: "Match") -> str | None:
+    """The payee undoing ``match`` gives back to ``head``: the name the row
+    had before the match gave it the entry's ("" for none), as the match's
+    write on this bank row recorded it. None when the match changed no payee,
+    the row no longer carries the entry's, or a person or an agent chose it
+    (the match gives none over such a choice, so it was made since)."""
+    entry = session.get(Transaction, match.expected_id)
+    if (
+        entry is None
+        or head.payee_id != entry.payee_id
+        or hand_entries.payee_chosen_by_person(session, head)
+    ):
         return None
-    given = (decided.before_after or {}).get("after") or {}
+    # The match follows a pending to its posted row (``matching``), so an
+    # earlier row than the match's is the pending: its payee was its own.
+    for record in hand_entries.line_history(
+        session, head, also=("transaction.split",), until=match.posted_id
+    ):
+        after = (record.before_after or {}).get("after") or {}
+        if after.get("match_id") != str(match.id):
+            continue
+        if "previous_payee_id" not in after:
+            return None
+        previous_id = after["previous_payee_id"]
+        previous = session.get(Payee, uuid.UUID(previous_id)) if previous_id else None
+        return previous.name if previous is not None else ""
+    return None
+
+
+def _give_back_payee(
+    session: Session,
+    *,
+    head: Transaction,
+    match: "Match",
+    actor_token_id: uuid.UUID | None,
+    payee: str,
+) -> Transaction | None:
+    """``undo`` for a row that keeps its category or lines: only its payee
+    goes back, a pending row's in place, a posted one's by reversal and
+    replacement of the same origin. Audited ``transaction.restore_payee``,
+    which says nothing of how the category was chosen, so that reads as it
+    did. None when an account of the row is closed."""
+    from purser import audit, historical_edits
+    from purser import ledger as ledger_service
+    from purser.core import ledger as core
+
+    if any(p.account.closed_at is not None for p in head.postings if not p.account.is_virtual):
+        return None
+    reason = {
+        "match_id": str(match.id),
+        "reason": "the match that gave this payee was undone",
+    }
+    ledger_service.lock_rows(session, [head])
+    if head.status == "posted":
+        # The bank rows a transfer or a split carries follow the correction.
+        children = historical_edits._children(session, head)
+        row = ledger_service.reverse_and_replace_with_specs(
+            session,
+            tx=head,
+            token=session.get(ApiToken, actor_token_id) if actor_token_id is not None else None,
+            replacement_specs=ledger_service._specs_of(head),
+            split_account_id=head.split_account_id,
+            origin=core.Origin(head.origin),
+            payee_name=payee,
+            action="transaction.restore_payee",
+            audit_extra={**reason, "payee": payee or None},
+        )
+        row.entered_on = head.entered_on
+        for child in children:
+            child.superseded_by = row.id
+        session.flush()
+        return row
+    before = {"payee": head.payee.name if head.payee else None}
+    head.payee = ledger_service.resolve_payee(session, payee) if payee else None
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="transaction.restore_payee",
+        entity_type="transaction",
+        entity_id=head.id,
+        before=before,
+        after={"payee": payee or None, **reason},
+    )
+    return head
+
+
+def _give_back_category(
+    session: Session,
+    *,
+    head: Transaction,
+    match: "Match",
+    actor_token_id: uuid.UUID | None,
+    payee: str | None,
+) -> Transaction | None:
+    """``undo`` for a flat row: back to the category it had before the match
+    gave it the entry's (decision 189), as the entry's categorization recorded
+    it (``previous_category_id``, so a rename or a move since does not lose
+    it), and to ``payee`` when the match's payee goes back too. A pending row
+    in place, a posted one by reversal and replacement of origin ``rule``
+    (automation's), audited ``transaction.categorize`` by whoever undid the
+    match with the source automation had recorded (``previous_source``, else
+    ``hand_entries.SOURCE_MATCH_UNDONE``), ``restored: true`` and the
+    ``match_id``. A category that was already the entry's
+    (``provenance_only``) changes nothing in the ledger: the audit row alone
+    records it as automation's again.
+
+    None when the row's category is not the entry's: a person or an agent
+    chose it, before the match or since, or on the pending the row posted
+    from. None too when the categorization recorded no earlier category (one
+    written before decision 189)."""
+    from purser import audit
+    from purser import ledger as ledger_service
+    from purser.core import ledger as core
+
+    _kind, decided = hand_entries._category_choice(session, head)
+    given = ((decided.before_after if decided else None) or {}).get("after") or {}
     if (
         given.get("match_id") != str(match.id)
-        or (
-            given.get("source") not in hand_entries.ENTRY_SOURCES
-            and "previous_payee_id" not in given
-        )
+        or given.get("source") not in hand_entries.ENTRY_SOURCES
         or "previous_category_id" not in given
     ):
         return None
@@ -747,20 +1028,13 @@ def undo(
     previous = session.get(Account, uuid.UUID(given["previous_category_id"]))
     if previous is None or real.account.closed_at is not None:
         return None
-    token = session.get(ApiToken, actor_token_id) if actor_token_id is not None else None
     provenance: dict[str, Any] = {
         "source": given.get("previous_source") or hand_entries.SOURCE_MATCH_UNDONE,
         "restored": True,
         "match_id": str(match.id),
         "reason": "the match that gave this category was undone",
     }
-    restore_payee = "previous_payee_id" in given
-    previous_payee = (
-        session.get(Payee, uuid.UUID(given["previous_payee_id"]))
-        if given.get("previous_payee_id")
-        else None
-    )
-    if not restore_payee and (given.get("provenance_only") or current.account_id == previous.id):
+    if payee is None and (given.get("provenance_only") or current.account_id == previous.id):
         audit.record(
             session,
             actor_token_id=actor_token_id,
@@ -782,17 +1056,17 @@ def undo(
         return ledger_service.reverse_and_replace_with_specs(
             session,
             tx=head,
-            token=token,
+            token=session.get(ApiToken, actor_token_id) if actor_token_id is not None else None,
             replacement_specs=specs,
             origin=core.Origin.RULE,
-            payee_name=(previous_payee.name if previous_payee else "") if restore_payee else None,
+            payee_name=payee,
             action="transaction.categorize",
             audit_extra={**provenance, "category": str(previous.path)},
         )
     before = {"category": str(current.account.path)}
     current.account = previous  # relationship, not FK (expire_on_commit=False)
-    if restore_payee:
-        head.payee = previous_payee
+    if payee is not None:
+        head.payee = ledger_service.resolve_payee(session, payee) if payee else None
     session.flush()
     audit.record(
         session,

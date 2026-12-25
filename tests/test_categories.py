@@ -6,11 +6,13 @@ import uuid
 from decimal import Decimal
 
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
 
 from purser.ai_providers import _prompt
 from purser.categoryseed import seed_default_categories
 from purser.core.categories import DEFAULT_CATEGORIES
+from purser.models import AuditLog
 
 LTREE_LABEL = re.compile(r"^[a-z0-9_]+$")
 
@@ -185,6 +187,79 @@ class TestCategoryCrud:
         resp = admin_client.delete(f"/categories/{template['id']}")
         assert resp.status_code == 422
         assert "schedule" in resp.json()["detail"]
+
+    def _rule(self, client: TestClient, match_text: str, category_id: str) -> str:
+        resp = client.post(
+            "/rules",
+            json={
+                "type": "categorize",
+                "match_field": "payee",
+                "match_mode": "contains",
+                "match_text": match_text,
+                "category_id": category_id,
+                "activate": True,
+            },
+        )
+        assert resp.status_code == 201, resp.text
+        return str(resp.json()["id"])
+
+    def test_a_rule_s_category_is_refused_naming_the_rules(self, admin_client: TestClient) -> None:
+        """#1609: the foreign key of ``rules.category_id`` answered 500. A
+        deleted rule neither blocks nor is named; a paused one is a rule."""
+        used = self._category(admin_client)
+        gone = self._rule(admin_client, "Example Diner", used["id"])
+        admin_client.delete(f"/rules/{gone}").raise_for_status()
+        self._rule(admin_client, "Example Bistro", used["id"])
+        cafe = self._rule(admin_client, "Example Cafe", used["id"])
+        admin_client.post(f"/rules/{cafe}/state", json={"state": "disabled"}).raise_for_status()
+        resp = admin_client.delete(f"/categories/{used['id']}")
+        assert resp.status_code == 422, resp.text
+        assert resp.json()["detail"] == (
+            "expenses.dining is the category of rule 'Example Bistro → Dining', "
+            "'Example Cafe → Dining': give the rule another category first"
+        )
+        # Refused whole: the deleted rule still has its category.
+        rules = {r["id"]: r for r in admin_client.get("/rules").json()}
+        assert rules[gone]["action"] == "-> expenses.dining"
+
+    def test_a_deleted_rule_loses_its_category_with_it(
+        self, admin_client: TestClient, migrated_engine: Engine
+    ) -> None:
+        used = self._category(admin_client)
+        rule = self._rule(admin_client, "Example Bistro", used["id"])
+        admin_client.delete(f"/rules/{rule}").raise_for_status()
+        resp = admin_client.delete(f"/categories/{used['id']}")
+        assert resp.status_code == 204, resp.text
+        with migrated_engine.connect() as conn:
+            assert (
+                conn.execute(
+                    text("SELECT category_id FROM rules WHERE id = :id"), {"id": rule}
+                ).scalar_one()
+                is None
+            )
+        with Session(migrated_engine) as session:
+            recorded = session.scalars(
+                select(AuditLog.before_after).where(
+                    AuditLog.action == "rule.update", AuditLog.entity_id == uuid.UUID(rule)
+                )
+            ).one()
+        assert recorded is not None
+        before, after = recorded["before"], recorded["after"]
+        assert before == {"category_id": used["id"], "category": "expenses.dining"}
+        assert (after["state"], after["category_id"]) == ("archived", None)
+        (listed,) = admin_client.get("/rules").json()
+        assert (listed["state"], listed["action"]) == ("archived", "-> a deleted category")
+
+        # It has no category to file to, so it is not restored or run.
+        for call, body in (
+            ("state", {"state": "disabled"}),
+            ("state", {"state": "active"}),
+            ("apply-history", {}),
+        ):
+            refused = admin_client.post(f"/rules/{rule}/{call}", json=body)
+            assert refused.status_code == 422, refused.text
+            assert "create a new rule with the category" in refused.json()["detail"]
+        assert admin_client.delete(f"/rules/{rule}").status_code == 200
 
     def test_delete_unknown_404(self, admin_client: TestClient) -> None:
         assert admin_client.delete(f"/categories/{uuid.uuid4()}").status_code == 404

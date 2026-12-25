@@ -2,8 +2,8 @@ import { AgentProvider } from "../agent-ui/AgentProvider";
 import { agentUiClient } from "../agent-ui/client";
 import { useIsAdmin } from "../lib/useIsAdmin";
 import { useEffect, useId, useRef, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
-import { NavLink, useNavigate } from "react-router-dom";
+import type { CSSProperties, FormEvent, ReactNode } from "react";
+import { Link, NavLink, useNavigate } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import {
   Bell,
@@ -26,10 +26,13 @@ import { api } from "../lib/api";
 import { ATTENTION_PAGE, useAttentionSummary } from "../lib/attention";
 import { meQuery } from "../lib/me";
 import { formatMoney, moneySign } from "../lib/money";
+import { useSidebarWidth } from "../lib/sidebarWidth";
 import { APPEARANCES, useAppearance } from "../lib/theme";
 import { cn } from "../lib/utils";
+import { FavoriteMark } from "./AccountIcon";
 import { groupAccounts, useAccounts, useCollapsedGroups } from "./AccountsTable";
 import { Segmented } from "./Segmented";
+import { SidebarResizer } from "./SidebarResizer";
 import { Hint } from "./Tooltip";
 import SourceFooter from "./SourceFooter";
 
@@ -123,7 +126,10 @@ function AccountLink({ account: a }: { account: components["schemas"]["AccountOu
           )
         }
       >
-        <span className="min-w-0 truncate">{a.name}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          {a.favorite_at && <FavoriteMark />}
+          <span className="truncate">{a.name}</span>
+        </span>
         <span className="sr-only">,</span>{" "}
         <span className={cn("shrink-0", moneySign(a.balance) < 0 && "text-destructive")}>
           {formatMoney(a.balance, { currency: a.currency })}
@@ -251,7 +257,8 @@ function SidebarSearch({ onSearched }: { onSearched?: () => void }) {
   );
 }
 
-/** The signed-in email, the appearance switch and Log out. */
+/** The signed-in email (it opens Settings, Your account, #1556), the
+ * appearance switch and Log out. */
 function SessionBlock() {
   // App loaded the session before any page renders; read it, never refetch.
   const me = useQuery({ ...meQuery, enabled: false });
@@ -260,10 +267,14 @@ function SessionBlock() {
   return (
     <div className="flex flex-col gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
       {email && (
-        // Cut off when long: the Hint shows it whole (Tab reaches it); a
-        // screen reader already reads the whole text.
-        <Hint focusable announced text={email} side="right">
-          <p className="truncate rounded-sm">{email}</p>
+        // Cut off when long: the Hint shows it whole, with what the link opens.
+        <Hint text={`Your account: ${email}`} side="right">
+          <Link
+            to="/settings/account"
+            className="truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            {email}
+          </Link>
         </Hint>
       )}
       <div className="flex items-center justify-between gap-2">
@@ -395,8 +406,8 @@ function Drawer({ id, onClose, children }: { id: string; onClose: () => void; ch
   );
 }
 
-/** The signed-in layout (#818): from `lg` a fixed sidebar with the page
- * beside it at a readable measure; below `lg` a top bar whose Menu button
+/** The signed-in layout (#818): from `lg` a fixed sidebar, as wide as
+ * the person sets it (#1557), with the page beside it at a readable measure; below `lg` a top bar whose Menu button
  * (carrying the Needs attention count) opens the sidebar as a drawer. The
  * accounts are read once here, for both. */
 export function AppShell({ children }: { children: ReactNode }) {
@@ -407,6 +418,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const menuButton = useRef<HTMLButtonElement>(null);
   const wasOpen = useRef(false);
   const drawerId = useId();
+  const asideId = useId();
+  const { width, max, setWidth } = useSidebarWidth();
   const close = useRef(() => setOpen(false)).current;
 
   // Focus returns to the Menu button when the drawer closes.
@@ -429,10 +442,14 @@ export function AppShell({ children }: { children: ReactNode }) {
   const sidebar = { accounts, collapsed, onToggleGroup: toggleGroup };
 
   return (
-    <div className="min-h-screen">
-      <aside className="fixed inset-y-0 left-0 z-20 hidden w-68 overflow-y-auto border-r border-border bg-card lg:block">
+    <div className="min-h-screen" style={{ "--sidebar-width": `${width}rem` } as CSSProperties}>
+      <aside
+        id={asideId}
+        className="fixed inset-y-0 left-0 z-20 hidden w-(--sidebar-width) overflow-y-auto border-r border-border bg-card lg:block"
+      >
         <Sidebar {...sidebar} />
       </aside>
+      <SidebarResizer controls={asideId} width={width} max={max} onResize={setWidth} />
 
       <header
         inert={open || undefined}
@@ -476,7 +493,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         </Drawer>
       )}
 
-      <div inert={open || undefined} className="lg:pl-68">
+      <div inert={open || undefined} className="lg:pl-(--sidebar-width)">
         <main className="min-w-0 max-w-6xl p-6 lg:p-8">
           <AgentProvider client={agentUiClient} isAdmin={isAdmin} live>{children}</AgentProvider>
         </main>

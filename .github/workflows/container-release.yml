@@ -4,13 +4,18 @@
 #            a successful pull-request or manual run of this workflow on a
 #            commit with the tag's tree (the candidate, #1041). Found, the tag
 #            push publishes what already qualified (a manual run on the tag
-#            then does nothing); not found, or the lookup fails, qualify runs
-#            as before.
-# qualify  - every pull request and manual run on a branch, and every run on
-#            a v* tag without proof: the backend and frontend gates, a native
-#            image build and the real-browser onboarding/restore drill, on
-#            amd64 AND arm64 runners. A pull request is qualified at its head commit, so the
-#            tree a run qualified is the tree of its head_sha.
+#            then does nothing); not found, or the lookup fails, the jobs
+#            below run on the tag.
+# plan     - every pull request and manual run on a branch, and every run on
+#            a v* tag without proof: splits the backend suite into groups, or,
+#            when the pull request's description names a finished run and what
+#            made it fail, picks the tests of a re-test
+#            (scripts/release_tests.py).
+# backend  - those groups, on amd64 AND arm64 runners, side by side.
+# qualify  - beside them, on both: lint and types, the frontend tests, the
+#            audits, a native image build and scan and the real-browser drills.
+#            A pull request is qualified at its head commit, so the tree a run
+#            qualified is the tree of its head_sha.
 # build    - v* tags only: each architecture's image is built natively on its
 #            own runner (no emulation) and pushed by digest, with SBOM and
 #            max-mode provenance attestations.
@@ -33,6 +38,12 @@ on:
     tags: ['v*']
 
 permissions: {}
+
+# A new push to a pull request ends its earlier run. Every other run is its own
+# group: a tag's run is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   IMAGE: ghcr.io/mlamoure/purser
@@ -71,6 +82,71 @@ jobs:
             echo "::notice::no successful qualification of tree $tree; qualifying"
           fi
 
+  # What the backend jobs run: the whole suite, or a re-test of a named run
+  # (scripts/release_tests.py says when it accepts one).
+  plan:
+    needs: proof
+    if: ${{ !cancelled() && (needs.proof.result != 'success' || !needs.proof.outputs.run) }}
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+      count: ${{ steps.plan.outputs.count }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          # Only a pull request from this repository can ask for a re-test.
+          BODY: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.body || '' }}
+        run: python3 scripts/release_tests.py plan
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tests-plan
+          path: plan.json
+          retention-days: 30
+
+  backend:
+    needs: plan
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.count != '0' }}
+    name: backend (${{ matrix.arch }}, ${{ matrix.group }})
+    permissions:
+      contents: read
+    strategy:
+      # One failure must not hide the others: a re-test needs all of them.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tests-plan
+      - run: uv sync --frozen --group e2e
+      - name: Backend tests
+        env:
+          ARCH: ${{ matrix.arch }}
+          GROUP: ${{ matrix.group }}
+        run: uv run python scripts/release_tests.py run
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: tests-${{ matrix.arch }}-${{ matrix.group }}
+          path: result.json
+          overwrite: true
+          retention-days: 30
+
   qualify:
     needs: proof
     # proof is skipped on pull requests and manual runs on a branch: qualify
@@ -100,13 +176,12 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '26'
-      - name: Backend gates
+      - name: Format, lint and types
         run: |
           uv sync --frozen --group e2e
           uv run ruff format --check .
           uv run ruff check .
           uv run mypy purser/
-          uv run pytest tests/ -q
       - name: Frontend tests
         run: |
           npm --prefix frontend ci
@@ -139,10 +214,10 @@ jobs:
       - name: Upgrade from the previous public release and restore its backup
         run: |
           uv run --group e2e python tests/e2e/run_upgrade.py \
-            --old-image ghcr.io/mlamoure/purser:v2026.12.6 --new-image purser:qualification
+            --old-image ghcr.io/mlamoure/purser:v2026.12.7 --new-image purser:qualification
 
   build:
-    needs: [proof, qualify]
+    needs: [proof, backend, qualify]
     # Qualified in this run, or skipped because proof named a run. Only the
     # tag's own push publishes: a manual run on a tag never republishes it.
     if: >-
@@ -151,7 +226,7 @@ jobs:
       github.event_name == 'push' &&
       startsWith(github.ref, 'refs/tags/v') &&
       vars.PURSER_PUBLICATION_ENABLED == 'true' &&
-      (needs.qualify.result == 'success' ||
+      ((needs.qualify.result == 'success' && needs.backend.result == 'success') ||
        (needs.qualify.result == 'skipped' && needs.proof.result == 'success' &&
         needs.proof.outputs.run))
     permissions:

@@ -6,6 +6,7 @@ import { formatDate } from "../../lib/dates";
 import { formatMoney, moneyEditText } from "../../lib/money";
 import { usePathNames } from "../../lib/names";
 import CategorySelect from "../CategorySelect";
+import { PayeeInput } from "../PayeeInput";
 import { Button, ErrorText, Input } from "../ui";
 
 type Edit = components["schemas"]["HistoricalEditIn"];
@@ -164,7 +165,7 @@ export function EditPosted({ t, accountPath, initialCategory, onDone, onMemoSave
           <CategorySelect value={category} currentAccountPath={accountPath} includeClosed
             aria-label="Edited category or transfer account" onChange={setCategory} />
         </label>}
-        <label>Payee<Input value={draft.payee} onChange={(e) => setDraft({ ...draft, payee: e.target.value })} /></label>
+        <label>Payee<PayeeInput account={t.split_account_path ?? accountPath} value={draft.payee} onChange={(payee) => setDraft({ ...draft, payee })} /></label>
         <label>Memo<Input maxLength={500} value={memo} onChange={(e) => setMemo(e.target.value)} /></label>
       </fieldset>
       {review.error && <EditFailure error={review.error} onReload={onReload} />}

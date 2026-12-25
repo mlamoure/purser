@@ -5,7 +5,7 @@ preview/result response models and the planner with CSV import (issue #138)."""
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
 
-from purser import import_mapping, networth
+from purser import clearing_open, import_mapping, networth
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, disclose
 from purser.api.import_models import (
@@ -140,4 +140,5 @@ def import_qif(
     # Historical imports backdate balances; re-materialize net_worth_daily
     # from the watermark without blocking the response (decision 38).
     background_tasks.add_task(networth.consume_watermark)
+    background_tasks.add_task(clearing_open.settle)
     return ImportResult.model_validate(stats)

@@ -174,7 +174,7 @@ def test_automatic_settlement_keeps_the_unfed_side_and_undo_restores_it(
     client = admin_client
     _connect(CHECKING)
     schedule_id, occurrence = _schedule(client)
-    bank = _transfer_receipt(CHECKING, "-100.00")
+    bank = _transfer_receipt(CHECKING, "-100.00", description="Transfer to Reserve")
     result = _run()
     assert result["rule_confirmed"] + result["auto_matched"] == 1, result
     _settled(client, bank, occurrence)
@@ -245,9 +245,9 @@ def test_with_a_feed_on_both_accounts_the_row_waits_for_its_counterpart(
         )
 
 
-def _post(pending: str) -> str:
+def _post(pending: str, *, payee: str | None = None) -> str:
     """The bank posts the pending as a new row (decision 69); the posted row's id."""
-    posted = _transfer_receipt(CHECKING, "-100.00")
+    posted = _transfer_receipt(CHECKING, "-100.00", payee=payee)
     with get_sessionmaker()() as session:
         account_id = session.scalars(select(Account.id).where(Account.path == CHECKING)).one()
         reconcile.void_pending(
@@ -281,7 +281,9 @@ def test_a_converted_pending_that_posts_carries_the_transfer_once(
     client = admin_client
     _connect(CHECKING)
     schedule_id, occurrence = _schedule(client)
-    pending = _transfer_receipt(CHECKING, "-100.00", status="pending")
+    pending = _transfer_receipt(
+        CHECKING, "-100.00", status="pending", description="Transfer to Reserve"
+    )
     result = _run()
     assert result["rule_confirmed"] + result["auto_matched"] == 1, result
     _settled(client, pending, occurrence)
@@ -400,8 +402,27 @@ def test_a_pending_accepted_and_undone_in_place(admin_client: TestClient) -> Non
     assert _balances(client) == (Decimal("-100.00"), Decimal("0"))
 
 
+@pytest.mark.parametrize("status", ["posted", "pending"])
+def test_a_payee_a_person_chose_stays_when_the_transfer_is_undone(
+    admin_client: TestClient, status: str
+) -> None:
+    """The row stops being a transfer; the payee chosen since the match is
+    the person's and is no reason to keep the match's transfer (#1596)."""
+    client = admin_client
+    bank = _accepted(client, status)
+    resp = client.patch(f"/transactions/{_head(bank)['id']}", json={"payee": "Rainy day"})
+    assert resp.status_code == 200, resp.text
+    resp = client.post(f"/matching/{_match('confirmed').id}/unmatch")
+    assert resp.status_code == 200, resp.text
+    assert _uncategorized(_head(bank)["paths"]), _head(bank)
+    detail = client.get(f"/transactions/{_head(bank)['id']}").json()
+    assert detail["payee"] == "Rainy day"
+    assert _balances(client) == (Decimal("-100.00"), Decimal("0"))
+
+
+@pytest.mark.parametrize("payee", ["Example Utility Co", ""])
 def test_a_persons_category_and_payee_on_the_pending_survive_its_posting(
-    admin_client: TestClient,
+    admin_client: TestClient, payee: str
 ) -> None:
     """Accept converts the pending, the bank posts it, Undo gives the posted
     row the category the person chose on the pending; their payee stays."""
@@ -409,23 +430,22 @@ def test_a_persons_category_and_payee_on_the_pending_survive_its_posting(
     _connect(CHECKING)
     _recommend(client)
     _schedule(client)
-    pending = _transfer_receipt(CHECKING, "-100.00", status="pending")
-    resp = client.patch(
-        f"/transactions/{pending}", json={"category": UTILITIES, "payee": "Example Utility Co"}
-    )
+    bank = "EXAMPLE BANK TEXT"
+    pending = _transfer_receipt(CHECKING, "-100.00", status="pending", payee=bank)
+    resp = client.patch(f"/transactions/{pending}", json={"category": UTILITIES, "payee": payee})
     assert resp.status_code == 200, resp.text
     assert _run()["proposed"] == 1
     resp = client.post(f"/matching/{_match('proposed').id}/confirm")
     assert resp.status_code == 200, resp.text
-    posted = _post(pending)
+    posted = _post(pending, payee=bank)
     head = _head(posted)
     assert head["paths"] == sorted([CHECKING, SAVINGS])
-    assert client.get(f"/transactions/{head['id']}").json()["payee"] == "Example Utility Co"
+    assert client.get(f"/transactions/{head['id']}").json()["payee"] == (payee or None)
     resp = client.post(f"/matching/{_match('confirmed').id}/unmatch")
     assert resp.status_code == 200, resp.text
     restored = _head(posted)
     assert restored["paths"] == sorted([CHECKING, UTILITIES])
-    assert client.get(f"/transactions/{restored['id']}").json()["payee"] == "Example Utility Co"
+    assert client.get(f"/transactions/{restored['id']}").json()["payee"] == (payee or None)
     assert _balances(client) == (Decimal("-100.00"), Decimal("0"))
     with get_sessionmaker()() as session:
         latest = session.scalars(

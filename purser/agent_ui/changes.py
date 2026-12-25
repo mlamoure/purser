@@ -305,7 +305,7 @@ def _undo(
     ):
         return Undo(
             tool="void_transaction",
-            arguments={**args, "reason": "other", "note": "Undo this manual transaction"},
+            arguments={**args, "note": "Undo this manual transaction"},
         )
     if action == "transaction.split":
         if flat := _flat(session, before):

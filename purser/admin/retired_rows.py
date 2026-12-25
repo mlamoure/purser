@@ -756,7 +756,7 @@ def print_links(
     if matches or plan.matches_reject:
         typer.echo(
             f"  matches: {len(plan.matches_release)} confirmed released (the bill is expected "
-            f"again), {len(plan.matches_dropped)} confirmed dropped (the outside row settles "
+            f"again), {len(plan.matches_dropped)} confirmed dropped (the outside row matches "
             f"nothing now), {len(plan.matches_reject)} proposal(s) rejected{flag}"
         )
     kept = Counter(kind for _row, _holder, kind in plan.kept_holders if kind != "absorbed")
@@ -764,7 +764,7 @@ def print_links(
         labels = {
             "split": "backing a split that stays (its line stays)",
             "feed": "taken over by a feed row that stays",
-            "settled": "settling a bill that stays settled by its outside row",
+            "settled": "matched to a bill that stays matched to its outside row",
         }
         for kind, count in sorted(kept.items()):
             typer.echo(f"  void rows {labels[kind]}: {count}; the void row goes, no balance moves")

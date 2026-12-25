@@ -19,11 +19,10 @@ from purser.db import DbSession
 from purser.logging import configure_logging
 
 API_DESCRIPTION = """\
-Purser is a privately hosted finance back-end for your personal AI agent.
-It is mostly headless: use the MCP endpoint at `/mcp` or these REST endpoints
-with a Bearer token. The Purser UI covers setup, access and looking at your
-records.
-Purser stores records and performs calculations; your agent supplies the AI.
+Purser is self-hosted personal finance software, built to work safely with
+your own AI agent. Its apps are full clients, and this is the REST API they
+use. An agent is optional: it connects over MCP at `/mcp`, or to these REST
+endpoints with a Bearer token you create.
 
 Conventions: amounts are decimal strings (negative = money out); accounts and
 categories accept a UUID or an ltree path; posted transactions are immutable
@@ -267,6 +266,7 @@ def create_app() -> FastAPI:
     from purser.api.merges import router as merges_router
     from purser.api.networth import holdings_router
     from purser.api.networth import router as networth_router
+    from purser.api.payees import router as payees_router
     from purser.api.plaid import router as plaid_router
     from purser.api.positions import prices_router
     from purser.api.positions import router as positions_router
@@ -300,6 +300,7 @@ def create_app() -> FastAPI:
     app.include_router(assets_router)
     app.include_router(transactions_router)
     app.include_router(historical_edits_router)
+    app.include_router(payees_router)
     app.include_router(feed_router)
     app.include_router(plaid_router)
     app.include_router(matching_router)

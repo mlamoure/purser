@@ -57,6 +57,18 @@ describe("Signed-in devices (#1330)", () => {
     await waitFor(() => expect(screen.getByRole("columnheader", { name: "User" })).toBeInTheDocument());
   });
 
+  it.each([true, false])("says an approved app has your permissions (admin: %s)", async (admin) => {
+    mockApi({ "GET /oauth/grants": ok([device()]) });
+    render(admin);
+
+    expect(await screen.findByText(/has your account permissions/)).toBeInTheDocument();
+    expect(screen.getByText(/keep their original limits until you sign in again/)).toBeInTheDocument();
+    const administration = /changing server settings, managing users and creating API tokens/;
+    if (admin) await waitFor(() => expect(screen.getByText(administration)).toBeInTheDocument());
+    else expect(screen.queryByText(administration)).not.toBeInTheDocument();
+    expect(screen.queryByText(/only here, in a browser/)).not.toBeInTheDocument();
+  });
+
   it("revokes a device after confirming", async () => {
     let rows = [browser, device()];
     mockApi({
@@ -115,5 +127,8 @@ describe("Signed-in devices: connecting another (#1332)", () => {
     renderWithProviders(<SignedInDevices />);
     expect(await screen.findByRole("heading", { name: "Connect a device" })).toBeInTheDocument();
     expect(await screen.findByText(connectLinkOut().link)).toBeInTheDocument();
+    // The password form lives on Your account (#1556); this page points there.
+    expect(screen.queryByLabelText("Current password")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Your account" })).toHaveAttribute("href", "/settings/account");
   });
 });

@@ -304,7 +304,7 @@ describe("SplitEditor account line states (#627)", () => {
     });
     renderWithProviders(<SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />);
     expect(await screen.findByText("A split entry on Example 401(k), waiting for its bank row.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "A row may settle it" })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "A row may match it" })).toHaveAttribute(
       "href",
       "/needs-attention?type=possible_transfers&card=s-sb",
     );
@@ -324,7 +324,7 @@ describe("SplitEditor account line states (#627)", () => {
     const { user } = renderWithProviders(
       <SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />,
     );
-    expect(await screen.findByText("Settled by a bank row on Example 401(k), matched automatically on Nov 26, 2026.")).toBeInTheDocument();
+    expect(await screen.findByText("Matched to a bank row on Example 401(k), automatically on Nov 26, 2026.")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Detach" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/suggestions/{suggestion_id}/undo", {
       params: { path: { suggestion_id: "s-auto" } },
@@ -375,7 +375,7 @@ describe("SplitEditor account line states (#627)", () => {
     confirm.mockRestore();
   });
 
-  it("says a line is settled by a merge's bank row, with Unmerge", async () => {
+  it("says a line is matched to a merge's bank row, with Unmerge", async () => {
     names();
     mockApi({
       "GET /transactions/{tx_id}": detail({
@@ -387,7 +387,7 @@ describe("SplitEditor account line states (#627)", () => {
       "GET /transactions/{tx_id}/split/candidates": candidates,
     });
     renderWithProviders(<SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />);
-    const state = await screen.findByText("Settled by a bank row on Example 401(k).");
+    const state = await screen.findByText("Matched to a bank row on Example 401(k).");
     expect(await focusTip(state)).toHaveTextContent("Merge m-1");
     expect(screen.getByRole("button", { name: "Unmerge" })).toBeInTheDocument();
   });
@@ -399,6 +399,6 @@ describe("SplitEditor account line states (#627)", () => {
       "GET /transactions/{tx_id}/split/candidates": candidates,
     });
     renderWithProviders(<SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />);
-    expect(await screen.findByText("Settled by 2 bank rows on Example 401(k).")).toBeInTheDocument();
+    expect(await screen.findByText("Matched to 2 bank rows on Example 401(k).")).toBeInTheDocument();
   });
 });

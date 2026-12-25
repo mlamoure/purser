@@ -21,8 +21,10 @@ follows a merged row into its transfer.)
 """
 
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import contextmanager
 from datetime import timedelta
+from functools import cache
 from typing import Any
 
 from sqlalchemy import ColumnElement, exists, func, or_, select
@@ -35,6 +37,33 @@ from purser.models import Account, Event, Match, Posting, Transaction
 # A chain is a handful of corrections long; the walks stop here even if a
 # cycle could ever be built by hand.
 _MAX_HOPS = 64
+
+
+# The session key ``steps_read_once`` sets.
+_READ_STEPS = "lineage_read_steps"
+
+
+@contextmanager
+def steps_read_once(session: Session) -> Iterator[None]:
+    """Within the block each row's step back through a correction is read
+    once, whoever asks. For a request that only reads: nothing drops a step
+    but the end of the block. A register page asks about the same rows from
+    six places (clearing, split briefs, schedules, transfer cards), each
+    walking every chain a query per correction, so a page of categorized
+    rows took 25 queries for 4 (#1434)."""
+    session.info[_READ_STEPS] = {}
+    try:
+        yield
+    finally:
+        del session.info[_READ_STEPS]
+
+
+@cache
+def _correction() -> tuple[Any, Any]:
+    """The aliases ``(replacement, reversal)`` of a correction's two rows.
+    Made once: an alias copies every column of the table the first time a
+    statement uses it, which cost a page more than the queries did (#1434)."""
+    return aliased(Transaction), aliased(Transaction)
 
 
 def own_bank_leg_clause(
@@ -60,9 +89,19 @@ def _corrections(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID
     """``{replacement: the row its correction replaced}`` for the ``ids``
     that are replacements — a replacement points at its reversal, the
     reversal at the row it corrected."""
+    known: dict[uuid.UUID, uuid.UUID | None] | None = session.info.get(_READ_STEPS)
+    if known is not None:
+        unread = set(ids) - known.keys()
+        found = _read_corrections(session, unread)
+        known.update((row_id, found.get(row_id)) for row_id in unread)
+        return {row_id: step for row_id in ids if (step := known[row_id]) is not None}
+    return _read_corrections(session, ids)
+
+
+def _read_corrections(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, uuid.UUID]:
     if not ids:
         return {}
-    replacement, reversal = aliased(Transaction), aliased(Transaction)
+    replacement, reversal = _correction()
     return {
         replaced: corrected
         for replaced, corrected in session.execute(
@@ -86,6 +125,7 @@ def _one_real_leg(tx_id: Any) -> ColumnElement[bool]:
     return real == 1
 
 
+@cache
 def _sightings() -> tuple[Any, Any, Any]:
     """``(earlier, later)`` row pairs where a void one-sided row was
     superseded by a one-sided row that carries the same bank line on: a
@@ -94,7 +134,8 @@ def _sightings() -> tuple[Any, Any, Any]:
     absorb supersedes its originals by a transfer (two real legs) and a
     match supersedes its expected by the bank row it settled: neither is an
     earlier sighting of the bank line. Returns the statement and the two
-    aliases, for the caller's filter."""
+    aliases, for the caller's filter. Built once, as
+    ``_correction`` is."""
     earlier, later = aliased(Transaction), aliased(Transaction)
     settled = select(Match.id).where(
         Match.expected_id == earlier.id, Match.posted_id == earlier.superseded_by
@@ -160,7 +201,7 @@ def _replacements(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUI
     ``ids`` a correction replaced."""
     if not ids:
         return {}
-    reversal, replacement = aliased(Transaction), aliased(Transaction)
+    replacement, reversal = _correction()
     return {
         corrected: replaced
         for corrected, replaced in session.execute(
@@ -288,6 +329,14 @@ def correction_chains(
     return {row_id: members[root] for row_id, root in roots.items()}
 
 
+def previous_rows(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, uuid.UUID]:
+    """One step back along a bank line: a replacement to the row its
+    correction replaced, else a row to the void row whose bank line it
+    carries on. ``ids`` are not reversals."""
+    corrected = _corrections(session, ids)
+    return {**_earlier_sightings(session, set(ids) - corrected.keys()), **corrected}
+
+
 def ancestry(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, list[uuid.UUID]]:
     """``{row: the earlier rows of its bank line, nearest first}``: back
     through correction chains and through posted successions (a posted bank
@@ -296,11 +345,7 @@ def ancestry(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, li
     earlier: dict[uuid.UUID, list[uuid.UUID]] = {row_id: [] for row_id in ids}
     cursor = {row_id: row_id for row_id in ids}
     for _ in range(_MAX_HOPS):
-        frontier = set(cursor.values())
-        if not frontier:
-            break
-        corrected = _corrections(session, frontier)
-        step = {**_earlier_sightings(session, frontier - corrected.keys()), **corrected}
+        step = previous_rows(session, set(cursor.values()))
         if not step:
             break
         cursor = {row_id: step[current] for row_id, current in cursor.items() if current in step}

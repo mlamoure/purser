@@ -139,6 +139,11 @@
 	color: var(--lp-soft);
 }
 
+.lp-platforms dd a {
+	color: var(--lp-green);
+	text-underline-offset: 0.18em;
+}
+
 .lp-logo {
 	flex: none;
 	width: 1rem;

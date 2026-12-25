@@ -1106,6 +1106,31 @@ class TestMatchedPendingLifecycle:
         again = self._instances(harness, schedule["id"])
         assert [i["occurrence_date"] for i in again].count(first["occurrence_date"]) == 1
 
+    @pytest.mark.parametrize("reference", ["0042", "XX42"])
+    def test_a_vanished_pending_that_posts_later_settles_its_bill(
+        self, harness: FeedHarness, migrated_engine: Engine, reference: str
+    ) -> None:
+        """The bill released when the pending vanished is settled by the row
+        the bank posts in a later fetch (#1595)."""
+        connection_id, schedule = self._setup(harness)
+        first = self._instances(harness, schedule["id"])[0]
+        pending = _bill_pending("-80.00")
+        for rows in ([pending], []):
+            harness.use_payload(payload_of(rows))
+            harness.sync(connection_id)
+        assert first["occurrence_date"] in {
+            i["occurrence_date"] for i in self._instances(harness, schedule["id"])
+        }
+        posted = {key: value for key, value in pending.items() if key != "pending"}
+        posted["description"] = posted["description"].replace("0042", reference)
+        harness.use_payload(payload_of([posted]))
+        assert harness.sync(connection_id)["imported"] == 1
+        assert first["occurrence_date"] not in {
+            i["occurrence_date"] for i in self._instances(harness, schedule["id"])
+        }
+        page = harness.client.get("/transactions", params={"status": "posted"}).json()
+        assert [Decimal(i["amount"]) for i in page["items"]] == [Decimal("-80.00")]
+
     def test_posted_successor_takes_the_match_and_the_estimate_follows_it(
         self, harness: FeedHarness, migrated_engine: Engine
     ) -> None:
@@ -1251,11 +1276,13 @@ class TestMatchedPendingLifecycle:
         (rescinded,) = self._audit_after(harness, "match.rescind")
         assert rescinded["reason"] == "pending_posted"
 
+    @pytest.mark.parametrize("reference", ["0042", "XX42"])
     def test_same_identity_post_keeps_the_bill_settled(
-        self, harness: FeedHarness, migrated_engine: Engine
+        self, harness: FeedHarness, migrated_engine: Engine, reference: str
     ) -> None:
         """#282 meets #273: the bank posts the matched pending under its own
-        identity; the match follows the posted row and the bill stays paid."""
+        identity, or with its reference masked (#1595); the match follows
+        the posted row and the bill stays paid."""
         connection_id, schedule = self._setup(harness)
         first = self._instances(harness, schedule["id"])[0]
         pending = _bill_pending("-80.00")
@@ -1267,6 +1294,7 @@ class TestMatchedPendingLifecycle:
         pending_id = str(self._match_of(migrated_engine, first["transaction_id"]).posted_id)
 
         posted = {key: value for key, value in pending.items() if key != "pending"}
+        posted["description"] = posted["description"].replace("0042", reference)
         harness.use_payload(payload_of([posted]))
         sync = harness.sync(connection_id)
         assert sync["imported"] == 1
@@ -4072,6 +4100,641 @@ class TestMaskedDuplicateGuard:
         again = harness.sync(cid)
         assert again["imported"] == 0
         assert again["skipped_masked_duplicate"] == 1
+
+
+class TestMaskedPendingPosts:
+    """The bank masks a pending's reference (#1595): the masked copy is the
+    same bank line (decision 44), so a pending one keeps the pending open and
+    a posted one succeeds it, as an unmasked copy does."""
+
+    PATH = "assets.checking"
+
+    def _row(self, desc: str, *, pending: bool = False) -> dict[str, Any]:
+        return {
+            "id": "irrelevant",
+            "posted": _recent_epoch(2),
+            "amount": "-40.00",
+            "description": desc,
+            **({"pending": True} if pending else {}),
+        }
+
+    def _start(self, harness: FeedHarness, *rows: dict[str, Any]) -> str:
+        harness.use_payload(payload_of(list(rows)))
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", self.PATH)
+        harness.sync(cid)
+        return cid
+
+    def _sync(self, harness: FeedHarness, cid: str, *rows: dict[str, Any]) -> dict[str, Any]:
+        harness.use_payload(payload_of(list(rows)))
+        return harness.sync(cid)
+
+    def _live(self, harness: FeedHarness) -> list[tuple[str, str]]:
+        """(status, description) of every row that counts on the account."""
+        resp = harness.client.get(
+            "/transactions", params={"account": self.PATH, "status": ["pending", "posted"]}
+        )
+        assert resp.status_code == 200, resp.text
+        return sorted((i["status"], i["description"]) for i in resp.json()["items"])
+
+    def _events(self, engine: Engine, type_: str) -> int:
+        with engine.connect() as conn:
+            return int(
+                conn.execute(
+                    text("SELECT COUNT(*) FROM events WHERE type = :t"), {"t": type_}
+                ).scalar_one()
+            )
+
+    @pytest.mark.parametrize(
+        ("first", "then"),
+        [("FUEL STOP 1234", "FUEL STOP XX34"), ("FUEL STOP XX34", "FUEL STOP 1234")],
+        ids=["masked when posted", "masked while pending"],
+    )
+    def test_the_posted_copy_succeeds_the_pending(
+        self, harness: FeedHarness, migrated_engine: Engine, first: str, then: str
+    ) -> None:
+        cid = self._start(harness, self._row(first, pending=True))
+        (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()["items"]
+        posted = self._row(then)
+        sync = self._sync(harness, cid, posted)
+        assert self._live(harness) == [("posted", then)]
+        assert (sync["imported"], sync["voided_pendings"]) == (1, 1)
+        assert exact_revision(item["id"])["superseded_by_transaction_id"] is not None
+        assert harness.client.get(f"/transactions/{item['id']}").json()["status"] == "posted"
+        assert self._events(migrated_engine, "pending.vanished") == 0
+
+        # The same payload again, and the bank's unmasked text again.
+        for again in (posted, self._row(first)):
+            sync = self._sync(harness, cid, again)
+            assert (sync["imported"], sync["voided_pendings"]) == (0, 0)
+            assert self._live(harness) == [("posted", then)]
+
+    def test_the_posted_copy_keeps_a_person_s_payee_and_memo(self, harness: FeedHarness) -> None:
+        cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+        (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()["items"]
+        url = f"/transactions/{item['id']}"
+        resp = harness.client.patch(url, json={"payee": "Corner Fuel"})
+        assert resp.status_code == 200, resp.text
+        resp = harness.client.put(f"{url}/memo", json={"memo": "Trip to the lake"})
+        assert resp.status_code == 200, resp.text
+        self._sync(harness, cid, self._row("FUEL STOP XX34"))
+        detail = harness.client.get(url).json()
+        assert (detail["status"], detail["payee"], detail["memo"]) == (
+            "posted",
+            "Corner Fuel",
+            "Trip to the lake",
+        )
+
+    def test_a_masked_copy_still_pending_keeps_the_pending_open(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+        for _ in range(2):
+            sync = self._sync(harness, cid, self._row("FUEL STOP XX34", pending=True))
+            assert (sync["imported"], sync["voided_pendings"]) == (0, 0)
+            assert sync["skipped_masked_duplicate"] == 1
+            assert self._live(harness) == [("pending", "FUEL STOP 1234")]
+        assert self._events(migrated_engine, "pending.vanished") == 0
+
+        # Then the bank posts it, masked.
+        self._sync(harness, cid, self._row("FUEL STOP XX34"))
+        assert self._live(harness) == [("posted", "FUEL STOP XX34")]
+
+    def test_a_masked_pending_the_bank_then_drops_is_voided(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+        self._sync(harness, cid, self._row("FUEL STOP XX34", pending=True))
+        assert self._sync(harness, cid)["voided_pendings"] == 1
+        assert self._live(harness) == []
+        assert self._events(migrated_engine, "pending.vanished") == 1
+
+    @pytest.mark.parametrize("second", ["FUEL STOP 1234", "FUEL STOP 5634"])
+    def test_two_pendings_and_one_posted_copy(self, harness: FeedHarness, second: str) -> None:
+        """One posted copy and nothing pending: the bank lists one charge, so
+        the ledger holds one, posted, as with an unmasked copy."""
+        pendings = [self._row("FUEL STOP 1234", pending=True), self._row(second, pending=True)]
+        cid = self._start(harness, *pendings)
+        assert len(self._live(harness)) == 2
+        posted = self._row("FUEL STOP XX34")
+        self._sync(harness, cid, posted)
+        assert self._live(harness) == [("posted", "FUEL STOP XX34")]
+        assert self._sync(harness, cid, posted)["imported"] == 0
+        assert self._live(harness) == [("posted", "FUEL STOP XX34")]
+
+    @pytest.mark.parametrize("second", ["FUEL STOP 1234", "FUEL STOP 5634"])
+    @pytest.mark.parametrize("posted_first", [True, False])
+    def test_two_pendings_posting_one_after_the_other(
+        self, harness: FeedHarness, second: str, posted_first: bool
+    ) -> None:
+        """The bank posts one of two and still lists the other as pending:
+        the listed one is not the one that posted. Then both are posted."""
+        cid = self._start(
+            harness, self._row("FUEL STOP 1234", pending=True), self._row(second, pending=True)
+        )
+        rows = [self._row("FUEL STOP XX34"), self._row(second, pending=True)]
+        for _ in range(2):
+            self._sync(harness, cid, *(rows if posted_first else reversed(rows)))
+            assert self._live(harness) == [("pending", second), ("posted", "FUEL STOP XX34")]
+        both = [self._row("FUEL STOP XX34"), self._row("FUEL STOP XX34")]
+        for _ in range(2):
+            self._sync(harness, cid, *both)
+            assert self._live(harness) == [("posted", "FUEL STOP XX34")] * 2
+
+    def test_two_pendings_posted_together(self, harness: FeedHarness) -> None:
+        cid = self._start(
+            harness,
+            self._row("FUEL STOP 1234", pending=True),
+            self._row("FUEL STOP 5634", pending=True),
+        )
+        both = [self._row("FUEL STOP XX34"), self._row("FUEL STOP XX34")]
+        for _ in range(2):
+            self._sync(harness, cid, *both)
+            assert self._live(harness) == [("posted", "FUEL STOP XX34")] * 2
+
+    def test_a_pending_beside_a_posted_row_of_the_same_reference(
+        self, harness: FeedHarness
+    ) -> None:
+        """The first of two charges posted unmasked, the second masked: the
+        posted row the bank still lists does not answer for the second."""
+        pending = self._row("FUEL STOP 1234", pending=True)
+        first = self._row("FUEL STOP 1234")
+        cid = self._start(harness, pending, pending)
+        for _ in range(2):
+            self._sync(harness, cid, first, self._row("FUEL STOP XX34"))
+            assert self._live(harness) == [
+                ("posted", "FUEL STOP 1234"),
+                ("posted", "FUEL STOP XX34"),
+            ]
+
+    def test_a_pending_a_person_posted_by_hand_counts_once(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+        (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()["items"]
+        resp = harness.client.post(f"/transactions/{item['id']}/post")
+        assert resp.status_code == 200, resp.text
+        for _ in range(2):
+            sync = self._sync(harness, cid, self._row("FUEL STOP XX34"))
+            assert (sync["imported"], sync["voided_pendings"]) == (0, 0)
+            assert self._live(harness) == [("posted", "FUEL STOP 1234")]
+        assert self._events(migrated_engine, "transfer.bank_posted") == 0
+
+    def test_a_pending_a_person_voided_does_not_hold_back_the_posted_copy(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        """Decision 174, as for a copy under the pending's own identity."""
+        cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+        (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()["items"]
+        resp = harness.client.post(f"/transactions/{item['id']}/void", json={})
+        assert resp.status_code == 200, resp.text
+        self._sync(harness, cid, self._row("FUEL STOP XX34", pending=True))
+        assert self._live(harness) == []
+        for _ in range(2):
+            self._sync(harness, cid, self._row("FUEL STOP XX34"))
+            assert self._live(harness) == [("posted", "FUEL STOP XX34")]
+        assert self._events(migrated_engine, "transaction.void_posted") == 1
+
+
+class TestVanishedPendingPosts:
+    """The bank drops a pending, so it is voided as vanished, and posts the
+    charge in a later fetch (#1595): the posted row lands and succeeds the
+    pending, under the same identity or with its reference masked."""
+
+    PATH = TestMaskedPendingPosts.PATH
+    _row = TestMaskedPendingPosts._row
+    _start = TestMaskedPendingPosts._start
+    _sync = TestMaskedPendingPosts._sync
+    _live = TestMaskedPendingPosts._live
+    _events = TestMaskedPendingPosts._events
+
+    def _vanished(
+        self, harness: FeedHarness, engine: Engine, change: Callable[[str], None] | None = None
+    ) -> tuple[str, str]:
+        cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+        (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()["items"]
+        if change is not None:
+            change(f"/transactions/{item['id']}")
+        assert self._sync(harness, cid)["voided_pendings"] == 1
+        assert self._live(harness) == []
+        assert self._events(engine, "pending.vanished") == 1
+        return cid, str(item["id"])
+
+    @pytest.mark.parametrize("posted_as", ["FUEL STOP 1234", "FUEL STOP XX34"])
+    def test_a_posted_row_lands_once(
+        self, harness: FeedHarness, migrated_engine: Engine, posted_as: str
+    ) -> None:
+        cid, pending_id = self._vanished(harness, migrated_engine)
+        posted = self._row(posted_as)
+        assert self._sync(harness, cid, posted)["imported"] == 1
+        assert self._live(harness) == [("posted", posted_as)]
+        # The pending's id leads to the posted row.
+        assert exact_revision(pending_id)["superseded_by_transaction_id"] is not None
+        assert harness.client.get(f"/transactions/{pending_id}").json()["status"] == "posted"
+
+        for again in (posted, self._row("FUEL STOP 1234"), self._row("FUEL STOP XX34")):
+            assert self._sync(harness, cid, again)["imported"] == 0
+            assert self._live(harness) == [("posted", posted_as)]
+
+    @pytest.mark.parametrize("posted_as", ["FUEL STOP 1234", "FUEL STOP XX34"])
+    def test_the_posted_row_keeps_what_a_person_set(
+        self, harness: FeedHarness, migrated_engine: Engine, posted_as: str
+    ) -> None:
+        resp = harness.client.post(
+            "/categories", json={"name": "Car", "type": "category_expense", "path": "expenses.car"}
+        )
+        assert resp.status_code == 201, resp.text
+
+        def change(url: str) -> None:
+            resp = harness.client.patch(
+                url, json={"payee": "Corner Fuel", "category": "expenses.car"}
+            )
+            assert resp.status_code == 200, resp.text
+            resp = harness.client.put(f"{url}/memo", json={"memo": "Trip to the lake"})
+            assert resp.status_code == 200, resp.text
+
+        cid, pending_id = self._vanished(harness, migrated_engine, change)
+        self._sync(harness, cid, self._row(posted_as))
+        detail = harness.client.get(f"/transactions/{pending_id}").json()
+        assert detail["status"] == "posted"
+        assert (detail["payee"], detail["category_path"], detail["memo"]) == (
+            "Corner Fuel",
+            "expenses.car",
+            "Trip to the lake",
+        )
+
+    @pytest.mark.parametrize("posted_as", ["FUEL STOP 1234", "FUEL STOP XX34"])
+    def test_a_dropped_transfer_posts_as_a_plain_row(
+        self, harness: FeedHarness, migrated_engine: Engine, posted_as: str
+    ) -> None:
+        """Both sides of a transfer were voided with its pending; the posted
+        row counts once, on its own account, and its category is asked."""
+        resp = harness.client.post(
+            "/accounts", json={"name": "Savings", "type": "savings", "path": "assets.savings"}
+        )
+        assert resp.status_code == 201, resp.text
+
+        def change(url: str) -> None:
+            resp = harness.client.patch(url, json={"category": "[assets.savings]"})
+            assert resp.status_code == 200, resp.text
+
+        cid, pending_id = self._vanished(harness, migrated_engine, change)
+        for _ in range(2):
+            self._sync(harness, cid, self._row(posted_as))
+            assert self._live(harness) == [("posted", posted_as)]
+        detail = harness.client.get(f"/transactions/{pending_id}").json()
+        assert detail["category_path"] == "expenses.uncategorized"
+
+    def test_the_digest_drops_a_pending_that_posted_after_all(
+        self, harness: FeedHarness, migrated_engine: Engine
+    ) -> None:
+        from purser import db, digest
+
+        def dropped() -> int:
+            with db.get_sessionmaker()() as session:
+                return int(digest.whats_new(session)["pendings_vanished"]["count"])
+
+        cid, _ = self._vanished(harness, migrated_engine)
+        assert dropped() == 1
+        self._sync(harness, cid, self._row("FUEL STOP 1234"))
+        assert dropped() == 0
+
+    @pytest.mark.parametrize("listed_as", ["FUEL STOP 1234", "FUEL STOP XX34"])
+    def test_listed_as_pending_again_it_stays_voided(
+        self, harness: FeedHarness, migrated_engine: Engine, listed_as: str
+    ) -> None:
+        cid, _ = self._vanished(harness, migrated_engine)
+        assert self._sync(harness, cid, self._row(listed_as, pending=True))["imported"] == 0
+        assert self._live(harness) == []
+
+    @pytest.mark.parametrize("closed_by", ["bank", "person"])
+    def test_a_masked_copy_of_another_posted_row_adds_nothing(
+        self, harness: FeedHarness, migrated_engine: Engine, closed_by: str
+    ) -> None:
+        """A hold is dropped (or a person voids it) and another charge of the
+        amount posts: when the bank later masks that one, the copy repeats
+        the posted row and is not the hold's posting."""
+        if closed_by == "bank":
+            cid, _ = self._vanished(harness, migrated_engine)
+        else:
+            cid = self._start(harness, self._row("FUEL STOP 1234", pending=True))
+            (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()[
+                "items"
+            ]
+            resp = harness.client.post(f"/transactions/{item['id']}/void", json={})
+            assert resp.status_code == 200, resp.text
+        self._sync(harness, cid, self._row("FUEL STOP 5634"))
+        assert self._live(harness) == [("posted", "FUEL STOP 5634")]
+        self._sync(harness, cid, self._row("FUEL STOP XX34"))
+        assert self._live(harness) == [("posted", "FUEL STOP 5634")]
+
+
+def _fuel(bank: str) -> list[dict[str, Any]]:
+    """One payload in shorthand, rows split by commas: ``p 1234`` is a pending
+    FUEL STOP 1234 for -40.00, ``+1`` dates a row a day later and ``@-48.00``
+    gives another amount; XX34 is reference 1234 or 5634, masked."""
+    rows = []
+    for word in filter(None, (part.strip() for part in bank.split(","))):
+        parts = word.split()
+        pending = parts[0] == "p"
+        ref, *more = parts[1:] if pending else parts
+        amount = next((m[1:] for m in more if m[0] == "@"), "-40.00")
+        rows.append(
+            {
+                "id": "irrelevant",
+                "posted": _recent_epoch(1 if "+1" in more else 2),
+                "amount": amount,
+                "description": f"FUEL STOP {ref}",
+                **({"pending": True} if pending else {}),
+            }
+        )
+    return rows
+
+
+class TestMaskedCopiesOneForOne:
+    """A posted row on the ledger answers for one masked copy of a payload;
+    only a copy left over is a pending's posting (#1595)."""
+
+    PATH = "assets.checking"
+
+    def _amounts(self, harness: FeedHarness) -> list[Decimal]:
+        resp = harness.client.get(
+            "/transactions", params={"account": self.PATH, "status": ["pending", "posted"]}
+        )
+        assert resp.status_code == 200, resp.text
+        return sorted(Decimal(i["amount"]) for i in resp.json()["items"])
+
+    def _serve(self, harness: FeedHarness, *banks: str) -> str:
+        harness.use_payload(payload_of(_fuel(banks[0])))
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", self.PATH)
+        harness.sync(cid)
+        for bank in banks[1:]:
+            harness.use_payload(payload_of(_fuel(bank)))
+            harness.sync(cid)
+        return cid
+
+    @pytest.mark.parametrize(
+        ("banks", "truth"),
+        [
+            pytest.param(["1234, p 5634", "XX34"], 1, id="another hold dropped"),
+            pytest.param(["1234, p 1234", "XX34"], 1, id="the same text dropped"),
+            pytest.param(["1234, p 5634", "XX34, p 5634", "XX34"], 1, id="dropped later"),
+            pytest.param(["1234, p 1234", "XX34, p 1234", "XX34"], 1, id="same text, later"),
+            pytest.param(
+                ["1234, p 5634", "XX34, p 5634", "XX34, 5634 +1", "XX34, 5634 +1"],
+                2,
+                id="posted a day later",
+            ),
+            pytest.param(
+                ["1234, p 1234", "XX34, p 1234", "XX34, 1234 +1", "XX34, 1234 +1"],
+                2,
+                id="same text, posted a day later",
+            ),
+            pytest.param(["1234, p 5634", "XX34, XX34", "XX34, XX34"], 2, id="both masked"),
+            pytest.param(["1234, p 5634", "1234, XX34", "XX34, XX34"], 2, id="one listed plain"),
+            pytest.param(
+                ["p 1234, p 5634", "", "1234", "XX34, XX34", "XX34, XX34"],
+                2,
+                id="two dropped, one posts plain, then both masked",
+            ),
+            pytest.param(["p 1234", "", "5634", "XX34"], 1, id="hold dropped, another charge"),
+            pytest.param(
+                ["1234, p 1234", "XX34, p 1234", "XX34, XX34"],
+                2,
+                id="same text, both masked after one",
+                # The second sync lists one pending 1234. It answers for the
+                # posted row's identity, so the sweep takes the open pending
+                # for dropped and pairs it with the posted row: its own
+                # posting is then a second copy of a row already answered.
+                marks=pytest.mark.xfail(strict=True, reason="the sweep pairs the wrong row"),
+            ),
+        ],
+    )
+    def test_the_ledger_holds_what_the_bank_lists(
+        self, harness: FeedHarness, banks: list[str], truth: int
+    ) -> None:
+        self._serve(harness, *banks)
+        assert self._amounts(harness) == [Decimal("-40.00")] * truth
+
+    @pytest.mark.parametrize("before", ["open", "vanished", "voided"])
+    @pytest.mark.parametrize("reworded_first", [True, False])
+    def test_a_charge_beside_one_that_posted_under_other_words(
+        self, harness: FeedHarness, before: str, reworded_first: bool
+    ) -> None:
+        """1234 posted reworded and that row is in the payload, so it does not
+        answer for the masked copy: that is 5634's posting."""
+        reworded = {**_fuel("1234")[0], "description": "Fuel Stop Boston MA"}
+        both = [reworded, *_fuel("XX34")]
+        if not reworded_first:
+            both.reverse()
+
+        def sync(rows: list[dict[str, Any]]) -> None:
+            harness.use_payload(payload_of(rows))
+            harness.sync(cid)
+
+        harness.use_payload(payload_of(_fuel("p 1234, p 5634")))
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", self.PATH)
+        harness.sync(cid)
+        sync([reworded, *_fuel("p 5634")])
+        if before == "vanished":
+            sync([reworded])
+        if before == "voided":
+            (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()[
+                "items"
+            ]
+            resp = harness.client.post(f"/transactions/{item['id']}/void", json={})
+            assert resp.status_code == 200, resp.text
+        for _ in range(2):
+            sync(both)
+            assert self._amounts(harness) == [Decimal("-40.00")] * 2
+
+    def test_the_other_hold_posts_with_a_tip(self, harness: FeedHarness) -> None:
+        self._serve(harness, "1234, p 5634", "XX34, 5634 +1 @-48.00")
+        assert self._amounts(harness) == [Decimal("-48.00"), Decimal("-40.00")]
+
+    @pytest.mark.parametrize(
+        "banks",
+        [["p 1234", "", "5634", "XX34"], ["1234, p 5634", "1234", "XX34"]],
+        ids=["hold dropped first", "hold beside the posted row"],
+    )
+    def test_a_replay_doubles_nothing(self, harness: FeedHarness, banks: list[str]) -> None:
+        """A replay runs no sweep, so the dropped hold is still open when the
+        masked copy comes."""
+        from purser import db
+        from purser.admin import feed_repair
+
+        cid = self._serve(harness, *banks)
+        assert self._amounts(harness) == [Decimal("-40.00")]
+        with db.get_sessionmaker()() as session:
+            account = feed_repair.resolve_purge_account(session, self.PATH)
+            feed_repair.execute_purge(
+                session, account, since=None, actor_token_id=None, include_corrections=True
+            )
+            session.commit()
+        with db.get_sessionmaker()() as session:
+            _, ids = feed_repair.replay_plan(session, cid, None)
+            feed_repair.execute_replay(session, ids, actor_token_id=None)
+        harness.sync(cid)
+        assert self._amounts(harness) == [Decimal("-40.00")]
+
+    def _in_a_transfer(
+        self, harness: FeedHarness, bank: str, *, linked: bool = True, posted_by_hand: bool = False
+    ) -> Callable[[str], None]:
+        """Checking's one row, ``bank``, made a transfer to savings: joined to
+        savings' own bank row, or converted by a person. Returns a sync of
+        what the bank then lists on checking."""
+        savings = {
+            "id": "irrelevant",
+            "posted": _recent_epoch(2),
+            "amount": "40.00",
+            "description": "FROM CHECKING",
+        }
+
+        def serve(bank: str) -> None:
+            _serve_accounts(
+                harness, {"Demo Checking": _fuel(bank), "SAVINGS": [savings] if linked else []}
+            )
+
+        def only_row(path: str) -> str:
+            (row,) = harness.client.get("/transactions", params={"account": path}).json()["items"]
+            return str(row["id"])
+
+        serve(bank)
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", self.PATH)
+        harness.map_new(cid, "SAVINGS", "assets.savings")
+        harness.sync(cid)
+        if linked:
+            resp = harness.client.post(
+                "/matching/confirm-transfer",
+                json={
+                    "outgoing_id": only_row(self.PATH),
+                    "incoming_id": only_row("assets.savings"),
+                },
+            )
+        else:
+            resp = harness.client.patch(
+                f"/transactions/{only_row(self.PATH)}", json={"category": "[assets.savings]"}
+            )
+        assert resp.status_code == 200, resp.text
+        if posted_by_hand:
+            resp = harness.client.post(f"/transactions/{only_row(self.PATH)}/post")
+            assert resp.status_code == 200, resp.text
+
+        def sync(bank: str) -> None:
+            serve(bank)
+            harness.sync(cid)
+
+        return sync
+
+    def test_a_masked_copy_of_a_row_inside_a_transfer(self, harness: FeedHarness) -> None:
+        """The posted row a transfer took in answers for its copy too."""
+        sync = self._in_a_transfer(harness, "1234")
+        sync("1234, p 5634")
+        assert len(self._amounts(harness)) == 2
+        for _ in range(2):
+            sync("XX34")
+            assert self._amounts(harness) == [Decimal("-40.00")]
+
+    @pytest.mark.parametrize("linked", [True, False], ids=["linked", "converted"])
+    @pytest.mark.parametrize("posted_by_hand", [False, True])
+    @pytest.mark.parametrize(("bank", "truth"), [("XX34, XX34", 2), ("XX34", 1)])
+    def test_a_pending_inside_a_transfer_takes_its_masked_posting(
+        self, harness: FeedHarness, linked: bool, posted_by_hand: bool, bank: str, truth: int
+    ) -> None:
+        """The transfer still waits for its bank posting, so the copy is that
+        posting: taken once, and every later sync finds it settled."""
+        sync = self._in_a_transfer(harness, "p 1234", linked=linked, posted_by_hand=posted_by_hand)
+        sync("p 1234, p 5634")
+        assert len(self._amounts(harness)) == 2
+        for _ in range(3):
+            sync(bank)
+            assert self._amounts(harness) == [Decimal("-40.00")] * truth
+        rows = harness.client.get("/transactions", params={"account": self.PATH}).json()["items"]
+        assert [i["status"] for i in rows if i["is_transfer"]] == ["posted"]
+
+    @pytest.mark.parametrize("linked", [True, False], ids=["linked", "converted"])
+    @pytest.mark.parametrize("posted_by_hand", [False, True])
+    @pytest.mark.parametrize("bank", ["p 1234, XX34", "XX34, p 1234"])
+    def test_a_transfer_the_bank_still_lists_leaves_the_copy_to_the_other(
+        self, harness: FeedHarness, linked: bool, posted_by_hand: bool, bank: str
+    ) -> None:
+        """The bank lists the transfer's own pending, so the masked posting
+        is 5634's; 1234 then posts as the transfer's."""
+        sync = self._in_a_transfer(harness, "p 1234", linked=linked, posted_by_hand=posted_by_hand)
+        for listed in ("p 1234, p 5634", bank, bank, "1234, XX34", "1234, XX34"):
+            sync(listed)
+            assert self._amounts(harness) == [Decimal("-40.00")] * 2
+
+
+class TestClosedPendingAndRedescribedRows:
+    """The re-description guard (decision 74) beside a pending the bank
+    dropped, and beside one a masked copy keeps open (#1595)."""
+
+    PATH = "assets.checking"
+
+    def _row(self, desc: str, days_ago: int, *, pending: bool = False) -> dict[str, Any]:
+        return {
+            "id": "irrelevant",
+            "posted": _recent_epoch(days_ago),
+            "amount": "-40.00",
+            "description": desc,
+            **({"pending": True} if pending else {}),
+        }
+
+    def _live(self, harness: FeedHarness) -> int:
+        resp = harness.client.get(
+            "/transactions", params={"account": self.PATH, "status": ["pending", "posted"]}
+        )
+        return int(resp.json()["total"])
+
+    def _start(self, harness: FeedHarness, rows: list[dict[str, Any]]) -> str:
+        harness.use_payload(payload_of(rows))
+        cid = harness.connect()
+        harness.map_new(cid, "Demo Checking", self.PATH)
+        harness.sync(cid)
+        return cid
+
+    @pytest.mark.parametrize("days_ago", [2, 12], ids=["overlap", "tail"])
+    @pytest.mark.parametrize("listed_as", ["FUEL STOP 1234", "FUEL STOP XX34"])
+    @pytest.mark.parametrize("closed_by", ["bank", "person"])
+    def test_a_charge_that_posted_under_other_words_is_not_doubled(
+        self, harness: FeedHarness, days_ago: int, listed_as: str, closed_by: str
+    ) -> None:
+        """The dropped hold's charge posted reworded; a later fetch lists it
+        under the hold's own text."""
+        cid = self._start(harness, [self._row("FUEL STOP 1234", days_ago, pending=True)])
+        if closed_by == "person":
+            (item,) = harness.client.get("/transactions", params={"status": "pending"}).json()[
+                "items"
+            ]
+            resp = harness.client.post(f"/transactions/{item['id']}/void", json={})
+            assert resp.status_code == 200, resp.text
+        for rows in ([], [self._row("Fuel Stop Boston MA", days_ago)]):
+            harness.use_payload(payload_of(rows))
+            harness.sync(cid)
+        assert self._live(harness) == 1
+        harness.use_payload(payload_of([self._row(listed_as, days_ago)]))
+        harness.backfill(cid, windows=1)
+        harness.sync(cid)
+        assert self._live(harness) == 1
+
+    @pytest.mark.parametrize("masked", [True, False])
+    def test_a_redescribed_row_beside_a_pending_the_bank_lists(
+        self, harness: FeedHarness, masked: bool
+    ) -> None:
+        """The pending has its own copy in the payload, pending or posted, so
+        the reworded row beside it is no posting of it."""
+        pending = self._row("FUEL STOP 1234", 11, pending=True)
+        cid = self._start(harness, [self._row("GROCER 11 OLD WORDS", 12), pending])
+        text_ = "FUEL STOP XX34" if masked else "FUEL STOP 1234"
+        reworded = self._row("Grocer Boston", 12)
+        for is_pending in (True, False, False):
+            harness.use_payload(payload_of([reworded, self._row(text_, 11, pending=is_pending)]))
+            harness.sync(cid)
+            assert self._live(harness) == 2
 
 
 class TestManualHoldingsSource:

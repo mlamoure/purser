@@ -163,8 +163,9 @@ export default function Tokens() {
             For agents, the recommended scopes are <b>read + write</b>: your agent
             acts for you. Every write it makes is attributed to its token in the
             audit log and can be reversed, and when it acts on its own idea it
-            proposes instead, so you decide. Only the Purser UI mints tokens —
-            an agent can never create or escalate its own access.
+            proposes instead, so you decide. A token with the admin scope can create
+            other tokens, so give admin only to something you trust with
+            everything.
           </p>
           <p className="mb-4 text-sm text-muted-foreground">
             Documentation:{" "}

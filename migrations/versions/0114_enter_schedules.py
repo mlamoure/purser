@@ -7,6 +7,7 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.orm import Session, load_only, selectinload
 
+from purser import crypto
 from purser.models import Schedule, ScheduleLine, Suggestion, Transaction
 
 revision: str = "0114"
@@ -15,7 +16,7 @@ branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
 
-def _fixed_entry_terms(schedule: Schedule) -> dict[str, Any]:
+def _fixed_entry_terms(schedule: Schedule, bank_text: str | None) -> dict[str, Any]:
     """The entry format at this revision, before schedule lines gained a mark."""
     return {
         "amount_match": schedule.amount_match,
@@ -23,7 +24,7 @@ def _fixed_entry_terms(schedule: Schedule) -> dict[str, Any]:
         "within_percent": None if schedule.within_percent is None else str(schedule.within_percent),
         "match_days": schedule.match_days,
         "payee_match": schedule.payee_match,
-        "payee_match_text": schedule.payee_match_text,
+        "payee_match_text": bank_text,
         "estimated": schedule.amount_type == "estimated",
         "date_estimated": schedule.date_type == "estimated",
         "amount_adopted": False,
@@ -67,7 +68,6 @@ def upgrade() -> None:
             Schedule.within_percent,
             Schedule.match_days,
             Schedule.payee_match,
-            Schedule.payee_match_text,
             Schedule.amount_type,
             Schedule.date_type,
             Schedule.on_difference,
@@ -77,6 +77,13 @@ def upgrade() -> None:
             row.id: row
             for row in session.scalars(sa.select(Schedule).options(rule_columns, fixed_lines))
         }
+        # Read as this revision stores it: the model's column came with 0150.
+        bank_texts = {
+            row.id: None if row.enc is None else crypto.decrypt(bytes(row.enc))
+            for row in session.execute(
+                sa.text("SELECT id, payee_match_text_enc AS enc FROM schedules")
+            )
+        }
         for entry in session.scalars(
             sa.select(Transaction).where(
                 Transaction.schedule_id.is_not(None),
@@ -85,7 +92,9 @@ def upgrade() -> None:
             )
         ):
             assert entry.schedule_id is not None
-            entry.entry_terms = _fixed_entry_terms(owners[entry.schedule_id])
+            entry.entry_terms = _fixed_entry_terms(
+                owners[entry.schedule_id], bank_texts[entry.schedule_id]
+            )
         for suggestion in session.scalars(
             sa.select(Suggestion).where(Suggestion.kind == "schedule", Suggestion.status == "open")
         ):

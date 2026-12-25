@@ -1,6 +1,5 @@
 import { usePickable } from "../agent-ui/Pickable";
 import { useMemo, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "../api/schema";
 import {
@@ -17,7 +16,6 @@ import {
   type ForecastRange,
   type HistoryRange,
 } from "../lib/accountChart";
-import { ATTENTION_PAGE } from "../lib/attention";
 import { dayNumber, isLiabilityType } from "../lib/balanceChart";
 import { formatDate } from "../lib/dates";
 import { amountBasisLabel } from "../lib/labels";
@@ -192,7 +190,7 @@ export function BalanceCard({
     const lowest = chart.tiles.lowest;
     const index = (marker(chart, "lowest") ?? marker(chart, "most_owed"))?.index ?? 0;
     const joinIndex = marker(chart, "today")?.index ?? -1;
-    // Every scheduled day (#1442): the chart rings it, rows it under the
+    // Every scheduled day (#1442): the chart marks it in the row under the
     // axis, snaps to it and jumps to it with [ and ].
     const scheduledDays = chart.markers.flatMap((m) => (m.kind === "scheduled" && m.index != null ? [m.index] : []));
     const band: (TrendBand | null)[] | null = points.some((p) => p.band) ? points.map((p) => p.band ?? null) : null;
@@ -589,19 +587,6 @@ export function BalanceCard({
               <LegendItem color="var(--chart-band)" band hint="Bills with estimated amounts could land anywhere in the band.">
                 Estimate range
               </LegendItem>
-            )}
-            {foot.matches_pending > 0 && (
-              <Hint
-                text={`${foot.matches_pending === 1 ? "A bill has a bank row" : "Bills have bank rows"} waiting for you to confirm; the forecast already counts ${foot.matches_pending === 1 ? "it" : "them"} as paid.`}
-              >
-                <Link
-                  to={ATTENTION_PAGE}
-                  className="inline-flex items-center gap-1.5 font-medium text-warning hover:underline"
-                >
-                  <span aria-hidden="true" className="inline-block size-1.5 rounded-full bg-warning" />
-                  {plural(foot.matches_pending, "match", "matches")} to confirm
-                </Link>
-              </Hint>
             )}
           </div>
           <details className="mt-1 text-sm">

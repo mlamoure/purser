@@ -81,6 +81,9 @@ def test_the_matching_job_on_five_years_of_history(clean_db: None, db_session: S
                 "cat": category.id,
             },
         )
+    # The balance check at commit reads each row's postings: without fresh
+    # statistics it reads the whole table for every row.
+    db_session.execute(text("ANALYZE transactions, postings"))
     for i in range(SCHEDULES):
         account = accounts[i % ACCOUNTS]
         schedules.create_schedule(

@@ -13,13 +13,15 @@ Purser keeps two kinds of time apart (DESIGN decision 105):
 Every calendar-day decision reads ``ledger_today()`` (or turns an instant
 into a day with ``ledger_date()``); nothing calls ``date.today()``, which
 follows the host's local zone, or ``datetime.now(UTC).date()``, which is the
-UTC day. The scheduler's job times stay in UTC, except the daily SimpleFIN
-sync, which reads its time in the household zone (decision 111).
+UTC day. The scheduler's job times stay in UTC, except two that read the
+household zone: the daily SimpleFIN sync (decision 111) and
+``transactions.book_due`` at the household's midnight (decision 247).
 
-One frame is deliberately not the ledger day: the SimpleFIN fetch window
-(``feed.service`` sync and outage repair). Imported rows are dated by their
+Two frames are deliberately not the ledger day. The SimpleFIN fetch window
+(``feed.service`` sync and outage repair): imported rows are dated by their
 epoch's UTC date and the Bridge counts its reach back from now, so that
 window math uses the UTC date; feed *staleness* is a ledger-day judgment.
+And a coin's daily close, because the exchange's day is a UTC day.
 The SQL side (``readmodel.ledger_today()``, migration 0044) computes the
 same day from the same setting.
 

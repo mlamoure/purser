@@ -473,7 +473,7 @@ class TestOnPursersOwnCash:
         assert postings_total(db_session, ira) == Decimal("60")
         late = next(t for t in rows_of(db_session, ira) if t.description == "DIV late")
         token = make_token(db_session)
-        voids.void(db_session, tx_id=late.id, token=token, reason="other", note="x")
+        voids.void(db_session, tx_id=late.id, token=token, note="x")
         db_session.commit()
         assert postings_total(db_session, ira) == Decimal("10")
         voids.restore(db_session, tx_id=late.id, token=token)
@@ -640,7 +640,7 @@ class TestCashLink:
         )
         db_session.commit()
         assert movements.cash_row_id(db_session, moved) == head.id != first
-        voids.void(db_session, tx_id=head.id, token=token, reason="other", note="x")
+        voids.void(db_session, tx_id=head.id, token=token, note="x")
         db_session.commit()
         assert movements.cash_row_id(db_session, moved) is None
         voids.restore(db_session, tx_id=head.id, token=token)

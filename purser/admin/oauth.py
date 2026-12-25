@@ -42,8 +42,9 @@ from purser.models import ApiToken, OAuthGrant, User
 # The oldest client release this server accepts (#1329 section 4): each
 # client release supports the current server release, and the server also
 # accepts the previous release's clients. The release bump sets it to the
-# previous release's version. A client reads it from discovery and says
-# plainly which side needs an update; the server does not enforce it.
+# newest earlier release that had a client (2026.12.7 had none). A client
+# reads it from discovery and says plainly which side needs an update; the
+# server does not enforce it.
 OLDEST_CLIENT_VERSION = "2026.12.6"
 
 discovery_router = APIRouter(tags=["oauth"])

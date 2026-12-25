@@ -139,7 +139,7 @@ def test_find_and_undo_pending_manual_transfer(client: TestClient, migrated_engi
     entry = _manual(client)
     detail = client.get(f"/expected/{entry}").json()
     assert detail["can_match"]
-    assert not detail["open"]
+    assert detail["open"]
     _imported(client, migrated_engine, SAVINGS, "100.00", today(), payee="Standalone credit")
     response = client.get(f"/expected/{entry}/candidates")
     assert response.status_code == 200, response.text
@@ -251,7 +251,8 @@ def test_matcher_leaves_standalone_receipts_for_the_waiting_side_join(
     entry = _occurrence(client, enter=True, fixed=True)
     for account in accounts:
         amount = "-100.00" if account == CHECKING else "100.00"
-        receipt = _transfer_receipt(account, amount)
+        other = "Reserve" if account == CHECKING else "Everyday"
+        receipt = _transfer_receipt(account, amount, description=f"Transfer {other}")
         stats = _run()
         assert stats["proposed"] + stats["rule_confirmed"] + stats["auto_matched"] == 0, stats
         assert _pass()["transfers_absorbed"] == 1
@@ -273,9 +274,12 @@ def test_a_changed_entered_amount_cannot_confirm_a_stale_exact_score(
         claimed: set[UUID],
         *,
         proposed_row: Transaction | None = None,
+        holds_match: bool = False,
     ) -> matching.core_matching.Scored | None:
         nonlocal edited
-        best = select_pair(session, expected, claimed, proposed_row=proposed_row)
+        best = select_pair(
+            session, expected, claimed, proposed_row=proposed_row, holds_match=holds_match
+        )
         if expected.id == UUID(entry) and best is not None and not edited:
             edited = True
             response = client.patch(
@@ -369,7 +373,7 @@ def test_transfer_proposal_releases_its_bank_group_when_receiver_leaves_matching
     assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
     assert _run()["proposed"] == 1
     if waiting_side:
-        receipt = _transfer_receipt(CHECKING, "-100.00")
+        receipt = _transfer_receipt(CHECKING, "-100.00", description="Transfer to Reserve")
         assert client.put("/config", json={"auto_match": "when_certain"}).status_code == 200
         assert _pass()["transfers_absorbed"] == 1
         assert exact_revision(receipt)["superseded_by"] == entry

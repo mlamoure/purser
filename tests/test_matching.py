@@ -20,8 +20,8 @@ TODAY = date(2026, 7, 15)
 
 
 class TestCoreScoring:
-    def test_utility_bill_case_is_confident_despite_amount_gap(self) -> None:
-        # Expected $180, posted $214 -> still a match (payee + date agree).
+    def test_a_utility_bill_scores_high_despite_its_amount_gap(self) -> None:
+        # Expected $180, posted $214: the payee and the date agree.
         expected = core_matching.MatchInput(
             id=uuid.uuid4(),
             date=date(2026, 7, 15),
@@ -35,7 +35,7 @@ class TestCoreScoring:
             normalized_payee="city utilities",
         )
         scored = core_matching.score(expected, posted)
-        assert scored.tier is core_matching.Tier.AUTO
+        assert scored.score > 0.8
         assert scored.variance == Decimal("-34.00")
         ratio = core_matching.variance_ratio(expected.amount, scored.variance)
         assert ratio is not None
@@ -48,7 +48,7 @@ class TestCoreScoring:
         posted = core_matching.MatchInput(
             id=uuid.uuid4(), date=date(2026, 7, 20), amount=Decimal("-50"), normalized_payee="x"
         )
-        assert core_matching.score(expected, posted).tier is core_matching.Tier.NONE
+        assert core_matching.score(expected, posted).score == 0.0
 
     def test_opposite_sign_amounts_score_zero(self) -> None:
         assert core_matching.amount_score(Decimal("-50"), Decimal("50")) == 0.0
@@ -62,7 +62,7 @@ class TestCoreScoring:
             allow_infinity=False,
         )
     )
-    def test_identical_transactions_always_auto(self, amount: Decimal) -> None:
+    def test_identical_transactions_score_one(self, amount: Decimal) -> None:
         a = core_matching.MatchInput(
             id=uuid.uuid4(), date=date(2026, 7, 1), amount=amount, normalized_payee="acme corp"
         )
@@ -70,7 +70,7 @@ class TestCoreScoring:
             id=uuid.uuid4(), date=date(2026, 7, 1), amount=amount, normalized_payee="acme corp"
         )
         scored = core_matching.score(a, b)
-        assert scored.tier is core_matching.Tier.AUTO
+        assert scored.score == 1.0
         assert scored.variance == 0
 
     def test_mentions_counterparty_strict_and_loose(self) -> None:
@@ -473,7 +473,7 @@ class TestMatchingFlow:
             "/matching/match", json={"expected_id": second_expected, "posted_id": posted_id}
         )
         assert dup.status_code == 422
-        assert "settles expected" in dup.json()["detail"]
+        assert "matched to expected" in dup.json()["detail"]
         # Second expected is untouched; exactly one live match on the posted row.
         assert client.get(f"/transactions/{second_expected}").json()["status"] == "pending"
         with migrated_engine.connect() as conn:

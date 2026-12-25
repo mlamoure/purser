@@ -201,7 +201,7 @@ class TestVoidTwiceAtOnce:
         row = _tx(admin_client, "-63.07", "posted", "RACE-VOID")
 
         def void(s: Session, tok: ApiToken) -> Any:
-            return voids.void(s, tx_id=row, token=tok, reason="information_only")
+            return voids.void(s, tx_id=row, token=tok)
 
         _first, second = _race(void, void)
         assert second["blocked"]
@@ -239,7 +239,7 @@ class TestVoidAgainstAMatchOfTheSameLine:
             return matching.manual_match(s, expected_id=bill, posted_id=original, token=tok)
 
         def void(s: Session, tok: ApiToken) -> Any:
-            return voids.void(s, tx_id=head, token=tok, reason="information_only")
+            return voids.void(s, tx_id=head, token=tok)
 
         confirmed, second = _race(match, void)
         assert second["blocked"], "the void did not wait for the match"
@@ -256,7 +256,7 @@ class TestVoidAgainstAMatchOfTheSameLine:
         bill = _bill(admin_client, "RACE-BILL")
 
         def void(s: Session, tok: ApiToken) -> Any:
-            return voids.void(s, tx_id=head, token=tok, reason="information_only")
+            return voids.void(s, tx_id=head, token=tok)
 
         def match(s: Session, tok: ApiToken) -> Any:
             return matching.manual_match(s, expected_id=bill, posted_id=original, token=tok)
@@ -264,7 +264,7 @@ class TestVoidAgainstAMatchOfTheSameLine:
         _outcome, second = _race(void, match)
         assert second["blocked"], "the match did not wait for the void"
         assert isinstance(second.get("error"), LedgerError), second
-        assert "voided and settles nothing" in str(second["error"])
+        assert "voided and matches nothing" in str(second["error"])
         with db.get_sessionmaker()() as session:
             assert session.execute(select(Match.id)).first() is None
             expected = session.get(Transaction, bill)
@@ -283,14 +283,14 @@ class TestEveryRowOfAVoidedLine:
         original = _tx(c, "-88.42", "posted", "MID-ROW")
         h1 = _recategorize(c, original, "expenses.groceries")
         h2 = _recategorize(c, h1, "expenses.dining")
-        resp = c.post(f"/transactions/{h2}/void", json={"reason": "information_only"})
+        resp = c.post(f"/transactions/{h2}/void")
         assert resp.status_code == 200, resp.text
         zero = resp.json()["voided_id"]
         for label, row in (("zero", zero), ("h2", h2), ("original", original), ("h1", h1)):
             bill = _bill(c, f"MID-BILL-{label}")
             resp = c.post("/matching/match", json={"expected_id": str(bill), "posted_id": str(row)})
             assert resp.status_code == 422, (label, resp.text)
-            assert "settles nothing" in resp.text, (label, resp.text)
+            assert "matches nothing" in resp.text, (label, resp.text)
 
     @pytest.mark.parametrize("named", ["original", "head"])
     def test_a_voided_line_is_never_proposed(self, admin_client: TestClient, named: str) -> None:
@@ -299,12 +299,12 @@ class TestEveryRowOfAVoidedLine:
         _setup(admin_client)
         original, head = _corrected_line(admin_client, "PROPOSE-ROW")
         bill = _bill(admin_client, "PROPOSE-BILL")
-        resp = admin_client.post(f"/transactions/{head}/void", json={"reason": "information_only"})
+        resp = admin_client.post(f"/transactions/{head}/void")
         assert resp.status_code == 200, resp.text
         posted_id = original if named == "original" else head
         with (
             db.get_sessionmaker()() as session,
-            pytest.raises(LedgerError, match="settles nothing"),
+            pytest.raises(LedgerError, match="matches nothing"),
         ):
             matching.propose_pair(
                 session,
@@ -328,7 +328,7 @@ class TestTheMatcherPass:
         original, head = _corrected_line(admin_client, "PASS-VOIDED")
         clean = _tx(admin_client, "-88.42", "posted", "PASS-CLEAN")
         first, second = _bill(admin_client, "PASS-BILL-1"), _bill(admin_client, "PASS-BILL-2")
-        resp = admin_client.post(f"/transactions/{head}/void", json={"reason": "information_only"})
+        resp = admin_client.post(f"/transactions/{head}/void")
         assert resp.status_code == 200, resp.text
         # The candidates as the pass read them before the void landed.
         read = {first: original, second: clean}

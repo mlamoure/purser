@@ -91,11 +91,31 @@ def _basis(schedule: Schedule) -> str:
     return schedule.estimate_basis or "fixed"
 
 
+def evidence_id(session: Session, tx: Transaction) -> uuid.UUID:
+    """The row that holds ``tx``'s certainty and card statement: itself, or,
+    for a revision that has none (a correction, a restored void), the newest
+    revision of the same occurrence that does (#1604). The evidence stays on
+    the row it was given to. The newest, because a reopened occurrence has its
+    own, which may have changed or been cleared since. One row for both, so a
+    statement cleared there is not found again on an earlier one."""
+    if tx.stable_id == tx.id or session.get(InstanceCertainty, tx.id) is not None:
+        return tx.id
+    held = session.scalar(
+        select(InstanceCertainty.transaction_id)
+        .join(Transaction, Transaction.id == InstanceCertainty.transaction_id)
+        .where(Transaction.stable_id == tx.stable_id, Transaction.schedule_id == tx.schedule_id)
+        .order_by(Transaction.created_at.desc(), Transaction.id.desc())
+        .limit(1)
+    )
+    return held or tx.id
+
+
 def ensure(
     session: Session, tx: Transaction, *, inherit: InstanceCertainty | None = None
 ) -> InstanceCertainty:
-    """Capture before the first mutation; rematerialized slots inherit their original."""
-    row = session.get(InstanceCertainty, tx.id)
+    """Capture before the first mutation; rematerialized slots inherit their original.
+    ``inherit`` gives ``tx`` a row of its own (``clone``)."""
+    row = session.get(InstanceCertainty, tx.id if inherit is not None else evidence_id(session, tx))
     if row is not None:
         return row
     schedule = session.get(Schedule, tx.schedule_id)
@@ -301,7 +321,8 @@ def describe(session: Session, tx: Transaction, *, history: bool = False) -> dic
         raise LedgerError("not a schedule occurrence")
     leg = next((p for p in tx.postings if p.account_id == schedule.account_id), None)
     amount = Decimal(leg.amount) if leg is not None else None
-    row = session.get(InstanceCertainty, tx.id)
+    held_by = evidence_id(session, tx)
+    row = session.get(InstanceCertainty, held_by)
     amount_state, date_state = rule_states(schedule)
     # A generic override is a supplied value, not a claim backed by evidence.
     if row is not None and row.original_backfilled and tx.schedule_pinned_at is not None:
@@ -310,7 +331,7 @@ def describe(session: Session, tx: Transaction, *, history: bool = False) -> dic
             date_state = "estimated"
     amount_detail = _explicit(row, "amount", amount)
     date_detail = _explicit(row, "date", tx.date)
-    statement = session.get(InstanceStatement, tx.id)
+    statement = session.get(InstanceStatement, held_by)
     if (
         amount_detail is None
         and amount is not None
@@ -345,9 +366,12 @@ def describe(session: Session, tx: Transaction, *, history: bool = False) -> dic
     )
     actual: dict[str, Any] | None = None
     if match is not None:
-        from purser import ledger
+        from purser import ledger, schedules
 
-        posted = ledger.get_transaction(session, match.posted_id)
+        # What the bank row says now (a correction leaves the match on the row
+        # it was decided on), as the estimate reads it (#1604).
+        head_id = schedules.chain_heads(session, [match.posted_id])[match.posted_id]
+        posted = ledger.get_transaction(session, head_id)
         leg = next((p for p in posted.postings if p.account_id == schedule.account_id), None)
         actual_amount = Decimal(leg.amount) if leg else None
         if actual_amount is None and schedule.counterparty_account_id is not None:
@@ -357,7 +381,7 @@ def describe(session: Session, tx: Transaction, *, history: bool = False) -> dic
             )
             actual_amount = -Decimal(other.amount) if other else None
         actual = {
-            "transaction_id": str(posted.id),
+            "transaction_id": str(match.posted_id),
             "match_id": str(match.id),
             "match_state": match.state,
             "status": posted.status,
@@ -679,7 +703,7 @@ def update_slot(
     if tx is not None:
         if not due_entries.is_plan(tx):
             raise LedgerError(
-                f"slot {slot} is settled or skipped (transaction {tx.id}); "
+                f"slot {slot} is no longer planned (transaction {tx.id}); "
                 "read it with its transaction_id"
             )
         for dimension, evidence, current in (

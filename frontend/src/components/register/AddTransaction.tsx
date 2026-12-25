@@ -27,11 +27,13 @@ import { api, errorDetail } from "../../lib/api";
 import { useLedgerToday } from "../../lib/clock";
 import { moneySign } from "../../lib/money";
 import CategorySelect from "../CategorySelect";
+import { PayeeInput } from "../PayeeInput";
 import { Segmented } from "../Segmented";
 import { addSavedTransferPairs } from "../../lib/savedTransferPairs";
 import { Button, ErrorText, Input } from "../ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
+type PayeeOut = components["schemas"]["PayeeOut"];
 type TransferCandidateOut = components["schemas"]["TransferCandidateOut"];
 type SavedTransactionDetail = components["schemas"]["SavedTransactionDetail"];
 
@@ -124,7 +126,11 @@ export function AddTransaction({
   const date = pickedDate ?? today;
   const [payee, setPayee] = useState("");
   const [memo, setMemo] = useState("");
-  const [category, setCategory] = useState("");
+  // Until the person picks a category it is the one last chosen for the payee
+  // they took from the list (decision 435), while the field still names it.
+  const [listed, setListed] = useState<PayeeOut | null>(null);
+  const [pickedCategory, setCategory] = useState("");
+  const category = pickedCategory || (listed?.payee === payee ? (listed.category ?? "") : "");
   const [amount, setAmount] = useState("");
   const [direction, setDirection] = useState<Direction>("out");
   const [error, setError] = useState<string | null>(null);
@@ -210,7 +216,7 @@ export function AddTransaction({
         </label>
         <label className="flex min-w-40 grow flex-col gap-1 text-xs text-muted-foreground sm:max-w-56">
           Payee (optional)
-          <Input className="h-9" autoFocus value={payee} onChange={(e) => setPayee(e.target.value)} />
+          <PayeeInput className="h-9" autoFocus account={account.path} value={payee} onChange={setPayee} onChoose={setListed} />
         </label>
         <label className="flex min-w-40 grow flex-col gap-1 text-xs text-muted-foreground sm:max-w-64">
           Memo (optional)

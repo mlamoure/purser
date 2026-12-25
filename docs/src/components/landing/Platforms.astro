@@ -1,12 +1,19 @@
 ---
-// The hero's four rows: where the server runs, what runs it, the native apps
-// and the agent clients (#1528). The agent clients are the ones
+// The hero's four rows: where the server runs, what runs it, the agent clients
+// and, last, the native apps (#1528, #1570). The agent clients are the ones
 // how-to/connect-an-agent.md lists as working: change them together. An app
-// that is coming soon is shown faded and has an open issue behind it.
+// that is available links to its repository; one that is coming soon is shown
+// faded, without a link, and has an open issue behind it.
 import Logo from './Logo.astro';
 import logos from './logos.json';
 
-type Item = { logo?: keyof typeof logos; text: string; soon?: boolean; plain?: boolean };
+type Item = {
+	logo?: keyof typeof logos;
+	text: string;
+	href?: string;
+	soon?: boolean;
+	plain?: boolean;
+};
 const rows: { label: string; items: Item[] }[] = [
 	{
 		label: 'Runs on',
@@ -25,14 +32,6 @@ const rows: { label: string; items: Item[] }[] = [
 		],
 	},
 	{
-		label: 'Native apps',
-		items: [
-			{ logo: 'linux', text: 'Linux, early preview' },
-			{ logo: 'apple', text: 'Mac, coming soon', soon: true },
-			{ logo: 'windows', text: 'Windows, coming soon', soon: true },
-		],
-	},
-	{
 		label: 'Works with',
 		items: [
 			{ logo: 'openclaw', text: 'OpenClaw' },
@@ -40,6 +39,18 @@ const rows: { label: string; items: Item[] }[] = [
 			{ logo: 'openai', text: 'Codex' },
 			{ logo: 'gemini', text: 'Gemini CLI' },
 			{ text: 'any MCP client · REST', plain: true },
+		],
+	},
+	{
+		label: 'Native apps',
+		items: [
+			{
+				logo: 'linux',
+				text: 'Linux',
+				href: 'https://github.com/mlamoure/purser-desktop-linux',
+			},
+			{ logo: 'apple', text: 'Mac, coming soon', soon: true },
+			{ logo: 'windows', text: 'Windows, coming soon', soon: true },
 		],
 	},
 ];
@@ -53,7 +64,7 @@ const rows: { label: string; items: Item[] }[] = [
 				{row.items.map((item) => (
 					<dd class:list={{ 'lp-soon': item.soon, 'lp-platform-plain': item.plain }}>
 						{item.logo && <Logo name={item.logo} />}
-						{item.text}
+						{item.href ? <a href={item.href}>{item.text}</a> : item.text}
 					</dd>
 				))}
 			</div>

@@ -87,3 +87,24 @@ def test_an_account_without_a_feed_has_no_reach(clean_db: None, db_session: Sess
     assert merges.feed_reach(db_session, manual) is None
     assert merges.coverage(db_session, manual).start is None
     assert book  # the ledger's accounts exist beside it
+
+
+def test_many_accounts_are_read_as_each_one_is(clean_db: None, db_session: Session) -> None:
+    """``coverages`` in one read gives what ``coverage`` gives account by
+    account."""
+    book = Ledger(db_session)
+    manual = ledger.create_account(
+        db_session, name="Manual", type_="savings", path="assets.manual", actor_token_id=None
+    )
+    started = ledger.create_account(
+        db_session, name="Started", type_="savings", path="assets.started", actor_token_id=None
+    )
+    started.feed_start = today() - timedelta(days=9)
+    db_session.flush()
+    accounts = [book.plan, manual, started]
+    many = merges.coverages(db_session, accounts)
+    assert many == {a.id: merges.coverage(db_session, a) for a in accounts}
+    assert many[manual.id].start is None
+    assert many[started.id].start == today() - timedelta(days=9)
+    assert many[book.plan.id].start == merges.feed_reach(db_session, book.plan)
+    assert merges.coverages(db_session, []) == {}

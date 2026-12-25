@@ -61,19 +61,25 @@ kind of error not on that list.
 
 - **Bank data:** the archive of every payload received from the bank feed, and
   the bank-feed credentials: SimpleFIN access URLs, which are the
-  credentials to your bank data.
+  credentials to your bank data, the access token of each Plaid link, your
+  Plaid client id and secret, and the address of a Plaid link page that is
+  waiting to be opened.
 - **Descriptive text:** payee names, transaction
-  descriptions, posting memos, void notes, asset descriptions, notes on
-  loan rate changes, schedule names,
+  descriptions, memos on transactions, split lines and schedules, void notes,
+  asset descriptions, notes on loan rate changes, schedule names and the bank
+  text they match, the terms a scheduled transaction was entered with,
   rules' match text, payee names and notes, suggestion drafts, evidence and
-  decision notes, the notes and history on bill estimates, and the notes,
+  decision notes, budget notes, the notes and history on bill estimates, and the notes,
   plans and references on holdings entered in Purser, tax lots and equity awards.
 - **Agent panel:** requests, the context you selected, answers, changes
   and suggested changes.
 - **Audit and events:** the before and after detail of audit entries, the
   recorded authorization details of tokens, event payloads, subscription URLs and
-  subscription arguments.
-- **Secrets:** webhook signing secrets, and the secret settings (the AI
+  subscription arguments, webhook filters and OpenClaw delivery options, and the
+  stored results of posted edits and of tax lot and equity award captures.
+- **Secrets:** webhook signing secrets and authorization header values, the
+  private key of Purser's own certificate authority, the first-run setup code,
+  and the secret settings (the AI
   provider API key, the OIDC client secret and the API keys of the price provider and
   the fallback provider),
   which are also write-only through the API.
@@ -82,14 +88,18 @@ kind of error not on that list.
 
 The numbers stay plaintext: amounts, dates, statuses, currencies, balances,
 category and account paths, account names, holdings and prices, and the ids
-that link records. Every total, balance, forecast and ledger check is computed
+that link records. So do some short texts: the names of budgets, the
+descriptions of categories, and, for a Plaid link, the institution's name and
+each account's name and last characters of its number. Every total, balance, forecast and ledger check is computed
 by the database on these columns, and PostgreSQL cannot compute on values only
 the application can decrypt. For the same reason, a direct database reader,
 such as a reporting connection, sees these columns and only ciphertext for the
 encrypted ones.
 
-User emails and display names are also plaintext. Passwords and API tokens are
-stored as one-way hashes, not encrypted values.
+Also plaintext: users' emails, display names and single sign-on ids, the names of
+tokens and devices, webhook addresses, settings that are not secret, and who did
+what kind of thing, and when, in the audit log (its details are encrypted).
+Passwords and API tokens are stored as one-way hashes, not encrypted values.
 
 ## What a database dump reveals
 
@@ -102,8 +112,7 @@ Assume someone has a dump of the database but not the key. They can see:
 - schedules' amounts and timing, without their names;
 - which transactions share a payee, without the payee's name.
 
-They cannot read who you paid, what a transaction was for, your notes, the
-bank's original records, your bank credentials or your secrets. Treat a dump as
+They cannot read who you paid, what a transaction was for, your notes, the bank's original records, your bank credentials or your secrets. Treat a dump as
 sensitive financial data all the same: write it readable only by you and keep
 it somewhere private.
 

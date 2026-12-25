@@ -81,6 +81,10 @@ export function splitLineGroup(target: string): SplitGroupKey {
   return root === "income" ? "income" : root === "expenses" ? "expenses" : "other";
 }
 
+/** What a recommended match changes on a line (#1573): the `difference` it
+ * takes and the amount scheduled before it, null on a line added for it. */
+export type LineChange = { difference: string; scheduled: string | null };
+
 export type SplitCardLine = {
   name: string;
   /** The line's amount in the row's own sign (money in is positive). */
@@ -92,6 +96,7 @@ export type SplitCardLine = {
   waiting: boolean;
   /** The line books to the account the row is seen from. */
   thisAccount: boolean;
+  change?: LineChange;
 };
 
 export type SplitCardGroup = { key: SplitGroupKey; title: string; subtotal: string; lines: SplitCardLine[] };
@@ -112,7 +117,10 @@ export type SplitCardData = {
  * strings (lib/money), never floats. `seenFrom` marks the lines that book to
  * that account. Null for a row whose lines did not come with it. */
 export function splitCard(
-  t: Pick<TransactionOut, "split_brief" | "split_account_path">,
+  t: {
+    split_brief?: (SplitBriefLine & { change?: LineChange })[] | null;
+    split_account_path?: string | null;
+  },
   name: PathName,
   seenFrom?: string | null,
 ): SplitCardData | null {
@@ -120,7 +128,7 @@ export function splitCard(
   if (lines.length === 0) return null;
   const total = sumMoney(lines.map((line) => line.amount));
   const sign = moneySign(total);
-  const byGroup = new Map<SplitGroupKey, SplitBriefLine[]>();
+  const byGroup = new Map<SplitGroupKey, typeof lines>();
   for (const line of lines) {
     const key = splitLineGroup(line.target);
     byGroup.set(key, [...(byGroup.get(key) ?? []), line]);
@@ -141,6 +149,7 @@ export function splitCard(
           share: shares ? percentOf(line.amount, total) : null,
           waiting: !!line.unbacked,
           thisAccount: !!seenFrom && line.target === `[${seenFrom}]`,
+          change: line.change,
         })),
       };
     });

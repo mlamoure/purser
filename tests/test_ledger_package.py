@@ -20,6 +20,10 @@ PUBLIC = {
     "PathConflictError",
     "PostingAccountFilters",
     "RowChanged",
+    # What a selection of rows adds up to (#1590, decision 432).
+    "SelectionTotals",
+    "totals_of_filter",
+    "totals_of_rows",
     "REAL_TYPES",
     "RowBusy",
     "SECURITIES_PATH",
@@ -27,6 +31,8 @@ PUBLIC = {
     "SPLIT_REMAINDER_MEMO",
     "SYSTEM_ROOT",
     "SYSTEM_TYPES",
+    "SortDirection",
+    "SortKey",
     "account_balances",
     "account_by_path",
     "category_labels",
@@ -114,7 +120,9 @@ SUBMODULES = [
     "reporting",
     "tx_create",
     "lifecycle",
+    "tx_sort",
     "tx_read",
+    "tx_totals",
     "tx_update",
 ]
 PACKAGE_DIR = Path(ledger.__file__).parent

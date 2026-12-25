@@ -26,7 +26,8 @@ again.
 import itertools
 import uuid
 from collections import Counter
-from dataclasses import dataclass, field
+from collections.abc import Sequence
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_type
 from decimal import Decimal, InvalidOperation
@@ -393,30 +394,136 @@ def _validate_amount_match(
     )
 
 
+# A schedule's bank texts (#1622): how many, and how long each may be.
+PAYEE_MATCH_TEXTS_MAX = 10
 PAYEE_MATCH_TEXT_MAX = 200
 
+StoredTexts = list[dict[str, Any]]
 
-def _validate_payee_match(mode: str, text: str | None) -> tuple[str, str | None]:
-    """The bank payee rule (decision 224): ``automatic`` with no text, or
-    ``equals`` / ``contains`` with the bank's text. The text is kept as
-    typed (trimmed) and compared normalized, so one that normalizes to
-    nothing (punctuation only) is refused: it could match no row. A text
-    sent with ``automatic`` is refused rather than dropped, as a tolerance
-    is."""
+
+def _validate_payee_match(
+    mode: str, texts: Sequence[core_matching.BankText] | None
+) -> tuple[str, StoredTexts | None]:
+    """The bank-text rule (decision 224) as it is stored: ``automatic`` with
+    no text, ``equals`` with one, or ``contains`` with a list. A text is kept
+    as typed (trimmed) and compared normalized, so one that normalizes to
+    nothing (punctuation only) is refused: it could match no row. Texts sent
+    with ``automatic``, or ``anywhere`` with ``equals``, are refused rather
+    than dropped, as a tolerance is. Two texts that compare alike are kept
+    once, the one that also looks inside words."""
     if mode not in core_matching.PAYEE_MATCH_MODES:
         raise LedgerError("payee_match must be automatic | equals | contains")
-    text = _clean(text)
     if mode == "automatic":
-        if text is not None:
-            raise LedgerError("payee_match_text applies only to payee_match=equals or contains")
+        if texts:
+            raise LedgerError("payee_match_texts apply only to payee_match=equals or contains")
         return mode, None
-    if text is None or not core.normalize_payee(text):
+    kept: dict[str, core_matching.BankText] = {}
+    for wanted in texts or ():
+        text = wanted.text.strip()
+        normalized = core.normalize_payee(text)
+        if not normalized:
+            raise LedgerError("a bank text needs letters or digits")
+        if len(text) > PAYEE_MATCH_TEXT_MAX:
+            raise LedgerError(f"a bank text is at most {PAYEE_MATCH_TEXT_MAX} characters")
+        if wanted.anywhere and mode == "equals":
+            raise LedgerError("anywhere applies only to payee_match=contains")
+        if (
+            wanted.anywhere
+            and core_matching.bank_text_size(text) < core_matching.ANYWHERE_MIN_CHARACTERS
+        ):
+            raise LedgerError(
+                "a bank text looked for inside longer words needs at least "
+                f"{core_matching.ANYWHERE_MIN_CHARACTERS} letters or digits"
+            )
+        if normalized not in kept or wanted.anywhere:
+            kept[normalized] = core_matching.BankText(text, anywhere=wanted.anywhere)
+    if not kept:
         raise LedgerError(
-            f"payee_match={mode} needs payee_match_text: letters or digits of the bank's text"
+            f"payee_match={mode} needs payee_match_texts: letters or digits of the bank's text"
         )
-    if len(text) > PAYEE_MATCH_TEXT_MAX:
-        raise LedgerError(f"payee_match_text is at most {PAYEE_MATCH_TEXT_MAX} characters")
-    return mode, text
+    if mode == "equals" and len(kept) > 1:
+        raise LedgerError("payee_match=equals takes one bank text; contains takes a list")
+    if len(kept) > PAYEE_MATCH_TEXTS_MAX:
+        raise LedgerError(f"a schedule has at most {PAYEE_MATCH_TEXTS_MAX} bank texts")
+    return mode, [{"text": t.text, "anywhere": t.anywhere} for t in kept.values()]
+
+
+BOTH_TEXT_FIELDS = "send payee_match_texts or payee_match_text, not both"
+
+
+def _sent_texts(
+    texts: Sequence[core_matching.BankText] | None, old_text: str | None
+) -> Sequence[core_matching.BankText] | None:
+    """A new rule's texts: the list, or the one text a client of the previous
+    release sends (decision 312)."""
+    if texts is not None and old_text is not None:
+        raise LedgerError(BOTH_TEXT_FIELDS)
+    if texts is None and _clean(old_text) is not None:
+        return [core_matching.BankText(str(old_text))]
+    return texts
+
+
+def _stored_texts(stored: StoredTexts | None) -> list[core_matching.BankText]:
+    return [core_matching.BankText(t["text"], anywhere=t["anywhere"]) for t in stored or ()]
+
+
+def _edited_payee_match(
+    schedule: Schedule,
+    *,
+    mode: str | None,
+    texts: Sequence[core_matching.BankText] | None,
+    old_text: str | None,
+) -> tuple[str, StoredTexts | None]:
+    """The rule an edit leaves (see ``update_schedule``). ``old_text`` is the
+    one text a client of the previous release sends with every save (decision
+    312): unchanged, it leaves the rest of the list alone."""
+    current = _stored_texts(schedule.payee_match_texts)
+    mode = mode or schedule.payee_match
+    if texts is None and old_text is not None and _clean(old_text) is not None:
+        if mode == schedule.payee_match and current and current[0].text == old_text.strip():
+            texts = current
+        else:
+            texts = [core_matching.BankText(old_text)]
+    elif texts is None and old_text is not None:
+        texts = []
+    if texts is None:
+        texts = [] if mode == "automatic" else current
+        if mode == "equals":
+            texts = [replace(t, anywhere=False) for t in texts]
+    return _validate_payee_match(mode, texts)
+
+
+def schedule_payee(schedule: Schedule) -> str | None:
+    """The payee a schedule's occurrences carry: its own, else, on a flat
+    schedule with only a memo, its label. None for a transfer without one."""
+    if schedule.payee is not None:
+        return str(schedule.payee.name)
+    return None if schedule.counterparty_account_id is not None else schedule.name
+
+
+def takes_another_text(schedule: Schedule) -> bool:
+    """Whether the schedule's list has room for one more bank text."""
+    return len(schedule.payee_match_texts or ()) < PAYEE_MATCH_TEXTS_MAX
+
+
+def _with_bank_text(
+    session: Session, schedule: Schedule, text: str
+) -> tuple[str, StoredTexts | None]:
+    """The rule once ``text`` agrees too: the list with it added. A schedule
+    that compared its payee keeps that as the first text (a transfer with no
+    payee, its other account's name), and one that asked for exactly one text
+    keeps that text, now contained."""
+    texts = _stored_texts(schedule.payee_match_texts)
+    if schedule.payee_match == "automatic":
+        looked_for = schedule_payee(schedule)
+        if looked_for is None:
+            other = session.get(Account, schedule.counterparty_account_id)
+            looked_for = other.name if other is not None else None
+        if looked_for is not None and core.normalize_payee(looked_for):
+            texts = [core_matching.BankText(looked_for)]
+    if any(core.normalize_payee(t.text) == core.normalize_payee(text) for t in texts):
+        return _validate_payee_match("contains", texts)
+    return _validate_payee_match("contains", [*texts, core_matching.BankText(text)])
 
 
 # The payee rule's preview (decision 224): how far back it reads an account's
@@ -442,7 +549,11 @@ def payee_match_preview(
     if mode not in core_matching.PAYEE_MATCH_MODES:
         raise LedgerError("mode must be automatic | equals | contains")
     account = ledger_service.resolve_account(session, account_ref)
-    judged = mode != "automatic" and bool(core.normalize_payee(text or ""))
+    rule = (
+        core_matching.PayeeRule(mode, (core_matching.BankText(text or ""),))
+        if mode != "automatic" and core.normalize_payee(text or "")
+        else None
+    )
     since = clock.ledger_today() - timedelta(days=PAYEE_PREVIEW_DAYS)
     rows = matching._import_rooted(
         session,
@@ -474,7 +585,7 @@ def payee_match_preview(
         if payee is None and description is None:
             continue
         scanned += 1
-        verdict = matching.passes_payee_rule(mode, text or "", row) if judged else None
+        verdict = matching.passes_payee_rule(rule, row) if rule is not None else None
         matched += verdict is True
         group = groups.setdefault(
             (payee, description),
@@ -522,6 +633,7 @@ def create_schedule(
     within_percent: Decimal | None = None,
     match_days: int | None = None,
     payee_match: str | None = None,
+    payee_match_texts: Sequence[core_matching.BankText] | None = None,
     payee_match_text: str | None = None,
     once: bool = False,
     ends_on: date_type | None = None,
@@ -584,7 +696,9 @@ def create_schedule(
     rule = _validate_amount_match(
         amount_match or default_match, within_amount, within_percent, match_days
     )
-    payee_rule = _validate_payee_match(payee_match or "automatic", payee_match_text)
+    payee_rule = _validate_payee_match(
+        payee_match or "automatic", _sent_texts(payee_match_texts, payee_match_text)
+    )
     if category_path is not None:
         category = ledger_service.resolve_account(session, category_path)
         if not category.is_virtual:
@@ -639,7 +753,7 @@ def create_schedule(
             within_amount=within_amount,
             within_percent=within_percent,
             payee_match=payee_rule[0] if payee_rule[1] is not None else None,
-            payee_match_text=payee_rule[1],
+            payee_match_texts=payee_rule[1],
         )
         key = suggestions_service.counterparty_key_for(
             counterparty_account_id=counterparty.id if counterparty else None,
@@ -689,7 +803,7 @@ def create_schedule(
         within_percent=rule.percent,
         match_days=rule.days,
         payee_match=payee_rule[0],
-        payee_match_text=payee_rule[1],
+        payee_match_texts=payee_rule[1],
         source=source,
         status=status,
     )
@@ -746,7 +860,7 @@ def _amount_match_audit(schedule: Schedule) -> dict[str, Any]:
         ),
         "match_days": schedule.match_days,
         "payee_match": schedule.payee_match,
-        "payee_match_text": schedule.payee_match_text,
+        "payee_match_texts": schedule.payee_match_texts,
     }
 
 
@@ -877,7 +991,9 @@ def update_schedule(
     within_percent: Decimal | None = None,
     match_days: int | None = None,
     payee_match: str | None = None,
+    payee_match_texts: Sequence[core_matching.BankText] | None = None,
     payee_match_text: str | None = None,
+    add_payee_match_text: str | None = None,
     once: bool = False,
     ends_on: date_type | None = None,
     ends_on_set: bool = False,
@@ -906,15 +1022,19 @@ def update_schedule(
     current rule. An edit that switches the amount kind (fixed or
     estimated, statement sizing on or off) and sends no ``amount_match``
     takes the new kind's default with no tolerance. A fixed amount changed
-    to a new price emits ``recurring.price_changed`` (``fixed``). A change
-    settles the schedule's waiting proposals it now makes certain at once
-    (``auto_confirmed``), unless the household option is "Recommend".
+    to a new price emits ``recurring.price_changed`` (``fixed``).
 
-    The bank payee rule (decision 224) changes when ``payee_match`` or
-    ``payee_match_text`` is sent: ``automatic`` clears the text, ``equals``
-    and ``contains`` take the sent text, else keep the current one. A change
-    withdraws the schedule's open machine proposals whose bank row fails the
-    rule and decides those occurrences again.
+    The bank-text rule (decision 224) changes when ``payee_match`` or
+    ``payee_match_texts`` is sent: ``automatic`` clears the texts, ``equals``
+    and ``contains`` take the sent ones, else keep the current ones.
+    ``add_payee_match_text`` adds one whole-word text to what the schedule
+    already takes (``_with_bank_text``).
+
+    A change of the payee, the amount match or the bank-text rule decides the
+    schedule's planned occurrences with a waiting proposal again at once
+    (``matching.apply_criteria``): one the criteria no longer support is
+    withdrawn, and one that now meets them is matched (``auto_confirmed``),
+    unless the household option is "Recommend".
 
     ``once`` replaces the rule with the one-time rule on the sent
     ``dtstart`` (required); ``ends_on`` (sent when
@@ -930,6 +1050,7 @@ def update_schedule(
     old_kind = amount_kind(schedule.amount_type, schedule.payment_amount)
     old_fixed = fixed_amount(schedule)
     old_name = schedule.name
+    old_labels = (schedule.payee_id, schedule.name)
     old_memo = schedule.memo
     old_payee_name = _rule_payee_name(session, schedule)
     account = session.get(Account, schedule.account_id)
@@ -1011,7 +1132,7 @@ def update_schedule(
         if autopost_policy not in AUTOPOST_POLICIES:
             raise LedgerError("autopost_policy must be auto_post | wait_for_match")
         schedule.autopost_policy = autopost_policy
-    rule_changed = False
+    criteria_changed = False
     if (
         amount_match is None
         and amount_kind(schedule.amount_type, schedule.payment_amount) != old_kind
@@ -1029,7 +1150,7 @@ def update_schedule(
             within_percent if amount_match is not None else schedule.within_percent,
             match_days if match_days is not None else schedule.match_days,
         )
-        rule_changed = (
+        criteria_changed = (
             rule.mode,
             rule.amount,
             rule.percent,
@@ -1044,19 +1165,21 @@ def update_schedule(
         schedule.within_amount = rule.amount
         schedule.within_percent = rule.percent
         schedule.match_days = rule.days
-    if payee_match is not None or payee_match_text is not None:
-        mode = payee_match or schedule.payee_match
-        payee_rule = _validate_payee_match(
-            mode,
-            payee_match_text
-            if payee_match_text is not None or mode == "automatic"
-            else schedule.payee_match_text,
+    if payee_match_texts is not None and payee_match_text is not None:
+        raise LedgerError(BOTH_TEXT_FIELDS)
+    if any(v is not None for v in (payee_match, payee_match_texts, payee_match_text)):
+        if add_payee_match_text is not None:
+            raise LedgerError("add_payee_match_text goes without the other bank-text fields")
+        payee_rule = _edited_payee_match(
+            schedule, mode=payee_match, texts=payee_match_texts, old_text=payee_match_text
         )
-        rule_changed = rule_changed or payee_rule != (
-            schedule.payee_match,
-            schedule.payee_match_text,
-        )
-        schedule.payee_match, schedule.payee_match_text = payee_rule
+    elif add_payee_match_text is not None:
+        payee_rule = _with_bank_text(session, schedule, add_payee_match_text)
+    else:
+        payee_rule = (schedule.payee_match, schedule.payee_match_texts)
+    if payee_rule != (schedule.payee_match, schedule.payee_match_texts):
+        criteria_changed = True
+        schedule.payee_match, schedule.payee_match_texts = payee_rule
     name = _clean(name)
     if name is not None or payee_name is not None or memo is not None or shape_changed:
         # Fields not sent keep their value; "" clears the payee or the memo.
@@ -1143,10 +1266,14 @@ def update_schedule(
         new=schedule.memo,
     )
     auto_confirmed = 0
-    if rule_changed and schedule.status == "active":
+    if (schedule.payee_id, schedule.name) != old_labels:
+        # What "Looks like the payee" compares (``schedule_payee``).
+        session.expire(schedule, ["payee"])
+        criteria_changed = True
+    if criteria_changed and schedule.status == "active":
         from purser import matching  # function-local: matching imports this module
 
-        auto_confirmed = matching.apply_amount_match(session, schedule)
+        auto_confirmed = matching.apply_criteria(session, schedule)
     new_fixed = fixed_amount(schedule)
     if old_fixed is not None and new_fixed is not None and new_fixed != old_fixed:
         # A fixed bill's new price is a fact (decision 197): the accepted
@@ -1846,6 +1973,17 @@ def _has_occurrence_to_come(session: Session, schedule: Schedule, today: date_ty
     return False
 
 
+def goes_on_after(session: Session, schedule: Schedule, instance_id: uuid.UUID) -> bool:
+    """Whether the schedule still has something to match once this instance is
+    settled: another open one, or an occurrence to come. Without either,
+    settling it finishes the schedule (``_finish``)."""
+    if schedule.status == "ended":
+        return False
+    return any(tx.id != instance_id for tx in _live_instances(session, schedule)) or (
+        _has_occurrence_to_come(session, schedule, clock.ledger_today())
+    )
+
+
 def _finish(session: Session, schedule: Schedule) -> None:
     """A schedule whose rule has nothing left to come (its UNTIL passed, its
     COUNT ran out: a one-time schedule once its occurrence is settled,
@@ -2008,7 +2146,7 @@ def list_instances(
         if matched
         else _live_instances(session, schedule, include_entered=True)
     )
-    statements = statements_for(session, [tx.id for tx in live])
+    statements = statements_for(session, live)
     plan = None if matched else cycles_service.plan_schedule(session, schedule)
     out: list[dict[str, Any]] = []
     for tx in live:
@@ -2053,16 +2191,22 @@ def list_instances(
 # ---------------------------------------------------------------------------
 
 
-def statements_for(session: Session, tx_ids: list[uuid.UUID]) -> dict[uuid.UUID, InstanceStatement]:
-    """The recorded statements of these transactions, by transaction id."""
-    if not tx_ids:
+def statements_for(
+    session: Session, rows: Sequence[Transaction]
+) -> dict[uuid.UUID, InstanceStatement]:
+    """The recorded statements of these occurrences, by transaction id."""
+    held_by = {tx.id: occurrences.evidence_id(session, tx) for tx in rows}
+    if not held_by:
         return {}
-    return {
+    found = {
         row.transaction_id: row
         for row in session.execute(
-            select(InstanceStatement).where(InstanceStatement.transaction_id.in_(tx_ids))
+            select(InstanceStatement).where(
+                InstanceStatement.transaction_id.in_(set(held_by.values()))
+            )
         ).scalars()
     }
+    return {tx_id: found[held] for tx_id, held in held_by.items() if held in found}
 
 
 def instance_basis(
@@ -3246,7 +3390,7 @@ def forecast_items(
         if schedule_ids
         else {}
     )
-    statements = statements_for(session, [tx.id for tx in rows])
+    statements = statements_for(session, rows)
     # One estimate per schedule, shared with the projected occurrences (#247),
     # and one statement-cycle plan per cycle-sized schedule (#674).
     estimates: dict[uuid.UUID, ScheduleEstimate] = {}

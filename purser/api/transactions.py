@@ -1,17 +1,20 @@
 """Transactions API — flat outside, double-entry inside (DESIGN §3.3)."""
 
+import base64
 import uuid
+from collections.abc import Iterator
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from datetime import date as date_type
-from datetime import datetime
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, clock, ledger, memos, splits, transaction_identity
+from purser import audit, balances, clock, ledger, lineage, memos, splits, transaction_identity
 from purser import history as history_service
 from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
@@ -19,8 +22,9 @@ from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.posting_accounts import PostingAccountsQuery
 from purser.clearing import ClearingMark, ClearingStatus
 from purser.core import ledger as core
-from purser.db import DbSession, consistent_read
+from purser.db import DbSession, consistent_read, id_in
 from purser.decimals import PlainDecimal
+from purser.ledger import SortDirection, SortKey
 from purser.live.topics import LEDGER, SCHEDULES, live
 from purser.logging import get_logger
 from purser.models import Posting, Transaction
@@ -53,9 +57,6 @@ class PostingOut(BaseModel):
         )
 
 
-VoidReason = Literal["duplicate", "information_only", "other"]
-
-
 class VoidOut(BaseModel):
     """A live void (decision 174): set on the zero row a posted void left
     (the register's VOID row) and on the row it took out of the books."""
@@ -64,10 +65,6 @@ class VoidOut(BaseModel):
     original_id: uuid.UUID | None = Field(
         description="the row the void took out of the books (its amount still stands there, "
         "netted to zero by the reversal); null only after a purge"
-    )
-    reason: VoidReason | None = Field(description="null only on a voided pending given none")
-    duplicate_of: uuid.UUID | None = Field(
-        default=None, description="reason duplicate: the live row this one repeated"
     )
     note: str | None = None
     amount: PlainDecimal | None = Field(
@@ -82,8 +79,6 @@ class VoidOut(BaseModel):
         return cls(
             void_id=info.void_id,
             original_id=info.original_id,
-            reason=info.reason,
-            duplicate_of=info.duplicate_of,
             note=info.note,
             amount=info.amount,
             prior_status=info.prior_status,
@@ -105,17 +100,17 @@ class MergeCoverOut(BaseModel):
 
 class MergeRecordOut(BaseModel):
     """Set on a bank row that is the record of a merge (#1042, decision
-    185): the split entries it settles, which the account's register no
+    185): the split entries it covers, which the account's register no
     longer lists. `DELETE /merges/{merge_id}` undoes it."""
 
     merge_id: uuid.UUID
-    automatic: bool = Field(description="settled at import as a certain one-to-one match")
+    automatic: bool = Field(description="matched at import as a certain one-to-one match")
     covers: list[MergeCoverOut]
 
 
 class ScheduleBrief(BaseModel):
     """The schedule a register row belongs to (#1485): the occurrence's own
-    schedule, or the one whose occurrence the bank row settled."""
+    schedule, or the one whose occurrence the bank row matched."""
 
     id: uuid.UUID
     name: str
@@ -156,8 +151,8 @@ class SplitBriefLine(BaseModel):
     )
     unbacked: bool = Field(
         default=False,
-        description="an account line no bank row settles yet: a split entry, counted on its "
-        "account until that account's own row settles it (#1042), as the detail's split "
+        description="an account line no bank row matches yet: a split entry, counted on its "
+        "account until that account's own row matches it (#1042), as the detail's split "
         "line says (#1114); false on a category line",
     )
 
@@ -286,7 +281,7 @@ class TransactionOut(BaseModel):
     )
     merge: MergeRecordOut | None = Field(
         default=None,
-        description="Set on a bank row that settles split entries (a merge's record, #1042): "
+        description="Set on a bank row that matches split entries (a merge's record, #1042): "
         "what it covers. Its category is the merge; DELETE /merges/{merge_id} undoes it.",
     )
     split_entry: str | None = Field(
@@ -318,7 +313,7 @@ class TransactionOut(BaseModel):
         default=None,
         description="Why the row is still waiting for the bank's row (decision 225; the rows "
         "status=unmatched selects): hand_entry, an entry a person or an agent made, dated on "
-        "or before today, that the bank's row has not settled; transfer_side, a pending "
+        "or before today, that the bank's row has not matched; transfer_side, a pending "
         "transfer a person or an agent made whose side on a bank-fed account no bank row "
         "backs yet; split_entry, a split whose [Account] line on a bank-fed account waits for "
         "that account's own row. With `account` naming a real account, the waiting side or "
@@ -369,8 +364,8 @@ class TransactionOut(BaseModel):
     schedule: ScheduleBrief | None = Field(
         default=None,
         description="The schedule this row belongs to (#1485): an occurrence's own "
-        "(schedule_id), or, on a bank row, the schedule whose occurrence a confirmed match "
-        "of the row settled. Filled by the list (GET /transactions); null elsewhere and on "
+        "(schedule_id), or, on a bank row, the schedule whose occurrence the row "
+        "has a confirmed match with. Filled by the list (GET /transactions); null elsewhere and on "
         "every other row.",
     )
     # Booked as a securities trade (#390, decision 103; #591, decision 119):
@@ -549,12 +544,12 @@ class SplitLineOut(BaseModel):
     )
     unbacked: bool = Field(
         default=False,
-        description="an account line no bank row settles yet: a split entry, counted on its "
-        "account until that account's own row settles it (#1042)",
+        description="an account line no bank row matches yet: a split entry, counted on its "
+        "account until that account's own row matches it (#1042)",
     )
     merge_id: uuid.UUID | None = Field(
         default=None,
-        description="the merge that settles (or keeps) this account line (#1042); "
+        description="the merge that covers (or keeps) this account line (#1042); "
         "DELETE /merges/{merge_id} undoes it",
     )
     merge_kind: Literal["feed_rows", "kept"] | None = None
@@ -753,7 +748,7 @@ class TransferCreate(BaseModel):
         default="pending",
         description=(
             "expected: a transfer entered ahead of the bank, outside the balances until the "
-            "matching engine settles it against the bank's row (§5)"
+            "matching engine matches it to the bank's row (§5)"
         ),
     )
 
@@ -772,7 +767,10 @@ class TransactionUpdate(BaseModel):
             "transfer to that account (DESIGN §3.3)"
         ),
     )
-    payee: str | None = None
+    payee: str | None = Field(
+        default=None,
+        description="who was paid or paid you; null or empty takes the payee off, absent leaves it",
+    )
     memo: str | None = Field(
         default=None,
         max_length=500,
@@ -805,9 +803,13 @@ class TransactionUpdate(BaseModel):
 class SearchPage(BaseModel):
     items: list[TransactionOut]
     total: int | None = Field(
-        description="every row the filters select; null with include_total=false"
+        description="every row the filters select; null with include_total=false or after"
     )
     has_more: bool = Field(description="rows follow this page (offset + limit)")
+    next_cursor: str | None = Field(
+        description="pass as `after` to read the rows that follow this page; null when none do, "
+        "and under any order but the default"
+    )
     limit: int
     offset: int
     did_you_mean: str | None = Field(
@@ -820,7 +822,32 @@ class SearchPage(BaseModel):
     )
 
 
+def _cursor(tx: Transaction) -> str:
+    """``next_cursor`` for a page that ends on ``tx``: its place in the
+    register's order, not its id, so it holds when the row is purged."""
+    place = f"{tx.date.isoformat()} {tx.created_at.astimezone(UTC).isoformat()} {tx.id}"
+    return base64.urlsafe_b64encode(place.encode()).decode().rstrip("=")
+
+
+def _cursor_position(cursor: str) -> balances.RegisterPosition:
+    try:
+        padded = cursor.encode("ascii") + b"=" * (-len(cursor) % 4)
+        day, at, row_id = base64.urlsafe_b64decode(padded).decode("ascii").split(" ")
+        created_at = datetime.fromisoformat(at)
+        if created_at.tzinfo is None:
+            raise ValueError("no time zone")
+        return balances.RegisterPosition(
+            date_type.fromisoformat(day), created_at, uuid.UUID(row_id)
+        )
+    except ValueError as exc:
+        raise HTTPException(422, "after is not a next_cursor this list returned") from exc
+
+
 def _handle(exc: ledger.LedgerError) -> HTTPException:
+    from purser import due_entries
+
+    if isinstance(exc, due_entries.MatchProposed):
+        return HTTPException(422, exc.detail)
     code = status.HTTP_404_NOT_FOUND if isinstance(exc, ledger.NotFoundError) else 422
     return HTTPException(code, str(exc))
 
@@ -1201,9 +1228,104 @@ def create_transfer(
     return _detail(session, tx.id)
 
 
+@dataclass(frozen=True)
+class _TransactionFilters:
+    """The rows `GET /transactions` lists and `POST
+    /transactions/selection/totals` adds up: one declaration, so the two
+    cannot read a filter differently. A new filter goes here."""
+
+    posting_accounts: PostingAccountsQuery
+    account: Annotated[str | None, Query()] = None
+    category: Annotated[str | None, Query(description="category subtree, e.g. expenses.dining")] = (
+        None
+    )
+    payee: Annotated[str | None, Query()] = None
+    q: Annotated[
+        str | None,
+        Query(
+            description=(
+                "search: words all found in payee, description or memo "
+                '("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: '
+                "scope one; "
+                "payee:py_... is that payee), plus account:, category:, "
+                "amount:>100 (magnitude; is:debit or is:credit for direction), "
+                "amount:10..20, date:2026-10, date:2026-01..2026-03, "
+                "status:pending,posted, is:needs-review (-is:needs-review: every other row). "
+                "A malformed clause is a 422."
+            )
+        ),
+    ] = None
+    start: Annotated[date_type | None, Query()] = None
+    end: Annotated[date_type | None, Query()] = None
+    status_in: Annotated[
+        list[str] | None,
+        Query(
+            alias="status",
+            description=(
+                "statuses to return (default pending and posted): pending, posted, expected, "
+                "void, and three values that are views, not stored statuses. hand_entered: "
+                "the open expected rows no schedule made that a person or an agent entered "
+                "(origin human or agent), waiting for the bank's row to match them (a manual "
+                "import's uncleared rows are not among them). unmatched: the Not cleared view "
+                "through today, including entries waiting for the bank and rows pending at the "
+                "bank on an account whose online balance excludes them. With account naming a "
+                "real account, only its side is considered. upcoming: plans and transactions "
+                "dated after today. status=pending&status=posted&status=unmatched is All "
+                "activity through today, status=unmatched is Not cleared and status=upcoming is "
+                "Upcoming view. expected already includes every expected row."
+            ),
+        ),
+    ] = None
+    include_voided: Annotated[
+        bool,
+        Query(
+            description="also list the zero rows voids left (the register's VOID rows, "
+            "decision 174); hidden by default because they move nothing"
+        ),
+    ] = False
+    needs_review: Annotated[
+        bool | None,
+        Query(
+            description="true = the rows that need review (decision 141: a bank-sync row "
+            "with no category, an unaccepted reconciliation adjustment); false = every "
+            "other row"
+        ),
+    ] = None
+
+    def search(self) -> dict[str, Any]:
+        """As keywords of `ledger.search_transactions` and `totals_of_filter`."""
+        return {
+            "account_ref": self.account,
+            "category_subtree": self.category,
+            "payee": self.payee,
+            "q": self.q,
+            "start": self.start,
+            "end": self.end,
+            "statuses": self.status_in,
+            "needs_review": self.needs_review,
+            "include_voided": self.include_voided,
+            "posting_accounts": self.posting_accounts,
+        }
+
+    def only_account(self) -> bool:
+        """No filter but `account`, which also says whose amounts to show."""
+        return not self.posting_accounts.active and self == replace(
+            _TransactionFilters(posting_accounts=self.posting_accounts), account=self.account
+        )
+
+
+TransactionFilters = Annotated[_TransactionFilters, Depends()]
+
+
+def _correction_steps_read_once(session: DbSession) -> Iterator[None]:
+    with lineage.steps_read_once(session):
+        yield
+
+
 @router.get(
     "",
     dependencies=[
+        Depends(_correction_steps_read_once, scope="function"),
         disclose(
             Emits(
                 payee=True,
@@ -1230,7 +1352,7 @@ def create_transfer(
                 ),
                 balance=("items[].balance",),
             )
-        )
+        ),
     ],
 )
 @live(LEDGER, SCHEDULES)
@@ -1238,55 +1360,7 @@ def search_transactions(
     request: Request,
     token: ReadToken,
     session: DbSession,
-    posting_accounts: PostingAccountsQuery,
-    account: Annotated[str | None, Query()] = None,
-    category: Annotated[
-        str | None, Query(description="category subtree, e.g. expenses.dining")
-    ] = None,
-    payee: Annotated[str | None, Query()] = None,
-    q: Annotated[
-        str | None,
-        Query(
-            description=(
-                "search: words all found in payee, description or memo "
-                '("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: '
-                "scope one; "
-                "payee:py_... is that payee), plus account:, category:, "
-                "amount:>100 (magnitude; is:debit or is:credit for direction), "
-                "amount:10..20, date:2026-10, date:2026-01..2026-03, "
-                "status:pending,posted, is:needs-review (-is:needs-review: every other row). "
-                "A malformed clause is a 422."
-            )
-        ),
-    ] = None,
-    start: Annotated[date_type | None, Query()] = None,
-    end: Annotated[date_type | None, Query()] = None,
-    status_in: Annotated[
-        list[str] | None,
-        Query(
-            alias="status",
-            description=(
-                "statuses to return (default pending and posted): pending, posted, expected, "
-                "void, and three values that are views, not stored statuses. hand_entered: "
-                "the open expected rows no schedule made that a person or an agent entered "
-                "(origin human or agent), waiting for the bank's row to match them (a manual "
-                "import's uncleared rows are not among them). unmatched: the Not cleared view "
-                "through today, including entries waiting for the bank and rows pending at the "
-                "bank on an account whose online balance excludes them. With account naming a "
-                "real account, only its side is considered. upcoming: plans and transactions "
-                "dated after today. status=pending&status=posted&status=unmatched is All "
-                "activity through today, status=unmatched is Not cleared and status=upcoming is "
-                "Upcoming view. expected already includes every expected row."
-            ),
-        ),
-    ] = None,
-    include_voided: Annotated[
-        bool,
-        Query(
-            description="also list the zero rows voids left (the register's VOID rows, "
-            "decision 174); hidden by default because they move nothing"
-        ),
-    ] = False,
+    filters: TransactionFilters,
     with_category_provenance: Annotated[
         bool,
         Query(
@@ -1294,14 +1368,6 @@ def search_transactions(
             "only a pending bank row's is filled"
         ),
     ] = False,
-    needs_review: Annotated[
-        bool | None,
-        Query(
-            description="true = the rows that need review (decision 141: a bank-sync row "
-            "with no category, an unaccepted reconciliation adjustment); false = every "
-            "other row"
-        ),
-    ] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     # SQL OFFSET is a bigint: a larger value is a 422, not a 500 (#940).
     offset: Annotated[int, Query(ge=0, le=2**63 - 1)] = 0,
@@ -1313,19 +1379,52 @@ def search_transactions(
             "the count reads much faster on a long history"
         ),
     ] = True,
+    sort: Annotated[
+        SortKey,
+        Query(
+            description="the column the rows are ordered by, by the value each row shows: date "
+            "(the register's own order, the default), amount (signed; the bare number, "
+            "whatever the currency; with no account named a transfer sorts as money out, "
+            "though its amount here is the amount moved), category (by name, ignoring case "
+            "and accents; a split, any transfer (a split loan payment too) and an entry on "
+            "one of Purser's own accounts, such as a value change, have none), "
+            "cleared (not cleared, then pending at the bank, then every other row) or payee "
+            "(ignoring case and accents). Ties are newest first in either direction, and a "
+            "row with no value in the column comes last in either direction. balance stays "
+            "the balance after the row in date order"
+        ),
+    ] = "date",
+    direction: Annotated[
+        SortDirection,
+        Query(description="desc (the default: newest, largest or Z first) or asc"),
+    ] = "desc",
+    after: Annotated[
+        str | None,
+        Query(
+            description="a page's `next_cursor`: only the rows that follow that page. Reads "
+            "as fast far down a long history as at its top, where a large offset does not, "
+            "and rows added meanwhile neither repeat nor skip one. Keep the other filters "
+            "the same. `offset` counts from there and `total` is null. The default order only: "
+            "refused with any other `sort` or `direction`"
+        ),
+    ] = None,
 ) -> SearchPage:
     from purser import clearing
     from purser.search.textcache import consistent_search
 
     today = clock.ledger_today()
+    position = _cursor_position(after) if after is not None else None
+    include_total = include_total and position is None
+    # A cursor is a place in the default order; another order pages by offset.
+    by_place = sort == "date" and direction == "desc"
     suggestion = None
     disclosure = getattr(request.state, "disclosure", None)
     withheld = disclosure.requested if disclosure is not None else frozenset()
-    with consistent_search(session, q) as text_store:
+    with consistent_search(session, filters.q) as text_store:
         perspective_account_id: uuid.UUID | None = None
-        if account is not None:
+        if filters.account is not None:
             try:
-                perspective = ledger.resolve_account(session, account)
+                perspective = ledger.resolve_account(session, filters.account)
             except ledger.LedgerError as exc:
                 raise _handle(exc) from exc
             # Categories are virtual and have no running-balance rows by
@@ -1336,16 +1435,7 @@ def search_transactions(
         try:
             rows, total = ledger.search_transactions(
                 session,
-                account_ref=account,
-                category_subtree=category,
-                payee=payee,
-                q=q,
-                start=start,
-                end=end,
-                statuses=status_in,
-                needs_review=needs_review,
-                include_voided=include_voided,
-                posting_accounts=posting_accounts,
+                **filters.search(),
                 # Without the count, one row more says whether rows follow.
                 limit=limit if include_total else limit + 1,
                 offset=offset,
@@ -1353,6 +1443,9 @@ def search_transactions(
                 snapshot_read=True,
                 text_store=text_store,
                 with_total=include_total,
+                sort=sort,
+                direction=direction,
+                after=position,
             )
         except ledger.LedgerError as exc:
             raise _handle(exc) from exc
@@ -1360,8 +1453,13 @@ def search_transactions(
         rows = rows[:limit]
         if total is not None:
             has_more = offset + len(rows) < total
-        if q and total == 0 and not withheld & {"payee", "description"}:
-            suggestion = ledger.did_you_mean(session, q, snapshot_read=True, text_store=text_store)
+        if position is not None:
+            # A text search counts what it matched: here, what follows.
+            total = None
+        elif filters.q and total == 0 and not withheld & {"payee", "description"}:
+            suggestion = ledger.did_you_mean(
+                session, filters.q, snapshot_read=True, text_store=text_store
+            )
     balances_map: dict[uuid.UUID, PlainDecimal] = {}
     if rows and perspective_account_id is not None:
         balances_map = balances.balances_for_transactions(
@@ -1378,7 +1476,7 @@ def search_transactions(
             for row_id in session.execute(
                 select(Transaction.superseded_by)
                 .where(
-                    Transaction.superseded_by.in_([t.id for t in rows]),
+                    id_in(Transaction.superseded_by, [t.id for t in rows]),
                     Transaction.status == "void",
                     # An expected a row settles is not a linked bank row: a
                     # matched bill payment carries nothing to unlink.
@@ -1413,27 +1511,41 @@ def search_transactions(
         entries = session.execute(
             select(AuditLog)
             .where(
+                # Every writer of these actions says "transaction". The index
+                # leads with it: without it each page read the whole audit
+                # trail, a row for every API call (#1434).
+                AuditLog.entity_type == "transaction",
                 AuditLog.action.in_(("transaction.categorize", "transaction.update")),
                 or_(
-                    AuditLog.entity_id.in_(ids),
+                    id_in(AuditLog.entity_id, ids),
                     # before_after is encrypted (#137); the replacement id lives
                     # in its own plaintext column now.
-                    AuditLog.replacement_id.in_(ids),
+                    id_in(AuditLog.replacement_id, ids),
                 ),
             )
             # Latest wins; two rows one transaction wrote share ``at``.
             .order_by(*audit.oldest_first())
         ).scalars()
         for entry in entries:
-            after = (entry.before_after or {}).get("after") or {}
-            source = after.get("source")
+            written = (entry.before_after or {}).get("after") or {}
+            source = written.get("source")
             if not source:
                 continue
-            target = after.get("replacement_id") or (
+            target = written.get("replacement_id") or (
                 str(entry.entity_id) if entry.entity_id else None
             )
             if target in id_strs:
                 provenance[target] = source
+        # A row with a category has the source every other reader sees
+        # (#1592); the records above answer for a transfer, a split and an
+        # uncategorized row, which that reader does not read.
+        from purser import hand_entries
+
+        filed = [t for t in provenance_rows if hand_entries.is_categorized(t)]
+        for t in filed:
+            provenance.pop(str(t.id), None)
+        for row_id, source in hand_entries.recorded_sources(session, filed).items():
+            provenance[str(row_id)] = source
     locked, adjusted = _trade_flags(session, rows)
     from purser import voids
 
@@ -1446,11 +1558,12 @@ def search_transactions(
     records, entry_states = _merge_fields(session, rows, perspective_account_id, page)
     briefs = _split_briefs(session, rows)
     # The page's correction roots: the identity both card kinds name a row by.
-    from purser import lineage as bank_lineage
-
-    roots = bank_lineage.correction_roots(session, [t.id for t in rows]) if rows else {}
+    roots = lineage.correction_roots(session, [t.id for t in rows]) if rows else {}
     split_cards = _open_split_cards(session, rows, roots)
-    schedule_briefs = _schedule_briefs(session, rows)
+    # A posted row voided to zero paid no occurrence.
+    schedule_briefs = _schedule_briefs(
+        session, [t for t in rows if t.id not in void_info or t.status != core.Status.POSTED.value]
+    )
     from purser import matching
 
     transfer_cards = matching.row_transfer_cards(session, rows, roots)
@@ -1490,6 +1603,7 @@ def search_transactions(
         ],
         total=total,
         has_more=has_more,
+        next_cursor=_cursor(rows[-1]) if has_more and rows and by_place else None,
         limit=limit,
         offset=offset,
         did_you_mean=suggestion,
@@ -1766,6 +1880,99 @@ def selection(
         raise _handle(exc) from exc
 
 
+class SelectionTotalsIn(BaseModel):
+    """The selection, when it is not every row the filters select."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    transaction_ids: list[uuid.UUID] | None = Field(
+        default=None,
+        description="the selected rows, any number of them; the whole selection, so no filter "
+        "but `account` goes with it",
+    )
+    excluded_ids: list[uuid.UUID] = Field(
+        default_factory=list,
+        description="rows taken out of what the filters select (Select All, then some rows "
+        "cleared); one the filters do not select changes nothing",
+    )
+
+    @model_validator(mode="after")
+    def _one_kind(self) -> "SelectionTotalsIn":
+        if self.transaction_ids is not None and self.excluded_ids:
+            raise ValueError("excluded_ids goes with the filters, not with transaction_ids")
+        return self
+
+
+class CurrencyTotalOut(BaseModel):
+    currency: str
+    total: PlainDecimal
+
+
+class SelectionTotalsOut(BaseModel):
+    count: int = Field(description="the rows selected")
+    totals: list[CurrencyTotalOut] = Field(
+        description="the sum of the rows' amounts as GET /transactions shows them (with no "
+        "`account`, a transfer as money out), one entry per currency, by currency code; "
+        "empty when no selected row has an amount"
+    )
+    without_amount: int = Field(
+        description="selected rows counted but not added: void rows, which move nothing, and "
+        "rows whose `amount` is null"
+    )
+
+
+@router.post("/selection/totals", dependencies=[disclose(NOTHING)])
+def selection_totals(
+    body: SelectionTotalsIn, filters: TransactionFilters, token: ReadToken, session: DbSession
+) -> SelectionTotalsOut:
+    """What a selection of transactions adds up to (#1590): the count, and the
+    total per currency. Send `transaction_ids` for a list of rows, or send
+    `{}` with the filters of `GET /transactions` as query parameters for every
+    row they select, with `excluded_ids` for the rows left out.
+
+    A row counts once, by the `amount` `GET /transactions` gives it for the
+    same `account`: a split by its whole amount; a transfer by its signed side
+    on that account, and with no account as money out (negative), the way a
+    list across accounts shows it, though its `amount` there is positive. A
+    read: nothing changes."""
+    from purser.search.textcache import consistent_search
+
+    ids = body.transaction_ids
+    if ids is not None and not filters.only_account():
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT,
+            "transaction_ids is the whole selection: send no filter but account with it",
+        )
+    with consistent_search(session, filters.q) as text_store:
+        try:
+            if ids is not None:
+                wanted = set(ids)
+                resolved = transaction_identity.resolve_many(session, wanted)
+                missing = next((tx_id for tx_id in ids if tx_id not in resolved), None)
+                if missing is not None:
+                    raise ledger.NotFoundError(f"transaction {missing} not found")
+                out = ledger.totals_of_rows(
+                    session, set(resolved.values()), account_ref=filters.account
+                )
+            else:
+                excluded = transaction_identity.resolve_many(session, set(body.excluded_ids))
+                out = ledger.totals_of_filter(
+                    session,
+                    excluded=set(excluded.values()),
+                    **filters.search(),
+                    today=clock.ledger_today(),
+                    snapshot_read=True,
+                    text_store=text_store,
+                )
+        except ledger.LedgerError as exc:
+            raise _handle(exc) from exc
+    return SelectionTotalsOut(
+        count=out.count,
+        totals=[CurrencyTotalOut(currency=code, total=total) for code, total in out.totals],
+        without_amount=out.without_amount,
+    )
+
+
 @router.get(
     "/{tx_id}",
     dependencies=[
@@ -1879,6 +2086,9 @@ def update_transaction(
     candidates (`transfer_candidates`, decision 242)."""
     from purser import suggestions
 
+    # The ledger reads None as "leave it": a payee sent as null is cleared.
+    payee = body.payee or "" if "payee" in body.model_fields_set else None
+
     def edit(exact: uuid.UUID) -> Transaction:
         return ledger.update_transaction(
             session,
@@ -1887,14 +2097,16 @@ def update_transaction(
             date=body.date,
             amount=body.amount,
             category_ref=body.category,
-            payee_name=body.payee,
+            payee_name=payee,
             account_ref=body.account,
             securities_trade=body.securities_trade,
             addressed_as=tx_id,
         )
 
     try:
-        ledger_edit = any(value is not None for name, value in body if name != "memo")
+        ledger_edit = payee is not None or any(
+            value is not None for name, value in body if name != "memo"
+        )
         if ledger_edit or "memo" not in body.model_fields_set:
             tx = transaction_identity.write(session, tx_id, edit)
         else:
@@ -1918,6 +2130,11 @@ def update_transaction(
 
 @router.post("/{tx_id}/post")
 def post_transaction(tx_id: uuid.UUID, token: WriteToken, session: DbSession) -> TransactionDetail:
+    """Post an expected or pending entry as it stands (write scope). 422 for
+    an expected entry on an account a bank feeds, or an entry waiting for its
+    bank row (match that row instead, or it would count the money twice), and
+    for a planned occurrence with a proposed match (`match_proposed`, with
+    `match_id` and `posted_id`: confirm or reject it first)."""
     try:
         tx = transaction_identity.write(
             session,
@@ -2163,27 +2380,23 @@ def split_backing_candidates(
     return BackingCandidates(**found)
 
 
+_VOID_IGNORED = "Ignored. Sent by Purser for Linux 2026.12.7 and earlier."
+
+
 class VoidIn(BaseModel):
-    """Why a row should not count (decision 174). Required on a posted row;
-    optional on a pending one; an expected row (a schedule instance) takes
-    no body and is skipped."""
+    """An optional note on the void (decisions 174 and 427); an expected row
+    (a schedule instance) is skipped and takes none."""
 
     model_config = ConfigDict(extra="forbid")
 
-    reason: VoidReason | None = Field(
-        default=None,
-        description="duplicate (with duplicate_of), information_only (a row the bank lists "
-        "only for information, already counted in another row), or other (with a note)",
-    )
-    duplicate_of: uuid.UUID | None = Field(
-        default=None,
-        description="reason duplicate: the live row this one repeats (same account and "
-        "amount, dated within 7 days)",
-    )
     note: str | None = Field(default=None, max_length=500)
     dry_run: bool = Field(
         default=False, description="check the void and answer what it would do; write nothing"
     )
+    # The previous release's clients send these two (decision 312). They go
+    # when those clients are out of the accepted window (#1578).
+    reason: Any = Field(default=None, deprecated=True, description=_VOID_IGNORED)
+    duplicate_of: Any = Field(default=None, deprecated=True, description=_VOID_IGNORED)
 
 
 class VoidResult(TransactionDetail):
@@ -2233,16 +2446,20 @@ def void_transaction(
 
     - **posted**: a correction to zero — the reversal plus a zero replacement
       (the VOID row). The original stays in the ledger and keeps its bank
-      identity, so no sync, backfill or refetch brings it back. `reason` is
-      required. Refused (422, with what to do instead) on a transfer, a
-      split, a recorded trade's cash, a row marked as a securities trade, a
-      true-up, a starting balance, an asset value change, a corrected row
-      (void the row that stands now), a row a
-      match settles (reject or unmatch it first) and a closed account's row.
-    - **pending**: voided; a match it held is settled as before. The reason
-      is optional. A manual transaction or occurrence waiting for its bank
-      row uses the expected-entry path with no body.
-    - **expected**: skipped; the slot stays filled. No body.
+      identity, so no sync, backfill or refetch brings it back. Refused
+      (422, with what to do instead) on a transfer (unless a person, an
+      agent or a schedule entered it and no bank row backs it: then both
+      sides go to zero), a split, a recorded trade's cash, a row marked as a
+      securities trade, a true-up, a
+      starting balance, an asset value change, a corrected row (void the row
+      that stands now), a row a match holds (reject or unmatch it first) and
+      a closed account's row.
+    - **pending**: voided; a match it held is released as before. A manual
+      transaction still waiting for its bank row, on an account with a bank
+      feed, is skipped like an expected entry instead and takes no note.
+    - **expected**: skipped; the slot stays filled. No note.
+
+    `note` is optional and is shown on the voided row and in its history.
 
     Undo with `POST /transactions/{id}/restore`."""
     from purser import voids
@@ -2256,12 +2473,6 @@ def void_transaction(
                 session,
                 tx_id=exact,
                 token=token,
-                reason=payload.reason,
-                duplicate_of=(
-                    transaction_identity.resolve(session, payload.duplicate_of)
-                    if payload.duplicate_of is not None
-                    else None
-                ),
                 note=payload.note,
                 dry_run=payload.dry_run,
                 addressed_as=tx_id,

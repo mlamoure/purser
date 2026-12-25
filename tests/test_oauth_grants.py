@@ -29,9 +29,11 @@ from purser.live import hub as live_hub
 from purser.models import ApiToken, AuditLog, OAuthGrant, User
 from tests import mock_oidc
 from tests.conftest import ADMIN_CREDENTIALS, today
+from tests.people import add_person
 from tests.test_oidc import _oidc_env, _through_op
 
 REDIRECT = "http://127.0.0.1:53682/callback"
+NATIVE_CLIENTS = {grants.LINUX: "Purser for Linux", grants.MAC: "Purser for Mac"}
 FIREFOX = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 
 
@@ -59,15 +61,20 @@ def _query(location: str) -> dict[str, str]:
     return {k: v[0] for k, v in parse_qs(urlsplit(location).query).items()}
 
 
-def _code(browser: TestClient, challenge: str, redirect_uri: str = REDIRECT) -> str:
+def _code(
+    browser: TestClient,
+    challenge: str,
+    redirect_uri: str = REDIRECT,
+    client_id: str = grants.LINUX,
+) -> str:
     """A signed-in browser goes through /oauth/authorize and allows it."""
-    params = _authorize_params(challenge, redirect_uri=redirect_uri)
+    params = _authorize_params(challenge, redirect_uri=redirect_uri, client_id=client_id)
     started = browser.get("/oauth/authorize", params=params, follow_redirects=False)
     assert started.status_code == 303, started.text
     assert started.headers["location"] == oauth.CONSENT_PAGE
     pending = browser.get("/oauth/authorize/request")
     assert pending.status_code == 200, pending.text
-    assert pending.json()["client_name"] == "Purser for Linux"
+    assert pending.json()["client_name"] == NATIVE_CLIENTS[client_id]
     assert pending.json()["device_name"] == "Example laptop"
     answer = browser.post("/oauth/authorize/request", json={"allow": True})
     assert answer.status_code == 200, answer.text
@@ -93,21 +100,22 @@ def _exchange(
     return client.post("/oauth/token", data=form)
 
 
-def _refresh(client: TestClient, refresh_token: str) -> Any:
+def _refresh(client: TestClient, refresh_token: str, client_id: str = grants.LINUX) -> Any:
     return client.post(
         "/oauth/token",
         data={
             "grant_type": "refresh_token",
-            "client_id": grants.LINUX,
+            "client_id": client_id,
             "refresh_token": refresh_token,
         },
     )
 
 
-def _signed_in(browser: TestClient) -> dict[str, Any]:
-    """A purser-linux grant for the browser's user: the token response."""
+def _signed_in(browser: TestClient, client_id: str = grants.LINUX) -> dict[str, Any]:
+    """A native client's grant for the browser's user: the token response."""
     verifier, challenge = _pkce()
-    tokens = _exchange(browser, _code(browser, challenge), verifier)
+    code = _code(browser, challenge, client_id=client_id)
+    tokens = _exchange(browser, code, verifier, client_id=client_id)
     assert tokens.status_code == 200, tokens.text
     assert tokens.headers["cache-control"] == "no-store"
     body: dict[str, Any] = tokens.json()
@@ -181,10 +189,11 @@ def test_the_oldest_client_version_is_a_release_not_newer_than_this_one() -> Non
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("client_id", NATIVE_CLIENTS)
 def test_password_sign_in_produces_a_grant_and_tokens(
-    admin_client: TestClient, anonymous: TestClient
+    admin_client: TestClient, anonymous: TestClient, client_id: str
 ) -> None:
-    tokens = _signed_in(admin_client)
+    tokens = _signed_in(admin_client, client_id)
     assert tokens["token_type"] == "Bearer"
     assert tokens["expires_in"] == 900
     assert tokens["scope"] == "read write admin"
@@ -192,11 +201,11 @@ def test_password_sign_in_produces_a_grant_and_tokens(
     assert _works(anonymous, tokens["access_token"])
     with db.get_sessionmaker()() as session:
         token = session.execute(
-            select(ApiToken).where(ApiToken.name.like("session:purser-linux:%"))
+            select(ApiToken).where(ApiToken.name.like(f"session:{client_id}:%"))
         ).scalar_one()
         assert token.kind == "session"
         grant = session.get_one(OAuthGrant, token.grant_id)
-        assert grant.client_id == grants.LINUX
+        assert grant.client_id == client_id
         assert grant.device_name == "Example laptop"
         assert grant.activated_at is not None
         # The sliding refresh lifetime starts now.
@@ -768,15 +777,14 @@ def test_web_sign_in_creates_a_purser_web_grant_that_owns_the_cookie(
     assert mine[0]["id"] not in ids
 
 
+@pytest.mark.parametrize("client_id", NATIVE_CLIENTS)
 def test_devices_list_last_use_rename_and_revoke(
-    admin_client: TestClient, anonymous: TestClient
+    admin_client: TestClient, anonymous: TestClient, client_id: str
 ) -> None:
-    tokens = _signed_in(admin_client)
+    tokens = _signed_in(admin_client, client_id)
     assert _works(anonymous, tokens["access_token"])
-    (app,) = [
-        d for d in admin_client.get("/oauth/grants").json() if d["client_id"] == "purser-linux"
-    ]
-    assert app["client_name"] == "Purser for Linux"
+    (app,) = [d for d in admin_client.get("/oauth/grants").json() if d["client_id"] == client_id]
+    assert app["client_name"] == NATIVE_CLIENTS[client_id]
     assert app["last_used_at"] is not None
     renamed = admin_client.patch(
         f"/oauth/grants/{app['id']}", json={"device_name": "  Work\tlaptop "}
@@ -785,7 +793,8 @@ def test_devices_list_last_use_rename_and_revoke(
     assert renamed.json()["device_name"] == "Work laptop"
     assert admin_client.delete(f"/oauth/grants/{app['id']}").json() == {"status": "revoked"}
     assert not _works(anonymous, tokens["access_token"])
-    assert _refresh(anonymous, tokens["refresh_token"]).json()["error"] == "invalid_grant"
+    refused = _refresh(anonymous, tokens["refresh_token"], client_id)
+    assert refused.json()["error"] == "invalid_grant"
     assert admin_client.delete(f"/oauth/grants/{app['id']}").status_code == 404
 
 
@@ -793,7 +802,7 @@ def test_a_member_sees_only_their_devices_and_the_admin_sees_all(
     admin_client: TestClient,
 ) -> None:
     member = {"email": "member@example.com", "password": "member-password-1"}
-    assert admin_client.post("/users", json={**member, "role": "member"}).status_code == 201
+    add_person(**member)
     browser = _browser_sign_in(admin_client.app, **member)
     theirs = browser.get("/oauth/grants").json()
     assert [d["user_email"] for d in theirs] == ["member@example.com"]

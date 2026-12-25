@@ -182,6 +182,25 @@ def _planned(c: TestClient, clock: PinnedClock, *, late_days: int = 2, **kwargs:
     return tx_id
 
 
+def _pending_transfer(c: TestClient, from_account: str, to_account: str, *, days_ago: int) -> str:
+    """A transfer a person recorded as pending."""
+    return str(
+        _ok(
+            c.post(
+                "/transactions/transfer",
+                json={
+                    "from_account": from_account,
+                    "to_account": to_account,
+                    "amount": "60.00",
+                    "date": (today() - timedelta(days=days_ago)).isoformat(),
+                    "status": "pending",
+                },
+            ),
+            201,
+        )["id"]
+    )
+
+
 def _unmatched(c: TestClient) -> dict[str, dict[str, Any]]:
     rows = _ok(c.get("/matching/unmatched", params={"direction": "expected"}))
     return {r["transaction_id"]: r for r in rows}
@@ -248,6 +267,80 @@ class TestListedWhere:
             # The count queries agree with the lists.
             assert matching.late_expected_count(session) == 2
             assert matching.late_expected_count(session, entries=True) == 1
+
+    @pytest.mark.parametrize(
+        ("accounts", "tool"),
+        [((CHECKING, SAVINGS), "match"), ((WALLET, ENVELOPE), "settle_expected")],
+    )
+    def test_a_late_pending_transfer_is_an_unmatched_entry(
+        self, seeded: TestClient, accounts: tuple[str, str], tool: str
+    ) -> None:
+        """A transfer recorded as pending is late from the day after its date
+        in the report, so Needs attention counts and lists it, and every read
+        says the same (#1609). It is already on both accounts, so what is
+        missing is its bank row, not a payment."""
+        c = seeded
+        late = _pending_transfer(c, *accounts, days_ago=1)
+        today_s = _pending_transfer(c, *accounts, days_ago=0)
+        rows = _unmatched(c)
+        assert (rows[late]["late"], rows[late]["attention"]) == (True, "unmatched_entry")
+        assert (rows[today_s]["late"], rows[today_s]["attention"]) == (False, None)
+        for tx_id, attention_type in ((late, "unmatched_entry"), (today_s, None)):
+            detail = _ok(c.get(f"/expected/{tx_id}"))
+            assert (detail["open"], detail["can_match"]) == (True, True)
+            assert (detail["attention"], detail["resolution"]) == (attention_type, None)
+        counts = _counts(c)
+        assert (counts["late_bills"], counts["unmatched_entries"]) == (0, 1)
+        assert _ok(c.get("/attention/summary"))["counted"] == 1
+        with purser.db.get_sessionmaker()() as session:
+            (group,) = attention.picture(session)["groups"]
+            assert group["key"] == "unmatched_entries"
+            assert [i["id"] for i in group["items"]] == [late]
+            assert [a["tool"] for a in group["items"][0]["actions"]] == [tool]
+            # Counted on the account the report lists it on: the payer's side.
+            ids = {
+                path: session.execute(select(Account.id).where(Account.path == path)).scalar_one()
+                for path in accounts
+            }
+            assert [
+                matching.late_expected_count(session, account_id=ids[path], entries=True)
+                for path in accounts
+            ] == [1, 0]
+
+        # Remind me tomorrow leaves it out of the count, the list and the reads.
+        _ok(c.post(f"/expected/{late}/remind"))
+        assert _counts(c)["unmatched_entries"] == 0
+        assert _unmatched(c)[late]["attention"] is None
+
+    def test_a_proposal_takes_a_late_pending_transfer_off_the_count(
+        self, seeded: TestClient, migrated_engine: Engine
+    ) -> None:
+        c = seeded
+        late = _pending_transfer(c, CHECKING, SAVINGS, days_ago=2)
+        sides = {
+            "outgoing_id": _imported(
+                c, migrated_engine, CHECKING, "-60.00", today() - timedelta(days=1), payee="OUT"
+            ),
+            "incoming_id": _imported(
+                c, migrated_engine, SAVINGS, "60.00", today() - timedelta(days=1), payee="IN"
+            ),
+        }
+        _ok(c.post("/matching/confirm-transfer", json=sides))
+        _ok(c.put("/config", json={"auto_match": "recommend"}))
+        assert _counts(c)["unmatched_entries"] == 1
+        _ok(c.post("/matching/run"))
+        row = _unmatched(c)[late]
+        assert (row["has_proposed_match"], row["attention"]) == (True, None)
+        assert _counts(c)["unmatched_entries"] == 0
+
+    def test_a_pending_transfer_no_bank_feeds_is_marked_paid(self, seeded: TestClient) -> None:
+        c = seeded
+        late = _pending_transfer(c, WALLET, ENVELOPE, days_ago=3)
+        paid = (today() - timedelta(days=2)).isoformat()
+        out = _ok(c.post(f"/expected/{late}/settle", json={"amount": "-55.00", "date": paid}))
+        assert out["status"] == "posted"
+        assert (_balance(c, WALLET), _balance(c, ENVELOPE)) == (Decimal("-55"), Decimal("55"))
+        assert _counts(c)["unmatched_entries"] == 0
 
     def test_an_entry_inside_its_wait_is_listed_nowhere(self, seeded: TestClient) -> None:
         recent = _entry(seeded, days_ago=3)
@@ -738,7 +831,7 @@ class TestFindPayment:
 
         refused = c.post(f"/expected/{schedule['late']}/link", json={"posted_id": bank})
         assert refused.status_code == 422, refused.text
-        assert "settles expected" in refused.json()["detail"]
+        assert "matched to expected" in refused.json()["detail"]
         assert _ok(c.get(f"/expected/{schedule['late']}"))["open"] is True
         # ...and the list it is picked from no longer offers the row.
         rows = _ok(c.get(f"/expected/{schedule['late']}/candidates", params={"days": 30}))["rows"]
@@ -893,6 +986,26 @@ class TestSettle:
         transfer = _monthly(c, pinned_clock, account=WALLET, amount="-20.00", counterparty=SAVINGS)
         assert c.post(f"/expected/{transfer['late']}/settle").status_code == 422
 
+    def test_post_is_refused_where_mark_paid_is(
+        self, seeded: TestClient, pinned_clock: PinnedClock
+    ) -> None:
+        """Post on an entry still expected would count the money twice for
+        the same reason Mark paid does (#1609): the same refusal, whatever
+        made the entry."""
+        c = seeded
+        planned = _planned(c, pinned_clock)
+        late = _monthly(c, pinned_clock)["late"]
+        transfer = _monthly(c, pinned_clock, account=WALLET, amount="-20.00", counterparty=SAVINGS)
+        for row in (planned, late, transfer["late"]):
+            paid = c.post(f"/expected/{row}/settle")
+            posted = c.post(f"/transactions/{row}/post")
+            assert posted.status_code == paid.status_code == 422, posted.text
+            assert posted.json() == paid.json()
+            assert _row(row).status == "expected"
+        # With no feed on any of its accounts it posts as it stands.
+        cash = _once(c, account=WALLET)
+        assert _ok(c.post(f"/transactions/{cash}/post"))["status"] == "posted"
+
     def test_mark_paid_takes_no_future_date_and_no_change_of_direction(
         self, seeded: TestClient
     ) -> None:
@@ -1011,9 +1124,9 @@ class TestReschedule:
         assert (stats["auto_matched"], stats["proposed"]) == (0, 0)
 
         _ok(c.post(f"/expected/{schedule['late']}/reschedule", json={"date": today().isoformat()}))
-        # ...and now it is one day away: the schedule's own rule settles it.
+        # ...and now it is one day away: every criterion agrees, so it matches.
         stats = _ok(c.post("/matching/run"))
-        assert (stats["auto_matched"], stats["rule_confirmed"], stats["proposed"]) == (0, 1, 0)
+        assert (stats["auto_matched"], stats["rule_confirmed"], stats["proposed"]) == (1, 0, 0)
         with purser.db.get_sessionmaker()() as session:
             (match,) = session.execute(select(Match)).scalars().all()
             assert (str(match.expected_id), str(match.posted_id), match.state) == (

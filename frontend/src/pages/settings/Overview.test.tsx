@@ -158,7 +158,7 @@ describe("Settings overview (#827)", () => {
 
     expect(await screen.findByRole("heading", { level: 2, name: "Administration" })).toBeInTheDocument();
     const groups = screen.getAllByRole("heading", { level: 2 });
-    expect(groups.map((h) => h.textContent)).toEqual(["Your finances", "Agents", "Administration"]);
+    expect(groups.map((h) => h.textContent)).toEqual(["Your finances", "Agents", "You", "Administration"]);
     expect(screen.getByText("Only administrators see these.")).toBeInTheDocument();
 
     await waitFor(() =>
@@ -188,7 +188,7 @@ describe("Settings overview (#827)", () => {
 
     await waitFor(() => expect(row("Agents & API")).toHaveTextContent("2 tokens"));
     const groups = screen.getAllByRole("heading", { level: 2 });
-    expect(groups.map((h) => h.textContent)).toEqual(["Your finances", "Agents"]);
+    expect(groups.map((h) => h.textContent)).toEqual(["Your finances", "Agents", "You"]);
     expect(screen.queryByText("Only administrators see these.")).not.toBeInTheDocument();
     expect(screen.getAllByRole("link").map((l) => l.getAttribute("href"))).toEqual([
       "/settings/connections",
@@ -196,6 +196,7 @@ describe("Settings overview (#827)", () => {
       "/settings/rules",
       "/settings/market-data",
       "/settings/agents",
+      "/settings/account",
     ]);
     // Without the schedule (it lives in GET /config) the counts still show.
     await waitFor(() =>

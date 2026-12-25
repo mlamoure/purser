@@ -435,8 +435,6 @@ def _transaction_voided(session: Session, event: Event) -> dict[str, Any]:
         "transaction_id": _uuid(event.entity_id),
         "voided_id": event.payload.get("voided_id"),
         "void_id": event.payload.get("void_id"),
-        "reason": event.payload.get("reason"),
-        "duplicate_of": event.payload.get("duplicate_of"),
         "prior_status": event.payload.get("prior_status"),
         "date": event.payload.get("date"),
         "account": facts["account"],
@@ -830,19 +828,13 @@ CATALOG: tuple[EventType, ...] = (
     ),
     EventType(
         name="transaction.voided",
-        description="A person or an agent voided a row so it no longer counts (a duplicate, an "
-        "information-only row, or another reason): a posted row is corrected to zero, a "
-        "pending row voided. transaction_id is the row taken out; voided_id the zero row a "
-        "posted void left.",
+        description="A person or an agent voided a row so it no longer counts: a posted row is "
+        "corrected to zero, a pending row voided. transaction_id is the row taken "
+        "out; voided_id the zero row a posted void left.",
         properties={
             "transaction_id": UUID_N,
             "voided_id": UUID_N,
             "void_id": UUID_S,
-            "reason": {
-                "type": ["string", "null"],
-                "enum": ["duplicate", "information_only", "other", None],
-            },
-            "duplicate_of": UUID_N,
             "prior_status": {"type": "string", "enum": ["pending", "posted"]},
             "date": DATE_S,
             "account": PATH_N,
@@ -853,7 +845,6 @@ CATALOG: tuple[EventType, ...] = (
             "transaction_id",
             "voided_id",
             "void_id",
-            "reason",
             "prior_status",
             "date",
             "account",

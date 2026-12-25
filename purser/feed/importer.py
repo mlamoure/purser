@@ -9,7 +9,8 @@ two identities (issue #275, decision 68). The one exception to the skip is a
 POSTED row whose identity an open pending holds: the bank posted that pending
 without changing its date, amount or description, so the identity moves to
 the posted row and the pending is superseded by it (#282) — after which the
-hash is taken again and the next run skips it as usual.
+hash is taken again and the next run skips it as usual. A posted row that
+masks the pending's reference succeeds it the same way (#1595, decision 44).
 
 The description is part of the identity, so a bank that re-describes a posted
 row makes it a new identity. In a fetch's tail — rows older than its resync
@@ -43,14 +44,16 @@ from sqlalchemy.orm import Session
 from purser import audit, balances, ledger, lineage
 from purser import rules as rules_service
 from purser.core import ledger as core
+from purser.db import id_in
 from purser.feed import envelope, movements, providers, reconcile, sign_changes
 from purser.feed.providers import Provider
 from purser.feed.providers import simplefin as simplefin_provider
 from purser.logging import get_logger
-from purser.models import Account, Position, PositionEvent, Posting, RawFetch, Transaction
+from purser.models import Account, Event, Position, PositionEvent, Posting, RawFetch, Transaction
 
 if TYPE_CHECKING:
     from purser import starting_balance
+    from purser.models import TransactionVoid
 
 log = get_logger(__name__)
 
@@ -780,6 +783,7 @@ def _import_account(
         else set()
     )
     replaced: set[uuid.UUID] = set()  # originals already matched to a re-described row
+    answered: set[uuid.UUID] = set()  # rows already matched to a masked posted copy
     for sf_tx, tx_hash, mirror_hash in zip(transactions, hashes, mirrors, strict=True):
         tx_date = _tx_date(sf_tx).date()
         # A provider that states its own row id (Plaid, #688 slice 2): the
@@ -810,12 +814,13 @@ def _import_account(
         # Columns only: nearly every row of a re-fetch is a hit, and loading the
         # entity would decrypt its narrative for nothing.
         holder = session.execute(
-            select(Transaction.id, Transaction.status, Transaction.origin).where(
-                Transaction.content_hash == tx_hash
-            )
+            select(
+                Transaction.id, Transaction.status, Transaction.origin, Transaction.superseded_by
+            ).where(Transaction.content_hash == tx_hash)
         ).one_or_none()
         posted_twin: Transaction | None = None
         voided_pending = None
+        vanished = False
         if holder is not None:
             if staged is not None and holder.id in staged:
                 stats["skipped"] += 1
@@ -836,7 +841,13 @@ def _import_account(
                 # from an open pending (#282, decision 70), and the void is
                 # closed as posted below.
                 voided_pending = voids.pending_void_of(session, holder.id, account.id)
-            if voided_pending is None and (
+                # Nor does one the bank dropped in an earlier fetch (#1595).
+                vanished = (
+                    voided_pending is None
+                    and holder.superseded_by is None
+                    and _vanished(session, holder.id, account)
+                )
+            if not (voided_pending or vanished) and (
                 is_pending
                 or (
                     holder.id not in linked
@@ -864,8 +875,6 @@ def _import_account(
             # exactly as when the posted row rehashes.
             posted_twin = session.get(Transaction, holder.id)
             assert posted_twin is not None
-            posted_twin.content_hash = None
-            session.flush()  # release the unique index before the posted row claims it
         elif not is_pending and mirror_hash is not None:
             # The bank re-sent a line the ledger holds with its sign flipped
             # (#638, decision 165): an exact identity comparison on the raw
@@ -915,6 +924,18 @@ def _import_account(
                 if masked_id is None or (
                     masked_id not in converted_receipts and masked_id not in linked
                 ):
+                    # An ordinary pending the bank posted (#1595): the row
+                    # below takes its place, as under the same identity above.
+                    masked_id, voided_pending, vanished = _pending_posted_masked(
+                        session,
+                        account,
+                        masked_matches,
+                        listing=listing,
+                        answered=answered,
+                        linked=linked,
+                        converted=converted_receipts.keys(),
+                    )
+                if masked_id is None:
                     stats["skipped_masked_duplicate"] += 1
                     continue
                 # Decision 44 recognizes the masked reference as the same
@@ -929,12 +950,21 @@ def _import_account(
                     reconcile.record_bank_post(session, masked_id, account, raw_fetch.id, tx_date)
                     stats["skipped_masked_duplicate"] += 1
                     continue
-                if status == "pending" or linked_receipt is not None:
+                if status == "pending" or linked_receipt or voided_pending or vanished:
                     posted_twin = session.get_one(Transaction, masked_id)
-                    posted_twin.content_hash = None
-                    session.flush()
 
-        if not stated_id and posted_twin is None and not is_pending and tx_date < tail_before:
+        # A closed pending (voided, or dropped by the bank) is no evidence that
+        # its charge is missing: it may have posted under other words, so its
+        # posted copy is checked in the resync overlap too (#1595).
+        if (
+            not stated_id
+            and not is_pending
+            and (
+                (posted_twin is None and tx_date < tail_before)
+                or voided_pending is not None
+                or vanished
+            )
+        ):
             original = _redescribed_original(
                 session,
                 raw_fetch,
@@ -961,6 +991,11 @@ def _import_account(
                     }
                 )
                 continue
+
+        if posted_twin is not None:
+            # Release the unique index before the posted row claims it.
+            posted_twin.content_hash = None
+            session.flush()
 
         payee_name = sf_tx.get("payee") or description or None
         # The bank's own payee text, before any rename rule (#1484).
@@ -1067,6 +1102,7 @@ def _import_account(
         stage_posted = (
             not is_pending
             and voided_pending is None
+            and not vanished
             and taking_over is None
             and (posted_twin is not None or core.quantize(amount) in pending_amounts)
             and voids.orphaned_feed_void(session, account.id, tx_hash) is None
@@ -1085,7 +1121,11 @@ def _import_account(
             source_fetch_id=raw_fetch.id,
             content_hash=tx_hash,
             system_leg=system_leg,
-            stable_id=posted_twin.stable_id if posted_twin is not None and voided_pending else None,
+            stable_id=(
+                posted_twin.stable_id
+                if posted_twin is not None and (voided_pending or vanished)
+                else None
+            ),
             stage_posted=stage_posted,
         )
         same_hash_stage = {tx.id: tx} if posted_twin is not None and stage_posted else {}
@@ -1150,6 +1190,8 @@ def _import_account(
             from purser import voids
 
             voids.close_posted(session, voided_pending, pending=posted_twin, posted=tx)
+        elif posted_twin is not None and vanished:
+            _succeed_vanished(session, posted_twin, posted=tx)
         elif posted_twin is not None and reconcile.void_pending(
             session,
             posted_twin,
@@ -1233,9 +1275,9 @@ def _masked_duplicates(
     tx_date: date,
     amount: Decimal,
     description: str,
-) -> set[uuid.UUID]:
+) -> dict[uuid.UUID, Transaction]:
     """Ledger rows whose descriptions match the incoming one under
-    digit-masking (issue #171, decision 44). Deterministic and
+    digit-masking (issue #171, decision 44), oldest first. Deterministic and
     same-source: same account, same date, same real-leg amount, feed-origin
     only, ANY status — a voided merge leg still squats the identity.
     """
@@ -1251,12 +1293,137 @@ def _masked_duplicates(
             Transaction.source_fetch_id.is_not(None),
             Transaction.content_hash.is_not(None),
         )
+        .order_by(Transaction.created_at, Transaction.id)
     ).scalars()
     return {
-        candidate.id
+        candidate.id: candidate
         for candidate in candidates
         if core.masked_variant(description, candidate.description or "")
     }
+
+
+def _pending_posted_masked(
+    session: Session,
+    account: Account,
+    matches: dict[uuid.UUID, Transaction],
+    *,
+    listing: "_PayloadListing",
+    answered: set[uuid.UUID],
+    linked: dict[uuid.UUID, reconcile.LinkedReceipt],
+    converted: Collection[uuid.UUID],
+) -> tuple[uuid.UUID | None, "TransactionVoid | None", bool]:
+    """The pending among ``matches`` (``_masked_duplicates``) that a posted
+    masked row posts, or None when the row only repeats one the ledger has
+    (#1595).
+
+    The copies are counted one for one. A bank line the ledger holds as
+    posted, or inside a transfer, and that the payload does not list as
+    posted under its own identity, answers for one copy per import
+    (``answered``). A pending in a transfer that still waits for its bank
+    posting (``linked``, extended here, and ``converted``) is returned: the
+    copy is that posting. A copy left over is another pending's: the oldest
+    open one's, else the oldest a person voided, with that void (decision
+    174), or the bank dropped (True). A pending the payload lists under its
+    own identity is another line."""
+    from purser import voids
+
+    left = [
+        row
+        for row in matches.values()
+        if row.id not in answered and row.content_hash not in listing.posted
+    ]
+    for row in left:
+        if row.status == "posted" and row.id not in converted:
+            answered.add(row.id)
+            return None, None, False
+    held = {row.id: row.superseded_by for row in left if row.superseded_by is not None}
+    if held:
+        linked.update(reconcile.linked_pendings(session, [account.id], receipt_ids=held.keys()))
+    # A pending the payload lists as pending is another line, inside a
+    # transfer (stored void, or posted by hand) as outside one.
+    left = [
+        row
+        for row in left
+        if row.content_hash not in listing.pending
+        or not (row.status == "pending" or row.id in linked or row.id in converted)
+    ]
+    for row in left:
+        if row.id in linked or row.status == "posted":
+            answered.add(row.id)
+            return row.id, None, False
+    if held:
+        # A pending whose posted row matches too, or is listed as posted, is
+        # that one line: the posted row accounts for it.
+        accounted = {
+            tx_id
+            for tx_id, tx_hash in session.execute(
+                select(Transaction.id, Transaction.content_hash).where(
+                    id_in(Transaction.id, set(held.values()))
+                )
+            )
+            if tx_id in matches or tx_hash in listing.posted
+        }
+        for row in left:
+            if row.id in held and held[row.id] not in accounted:
+                answered.add(row.id)
+                return None, None, False
+    for row in left:
+        if row.status == "pending":
+            return row.id, None, False
+    for row in left:
+        if row.superseded_by is None and row.content_hash not in listing.identities:
+            if (void := voids.pending_void_of(session, row.id, account.id)) is not None:
+                return row.id, void, False
+            if _vanished(session, row.id, account):
+                return row.id, None, True
+    return None, None, False
+
+
+def _vanished(session: Session, tx_id: uuid.UUID, account: Account) -> bool:
+    """Whether ``tx_id`` is a pending on ``account`` that was voided because
+    the bank stopped listing it, and that no posted row has succeeded."""
+    return (
+        session.execute(
+            select(Transaction.id)
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .join(Event, Event.entity_id == Transaction.id)
+            .where(
+                Transaction.id == tx_id,
+                Transaction.status == "void",
+                Transaction.superseded_by.is_(None),
+                Posting.account_id == account.id,
+                lineage.own_bank_leg_clause(),
+                Event.type == "pending.vanished",
+            )
+        ).first()
+        is not None
+    )
+
+
+def _succeed_vanished(session: Session, pending: Transaction, *, posted: Transaction) -> None:
+    """The bank posted a pending it had dropped (#1595). The pending stays
+    voided and points at the posted row, which has its stable id (so its memo
+    too) and takes what a person set on it. Its bill was released when it
+    vanished, and the matching pass meets the posted row as a new one."""
+    from purser import replacement
+
+    replacement.take(session, entry=pending, bank_row=posted)
+    pending.superseded_by = posted.id
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=None,
+        action="transaction.void",
+        entity_type="transaction",
+        entity_id=pending.id,
+        before={"status": "void"},
+        after={
+            "status": "void",
+            "reason": "pending_posted",
+            "superseded_by": str(posted.id),
+            "identity_moved": True,
+        },
+    )
 
 
 @dataclass(frozen=True)
@@ -1266,6 +1433,7 @@ class _PayloadListing:
 
     identities: frozenset[str]  # every row's stored identity (``_row_hashes``)
     pending: frozenset[str]  # the identities it lists as pending
+    posted: frozenset[str]  # and as posted
     # Every row's mirror identity (``_mirror_hashes``): an original
     # the bank re-sends with its sign flipped is still listed (#638).
     mirrors: frozenset[str]
@@ -1294,6 +1462,11 @@ class _PayloadListing:
                 for sf_tx, tx_hash in zip(transactions, hashes, strict=True)
                 if sf_tx.get("pending")
             ),
+            posted=frozenset(
+                tx_hash
+                for sf_tx, tx_hash in zip(transactions, hashes, strict=True)
+                if not sf_tx.get("pending")
+            ),
             mirrors=frozenset(m for m in mirrors if m is not None),
             descriptions=descriptions,
         )
@@ -1303,9 +1476,12 @@ class _PayloadListing:
         under its own identity, with its sign flipped (#638: the bank re-sends
         it, so a row beside it is no re-description of it), or as a masked
         re-delivery of it."""
-        if row.content_hash in self.identities or row.content_hash in self.mirrors:
-            return True
-        return any(
+        return row.content_hash in self.mirrors or self.lists(row, amount)
+
+    def lists(self, row: Transaction, amount: Decimal) -> bool:
+        """The payload lists ``row`` under its own identity or as a masked
+        copy of it, pending or posted."""
+        return row.content_hash in self.identities or any(
             core.masked_variant(listed, row.description or "")
             for listed in self.descriptions.get((row.date, amount), [])
         )
@@ -1385,12 +1561,13 @@ def _pending_may_take(
 ) -> bool:
     """An open import pending on ``account`` that the reconciler may pair with
     a posted row dated ``tx_date`` for ``amount`` (#282): the same amount,
-    dated within ``PENDING_MATCH_WINDOW_DAYS`` either way, and no longer listed
-    as pending by this payload. A pending the payload still lists is not
-    voided, so it takes no successor."""
+    dated within ``PENDING_MATCH_WINDOW_DAYS`` either way, and not listed by
+    this payload. A pending the payload lists, masked or not, has its own row
+    there: it stays open while that row is pending, and that row succeeds it
+    once posted."""
     window = timedelta(days=reconcile.PENDING_MATCH_WINDOW_DAYS)
-    identities = session.execute(
-        select(Transaction.content_hash)
+    pendings = session.execute(
+        select(Transaction)
         .join(Posting, Posting.transaction_id == Transaction.id)
         .where(
             Posting.account_id == account.id,
@@ -1403,7 +1580,7 @@ def _pending_may_take(
             Transaction.date <= tx_date + window,
         )
     ).scalars()
-    return any(identity not in listing.pending for identity in identities)
+    return any(not listing.lists(row, amount) for row in pendings)
 
 
 def _current_pending_hashes(

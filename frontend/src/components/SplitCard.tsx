@@ -7,7 +7,7 @@
 
 import type { ReactNode } from "react";
 import { formatMoney, moneySign, typographicMinus } from "../lib/money";
-import type { SplitCardData, SplitCardLine } from "../lib/splits";
+import type { LineChange, SplitCardData, SplitCardLine } from "../lib/splits";
 import { cn } from "../lib/utils";
 
 /** An amount with its sign: "+$6,250.00" in the success colour for money
@@ -21,7 +21,29 @@ function Signed({ value, currency, className }: { value: string; currency?: stri
   );
 }
 
+/** A tinted row: the line a recommended match's difference is on. */
+export const CHANGED_ROW = "-mx-2 rounded-md bg-warning-soft px-2 py-1";
+
+function ChangedLine({ line, change, currency }: { line: SplitCardLine; change: LineChange; currency?: string | null }) {
+  const money = (value: string) => typographicMinus(formatMoney(value, { currency, signDisplay: "always" }));
+  return (
+    <div className={CHANGED_ROW} data-testid="changed-line">
+      <div className="flex justify-between gap-4 font-medium">
+        <span className="min-w-0 break-words">{line.name}</span>
+        <Signed value={line.amount} currency={currency} />
+      </div>
+      <div className="flex justify-between gap-4 text-xs leading-4">
+        <span className="text-warning">
+          {change.scheduled === null ? "added line" : `difference ${money(change.difference)}`}
+        </span>
+        {change.scheduled !== null && <s className="text-muted-foreground">{money(change.scheduled)}</s>}
+      </div>
+    </div>
+  );
+}
+
 function Line({ line, currency, shares }: { line: SplitCardLine; currency?: string | null; shares: boolean }) {
+  if (line.change) return <ChangedLine line={line} change={line.change} currency={currency} />;
   const name = (
     <span className={cn("min-w-0 break-words", line.thisAccount && "flex items-center gap-2 font-medium")}>
       {line.name}
@@ -66,13 +88,24 @@ export function SplitCardBody({
   sub?: ReactNode;
   hint?: string;
 }) {
-  const grouped = card.groups.length > 1;
   return (
     <div className="flex flex-col gap-3.5">
       <div className="flex flex-col gap-0.5">
         <span className="font-semibold">{title ?? `Split into ${card.count} lines`}</span>
         {sub && <span className="text-xs leading-4 text-muted-foreground">{sub}</span>}
       </div>
+      <SplitCardGroups card={card} currency={currency} />
+      <SplitCardTotal label={card.totalLabel} value={card.total} currency={currency} />
+      {hint && <span className="-mt-1 text-xs leading-4 text-muted-foreground">{hint}</span>}
+    </div>
+  );
+}
+
+/** The lines under their groups. */
+export function SplitCardGroups({ card, currency }: { card: SplitCardData; currency?: string | null }) {
+  const grouped = card.groups.length > 1;
+  return (
+    <>
       {card.groups.map((group) => (
         <div key={group.key} className="flex flex-col gap-1">
           {grouped && (
@@ -88,11 +121,15 @@ export function SplitCardBody({
           ))}
         </div>
       ))}
-      <div className="flex justify-between gap-4 border-t border-border pt-2.5 font-semibold">
-        <span className="min-w-0">{card.totalLabel}</span>
-        <Signed value={card.total} currency={currency} />
-      </div>
-      {hint && <span className="-mt-1 text-xs leading-4 text-muted-foreground">{hint}</span>}
+    </>
+  );
+}
+
+export function SplitCardTotal({ label, value, currency }: { label: string; value: string; currency?: string | null }) {
+  return (
+    <div className="flex justify-between gap-4 border-t border-border pt-2.5 font-semibold">
+      <span className="min-w-0">{label}</span>
+      <Signed value={value} currency={currency} />
     </div>
   );
 }
