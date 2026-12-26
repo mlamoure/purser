@@ -79,9 +79,26 @@ export function chartDefaults(account: { type: string; closed_at?: string | null
 export const isHistory = (v: string | null | undefined): v is HistoryRange => HISTORY_RANGES.includes(v as HistoryRange);
 const isForecast = (v: string | null): v is ForecastRange => FORECAST_RANGES.includes(v as ForecastRange);
 
-/** The ranges the page's query string asks for (`history`, `forecast`), the
- * type's default where a value is absent or unknown. A closed account's
- * forecast is off whatever the address says. */
+const FORECAST_STORAGE_KEY = "purser-account-forecast";
+
+function rememberedForecast(): ForecastRange | null {
+  try {
+    const stored = window.localStorage.getItem(FORECAST_STORAGE_KEY);
+    return isForecast(stored) ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+export function rememberForecast(range: ForecastRange): void {
+  try {
+    window.localStorage.setItem(FORECAST_STORAGE_KEY, range);
+  } catch {
+    // Storage unavailable: the range still lives in the address.
+  }
+}
+
+/** A link overrides the last choice in this browser. Closed accounts never forecast. */
 export function readRanges(
   params: URLSearchParams,
   account: { type: string; closed_at?: string | null },
@@ -91,7 +108,7 @@ export function readRanges(
   const forecast = params.get("forecast");
   return {
     history: isHistory(history) ? history : defaults.history,
-    forecast: account.closed_at ? "off" : isForecast(forecast) ? forecast : defaults.forecast,
+    forecast: account.closed_at ? "off" : isForecast(forecast) ? forecast : rememberedForecast() ?? defaults.forecast,
   };
 }
 
@@ -104,7 +121,13 @@ export function writeRanges(
 ): URLSearchParams {
   const next = new URLSearchParams(params);
   const defaults = chartDefaults(account);
+  // Keep a link's explicit default when dropping it would change the forecast.
+  const stored = rememberedForecast();
   for (const key of ["history", "forecast"] as const) {
+    if (key === "forecast" && stored && stored !== ranges.forecast && !account.closed_at) {
+      next.set(key, ranges.forecast);
+      continue;
+    }
     if (ranges[key] === defaults[key]) next.delete(key);
     else next.set(key, ranges[key]);
   }

@@ -229,10 +229,12 @@ line says **Could dip to ... on ...**.
 
 Two ranges are chosen separately: **History** (1M, 3M, 6M, YTD, 1Y, 5Y,
 10Y, All; only the windows the account's history covers) is how far back to
-look and **Forecast** (Off, 30d, 90d, 1Y) how far ahead. Checking, savings, cash and credit-card accounts open at 3M and 30d;
-every other account opens at 1Y with the forecast off, and a closed account
-has no forecast. Both ranges are in the page's address (`?history=6m&forecast=90`),
-so a link can open an account with its forecast on: **View forecast** beside
+look and **Forecast** (Off, 30d, 90d, 1Y) how far ahead. Checking, savings, cash and
+credit-card accounts start at 3M and 30d. Other accounts start at 1Y with
+the forecast off. Once you choose a forecast range, this browser remembers
+it for all open accounts, including when you choose Off. Closed accounts
+never show a forecast. A range in the address (`?history=6m&forecast=90`)
+overrides your choice without changing it. For example, **View forecast** beside
 each account on the **Bills & income** page opens it at 30 days.
 
 The figures above the chart show the change over the history, the lowest

@@ -1,6 +1,6 @@
 import { act, cleanup as cleanupView, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { Route, Routes, useLocation } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { meQuery } from "../lib/me";
@@ -340,6 +340,8 @@ function SearchProbe() {
 }
 
 describe("AccountRegister Balance card ranges in the address (#1144)", () => {
+  afterEach(() => window.localStorage.clear());
+
   const routes = (account = accountOut({ id: "acct-1" })) =>
     mockApi({
       "GET /accounts/{account_id}": ok(account),
@@ -386,6 +388,25 @@ describe("AccountRegister Balance card ranges in the address (#1144)", () => {
     await user.click(within(screen.getByRole("group", { name: "History" })).getByRole("button", { name: "3M" }));
     await user.click(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "30d" }));
     expect(screen.getByTestId("search")).toHaveTextContent(/^\?status=expected$/);
+  });
+
+  it("remembers a forecast across accounts without saving a link's override", async () => {
+    routes();
+    const { user } = open("/accounts/acct-1");
+    await screen.findByRole("group", { name: "Forecast" });
+    await user.click(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "1Y" }));
+    cleanupView();
+
+    const linked = open("/accounts/acct-1?forecast=30");
+    await screen.findByRole("img", { name: /^Balance past 3 months/ });
+    await linked.user.click(within(screen.getByRole("group", { name: "History" })).getByRole("button", { name: "6M" }));
+    expect(screen.getByTestId("search")).toHaveTextContent("forecast=30");
+    cleanupView();
+
+    routes(accountOut({ id: "acct-2", type: "brokerage" }));
+    open("/accounts/acct-2");
+    await screen.findByRole("img", { name: /^Balance past year/ });
+    expect(lastQuery("/accounts/{account_id}/charts/balance")).toEqual({ history: "1y", forecast: 365 });
   });
 
   it("opens a non-cash account's forecast from a link, though off by default", async () => {

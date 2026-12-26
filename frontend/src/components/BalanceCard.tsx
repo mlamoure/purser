@@ -10,6 +10,7 @@ import {
   isHistory,
   marker,
   offeredOptions,
+  rememberForecast,
   type BalanceChartOut,
   type BalancePoint,
   type ChartRanges,
@@ -378,7 +379,10 @@ export function BalanceCard({
                     label="Forecast"
                     options={FORECAST_OPTIONS}
                     value={ranges.forecast}
-                    onChange={(next) => onRangesChange({ ...ranges, forecast: next })}
+                    onChange={(next) => {
+                      rememberForecast(next);
+                      onRangesChange({ ...ranges, forecast: next });
+                    }}
                   />
                 </div>
               )}

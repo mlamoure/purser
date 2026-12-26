@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { balanceChartOut } from "../test/fixtures";
-import { chartDefaults, chartPoints, invalidateBalanceChart, readRanges, writeRanges } from "./accountChart";
+import { chartDefaults, chartPoints, invalidateBalanceChart, readRanges, rememberForecast, writeRanges } from "./accountChart";
 
 const checking = { type: "checking", closed_at: null };
 const brokerage = { type: "brokerage", closed_at: null };
@@ -22,6 +22,16 @@ describe("chartDefaults (#1144)", () => {
 });
 
 describe("the ranges in the query string (#1144)", () => {
+  afterEach(() => window.localStorage.clear());
+
+  it("remembers Off and lets a link override the choice only on open accounts", () => {
+    rememberForecast("off");
+    expect(readRanges(new URLSearchParams(), checking).forecast).toBe("off");
+    expect(readRanges(new URLSearchParams("forecast=90"), checking).forecast).toBe("90");
+    rememberForecast("365");
+    expect(readRanges(new URLSearchParams(), { ...checking, closed_at: "2026-10-01" }).forecast).toBe("off");
+  });
+
   it("reads the defaults when absent or unknown", () => {
     expect(readRanges(new URLSearchParams(""), checking)).toEqual({ history: "3m", forecast: "30" });
     expect(readRanges(new URLSearchParams("history=2w&forecast=7"), brokerage)).toEqual({
