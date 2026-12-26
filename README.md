@@ -15,7 +15,9 @@
   ·
   <a href="#whats-inside">What's inside</a>
   ·
-  <a href="https://github.com/mlamoure/purser/issues">Questions and bugs</a>
+  <a href="https://discord.gg/4YnFWRaSvq">Discord</a>
+  ·
+  <a href="https://github.com/mlamoure/purser/issues">Bugs and ideas</a>
 </p>
 
 <p align="center">
@@ -149,8 +151,9 @@ with their own fees and bank coverage: see
 ## Help and licence
 
 Everything is documented at
-[mlamoure.github.io/purser](https://mlamoure.github.io/purser/). Questions,
-bugs and ideas are welcome in
+[mlamoure.github.io/purser](https://mlamoure.github.io/purser/). For questions
+and help, join the [Purser Discord](https://discord.gg/4YnFWRaSvq), where new
+releases are announced too. Bugs and ideas are welcome in
 [Issues](https://github.com/mlamoure/purser/issues); report security problems
 privately through the [Security tab](https://github.com/mlamoure/purser/security)
 ([security policy](.github/SECURITY.md)).

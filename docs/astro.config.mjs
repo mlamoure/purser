@@ -28,6 +28,7 @@ export default defineConfig({
       components: { Hero: './src/components/Hero.astro' },
       social: [
         { icon: 'github', label: 'Source on GitHub', href: 'https://github.com/mlamoure/purser' },
+        { icon: 'discord', label: 'Purser on Discord', href: 'https://discord.gg/4YnFWRaSvq' },
       ],
       plugins: [
         starlightOpenAPI([
