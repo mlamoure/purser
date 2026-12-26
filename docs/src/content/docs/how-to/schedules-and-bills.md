@@ -163,7 +163,8 @@ nothing changes on its own. Reset the instance to go back to the rule's
 estimate. Recording needs write scope and works on credit card
 payments only; a loan payment, or any other bill, is an ordinary override
 (below). Paying the exact statement amount also lets the schedule link the
-payment's bank rows (it vouches only for its exact amount).
+payment's bank rows, whatever its
+[amount match](#how-much-the-amount-may-differ) is.
 
 ## Card payments from the statement cycle
 
@@ -493,9 +494,10 @@ match. Waiting for your approval because matching is set to Recommend.", and
 switching back confirms those at the next matching pass. A match that is not
 certain always waits.
 
-Changing the setting decides the schedule's waiting cards again at once: one that
+Changing the setting decides the waiting cards of the schedule's planned
+occurrences again at once: one that
 now meets all three criteria is confirmed, and one they no longer support is
-withdrawn. After you confirm a card of an `exact` schedule with two confirmed
+withdrawn. An occurrence already entered keeps the setting it was entered with. After you confirm a card of an `exact` schedule with two confirmed
 matches, the card offers a tolerance: the smallest of 1, 2, 5, 10 or 25 % its
 last differences fit, or, for an estimated amount, any amount. Over REST it is `amount_match`,
 `within_amount`, `within_percent` and `match_days` on `POST /schedules` and
@@ -613,9 +615,10 @@ and `offer`), and `PATCH /schedules/{id}` with `add_payee_match_text` adds it.
 Agents get the same from `match` and `decide_suggestion`, and add it with
 `update_schedule`.
 
-Saving a new payee or new texts decides this schedule's waiting cards again at
-once, and withdraws those the criteria no longer support; a card you sent back to
-review stays. `payee_match` and `payee_match_texts` are on
+Saving a new payee or new texts decides the waiting cards of this schedule's
+planned occurrences again at once, and withdraws those the criteria no longer
+support; a card you sent back to review stays, and an occurrence already entered
+keeps the texts it was entered with. `payee_match` and `payee_match_texts` are on
 `POST /schedules` and `PATCH /schedules/{id}` (`"payee_match": "automatic"`
 clears the list). Agents pass them to `create_schedule` and `update_schedule`,
 and `list_schedules` shows them when they are set.
@@ -857,8 +860,9 @@ the original; positive timing variance means later. For a card payment, recordin
 a statement confirms only its amount. Unmatching preserves that evidence; reset
 explicitly hands it back to the rule.
 
-An estimate or an ambiguous candidate never resolves automatically. Accept or
-reject its match proposal, or explicitly match the occurrence to the correct
+An ambiguous candidate never resolves automatically. Neither does an
+estimate when the bank's text, amount or date does not meet the schedule's
+criteria. Accept or reject the match proposal, or explicitly match the occurrence to the correct
 posted transaction. The posted movement replaces its forecast contribution, so
 it is counted once. Pending-review proposals retain the existing per-account
 forecast treatment; rejecting them restores the expected contribution.

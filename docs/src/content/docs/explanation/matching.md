@@ -233,7 +233,7 @@ For each scheduled transaction the matcher looks at the bank transactions in the
 - **The bank's text agrees, but the amount or the date does not:** it is
   suggested, for you to confirm or reject.
 - **The amount and the date agree, but the text does not:** it is suggested,
-  with the question "Is this ...?". When the schedule takes any amount, only a
+  and the card says "The bank's text doesn't name it the same way." When the schedule takes any amount, only a
   bank transaction of exactly the scheduled amount is suggested this way.
 - **Anything else** is left alone. You can still pick it with **Find payment**.
 
@@ -280,8 +280,9 @@ place. The old one is free again, and nothing is remembered against it. Nor does
 it hold a bank transaction against another bill: if that bill's criteria are met
 and this one's are not, the suggestion goes and the other bill matches the bank
 transaction, or gets the suggestion when something else competes. When you
-change the schedule's payee or its criteria, its waiting suggestions are decided
-again at once. A suggestion you sent back to review, or put back by undoing a
+change the schedule's payee or its criteria, the waiting suggestions of its
+planned occurrences are decided again at once; one already entered keeps the
+criteria it was entered with. A suggestion you sent back to review, or put back by undoing a
 rejection, is yours and is never replaced; a snooze is not a decision.
 
 ### Rejecting and undoing

@@ -105,9 +105,8 @@ transfer keyword. A pair is covered when an instance of an **active**
 transfer schedule:
 
 - names the same two accounts, in the same direction;
-- has **exactly** the pair's amount — an estimated instance whose amount
-  differs from the bank's is not a signal; link those by name, by rule, or by
-  confirming;
+- has the pair's amount: **exactly**, or for an estimated instance any amount
+  its amount match allows (below);
 - is dated within the transfer window of **both** legs.
 
 The bank legs of a transfer often post a day or more apart, and the nightly

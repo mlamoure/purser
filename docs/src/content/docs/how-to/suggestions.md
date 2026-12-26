@@ -287,8 +287,8 @@ assignments together. Check the difference for each payment and use each
 bank transaction once. Confirm both only when you recognize both payments.
 If neither arrangement looks right, leave them for review.
 
-When the bank words the payee its own way, the card asks "Is this
-Example Streaming?". Once you confirm it, **Also match this bank text next
+When the bank words the payee its own way, the card says "The bank's text
+doesn't name it the same way." Once you confirm it, **Also match this bank text next
 time** adds that text to the schedule (see
 [Name the bank's text](../../how-to/schedules-and-bills/#name-the-banks-text)).
 
