@@ -18,19 +18,36 @@ from tests.conftest import today
 from tests.revision_rows import exact_revision
 
 
+def _near_term_date(start: date) -> date:
+    """The first date three or more days after ``start`` whose day every
+    month has (1 to 28)."""
+    day = start + timedelta(days=3)
+    while day.day > 28:
+        day += timedelta(days=1)
+    return day
+
+
 def _near_term_bymonthday() -> int:
     """A BYMONTHDAY whose next two monthly occurrences always fit the 60-day
     materialization horizon, and whose first one falls in the digest's
     seven-day bills window, regardless of the date the suite runs on.
 
-    Day of (today + 3), clamped to <= 28 so the day exists in every month.
-    The first occurrence lands in [today, today+3] (clamping day 29-31 down
-    to 28 moves it earlier, but never before today), so the second lands at
-    most ~34 days out — safely inside MATERIALIZE_HORIZON_DAYS=60. Hardcoded
-    days failed deterministically when run just after the rule day: the
-    first occurrence slid ~30 days out and the second past the horizon.
+    The first occurrence is three to six days ahead, so a test may move it one
+    or two days earlier and it is still to come: one due today is entered at
+    once. (Clamping day 29-31 down to 28 instead put it today to two days
+    ahead from the 26th to the 28th, and two tests failed on those dates.) The
+    second lands at most 37 days out, inside MATERIALIZE_HORIZON_DAYS=60.
     """
-    return min((today() + timedelta(days=3)).day, 28)
+    return _near_term_date(today()).day
+
+
+@pytest.mark.parametrize("year", [2027, 2028])  # a common and a leap year
+def test_the_near_term_date_is_three_to_six_days_ahead_on_every_date(year: int) -> None:
+    day = date(year, 1, 1)
+    while day.year == year:
+        first = _near_term_date(day)
+        assert 3 <= (first - day).days <= 6 and first.day <= 28, day
+        day += timedelta(days=1)
 
 
 def _monthly_charge_dates(today: date, count: int = 3) -> list[date]:

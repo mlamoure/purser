@@ -69,7 +69,9 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
         account_with_bank_transactions()
         cells = rows.nth(1).get_by_role("cell")
         day = datetime.strptime(cells.nth(0).inner_text().strip(), "%b %d, %Y").date()
-        bank_text = cells.nth(1).inner_text().split("\n")[0].strip()
+        # The payee alone: a description may follow it in the cell, and Purser
+        # looks for a text in the payee or in the description, not across both.
+        bank_text = cells.nth(1).evaluate("cell => cell.firstChild.textContent").strip()
 
         what_it_is.get_by_label("Payee").fill(PAYEE)
         what_it_is.get_by_label("Amount (negative = money out)").fill("-42.00")

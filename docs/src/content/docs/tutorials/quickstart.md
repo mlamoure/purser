@@ -19,13 +19,13 @@ Bank sync is optional. For live bank data, have your
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.8/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2026.12.9/docker-compose.yml
 docker compose pull
-docker run --rm ghcr.io/mlamoure/purser:v2026.12.8 keygen
+docker run --rm ghcr.io/mlamoure/purser:v2026.12.9 keygen
 ```
 
-The compose file belongs to the latest release, 2026.12.8, and names its image,
-`ghcr.io/mlamoure/purser:v2026.12.8` (linux/amd64 and linux/arm64). Every
+The compose file belongs to the latest release, 2026.12.9, and names its image,
+`ghcr.io/mlamoure/purser:v2026.12.9` (linux/amd64 and linux/arm64). Every
 release publishes its own at the same address under its tag (`vYYYY.M.PATCH`).
 The last command generates a key without starting the app or connecting
 to the database.
