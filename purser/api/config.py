@@ -289,9 +289,9 @@ class ConfigUpdate(BaseModel):
     oidc_client_id: str | None = None
     oidc_client_secret: str | None = None
     oidc_auto_provision: bool | None = None
-    price_provider: Literal["none", "tiingo", "eodhd"] | None = None
+    price_provider: Literal["none", "tiingo", "eodhd", "twelvedata"] | None = None
     # Asked for what the provider cannot answer (#686, decision 139).
-    price_fallback_provider: Literal["none", "tiingo", "eodhd"] | None = None
+    price_fallback_provider: Literal["none", "tiingo", "eodhd", "twelvedata"] | None = None
     price_fallback_api_key: str | None = None
     price_crypto_provider: Literal["none", "coinbase"] | None = Field(
         None,

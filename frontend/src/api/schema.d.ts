@@ -10738,9 +10738,9 @@ export interface components {
             /** Price Fallback Api Key */
             price_fallback_api_key?: string | null;
             /** Price Fallback Provider */
-            price_fallback_provider?: ("none" | "tiingo" | "eodhd") | null;
+            price_fallback_provider?: ("none" | "tiingo" | "eodhd" | "twelvedata") | null;
             /** Price Provider */
-            price_provider?: ("none" | "tiingo" | "eodhd") | null;
+            price_provider?: ("none" | "tiingo" | "eodhd" | "twelvedata") | null;
             /** Price Stale Days */
             price_stale_days?: number | null;
             /**
@@ -18408,7 +18408,7 @@ export interface components {
             /** Api Key */
             api_key?: string | null;
             /** Provider */
-            provider?: ("tiingo" | "eodhd" | "coinbase") | null;
+            provider?: ("tiingo" | "eodhd" | "twelvedata" | "coinbase") | null;
         };
         /** PriceTestOut */
         PriceTestOut: {

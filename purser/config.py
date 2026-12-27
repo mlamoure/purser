@@ -179,7 +179,7 @@ class Settings(BaseSettings):
     # frontend/dist-widgets when this dir has nothing to serve.
     widgets_dir: str = "/app/widgets"
     # Manually tracked holdings (#390, decision 89): the daily-close provider
-    # (`none`, `tiingo` or `eodhd`), a fallback asked for what it cannot
+    # (`none`, `tiingo`, `eodhd` or `twelvedata`), a fallback asked for what it cannot
     # answer (#686, decision 139; `none` by default), and how many days old
     # a close may be before a position is reported as priced on a stale
     # close. The providers' API keys are NOT env settings: they live only in

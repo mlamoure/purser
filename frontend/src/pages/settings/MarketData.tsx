@@ -58,6 +58,12 @@ const PROVIDERS: { value: Provider; label: string; help: string }[] = [
     help:
       "Exchanges worldwide (e.g. VOD.LSE, SHOP.TO) and US mutual funds. A free key allows 20 requests a day and one year of history; a paid plan lifts both. London prices are in pence.",
   },
+  {
+    value: "twelvedata",
+    label: "Twelve Data (end-of-day)",
+    help:
+      "US stocks, ETFs and mutual funds. A free key allows 8 requests a minute and 800 a day.",
+  },
 ];
 
 /** The provider's key field: write-only, so only whether one is set shows. */
@@ -104,6 +110,11 @@ const TERMS: Record<Exclude<Provider | CryptoProvider, "none">, { link: string; 
   eodhd: {
     link: "EODHD's terms",
     href: "https://eodhd.com/financial-apis/terms-conditions",
+    after: " apply.",
+  },
+  twelvedata: {
+    link: "Twelve Data's terms",
+    href: "https://twelvedata.com/terms",
     after: " apply.",
   },
   coinbase: {

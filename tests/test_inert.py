@@ -235,6 +235,9 @@ class TestEveryKind:
             lambda: providers.EodhdProvider("key", client=client).closes(
                 "EXMP", date(2026, 1, 1), date(2026, 1, 2)
             ),
+            lambda: providers.TwelveDataProvider("key", client=client).closes(
+                "EXMP", date(2026, 1, 1), date(2026, 1, 2)
+            ),
             lambda: ai_providers._request(
                 "GET", "https://ai.example.com/models", headers={}, timeout=1, client=client
             ),

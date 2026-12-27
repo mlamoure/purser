@@ -1942,7 +1942,7 @@ Constraints:
 ```sql
 price_answered_pkey PRIMARY KEY (symbol, source)
 price_answered_source_values CHECK (source = ANY (ARRAY['tiingo'::text, 'eodhd'::text,
-    'coinbase'::text]))
+    'coinbase'::text, 'twelvedata'::text]))
 price_answered_symbol_format CHECK (symbol ~ '^[A-Z0-9][A-Z0-9.-]{0,14}$'::text)
 ```
 
@@ -2211,7 +2211,7 @@ Constraints:
 security_prices_pkey PRIMARY KEY (symbol, price_date, source)
 security_prices_close_positive CHECK (close > 0::numeric)
 security_prices_source_values CHECK (source = ANY (ARRAY['manual'::text, 'tiingo'::text,
-    'eodhd'::text, 'coinbase'::text]))
+    'eodhd'::text, 'coinbase'::text, 'twelvedata'::text]))
 security_prices_symbol_format CHECK (symbol ~ '^[A-Z0-9][A-Z0-9.-]{0,14}$'::text)
 security_prices_total_return_factor_check CHECK (total_return_factor IS NULL OR total_return_factor
     > 0::numeric AND source <> 'manual'::text)

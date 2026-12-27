@@ -1462,7 +1462,7 @@ class PriceTestIn(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["tiingo", "eodhd", "coinbase"] | None = None
+    provider: Literal["tiingo", "eodhd", "twelvedata", "coinbase"] | None = None
     api_key: str | None = None
 
 
@@ -1497,7 +1497,7 @@ class SymbolSettingIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     skip_providers: bool = False
-    aliases: dict[Literal["tiingo", "eodhd", "coinbase"], str] = Field(
+    aliases: dict[Literal["tiingo", "eodhd", "twelvedata", "coinbase"], str] = Field(
         default_factory=dict,
         description="The symbol's ticker per provider. `coinbase` is the Coinbase pair of a "
         "crypto symbol and must be a USD pair (`BTC-USD`): a symbol recorded as `BITCOIN` "

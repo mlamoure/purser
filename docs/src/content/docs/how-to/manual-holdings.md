@@ -525,13 +525,19 @@ a price entered by hand is marked **manual price** (`manual_price`). The
 settings:
 
 - **Provider** (Stocks and funds): `none` (the default: no provider; enter
-  closes by hand), `tiingo` or `eodhd`, both end-of-day closes with a free
-  key from the provider's site. Tiingo covers US stocks, ETFs and mutual
+  closes by hand), `tiingo`, `eodhd` or `twelvedata`, all end-of-day closes
+  with a free key from the provider's site. Tiingo covers US stocks, ETFs and mutual
   funds; [Tiingo's pricing page](https://www.tiingo.com/about/pricing) says
   its free plan is for your own personal use only. EODHD covers exchanges
   worldwide (`VOD.LSE`, `SHOP.TO`) and US mutual funds; its free key allows
   20 requests a day and one year of history, and a paid plan lifts both;
   [EODHD's terms](https://eodhd.com/financial-apis/terms-conditions) apply.
+  Twelve Data covers US stocks, ETFs and mutual funds;
+  [Twelve Data's terms](https://twelvedata.com/terms) apply. Its free key
+  allows 8 requests a minute and 800 a day, and each symbol takes two
+  requests a day (one for the close, one for dividends and splits), so Purser
+  paces its requests and the first history of many symbols may fill over
+  more than one daily run: every symbol's latest closes come first.
   London (`.LSE`) closes are in pence. The provider sees ticker symbols
   only, never share counts, accounts or values.
 - **Provider** (Crypto): **Off** (`none`, the default) or **Coinbase**

@@ -12201,7 +12201,8 @@
                 "enum": [
                   "none",
                   "tiingo",
-                  "eodhd"
+                  "eodhd",
+                  "twelvedata"
                 ],
                 "type": "string"
               },
@@ -12217,7 +12218,8 @@
                 "enum": [
                   "none",
                   "tiingo",
-                  "eodhd"
+                  "eodhd",
+                  "twelvedata"
                 ],
                 "type": "string"
               },
@@ -32226,6 +32228,7 @@
                 "enum": [
                   "tiingo",
                   "eodhd",
+                  "twelvedata",
                   "coinbase"
                 ],
                 "type": "string"
@@ -42829,6 +42832,7 @@
               "enum": [
                 "tiingo",
                 "eodhd",
+                "twelvedata",
                 "coinbase"
               ]
             },

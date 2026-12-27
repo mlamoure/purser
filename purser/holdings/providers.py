@@ -1,8 +1,8 @@
 """Price providers (decision 89). A provider sees ticker symbols only — never
 quantities, accounts or values — and answers daily closes.
 
-Ships with what is implemented: ``tiingo`` and ``eodhd`` for securities
-(#686, decision 139), and ``coinbase`` for crypto symbols (#1211, decision
+Ships with what is implemented: ``tiingo``, ``eodhd`` and ``twelvedata`` for
+securities (#686, decision 139), and ``coinbase`` for crypto symbols (#1211, decision
 239): a symbol's type (``security_settings.kind``) decides which kind of
 provider is ever asked for it. Each takes a per-call ``ticker``: the
 symbol's alias for it (``security_settings``), else its own spelling of the
@@ -23,6 +23,7 @@ carrying the symbol and status code).
 import json
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
@@ -36,7 +37,8 @@ from purser.core import holdings as core
 
 TIINGO = "tiingo"
 EODHD = "eodhd"
-PROVIDERS = (TIINGO, EODHD)  # the securities providers
+TWELVEDATA = "twelvedata"
+PROVIDERS = (TIINGO, EODHD, TWELVEDATA)  # the securities providers
 COINBASE = "coinbase"
 CRYPTO_PROVIDERS = (COINBASE,)
 SECURITY = "security"
@@ -308,6 +310,219 @@ class EodhdProvider:
         if resp.status_code != 200:
             raise PriceFetchError(symbol, resp.status_code, "refused")
         return _rows(symbol, resp.status_code, resp.text, start, end, adjusted="adjusted_close")
+
+
+def _td_failure(symbol: str, code: int, message: str) -> PriceFetchError | None:
+    """A Twelve Data error as a fetch failure, or None when it only says the
+    window holds no rows. ``code`` is the HTTP status or the body's own
+    ``code``; ``message`` is read to tell the daily credit limit from the
+    per-minute one and is never kept."""
+    text = message.lower()
+    if code == 429:
+        reason = "daily limit reached" if "for the day" in text else "rate limited"
+        return PriceFetchError(symbol, 429, reason)
+    if code == 404:
+        return PriceFetchError(symbol, 404, "not found")
+    if code == 400 and "no data is available" in text:
+        return None
+    return PriceFetchError(symbol, code, "refused")
+
+
+def _td_level(raw: object) -> Decimal | None:
+    """A Twelve Data price (a JSON string, or a number) as a Decimal."""
+    if isinstance(raw, bool) or not isinstance(raw, str | int | Decimal):
+        return None
+    try:
+        value = Decimal(raw)
+    except InvalidOperation:
+        return None
+    return value if value.is_finite() else None
+
+
+def _td_by_day(rows: list[object]) -> dict[date, Decimal]:
+    out: dict[date, Decimal] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("datetime"), str):
+            continue
+        try:
+            day = date.fromisoformat(row["datetime"][:10])
+        except ValueError:
+            continue
+        level = _td_level(row.get("close"))
+        if level is not None:
+            out[day] = level
+    return out
+
+
+def _td_closes(raw: list[object], adjusted: list[object], start: date, end: date) -> Closes:
+    """Closes in [start, end] from the unadjusted series (the close stored),
+    with ``factors`` chained from the split- and dividend-adjusted series of
+    the same window (``chain_factors``), as ``_rows`` does for the other
+    providers."""
+    levels = _td_by_day(adjusted)
+    out = Closes()
+    chain: list[tuple[date, Decimal]] = []
+    for day, value in sorted(_td_by_day(raw).items()):
+        if not start <= day <= end:
+            continue
+        close = _close(value)
+        if close is None:
+            out.dropped += 1  # out of range: this row only
+            out.dropped_days.append(day)
+            continue
+        if close <= 0:
+            continue
+        out.append((day, close))
+        if day in levels:
+            chain.append((day, levels[day]))
+    out.factors = chain_factors(chain)
+    return out
+
+
+class TwelveDataProvider:
+    """Twelve Data end-of-day prices:
+    ``GET /time_series?symbol&interval=1day&start_date&end_date&adjust``.
+
+    Prices arrive as JSON strings, newest first. Its default series is split
+    adjusted, so two series are asked for each window (two credits): the
+    UNADJUSTED ``adjust=none`` closes are stored, for the reason
+    ``TiingoProvider`` states, and ``adjust=all`` (splits and dividends)
+    gives each day's total-return factor. ``end_date`` is exclusive for
+    daily rows, so a day later is asked. The key travels only in the
+    Authorization header.
+
+    The free plan allows 8 credits a minute and 800 a day: calls are paced
+    under the minute limit, leaving room for other users of the key (a
+    refusal waits for the next clock minute and tries again, up to
+    ``MINUTE_RETRIES`` times; a minute limit that outlasts them fails that
+    window only); the daily limit is reported once and every later call of
+    this instance fails the same way without asking, so the run stores what
+    it has and the windows not answered are asked again on the next run. The
+    day still open (today's UTC date) is never asked for: its bar is not a
+    close yet."""
+
+    name = TWELVEDATA
+    probe_symbol = "SPY"
+    base_url = "https://api.twelvedata.com/time_series"
+    TIMEOUT = 20.0
+    CALLS_PER_MINUTE = 6  # of the free plan's 8: the key may have other callers
+    MINUTE_RETRIES = 3
+    MAX_ROWS = 5000  # a request's rows; a longer window is asked in spans
+    RECENT_DAYS = 31  # the newest part of a window, asked before its history
+    SPAN_DAYS = 6500  # about 4,650 trading days, under MAX_ROWS
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        client: httpx.Client | None = None,
+        timeout: float = TIMEOUT,
+        pause: Callable[[float], None] = time.sleep,
+        now: Callable[[], float] = time.monotonic,
+        wall: Callable[[], float] = time.time,
+    ) -> None:
+        self._key = api_key
+        self._wall = wall
+        self._client = client
+        self._timeout = timeout
+        self._pause = pause
+        self._now = now
+        self._calls: deque[float] = deque()
+        self._refused: PriceFetchError | None = None  # the limit that ended this run's asking
+
+    def __repr__(self) -> str:  # never the key
+        return "TwelveDataProvider()"
+
+    @staticmethod
+    def ticker(symbol: str) -> str:
+        """Twelve Data spells a share class with a dot (BRK.B), as Purser."""
+        return symbol.upper()
+
+    def _pace(self) -> None:
+        while True:
+            now = self._now()
+            while self._calls and now - self._calls[0] >= 60:
+                self._calls.popleft()
+            if len(self._calls) < self.CALLS_PER_MINUTE:
+                self._calls.append(now)
+                return
+            self._pause(60 - (now - self._calls[0]) + 0.1)
+
+    def _series(self, symbol: str, name: str, start: date, end: date, adjust: str) -> list[object]:
+        """One series' ``values`` rows, [] when the window holds none."""
+        params = {
+            "symbol": name,
+            "interval": "1day",
+            "start_date": start.isoformat(),
+            "end_date": (end + timedelta(days=1)).isoformat(),
+            "adjust": adjust,
+            "outputsize": str(self.MAX_ROWS),
+        }
+        headers = {"Authorization": f"apikey {self._key}", "Accept": "application/json"}
+        for attempt in range(1 + self.MINUTE_RETRIES):
+            if self._refused is not None:
+                raise PriceFetchError(symbol, 429, self._refused.reason)
+            self._pace()
+            try:
+                if self._client is not None:
+                    resp = self._client.get(self.base_url, params=params, headers=headers)
+                else:
+                    with httpx.Client(timeout=self._timeout) as client:
+                        resp = client.get(self.base_url, params=params, headers=headers)
+            except httpx.HTTPError as exc:
+                raise PriceFetchError(symbol, None, type(exc).__name__) from None
+            try:
+                body = json.loads(resp.text, parse_float=Decimal)
+            except ValueError:
+                body = None
+            code = resp.status_code
+            message = ""
+            if isinstance(body, dict):
+                if isinstance(body.get("message"), str):
+                    message = body["message"]
+                if (
+                    code == 200
+                    and body.get("status") == "error"
+                    and isinstance(body.get("code"), int)
+                ):
+                    code = body["code"]  # an error the body reports under a 200
+            if code != 200:
+                failure = _td_failure(symbol, code, message)
+                if failure is None:
+                    return []
+                if failure.reason == "rate limited":
+                    if attempt < self.MINUTE_RETRIES:
+                        # The minute's credits are spent: Twelve Data counts by
+                        # clock minute, so wait into the next one.
+                        self._pause(61 - self._wall() % 60)
+                        continue
+                    raise failure  # this window only; the run goes on
+                # The daily limit: nothing more is asked of this instance.
+                if failure.status == 429:
+                    self._refused = failure
+                raise failure
+            if not isinstance(body, dict):
+                raise PriceFetchError(symbol, 200, "not JSON")
+            rows = body.get("values")
+            if not isinstance(rows, list):
+                raise PriceFetchError(symbol, 200, "unexpected response")
+            if len(rows) >= self.MAX_ROWS:
+                raise PriceFetchError(symbol, 200, "answer cut off")
+            return rows
+        raise AssertionError("unreachable")  # the last attempt returns or raises
+
+    def closes(self, symbol: str, start: date, end: date, *, ticker: str | None = None) -> Closes:
+        from purser import clock, inert
+
+        inert.refuse()  # a copy started inert calls out to no one (decision 200)
+        end = min(end, clock.utc_today() - timedelta(days=1))  # today's bar is still open
+        if start > end:
+            return Closes()
+        name = (ticker or self.ticker(symbol)).upper()
+        raw = self._series(symbol, name, start, end, "none")
+        if not raw:
+            return Closes()
+        return _td_closes(raw, self._series(symbol, name, start, end, "all"), start, end)
 
 
 def coinbase_pair(symbol: str, alias: str | None = None) -> str:

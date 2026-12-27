@@ -51,12 +51,14 @@ from purser.holdings.providers import (
     PROVIDERS,
     SECURITY,
     TIINGO,
+    TWELVEDATA,
     Closes,
     CoinbaseProvider,
     EodhdProvider,
     PriceFetchError,
     PriceProvider,
     TiingoProvider,
+    TwelveDataProvider,
     chain_factors,
     coinbase_pair,
 )
@@ -679,6 +681,8 @@ def make_provider(
         return TiingoProvider(key, client=client)
     if name == EODHD:
         return EodhdProvider(key, client=client)
+    if name == TWELVEDATA:
+        return TwelveDataProvider(key, client=client)
     raise ValueError(f"unknown price provider {name!r}")
 
 
@@ -1313,6 +1317,52 @@ def _split_for(provider: PriceProvider, windows: list[core.Range]) -> list[core.
     return out
 
 
+def _twelvedata_windows(windows: list[core.Range]) -> list[core.Range]:
+    """Twelve Data's free plan spends a few hundred credits a day, so a long
+    first backfill spans several runs. Each window is cut into its newest
+    ``RECENT_DAYS`` and its history, the history in spans a request can hold
+    (``SPAN_DAYS``), newest first: ``_newest_first`` asks every symbol's
+    newest part before any history, so the credits run out in history, never
+    in a recent close."""
+    recent_days = timedelta(days=TwelveDataProvider.RECENT_DAYS)
+    span = timedelta(days=TwelveDataProvider.SPAN_DAYS)
+    one = timedelta(days=1)
+    out: list[core.Range] = []
+    for start, end in windows:
+        recent = end - recent_days
+        if start >= recent:
+            out.append((start, end))
+            continue
+        out.append((recent, end))
+        high = recent - one
+        while start <= high:
+            low = max(start, high - span + one)
+            out.append((low, high))
+            high = low - one
+    return out
+
+
+_Plan = tuple[
+    str, list[core.Range], PriceProvider, PriceProvider | None, list[core.Range], list[core.Range]
+]
+
+
+def _newest_first(plans: list[_Plan]) -> list[_Plan]:
+    """Twelve Data plans split in two: each symbol's newest window (its
+    recent closes) for every symbol first, then the rest of their windows,
+    in the same order. Other providers' plans stay as they are."""
+    first: list[_Plan] = []
+    rest: list[_Plan] = []
+    for plan in plans:
+        symbol, windows, asked, fallback, done, history = plan
+        if asked.name == TWELVEDATA and len(windows) > 1:
+            first.append((symbol, windows[:1], asked, fallback, done, history))
+            rest.append((symbol, windows[1:], asked, fallback, done, history))
+        else:
+            first.append(plan)
+    return first + rest
+
+
 def continues(window: core.Range, answered: Iterable[core.Range]) -> bool:
     """Whether ``window`` picks up where an answered range left off (within
     ``OVERLAP``): its first close then follows a stored one, and the call
@@ -1358,6 +1408,10 @@ def _ask(
             if (ask_from, ask_to) != (start, end):
                 closes = _within(closes, start, end)
             answers.append(_Answer(start, end, closes, None))
+            # Windows are asked newest first: this one is answered for the
+            # older ones asked after it in this call, which then reach a week
+            # into it (``precedes``) so its first close gets its factor.
+            answered.append((start, end))
         except inert.InertError:
             raise  # an inert copy's refusal is no failed window (decision 200)
         except Exception as exc:  # isolation is per window (decision 89)
@@ -1693,16 +1747,7 @@ def run_fetch(
             # for what it fails, the ranges the fallback answered, and the
             # ranges the provider answered (a window continuing one is asked
             # with a week's overlap, #1344).
-            plans: list[
-                tuple[
-                    str,
-                    list[core.Range],
-                    PriceProvider,
-                    PriceProvider | None,
-                    list[core.Range],
-                    list[core.Range],
-                ]
-            ] = []
+            plans: list[_Plan] = []
             if provider is not None:
                 answered = _answered(session, provider.name, securities)
                 answered_fallback: dict[str, list[core.Range]] = {}
@@ -1711,10 +1756,13 @@ def run_fetch(
                     answered_fallback = _answered(session, fallback.name, securities)
                 for symbol in securities:
                     done = answered_fallback.get(symbol, [])
+                    windows = core.fetch_windows(needs[symbol], answered.get(symbol, []) + done)
+                    if provider.name == TWELVEDATA:
+                        windows = _twelvedata_windows(windows)
                     plans.append(
                         (
                             symbol,
-                            core.fetch_windows(needs[symbol], answered.get(symbol, []) + done),
+                            windows,
                             provider,
                             fallback,
                             done,
@@ -1730,6 +1778,7 @@ def run_fetch(
                     )
             session.rollback()  # read only: end the transaction before any provider call
 
+        plans = _newest_first(plans)
         for symbol, symbol_windows, asked, fallback, answered_by_fallback, history in plans:
             names = aliases.get(symbol, {})
             answers = _ask(
@@ -1737,6 +1786,11 @@ def run_fetch(
             )
             if not answers:
                 continue
+            if asked.name == TWELVEDATA:
+                # What this run just asked counts as answered for the same
+                # symbol's older windows, asked later: they reach a week into
+                # it, so its first close gets its factor (``precedes``).
+                history += [(a.start, a.end) for a in answers if a.failure is None]
             stores = [_Store(asked.name, answers, handed_off=fallback is not None)]
             if fallback is not None:
                 failed_windows = [(a.start, a.end) for a in answers if a.failure is not None]

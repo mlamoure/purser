@@ -618,6 +618,34 @@ describe("Settings, Market data (#390, #678)", () => {
       expect(termsLink("EODHD's terms")).not.toBeInTheDocument();
     });
 
+    it("offers Twelve Data as the provider: its terms, its limits and a key to save", async () => {
+      mockApi({
+        ...ROUTES,
+        "POST /prices/test": ok({ ok: true, provider: "twelvedata", status: null, reason: null }),
+      });
+      const { user } = renderMarketData();
+      const card = await stocks();
+      expect(termsLink("Twelve Data's terms")).not.toBeInTheDocument();
+
+      await user.selectOptions(card.getByLabelText("Provider"), "twelvedata");
+      const twelve = termsLink("Twelve Data's terms")!;
+      expect(twelve).toHaveAttribute("href", "https://twelvedata.com/terms");
+      expect(twelve).toHaveAttribute("target", "_blank");
+      expect(twelve.parentElement).toHaveTextContent("Twelve Data's terms apply.");
+      expect(card.getByText(/8 requests a minute and 800 a day/)).toBeInTheDocument();
+
+      await user.type(card.getByLabelText(/^API key/), "synthetic-td-key");
+      await user.click(card.getByRole("button", { name: "Save" }));
+      await waitFor(() =>
+        expect(apiMock.PUT).toHaveBeenCalledWith("/config", {
+          body: { price_provider: "twelvedata", price_stale_days: 7, price_api_key: "synthetic-td-key" },
+        }),
+      );
+      expect(apiMock.POST).toHaveBeenCalledWith("/prices/test", {
+        body: { provider: "twelvedata", api_key: "synthetic-td-key" },
+      });
+    });
+
     it("states Coinbase's terms only while Coinbase is chosen", async () => {
       mockApi(ROUTES);
       const { user } = renderMarketData();
