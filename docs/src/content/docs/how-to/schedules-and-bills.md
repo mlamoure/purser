@@ -290,6 +290,10 @@ occurrence's more-actions menu (**⋯**) offers **Enter**, **Override**, **Mark 
 
 ## See an account's forecast
 
+In the account register, open **Upcoming** and sort by date. The **Balance**
+column shows the projected balance after each transaction, with the last
+row of each day matching the forecast for that day.
+
 The **Bills & income** page lists the rules; what they do to a balance is
 drawn on each account's page. **View forecast** beside an account's group
 opens that account with its forecast on for the next 30 days: in its

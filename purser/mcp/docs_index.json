@@ -2588,7 +2588,7 @@
     {
      "anchor": "see-an-accounts-forecast",
      "heading": "See an account's forecast",
-     "text": "The Bills & income page lists the rules; what they do to a balance is drawn on each account's page. View forecast beside an account's group opens that account with its forecast on for the next 30 days: in its Balance card the history is the solid line up to Today and the forecast the dashed line after it, one step for each day a scheduled transaction lands. Choose how far back ( History ) and how far ahead ( Forecast : Off, 30d, 90d, 1Y) separately; selecting a day ahead opens that day's expected rows in the register, where each can be overridden, marked paid or skipped. Forecasting explains the ranges and their defaults."
+     "text": "In the account register, open Upcoming and sort by date. The Balance column shows the projected balance after each transaction, with the last row of each day matching the forecast for that day. The Bills & income page lists the rules; what they do to a balance is drawn on each account's page. View forecast beside an account's group opens that account with its forecast on for the next 30 days: in its Balance card the history is the solid line up to Today and the forecast the dashed line after it, one step for each day a scheduled transaction lands. Choose how far back ( History ) and how far ahead ( Forecast : Off, 30d, 90d, 1Y) separately; selecting a day ahead opens that day's expected rows in the register, where each can be overridden, marked paid or skipped. Forecasting explains the ranges and their defaults."
     },
     {
      "anchor": "expected-instances-and-matching",

@@ -18,6 +18,7 @@ import { Segmented } from "../components/Segmented";
 import { SearchHelp } from "../components/SearchHelp";
 import PositionsPanel from "./Positions";
 import { AssetPanel } from "../components/AssetPanel";
+import { useUpcomingBalances } from "../lib/upcomingBalances";
 import { BalanceCard } from "../components/BalanceCard";
 import { EquityCard } from "../components/EquityCard";
 import { AccountHoldings, useHoldingsView } from "../components/HoldingsTable";
@@ -226,6 +227,12 @@ function AccountPage() {
     },
     enabled: !!accountId,
   });
+  const upcomingBalances = useUpcomingBalances(
+    accountId!,
+    view === "upcoming" && account.data && !account.data.closed_at && !page.isPlaceholderData
+      ? page.data?.items : undefined,
+    order,
+  );
   // The page's "of N": the same filters, counted, read beside the rows so
   // they never wait for it (#1434).
   const registerTotal = useQuery({
@@ -737,6 +744,7 @@ function AccountPage() {
             {(data) => (
               <RegisterTable
                 items={linkedRow ? [linkedRow, ...data.items] : data.items}
+                upcomingBalances={upcomingBalances}
                 showClearing={!!figures}
                 accountPath={account.data?.path ?? ""}
                 registerAccountId={accountId}

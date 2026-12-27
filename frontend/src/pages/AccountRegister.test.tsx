@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { meQuery } from "../lib/me";
-import { accountOut, allocationHistoryOut, allocationOut, taxSalesOut, taxSummaryOut, taxUnsoldOut, linkPreview, transferCandidate, balanceChartRoute, holdingsSummaryOut, mergeOut, performanceOut, portfolioOut, priceStatusOut, splitEntriesOut } from "../test/fixtures";
+import { accountOut, allocationHistoryOut, allocationOut, taxSalesOut, taxSummaryOut, taxUnsoldOut, linkPreview, transferCandidate, balanceChartOut, chartEvent, balanceChartRoute, holdingsSummaryOut, mergeOut, performanceOut, portfolioOut, priceStatusOut, splitEntriesOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import AccountRegister, { RegisterRow } from "./AccountRegister";
 import { savedCandidates } from "../components/register/AddTransaction";
@@ -2593,6 +2593,65 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     // A waiting split entry is tagged by its own state.
     const split = document.getElementById("transaction-tx-split")!;
     expect(within(split).getByText("waiting for its bank row")).toHaveTextContent(/matches it to the entry/);
+  });
+
+  it("shows the forecast after each Upcoming row in display order through day 365", async () => {
+    const rows = [
+      row({ id: "rent", payee: "Rent", amount: "-250", date: "2026-11-04" }),
+      row({ id: "pay", payee: "Payroll", amount: "400", date: "2026-11-04" }),
+      row({ id: "phone", payee: "Phone", amount: "-20", date: "2027-11-03" }),
+    ];
+    const forecast = balanceChartOut({
+      forecast: [
+        { date: "2026-11-03", value: "200" },
+        { date: "2026-11-04", value: "350", events: [
+          chartEvent("Payroll", "400", { transaction_id: "pay" }),
+          chartEvent("Rent", "-250", { transaction_id: "rent", basis: "last" }),
+        ] },
+        { date: "2027-11-03", value: "330", events: [chartEvent("Phone", "-20", { transaction_id: "phone" })] },
+      ],
+      over: { forecast: 365 },
+    });
+    register(FED, rows, "/accounts/a-1?status=upcoming&sort=date&direction=asc", {
+      "GET /accounts/{account_id}/charts/balance": (init) =>
+        init.params?.query?.forecast === 365 ? { data: forecast, status: 200 } : balanceChartRoute(init),
+    });
+    const balance = async (name: RegExp, value: string) =>
+      within(await screen.findByRole("row", { name })).findByText(value);
+    expect(await balance(/Rent/, "-$50.00")).toHaveClass("text-destructive");
+    expect(await balance(/Payroll/, "$350.00")).toBeInTheDocument();
+    expect(await balance(/Phone/, "$330.00")).toBeInTheDocument();
+  });
+
+  it("includes same-day rows outside the current page and uses ledger signs for debt", async () => {
+    const first = row({ id: "rent", payee: "Rent", amount: "-100" });
+    const second = row({ id: "phone", payee: "Phone", amount: "-20" });
+    const chart = balanceChartOut({
+      forecast: [
+        { date: "2026-11-03", value: "200" },
+        { date: first.date, value: "320", events: [
+          chartEvent("Rent", "-100", { transaction_id: first.id }),
+          chartEvent("Phone", "-20", { transaction_id: second.id }),
+        ] },
+      ],
+      over: { owed: true, forecast: 365 },
+    });
+    register(accountOut({ type: "credit_card" }), [first], "/accounts/a-1?status=upcoming", {
+      "GET /transactions": (init) => ({
+        data: { items: init.params?.query?.start === first.date ? [first, second] : [first], total: 2 },
+        status: 200,
+      }),
+      "GET /accounts/{account_id}/charts/balance": (init) =>
+        init.params?.query?.forecast === 365 ? { data: chart, status: 200 } : balanceChartRoute(init),
+    });
+    const rent = await screen.findByRole("row", { name: /Rent/ });
+    expect(await within(rent).findByText("-$300.00")).toBeInTheDocument();
+  });
+
+  it("leaves empty Upcoming without a balance column", async () => {
+    register(FED, [], "/accounts/a-1?status=upcoming");
+    expect(await screen.findByText("Nothing is planned on this account.")).toBeInTheDocument();
+    expect(screen.queryByRole("columnheader", { name: "Balance" })).toBeNull();
   });
 
   it("keeps each row's actions in Upcoming", async () => {

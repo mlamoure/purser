@@ -16,7 +16,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
 import { api, errorDetail } from "../../lib/api";
 import { categorizeStatusQuery } from "../../lib/categorize";
-import { formatMoney } from "../../lib/money";
+import { formatMoney, moneySign } from "../../lib/money";
 import { accountNamesQuery } from "../../lib/names";
 import type { SortKey, SortOrder } from "../../lib/registerSort";
 import { cn } from "../../lib/utils";
@@ -81,6 +81,7 @@ function SortTh({
 
 export function RegisterTable({
   items,
+  upcomingBalances,
   accountPath,
   registerAccountId,
   agentFilters,
@@ -95,6 +96,7 @@ export function RegisterTable({
   sorting,
 }: {
   items: TransactionOut[];
+  upcomingBalances?: ReadonlyMap<string, string>;
   /** The register's account: rows are seen from it and the fifth column is
    * the running balance. Omitted, the rows come from every account: each is
    * seen from its own `account_path` and the fifth column names that
@@ -219,6 +221,7 @@ export function RegisterTable({
       <tbody className={cn("transition-opacity", sorting?.loading && "opacity-50")}>
         {items.map((raw) => {
           const t = prepare ? prepare(raw) : raw;
+          const projected = upcomingBalances?.get(t.id);
           const seenFrom = accountPath ?? t.account_path ?? "";
           const account = acrossAccounts ? accountByPath.get(seenFrom) : undefined;
           return (
@@ -259,6 +262,10 @@ export function RegisterTable({
                       {account.name}
                     </Link>
                   ) : null
+                ) : inDateOrder && projected != null ? (
+                  <span className={moneySign(projected) < 0 ? "text-destructive" : undefined}>
+                    {formatMoney(projected, { currency })}
+                  </span>
                 ) : inDateOrder && t.balance != null ? (
                   // A row with no running balance (an expected row, a hand
                   // entry waiting for its bank row) shows no figure.
