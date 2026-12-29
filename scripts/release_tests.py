@@ -42,9 +42,16 @@ WORKFLOW = ".github/workflows/container-release.yml"
 GROUPS = 8
 RUNNERS = {"amd64": "ubuntu-24.04", "arm64": "ubuntu-24.04-arm"}
 REPEATS = 3
+# One worker per CPU of a runner, each with its own Postgres. The tests of a
+# re-test's repeats run one at a time instead.
+WORKERS = 4
 DEFAULT_WEIGHT = 5.0
 TEST_FILE = re.compile(r"tests/(?:.+/)?test_\w+\.py")
-DOCUMENTATION = re.compile(r"docs/.+|[A-Z_]+\.md")
+# The search index is generated from the docs pages (CI fails when it is not),
+# so every change to a page changes it too.
+DOCS_INDEX = "purser/mcp/docs_index.json"
+DOCUMENTATION = re.compile(rf"docs/.+|[A-Z_]+\.md|{re.escape(DOCS_INDEX)}")
+READS_DOCS_INDEX = re.compile(r"docs_index|docsearch|search_docs")
 
 
 class NoRetest(Exception):
@@ -82,6 +89,8 @@ def affected(changed: Iterable[str], sources: Mapping[str, str]) -> set[str]:
     found = {c for c in changed if c in sources}
     if any(DOCUMENTATION.fullmatch(c) for c in changed):
         found |= {f for f, text in sources.items() if "docs/" in text or ".md" in text}
+    if DOCS_INDEX in changed:
+        found |= {f for f, text in sources.items() if READS_DOCS_INDEX.search(text)}
     while True:
         stems = "|".join(sorted(re.escape(Path(f).stem) for f in found))
         if not stems:
@@ -231,7 +240,8 @@ def run() -> int:
     repeat = [n for n in job["repeat"] if n not in changed]
     if changed:
         repeat += _existing(changed)
-    for arguments in [job["files"]] + [repeat] * REPEATS:
+    parallel = ["-n", str(WORKERS), "--dist", "worksteal", *job["files"]] if job["files"] else []
+    for arguments in [parallel] + [repeat] * REPEATS:
         if arguments:
             code, names = _pytest(arguments)
             codes.append(code)

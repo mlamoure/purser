@@ -77,6 +77,13 @@ def test_changed_documentation_runs_the_tests_that_read_it() -> None:
     assert [j["files"] for j in jobs] == [["tests/test_d.py"]] * 2
 
 
+def test_the_generated_docs_index_is_documentation() -> None:
+    sources = {**SOURCES, "tests/test_e.py": "from purser.mcp import docsearch"}
+    changes = [("M", "docs/src/page.md"), ("M", "purser/mcp/docs_index.json")]
+    jobs = release_tests.retest(changes, _results(), BASE, sources)
+    assert [j["files"] for j in jobs] == [["tests/test_d.py", "tests/test_e.py"]] * 2
+
+
 @pytest.mark.parametrize("result", [None, {"complete": False, "failed": ["tests/test_c.py::x"]}])
 def test_a_group_that_did_not_finish_runs_whole(result: dict[str, Any] | None) -> None:
     results: dict[tuple[str, str], Any] = _results()
@@ -105,7 +112,6 @@ def test_nothing_runs_again_when_no_backend_test_failed() -> None:
         ("M", "tests/fixtures/register_default_answer.json"),
         ("M", "scripts/release_tests.py"),
         ("M", ".github/workflows/container-release.yml"),
-        ("M", "purser/mcp/docs_index.json"),
         ("D", "tests/test_a.py"),
     ],
 )
@@ -193,3 +199,13 @@ def test_a_run_that_stopped_early_is_not_complete(
         monkeypatch, tmp_path, {"files": ["tests/test_a.py"], "repeat": []}, (2, [])
     )
     assert code == 2 and not result["complete"]
+
+
+def test_the_files_run_in_parallel_and_the_repeats_one_at_a_time(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    node = "tests/test_b.py::test_y"
+    job = {"files": ["tests/test_a.py"], "repeat": [node]}
+    _, calls, _ = _run(monkeypatch, tmp_path, job, *[(0, [])] * 4)
+    parallel = ["-n", str(release_tests.WORKERS), "--dist", "worksteal", "tests/test_a.py"]
+    assert calls == [parallel, [node], [node], [node]]
