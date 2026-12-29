@@ -3,7 +3,7 @@ title: API-first design
 description: One public API for the Purser apps and your AI agent, with calculations done on the server.
 ---
 
-Purser is self-hosted personal finance software, built to work safely with
+Purser is personal finance software you host yourself, built to work safely with
 your own AI agent. Its apps are full clients: you can run your finances from
 the web app alone, with no agent connected. Your agent is a second way in,
 over MCP or REST. The apps use the same public API an agent does, and every

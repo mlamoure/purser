@@ -15,7 +15,7 @@
     {
      "anchor": "",
      "heading": "",
-     "text": "Purser is self-hosted personal finance software, built to work safely with your own AI agent. Its apps are full clients: you can run your finances from the web app alone, with no agent connected. Your agent is a second way in, over MCP or REST. The apps use the same public API an agent does, and every operation requires the corresponding scope; a normal agent token cannot manage tokens or configuration. Purser stores records, performs financial calculations and supplies tools and context to an external agent. It is not an AI and requires no AI subscription. Optional model integrations are described below. An agent's present link opens selected records in full detail for a signed-in person, without including those records in the tool response."
+     "text": "Purser is personal finance software you host yourself, built to work safely with your own AI agent. Its apps are full clients: you can run your finances from the web app alone, with no agent connected. Your agent is a second way in, over MCP or REST. The apps use the same public API an agent does, and every operation requires the corresponding scope; a normal agent token cannot manage tokens or configuration. Purser stores records, performs financial calculations and supplies tools and context to an external agent. It is not an AI and requires no AI subscription. Optional model integrations are described below. An agent's present link opens selected records in full detail for a signed-in person, without including those records in the tool response."
     },
     {
      "anchor": "computation-server-side-judgment-client-side",
