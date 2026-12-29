@@ -84,22 +84,24 @@ def full(files: Iterable[str], weights: Mapping[str, float]) -> list[dict[str, A
 
 def affected(changed: Iterable[str], sources: Mapping[str, str]) -> set[str]:
     """The changed test files, the test files that import one of them (at any
-    distance), and, when documentation changed, those that read it."""
+    distance), and, when documentation changed, those that read it. A file that
+    only shares a helper with a reader of the documentation is not affected."""
     changed = list(changed)
-    found = {c for c in changed if c in sources}
+    readers: set[str] = set()
     if any(DOCUMENTATION.fullmatch(c) for c in changed):
-        found |= {f for f, text in sources.items() if "docs/" in text or ".md" in text}
+        readers |= {f for f, text in sources.items() if "docs/" in text or ".md" in text}
+        readers |= {f for f, text in sources.items() if '"docs"' in text}
     if DOCS_INDEX in changed:
-        found |= {f for f, text in sources.items() if READS_DOCS_INDEX.search(text)}
-    while True:
+        readers |= {f for f, text in sources.items() if READS_DOCS_INDEX.search(text)}
+    found = {c for c in changed if c in sources}
+    while found:
         stems = "|".join(sorted(re.escape(Path(f).stem) for f in found))
-        if not stems:
-            return found
         uses = re.compile(rf"\b(?:{stems})\b")
         more = {f for f, text in sources.items() if f not in found and uses.search(text)}
         if not more:
-            return found
+            break
         found |= more
+    return found | readers
 
 
 def retest(

@@ -77,6 +77,15 @@ def test_changed_documentation_runs_the_tests_that_read_it() -> None:
     assert [j["files"] for j in jobs] == [["tests/test_d.py"]] * 2
 
 
+def test_a_file_that_shares_a_helper_with_a_docs_reader_does_not_run() -> None:
+    sources = {
+        "tests/test_reader.py": 'PAGE = "docs/src/page.md"',
+        "tests/test_neighbour.py": "from tests.test_reader import helper",
+    }
+    assert release_tests.affected(["docs/src/page.md"], sources) == {"tests/test_reader.py"}
+    assert release_tests.affected(["tests/test_reader.py"], sources) == set(sources)
+
+
 def test_the_generated_docs_index_is_documentation() -> None:
     sources = {**SOURCES, "tests/test_e.py": "from purser.mcp import docsearch"}
     changes = [("M", "docs/src/page.md"), ("M", "purser/mcp/docs_index.json")]
