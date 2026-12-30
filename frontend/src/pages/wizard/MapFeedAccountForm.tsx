@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { Loader2 } from "lucide-react";
 import type { components } from "../../api/schema";
 import { Button, ErrorText, Input, Label } from "../../components/ui";
 import { api, errorDetail } from "../../lib/api";
@@ -356,12 +357,19 @@ export function MapFeedAccountForm({
       </p>
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy || !ready}>
-          Map account
+          {busy && <Loader2 className="mr-1 size-4 animate-spin" aria-hidden />}
+          {busy ? "Mapping…" : "Map account"}
         </Button>
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
       </div>
+      {busy && (
+        <p role="status" className="text-xs text-muted-foreground">
+          Importing this account&apos;s transactions and matching transfers. This can take a while
+          on a ledger with a long history.
+        </p>
+      )}
       <ErrorText>{error}</ErrorText>
     </form>
   );

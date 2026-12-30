@@ -561,22 +561,43 @@ def lock_transfer_accounts(
         raise ledger_service.RowBusy("a transfer account is held by another writer")
 
 
+def _plain_shape_clause() -> ColumnElement[bool]:
+    """SQL test of what ``is_transfer_shaped`` needs before it looks at the
+    accounts: not a split, exactly two postings, neither on a virtual account,
+    and amounts that cancel. Never rejects a row the exact check accepts.
+    Correlated with the enclosing query's ``transactions``."""
+    own = Posting.transaction_id == Transaction.id
+    count = select(func.count()).where(own).correlate(Transaction).scalar_subquery()
+    total = select(func.sum(Posting.amount)).where(own).correlate(Transaction).scalar_subquery()
+    virtual = (
+        select(Posting.id)
+        .join(Account, Account.id == Posting.account_id)
+        .where(own, Account.is_virtual.is_(True))
+        .correlate(Transaction)
+        .exists()
+    )
+    return (Transaction.split_account_id.is_(None)) & (count == 2) & (total == 0) & ~virtual
+
+
 def _open_transfer_legs(
     session: Session,
     *,
     account_id: uuid.UUID | None = None,
     among: Collection[uuid.UUID] | None = None,
+    entered_only: bool = False,
 ) -> list[_OpenLeg]:
     """Legs of live chain-head transfers that no voided import backs yet —
     of every transfer, or only of those with a leg on ``account_id`` (one
     conversion's absorb target, #386 review: not the whole ledger's), or
-    only of the transfers ``among`` names (a narrowed plan's).
+    only of the transfers ``among`` names (a narrowed plan's), or only of
+    the entered transfers (``entry_terms``) when ``entered_only``.
 
-    Loads live chain-head transactions and filters to the PLAIN transfer
-    shape (two real legs that cancel, no virtual) in Python — transfers are a
-    small slice of the ledger, and this keeps it to two queries for the whole
-    phase. A split loan payment is never an absorb target: its unequal legs
-    were both claimed from bank rows when it was confirmed.
+    Loads the live chain-head transactions the PLAIN transfer shape can fit
+    (``_plain_shape_clause``, a superset test in SQL: a ledger is mostly
+    one-sided rows) and filters to the exact shape in Python, which keeps it
+    to two queries for the whole phase. A split loan payment is never an
+    absorb target: its unequal legs were both claimed from bank rows when it
+    was confirmed.
     """
     rows = list(
         session.execute(
@@ -591,6 +612,8 @@ def _open_transfer_legs(
                 Transaction.superseded_by.is_(None),
                 bank_lineage.chain_head_clause(),
                 ~matching.trade_cash_clause(),
+                _plain_shape_clause(),
+                *((Transaction.entry_terms.is_not(None),) if entered_only else ()),
                 *(
                     ()
                     if account_id is None
@@ -2589,6 +2612,36 @@ class _TransferSignals:
         return frozenset((out_leg.account_id, in_leg.account_id)) in self._scheduled
 
 
+def _sync_amounts(session: Session, since: date_type) -> set[Decimal]:
+    """The absolute amounts ``sync_candidate_suggestions`` needs the pairs
+    of: ``candidate_amounts`` of the pairs whose newer leg is dated ``since``
+    or later (as the register's lookback reads them), plus those of every row
+    of an open card's correction chains, so a card that aged past the window
+    is still read as a candidate and not withdrawn. ``candidate_pairs(
+    amounts=...)`` yields exactly the whole history's pairs of those amounts
+    (#1431). A date bound on the pool would not: the pairing is greedy, so an
+    older row can take a newer row's partner."""
+    amounts = candidate_amounts(session, since=since)
+    drafts = session.scalars(
+        select(Suggestion.draft).where(
+            Suggestion.kind == suggestions_service.KIND_TRANSFER_PAIR,
+            Suggestion.status == suggestions_service.STATUS_OPEN,
+        )
+    ).all()
+    ids = {uuid.UUID(str(d[key])) for d in drafts for key in ("outgoing_id", "incoming_id")}
+    if ids:
+        chain = ids.union(*bank_lineage.correction_chains(session, ids).values())
+        amounts |= {
+            Decimal(a)
+            for a in session.scalars(
+                _live_real_postings(func.abs(Posting.amount))
+                .where(Posting.transaction_id.in_(chain))
+                .distinct()
+            )
+        }
+    return amounts
+
+
 def sync_candidate_suggestions(
     session: Session, *, actor_token_id: uuid.UUID | None = None
 ) -> dict[str, int]:
@@ -2624,7 +2677,10 @@ def sync_candidate_suggestions(
       to that merchant's card. The register's candidate list is unchanged."""
     stats = {"transfer_pair_cards_created": 0, "transfer_pair_cards_withdrawn": 0}
     cutoff = clock.ledger_today() - timedelta(days=suggestions_service.TRANSFER_PAIR_LOOKBACK_DAYS)
-    candidates = candidate_pairs(session)
+    candidates = candidate_pairs(
+        session,
+        amounts=_sync_amounts(session, cutoff),
+    )
     # A hand-made transfer no bank row backs waits for nothing the bank will
     # re-send: it is as settled a side as a posted row (decision 223).
     unposted = [
@@ -2657,9 +2713,7 @@ def sync_candidate_suggestions(
     # of them alone would leave the other counted beside the transfer, so
     # it is left out whenever the other row is there, the pair carded or
     # rejected (a rejection answers both rows).
-    entered_legs = [
-        leg for leg in _open_transfer_legs(session) if leg.transfer.entry_terms is not None
-    ]
+    entered_legs = _open_transfer_legs(session, entered_only=True)
     if entered_legs:
         posted = [
             (pair, outgoing, incoming)

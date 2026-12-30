@@ -73,6 +73,22 @@ describe("mapFeedAccount", () => {
 });
 
 describe("MapFeedAccountForm", () => {
+  it("says it is working while the mapping request runs", async () => {
+    mockApi({ "GET /accounts": ok([]) });
+    let finish = () => {};
+    const onMap = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)));
+    const { user } = renderWithProviders(
+      <MapFeedAccountForm account={card} onMap={onMap} onCancel={vi.fn()} />,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Map account" }));
+    expect(screen.getByRole("button", { name: "Mapping…" })).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("matching transfers");
+
+    finish();
+    await waitFor(() => expect(screen.queryByRole("status")).toBeNull());
+  });
+
   it("creates a new account; the path follows the type until edited", async () => {
     mockApi({ "GET /accounts": ok([]) });
     const onMap = vi.fn(async () => {});
