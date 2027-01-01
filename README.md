@@ -153,6 +153,23 @@ SimpleFIN Bridge today, with Plaid coming soon. These are separate services
 with their own fees and bank coverage: see
 [Bank sync providers](https://mlamoure.github.io/purser/how-to/bank-sync-providers/).
 
+## Contributing
+
+Pull requests, bug reports and ideas are all welcome.
+
+Purser is developed in a private repository and published here one release at
+a time, so a pull request isn't merged with GitHub's button. It is reviewed,
+applied there, and closed here when the release that carries it is out. The
+release notes credit you.
+
+By opening a pull request you agree that:
+
+- the contribution is your own work, or you have the right to submit it;
+- you keep its copyright, and it is licensed under Purser's licence, the
+  [PolyForm Noncommercial License 1.0.0](LICENSE);
+- Mike Lamoureux may also license it on other terms as part of Purser, for
+  example to give someone permission for commercial use.
+
 ## Help and licence
 
 Everything is documented at
@@ -162,11 +179,6 @@ releases are announced too. Bugs and ideas are welcome in
 [Issues](https://github.com/mlamoure/purser/issues); report security problems
 privately through the [Security tab](https://github.com/mlamoure/purser/security)
 ([security policy](.github/SECURITY.md)).
-
-Bug reports and ideas help the most today. Code contributions will open once
-contribution terms are published. Until then, a pull request is read as a
-proposal: it isn't merged, but what it proposes may be built here, with credit
-to you in the release notes.
 
 Purser is free to self-host for personal and household finances under the
 [PolyForm Noncommercial License 1.0.0](LICENSE), from v2026.12.2; earlier
