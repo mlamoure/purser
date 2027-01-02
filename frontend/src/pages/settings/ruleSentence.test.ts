@@ -41,10 +41,10 @@ describe("rules as sentences (#541)", () => {
     expect(predicateWords("every row", name)).toBe("Every transaction");
   });
 
-  it("reads transfer and rename actions", () => {
+  it("reads transfer actions and targets deleted since", () => {
     expect(actionWords("-> [assets.savings]", name)).toBe("transfer to Savings");
     expect(actionWords("-> a deleted category", name)).toBe("a deleted category");
-    expect(actionWords('-> payee "Acme Gym"', name)).toBe('rename the payee to "Acme Gym"');
+    expect(actionWords("-> a deleted tag", name)).toBe("add a deleted tag");
     expect(actionWords("link assets.checking <-> liabilities.card", name)).toBe(
       "link transfers between Checking and Rewards Card",
     );

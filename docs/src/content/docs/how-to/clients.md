@@ -1,6 +1,6 @@
 ---
 title: Choose a Purser app
-description: Use Purser in your browser, install Purser for Linux and connect it to your server, or try the Purser for Mac beta.
+description: Use Purser in your browser, or install Purser for Linux or Purser for Mac and connect it to your server.
 ---
 
 Start in your browser to [set up Purser](../../tutorials/quickstart/).
@@ -12,7 +12,7 @@ the others, so you can switch without copying or importing your records.
 | --- | --- |
 | **Web** | Open your Purser address in a browser. The web app comes with the server and gives you access to every feature. |
 | **Linux** | [Install Purser for Linux](https://github.com/mlamoure/purser-desktop-linux/releases) for a keyboard-friendly desktop app. It covers every page of the web app. |
-| **Mac** | **In beta.** [Install the beta](#install-the-purser-for-mac-beta), or use the web app in any browser. You can also [run the server on a Mac](../macos-uvx/). |
+| **Mac** | [Install Purser for Mac](#install-purser-for-mac), or use the web app in any browser. You can also [run the server on a Mac](../macos-uvx/). |
 | **Windows** | **Coming soon.** Use the web app for now. |
 | **iPhone and iPad** | **Coming soon.** Use the web app in the browser on your phone or tablet for now. |
 
@@ -48,17 +48,45 @@ such as GNOME Keyring lets you stay signed in between sessions.
    flatpak run io.github.mlamoure.Purser
    ```
 
-## Install the Purser for Mac beta
+## Install Purser for Mac
 
-Purser for Mac is in beta. It is a signed download from
+Download the signed app from
 [Purser for Mac releases](https://github.com/mlamoure/purser-desktop-mac/releases):
 choose the release with the same version as your server. Report problems in its
 [GitHub issues](https://github.com/mlamoure/purser-desktop-mac/issues).
 
 You'll need a Mac with Apple silicon and macOS 26 or later, and a server the
-Mac can reach over [HTTPS](../docker-compose/#https-for-the-purser-apps). You
-connect it with the same **Copy link** as Purser for Linux, below, and sign in
+Mac can reach over [HTTPS](../docker-compose/#https-for-the-purser-apps).
+If you use a [reverse proxy](../reverse-proxy/), it must support TLS 1.3.
+
+Open the disk image and drag Purser to Applications. If you have the first
+beta (2027.1.0), it can't check for updates. Quit it and replace it with
+this download once. From then on, you can update Purser from within the app.
+
+Connect with the same **Copy link** as Purser for Linux, below, and sign in
 with your browser. You don't need an agent token.
+
+## Update a desktop app
+
+This is the last step of [Upgrade Purser](../upgrade/), the standard procedure
+for every release.
+
+Update your server first. Choose **Check for Updates** to look for a release.
+You can also let the app check automatically. Until you agree, the app checks
+only when you ask. The check retrieves a signed list of releases from GitHub
+Pages. The app compares versions on your device. It doesn't send your server
+address, sign-in details or financial records to GitHub.
+
+- **Mac** offers to install a compatible update and restart. If your copy has a
+  dimmed **Check for Updates** command, download the matching disk image and
+  replace the app in Applications once to get the updater.
+- **Linux** shows a notice inside the app. For a standalone Flatpak, download
+  the matching bundle for your architecture and install it over your existing
+  copy using the steps above. Keep your app data. If a package manager installed
+  Purser, use that package manager to update it.
+
+If an update requires a newer server, ask the person who manages your server
+to update it before you install the app.
 
 ## Connect to your server
 

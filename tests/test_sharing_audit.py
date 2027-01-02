@@ -74,7 +74,7 @@ def test_empty_duplicate_mcp_tiers_and_aggregate_counts() -> None:
 
 def test_payee_groups_are_merchant_names_counted_as_payees() -> None:
     """#939: a spending answer grouped by payee names each payee under
-    ``key`` (and ``name`` on REST); other groupings name categories or months.
+    ``key`` (and ``name`` on REST); other groupings name categories, months or tags.
     The group of rows without a payee names no one."""
     rest = {
         "group_by": "payee",
@@ -102,6 +102,7 @@ def test_payee_groups_are_merchant_names_counted_as_payees() -> None:
     for group_by, key, unit in (
         ("category", "expenses.food", "categories"),
         ("month", "2026-10", "months"),
+        ("tag", "Maine", "tags"),
     ):
         summary = sharing.summarize({"group_by": group_by, "groups": [{"key": key, "name": key}]})
         assert summary["sensitive_fields"] == []

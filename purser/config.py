@@ -169,8 +169,8 @@ class Settings(BaseSettings):
     # Needs attention counts an uncategorized transaction toward its total
     # (the navigation's number, the Dashboard header, needs_attention's
     # `total`) only when its transaction date is the ledger day or one of
-    # this many days before it (#750). Every such row stays listed and counted in
-    # full; nothing is hidden. By transaction date, never by arrival, so a
+    # this many days before it (#750). The web page links to older rows in
+    # Transactions. By transaction date, never by arrival, so a
     # first sync bringing months of history does not flood the count.
     attention_uncategorized_days: int = Field(default=90, ge=1, le=3650)
     # How far ahead scheduled transactions are created (#1674).

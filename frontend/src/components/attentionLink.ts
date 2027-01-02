@@ -2,7 +2,7 @@
  * 154). The MCP `needs_attention` tool hands out links that carry ids only:
  *
  * - `/needs-attention?type=<type>&card=<id>` opens the Needs attention page
- *   filtered to that type, with that card scrolled into view;
+ *   on that type’s tab, with that line open and scrolled into view;
  * - `/?attention=<key>&card=<id>`, the Dashboard links issued before #750,
  *   forward to the page with the same key as its type: the page resolves an
  *   old group key to its type through the summary's `legacy_keys`;

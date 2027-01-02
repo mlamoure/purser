@@ -1,7 +1,7 @@
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { FakeLive } from "../test/live";
-import { liveBridge, livePersister } from "./live";
+import { liveBridge, liveFetch, livePersister } from "./live";
 
 let live: FakeLive;
 let client: QueryClient;
@@ -269,4 +269,72 @@ it("asks over HTTP when the socket's own session ended, never taking its 401 for
   await tick(1);
   expect(live.httpReads).toEqual(["/auth/me"]);
   expect(me.observer.getCurrentResult().data).toEqual([{ user: "pat" }]);
+});
+
+it("replaces a silent socket without waiting for a close event", async () => {
+  await connect();
+  const silent = live.socket;
+  live.handle = () => {};
+  await tick(29_000);
+  live.changed({ bulk: true });
+  await tick(29_000);
+  expect(silent.sent).toHaveLength(0);
+  await tick(1_001);
+  expect(silent.sent).toEqual([{ type: "subscribe", id: "probe", path: "/_live_probe", query: {} }]);
+  await tick(9_990);
+  expect(liveBridge.connected).toBe(true);
+  await tick(10);
+  expect(silent.close).toHaveBeenCalledOnce();
+  expect(liveBridge.connected).toBe(false);
+  await tick(1_001);
+  expect(live.sockets).toHaveLength(2);
+  silent.receive({ type: "ready" });
+  expect(liveBridge.connected).toBe(false);
+  live.open();
+  silent.onclose?.();
+  expect(liveBridge.connected).toBe(true);
+});
+
+it("takes a refused probe as proof the server is answering", async () => {
+  await connect();
+  live.handle = (socket, frame) => socket.receive({ type: "error", id: frame.id, code: "not_found" });
+  await tick(70_000);
+  expect(live.socket.sent).toHaveLength(2);
+  expect(live.sockets).toHaveLength(1);
+  expect(liveBridge.connected).toBe(true);
+});
+
+it("retries when a connection never becomes ready", async () => {
+  liveBridge.start(client, {});
+  await tick(11_001);
+  expect(live.sockets[0].close).toHaveBeenCalledOnce();
+  expect(live.sockets).toHaveLength(2);
+  liveBridge.stop();
+  await tick(60_000);
+  expect(live.sockets).toHaveLength(2);
+});
+
+it("bounds HTTP page reads both offline and after an unanswered subscription", async () => {
+  const deadline = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+  const network = vi.fn<typeof fetch>().mockResolvedValue(new Response());
+  const read = liveFetch(network);
+  const url = new URL("/accounts", location.href);
+  const caller = new AbortController();
+  await liveBridge.track("accounts", () => read(url, { signal: caller.signal }));
+  expect(timeout).toHaveBeenCalledWith(15_000);
+  caller.abort();
+  expect(network.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  await connect();
+  live.handle = () => {};
+  const pending = liveBridge.track("accounts", () => read(url));
+  await tick(15_001);
+  await pending;
+  expect(timeout).toHaveBeenCalledTimes(2);
+  expect(network.mock.calls[1][1]?.signal?.aborted).toBe(false);
+  deadline.abort();
+  expect(network.mock.calls[1][1]?.signal?.aborted).toBe(true);
+  await read(url, { method: "POST" });
+  expect(timeout).toHaveBeenCalledTimes(2);
+  timeout.mockRestore();
 });

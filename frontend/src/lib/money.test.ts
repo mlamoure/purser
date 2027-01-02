@@ -199,7 +199,7 @@ describe("absMoney and percentOf (#705)", () => {
   });
 
   it("gives whole percent of a magnitude, rounded half-up, exactly", () => {
-    expect(percentOf("587.13", "-1077.13")).toBe(55);
+    expect(percentOf("583.20", "-1069.40")).toBe(55);
     expect(percentOf("7.20", "4628.59")).toBe(0);
     expect(percentOf("0.27", "0.12")).toBe(225);
     expect(percentOf("1", "8")).toBe(13); // 12.5 rounds up

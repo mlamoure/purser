@@ -31,6 +31,7 @@ const session = (scopes: string[]) => ({
   token_name: "session:password:admin@example.test",
   scopes,
   redacted_reads: false,
+  purser_version: "2027.1.0",
 });
 
 const ADMIN = ["read", "write", "admin"];
@@ -49,6 +50,7 @@ function signedIn(scopes: string[], routes: Parameters<typeof mockApi>[0] = {}) 
     "GET /auth/setup/status": ok({ setup_needed: false }),
     "GET /auth/me": ok(session(scopes)),
     "GET /accounts": ok([]),
+    "GET /updates": ok({ available: null }),
     ...routes,
   });
 }
@@ -107,6 +109,7 @@ describe("App shell", () => {
     mockApi({
       "GET /auth/setup/status": ok({ setup_needed: false }),
       "GET /auth/me": ok(session(["read", "write", "admin"])),
+      "GET /updates": ok({ available: null }),
       "GET /accounts": ok([]),
       "GET /accounts/{account_id}": ok(account),
       "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
@@ -389,6 +392,7 @@ describe("The reset page (#1556)", () => {
     renderWithProviders(<App />, { route: "/reset-password" });
 
     expect(await screen.findByLabelText("One-time code")).toBeInTheDocument();
+    expect(screen.getByLabelText("Email")).toHaveValue("admin@example.test");
     expect(
       screen.getByText(
         "This browser is signed in as admin@example.test; setting a password here signs it in as the account the code is for.",
@@ -407,6 +411,7 @@ describe("The reset page (#1556)", () => {
     renderWithProviders(<App />, { route: "/reset-password" });
 
     expect(await screen.findByLabelText("One-time code")).toBeInTheDocument();
+    expect(screen.getByLabelText("Email")).toHaveValue("");
     expect(screen.queryByText(/This browser is signed in/)).not.toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Back to sign in" })).toBeInTheDocument();
   });
@@ -419,12 +424,17 @@ describe("The reset page (#1556)", () => {
     // A whole page load: nothing read as the earlier account stays on screen.
     const go = vi.spyOn(afterReset, "go").mockImplementation(() => {});
     const { user } = renderWithProviders(<App />, { route: "/reset-password" });
-    await user.type(await screen.findByLabelText("Email"), "member@example.test");
+    const email = await screen.findByLabelText("Email");
+    await user.clear(email);
+    await user.type(email, "member@example.test");
     await user.type(screen.getByLabelText("One-time code"), "K7QM-2XPA-9TDW-4HRC");
     await user.type(screen.getByLabelText("New password (8+ characters)"), "a-new-passphrase");
     await user.type(screen.getByLabelText("New password again"), "a-new-passphrase");
     await user.click(screen.getByRole("button", { name: "Set password" }));
     await waitFor(() => expect(go).toHaveBeenCalledOnce());
+    expect(apiMock.POST).toHaveBeenCalledWith("/auth/password/reset", expect.objectContaining({
+      body: expect.objectContaining({ email: "member@example.test" }),
+    }));
     go.mockRestore();
   });
 });
@@ -440,6 +450,8 @@ describe("Settings area (#542)", () => {
       "Overview",
       "Connections",
       "Categories",
+      "Payees",
+      "Tags",
       "Rules",
       "Market data",
       "Agents & API",
@@ -484,6 +496,8 @@ describe("Settings area (#542)", () => {
       "Overview",
       "Connections",
       "Categories",
+      "Payees",
+      "Tags",
       "Rules",
       "Market data",
       "Agents & API",
@@ -616,7 +630,7 @@ describe("Settings, Categories tabs (#694)", () => {
     await waitFor(() =>
       expect(within(tabs).getAllByRole("link").map((l) => l.textContent)).toEqual([
         "Categorize 0",
-        "Rename 0",
+        "Rename & tag 0",
         "Transfers 0",
       ]),
     );

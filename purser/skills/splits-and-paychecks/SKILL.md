@@ -22,10 +22,14 @@ Splitting needs the `write` scope. A split is never a transfer.
 ## Split a row
 
 1. Find the row (`search_transactions`, or the id the user gave you).
-2. Build the lines: `{category, amount, memo?, backing_ids?}`. `category` is a
+2. Build the lines: `{category, amount, memo?, tags?, backing_ids?}`. `category` is a
    category path (`expenses.taxes.federal`) or an account in brackets
    (`[assets.retirement_401k]`) for money that went to another account. The
    amounts are in the row's sign and must add up to the row's amount exactly.
+   `tags` (names from `list_tags`) are for that line alone, such as the one
+   reimbursable item on a receipt; a tag for the whole transaction goes on with
+   `set_tags`. When you replace lines and leave `tags` out, each line keeps
+   those of the line it replaces; `[]` removes them.
 3. Run `split_transaction(transaction_id, lines, dry_run=true)` first. For each
    waiting `[account]` line the result lists exact-amount bank transactions on that
    account. When the account's feed already has the contribution, pass its
@@ -111,11 +115,16 @@ A schedule can carry the lines, so each paycheck it matches is split on its
 own. In one call: `update_schedule(schedule_id, lines=[...])` (the same line
 shape, no `backing_ids`), or `update_schedule(schedule_id,
 lines_from=<transaction id>)` to copy a paycheck the human already split. When
-the deposit differs from the lines' total, `on_difference` decides: `line`
-(default: onto the line `difference_target` names, else the largest line in
-the deposit's direction, usually gross pay), `category` (an extra line to the
-category `difference_target` names) or `ask` (a `kind='split'` card with the
-lines and the difference, to decide as below). `lines=[]` removes them.
+the deposit differs from the lines' total, `on_difference` decides:
+`uncategorized` (default: an extra line with no category, so the paycheck asks
+for review until someone gives it one), `line` (onto the line
+`difference_target` names, else the largest line in the deposit's direction,
+usually gross pay), `category` (an extra line to the category
+`difference_target` names) or `ask` (a `kind='split'` card with the lines and
+the difference, to decide as below). Do not choose for the human: leave it
+unset unless they said where the difference goes. A line marked
+`takes_difference`, a named target or a loan payment makes the default `line`.
+`lines=[]` removes them.
 Undoing the match removes the split again.
 
 ## "Split like last time"

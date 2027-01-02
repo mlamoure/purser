@@ -44,8 +44,11 @@ NEWER_COLUMNS = (
     ("transactions", "reopened_from_id", "UUID"),
     ("transactions", "split_line_date", "DATE"),
     ("transactions", "entry_terms_enc", "BYTEA"),
+    ("transactions", "change_note_enc", "BYTEA"),  # migration 0160
     ("postings", "takes_difference", "BOOLEAN NOT NULL DEFAULT false"),
     ("events", "transaction_refs", "JSONB"),
+    ("payees", "display_name_enc", "BYTEA"),  # migration 0159
+    ("payees", "display_name_bidx", "TEXT"),
     ("accounts", "credit_limit", "NUMERIC(20, 4)"),
     ("accounts", "feed_cost_basis", "TEXT NOT NULL DEFAULT 'total'"),  # migration 0125
     ("accounts", "investment_kind", "TEXT"),  # migration 0126
@@ -53,6 +56,9 @@ NEWER_COLUMNS = (
     ("accounts", "tax_treatment", "TEXT"),
     ("accounts", "lot_method", "TEXT NOT NULL DEFAULT 'fifo'"),  # migration 0131
     ("accounts", "favorite_at", "TIMESTAMPTZ"),  # migration 0145
+    ("accounts", "transfer_alert_days", "SMALLINT"),  # migration 0164
+    ("accounts", "bank_link_evidence_enc", "BYTEA"),  # migration 0165
+    ("raw_fetches", "bank_link_check", "BOOLEAN NOT NULL DEFAULT false"),  # migration 0165
 )
 
 

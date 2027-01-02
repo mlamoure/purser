@@ -9,6 +9,7 @@ resource for full-resolution series. Registered on import.
 import json
 from datetime import date
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from typing import Annotated, Any
 from uuid import UUID
 
@@ -18,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from purser import clock
-from purser.core import forecasting as core_forecasting
+from purser.db import consistent_read
 from purser.ledger import PostingAccountFilters
 from purser.mcp import presentation
 from purser.mcp._registry import _amount, _run, audited_tool
@@ -63,6 +64,7 @@ async def spending_summary(
     category: str | None = None,
     period: str | None = None,
     baseline: str | None = None,
+    tag: str | None = None,
     include_accounts: Annotated[
         list[UUID] | None,
         Field(description="Owning account IDs from list_accounts. [] matches none."),
@@ -77,30 +79,58 @@ async def spending_summary(
         list[str] | None, Field(description="Real account types to exclude, e.g. ['brokerage'].")
     ] = None,
 ) -> CallToolResult:
-    """Server-side spending aggregation — no row paging, no client-side
-    arithmetic. Classic mode groups by category | payee | month over an
-    optional date range; share_pct is a row's whole percent of grand_total.
-    Baseline mode (period='YYYY-MM' + baseline =
-    avg_3mo | avg_12mo | same_month_last_year) answers 'where did my money
-    go vs my usual?': per-row amount/baseline/delta with top_payee_mover
-    attribution; when period is the current month the baseline is
-    pace-adjusted to like days elapsed. Drill a category with
-    (category=..., group_by='payee', period, baseline) — same signature,
-    payee rows. grand_total/baseline_total sum ALL matching spending even
-    when rows truncate. Totals are positive-for-spend (category-leg
-    convention); search_transactions amounts are negative-for-spend.
-    Account filters apply to both modes and all dates. An account must match
-    each supplied inclusion and no exclusion. Omit the filters for all
-    accounts. A paycheck's category lines belong to the account the paycheck
-    is split on. Pass the same filters when drilling into a category.
-    Balance adjustments (expenses.reconciliation_adjustments: a reconcile's
-    difference, an import's balance-only lines) are never spending: they
-    are in no row or total, and classic mode names them on their own
-    (balance_adjustments). Renders as the spending widget in MCP Apps hosts."""
+    """Server-side spending totals: use it for every total, never add up rows
+    yourself. Totals are positive for spending; search_transactions amounts are
+    negative.
+
+    Classic mode: group_by is category (default), payee, month or tag, over
+    start and end or a period: YYYY-MM, YYYY, this-month, last-month,
+    this-quarter, this-year or last-12-months (neither: all dates).
+    baseline=last_year, with any of those dates, adds the same dates a year
+    earlier.
+
+    tag (a name or id from list_tags) limits every figure to what that tag
+    covers and adds income and left_over (income less spending): what a tagged
+    trip cost is one call with tag. group_by='tag' compares tags; a transaction
+    with two tags counts under each, so the total is grand_total, never the tags
+    added up.
+
+    Baseline mode (period='YYYY-MM' with baseline=avg_3mo, avg_12mo or
+    same_month_last_year) answers 'where did my money go vs my usual?'. Drill a
+    category with category=..., group_by='payee' and the same dates and filters.
+    grand_total counts every row, even ones left out. include_accounts,
+    exclude_accounts, include_account_types and exclude_account_types narrow
+    both modes. Balance adjustments and transfers are never spending.
+
+    Details:
+
+    share_pct is a row's whole percent of grand_total. baseline=last_year adds
+    previous for the totals, previous and change for each row. tag also adds
+    transactions, how many it covers. A tag on a transaction covers all of it; a
+    tag on a split line covers that line's amount. group_by='tag' gives each
+    tag's total (key is its name) and no_tag, the rest. overlap says how many
+    transactions carry more than one tag and what that adds, so the tags plus
+    no_tag less overlap.total make grand_total. Baseline mode gives per-row
+    amount/baseline/delta with top_payee_mover attribution; when period is the
+    current month the baseline is pace-adjusted to like days elapsed;
+    baseline_total, like grand_total, sums all matching spending. tag applies to
+    both modes too. An account must match each supplied inclusion and no
+    exclusion. Omit the filters for all accounts. A paycheck's category lines
+    belong to the account the paycheck is split on. Balance adjustments
+    (expenses.reconciliation_adjustments: a reconcile's difference, an import's
+    balance-only lines) are never spending: they are in no row or total, and
+    classic mode names them on their own (balance_adjustments). Renders as the
+    spending widget in MCP Apps hosts."""
 
     def op(session: Session) -> CallToolResult:
         from purser import ledger as ledger_service
+        from purser import tags
 
+        last_year = baseline == "last_year"
+        if tag is not None or group_by == "tag" or last_year:
+            consistent_read(session)  # its figures come from several queries
+        wanted = tags.find(session, tag)
+        tag_id = wanted.id if wanted is not None else None
         account_filters = PostingAccountFilters(
             include_accounts=None if include_accounts is None else tuple(include_accounts),
             exclude_accounts=tuple(exclude_accounts or ()),
@@ -122,10 +152,11 @@ async def spending_summary(
                 ),
                 ("include_account_types", include_account_types),
                 ("exclude_account_types", exclude_account_types),
+                ("tag", wanted.name if wanted is not None else None),
             )
             if values is not None
         }
-        if baseline is not None:
+        if baseline is not None and not last_year:
             if period is None:
                 raise ValueError("baseline mode needs period='YYYY-MM'")
             payload: dict[str, Any] = ledger_service.spending_baseline(
@@ -133,8 +164,9 @@ async def spending_summary(
                 period=period,
                 baseline=baseline,
                 category_subtree=category,
-                group_by="payee" if group_by == "payee" else "category",
+                group_by=group_by if group_by in ("payee", "tag") else "category",
                 account_filters=account_filters,
+                tag_id=tag_id,
             )
             if category is not None or filter_args:
                 payload["filter"] = {"category": category, **filter_args}
@@ -162,17 +194,69 @@ async def spending_summary(
             headline += "."
             return presentation.three_tier(headline, payload, widget="spending")
 
-        result = ledger_service.spending_summary(
+        if period is not None and (start or end):
+            raise ValueError("give period, or start and end, not both")
+        first: date | None
+        last: date | None
+        if period is not None:
+            first, last = ledger_service.report_period(period)
+        else:
+            first = date.fromisoformat(start) if start else None
+            last = date.fromisoformat(end) if end else None
+        earlier = None
+        if last_year:
+            if first is None or last is None:
+                raise ValueError("baseline='last_year' needs period, or start and end")
+            if group_by == "month":
+                raise ValueError("group_by='month' has nothing to compare with baseline")
+            earlier = ledger_service.year_before(first, last)
+        summarize = partial(
+            ledger_service.spending_summary, account_filters=account_filters, tag_id=tag_id
+        )
+        result = summarize(
             session,
             group_by=group_by,
-            start=date.fromisoformat(start) if start else None,
-            end=date.fromisoformat(end) if end else None,
+            start=first,
+            end=last,
             category_subtree=category,
-            account_filters=account_filters,
+            previous=earlier,
+            # Both years whole, so the largest group of either is listed.
+            limit=_SPENDING_REPORT_ROWS if earlier is None else None,
         )
+        filter_out = {
+            **({"period": period} if period else {}),
+            "start": first.isoformat() if first else None,
+            "end": last.isoformat() if last else None,
+            "category": category,
+            **filter_args,
+        }
+        if wanted is not None or group_by == "tag" or earlier is not None:
+
+            def income(window: tuple[date | None, date | None]) -> Decimal:
+                received = summarize(
+                    session,
+                    group_by="category",
+                    start=window[0],
+                    end=window[1],
+                    category_subtree="income",
+                    limit=1,
+                    with_adjustments=False,
+                )
+                return -Decimal(received["grand_total"])
+
+            whole = wanted is not None and category is None
+            return _spending_report(
+                result,
+                group_by=group_by,
+                filters=filter_out,
+                name=wanted.name if wanted is not None else None,
+                income=income((first, last)) if whole else None,
+                income_before=income(earlier) if whole and earlier is not None else None,
+                earlier=earlier,
+            )
         payload = {
             "group_by": group_by,
-            "filter": {"start": start, "end": end, "category": category, **filter_args},
+            "filter": filter_out,
             "grand_total": _amount(result["grand_total"]),
             "truncated": result["truncated"],
             "rows": [
@@ -188,7 +272,7 @@ async def spending_summary(
         scope = category or ("all expenses" if group_by != "payee" else "all payees")
         headline = (
             f"Spending for {scope}"
-            f"{f' {start}..{end}' if start or end else ''}: "
+            f"{_dates(first, last)}: "
             f"{_cents(result['grand_total'])} across {len(payload['rows'])} "
             f"{group_by} group(s)."
         )
@@ -206,6 +290,125 @@ async def spending_summary(
         return presentation.three_tier(headline, payload, widget="spending")
 
     return await _run(op)
+
+
+def _dates(first: date | str | None, last: date | str | None) -> str:
+    return f" {first or ''}..{last or ''}" if first or last else ""
+
+
+# What a tag's report, the tags side by side and a comparison with last year
+# are fitted to (DESIGN 10.2): whole rows, the largest first.
+_SPENDING_REPORT_CHARS = 1900
+_SPENDING_REPORT_ROWS = 20
+
+
+def _spending_report(
+    result: dict[str, Any],
+    *,
+    group_by: str,
+    filters: dict[str, Any],
+    name: str | None,
+    income: Decimal | None,
+    income_before: Decimal | None,
+    earlier: tuple[date, date] | None,
+) -> CallToolResult:
+    """``spending_summary``'s answer by tag, for one tag, or beside the same
+    dates a year earlier. ``income`` is given for one tag's whole report."""
+
+    def compared(g: dict[str, Any]) -> dict[str, Any]:
+        if earlier is None:
+            return {}
+        return {"previous": _cents(g["previous"]), "change": _cents(g["change"])}
+
+    def row(g: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "key": g["tag"].name if group_by == "tag" else g["key"],
+            "total": _cents(g["total"]),
+            "share_pct": g["share_pct"],
+            "transactions": g["transaction_count"],
+            **compared(g),
+        }
+
+    groups = list(result["groups"])
+    before = result["previous"]
+    if before is not None:
+        # And last year's groups with nothing in these dates.
+        zero, listed = Decimal(0), {g["key"] for g in groups}
+        groups += [
+            {**g, "total": zero, "share_pct": 0, "transaction_count": 0}
+            | {"previous": g["total"], "change": -g["total"]}
+            for g in before["groups"]
+            if g["key"] not in listed
+        ]
+        groups.sort(key=lambda g: max(abs(g["total"]), abs(g["previous"])), reverse=True)
+    total = Decimal(result["grand_total"])
+    payload: dict[str, Any] = {
+        "group_by": group_by,
+        "filter": filters,
+        "grand_total": _cents(total),
+    }
+    scope = filters["category"] or name or "all expenses"
+    if filters["category"] and name:
+        scope = f"{name} in {scope}"
+    headline = (
+        f"Spending for {scope}{_dates_of(filters)}: {_cents(total)}"
+        if name is None
+        else f"{scope}{_dates_of(filters)}: {_cents(total)} spent in "
+        f"{result['transaction_count']} transaction(s)"
+    )
+    if name is not None:
+        payload["transactions"] = result["transaction_count"]
+    if income is not None:
+        payload |= {"income": _cents(income), "left_over": _cents(income - total)}
+        headline += f", income {_cents(income)}, left over {_cents(income - total)}"
+    if before is not None and earlier is not None:
+        was = Decimal(before["grand_total"])
+        payload["previous"] = {
+            "start": earlier[0].isoformat(),
+            "end": earlier[1].isoformat(),
+            "grand_total": _cents(was),
+        }
+        headline += f"; a year earlier {_cents(was)}"
+        if income_before is not None:
+            left = _cents(income_before - was)
+            payload["previous"] |= {"income": _cents(income_before), "left_over": left}
+            headline += f" spent, income {_cents(income_before)}, left over {left}"
+    headline += "."
+    if (rest := result["no_tag"]) is not None:
+        payload["no_tag"] = {
+            "total": _cents(rest["total"]),
+            "share_pct": rest["share_pct"],
+            **compared(rest),
+        }
+        headline += f" No tag: {_cents(rest['total'])}."
+    if (overlap := result["overlap"]) is not None:
+        payload["overlap"] = {
+            "transactions": overlap["transaction_count"],
+            "most_tags": overlap["most_tags"],
+            "total": _cents(overlap["total"]),
+        }
+        headline += (
+            f" {overlap['transaction_count']} transaction(s) have more than one tag and count "
+            f"under each, {_cents(overlap['total'])} beyond the total."
+        )
+    adjustments = result["balance_adjustments"]
+    if adjustments is not None and adjustments["transaction_count"]:
+        payload["balance_adjustments"] = {
+            "category": adjustments["category"],
+            "total": _cents(adjustments["total"]),
+            "transactions": adjustments["transaction_count"],
+        }
+    # Cut before the fit, which measures the whole answer for each row it drops.
+    rows = [row(g) for g in groups[:_SPENDING_REPORT_ROWS]]
+    payload |= {"truncated": result["truncated"] or len(groups) > len(rows), "rows": rows}
+    while rows and len(json.dumps(payload)) > _SPENDING_REPORT_CHARS:
+        rows.pop()
+        payload["truncated"] = True
+    return presentation.three_tier(headline, payload, widget="spending")
+
+
+def _dates_of(filters: dict[str, Any]) -> str:
+    return _dates(filters["start"], filters["end"])
 
 
 def _humanize_bucket(bucket: str) -> str:
@@ -381,21 +584,6 @@ def _fit_events(
     return fitted
 
 
-def _band_driver(
-    fc: core_forecasting.Forecast, *, until: date
-) -> core_forecasting.ForecastEvent | None:
-    """The ranged event on or before ``until`` whose band costs the most
-    against its point (#247): an outflow coming in high, an inflow low."""
-    ranged = [
-        event
-        for day in fc.days
-        if day.date <= until
-        for event in day.events
-        if event.range is not None
-    ]
-    return max(ranged, key=lambda e: e.amount - (e.range or (e.amount, e.amount))[0], default=None)
-
-
 def _materiality(raw: str | None) -> Decimal | None:
     if raw is None or raw == "":
         return None
@@ -416,56 +604,63 @@ def _materiality(raw: str | None) -> Decimal | None:
     emits=Emits(
         payee=True,
         narrative=True,
-        description=("events[].name",),
-        amount=("events[].amount", "events[].range"),
+        description=("events[].name", "schedules_ending[].name"),
+        amount=("events[].amount",),
         balance=("events[].balance_after",),
     ),
 )
 async def forecast_balance(
     account: str, days: int = 30, materiality: str | None = None
 ) -> Annotated[CallToolResult, ForecastResult]:
-    """Deterministic balance projection with every move explained. The
-    events array IS the chart: each entry carries the running balance_after,
-    so the step line and the narration come from the same data. low is the
-    projected minimum and end_balance the balance on the last day;
-    min_balance is the account floor (null when unset). coverage says what
-    the line is made of — schedules_active == 0 means a flat line by
-    construction, not a quiet month, and suggestions_open how many candidate
-    schedules await a decision (list_suggestions), and matches_pending how
-    many instances are left out as already paid: the bank transaction of an
-    open match proposal's payment is in the balance (matches_pending_net, their net,
-    only when nonzero; list_unmatched names each one's proposed_posted_id
-    and match on that pair confirms it). Events flagged projected are rule
-    occurrences past the materialized horizon (no instance row yet);
-    overdue ones are still due and land today. Schedule events carry certainty
-    status and true-only amount_estimated/date_estimated flags (omitted flags
-    mean false); the daily resource carries full evidence and original values.
-    An event with basis
-    'statement' carries a card statement balance someone recorded
-    (record_statement_balance) and one with 'override' an amount the user
-    set; 'statement_close' is a card payment whose statement has closed
-    (what remains of it after credits since), 'cycle_to_date' what is owed so
-    far with no projection, and 'cycle_projection' the next
-    statement projected to its close (a card with a statement_close_day
-    whose payment schedule sets payment_amount). Without basis the amount is
-    the schedule's own (fixed or an estimate — later card payments sized
-    from the cycle are the average of past statements). An estimated event
-    may carry range {low, high}: the min and max of its schedule's newest
-    six matched amounts and its own; opening_shortfall (present only when
-    true) says today's opening balance is already below the floor, which
-    the low on day 0 can hide when a deposit is due today;
-    low.range {low, high, low_date} is the projected low with every ranged
-    event at its worst and at its best, and the headline names what could
-    take the account under its floor. days is 1..365. events lists
-    the largest movements that fit the response budget, always including
-    the one that makes the low; materiality (a decimal string) lists only
-    movements at least that large. omitted {count, net} accounts for every
-    movement not listed, so start_balance + the listed amounts +
-    omitted.net = end_balance; truncated is true when the budget, not
-    materiality, left one out. daily_uri is the full daily series:
-    resources/read, or read_series where only tools are forwarded. Renders
-    as the forecast widget in MCP Apps hosts. Looking BACKWARD is
-    balance_history(account, period)."""
+    """Deterministic balance projection for one account with every move explained:
+    never project one yourself. days is 1 to 365 (default 30). low is the
+    projected minimum, end_balance the balance on the last day, and min_balance
+    the account's floor (null when unset).
+
+    events lists the largest movements that fit, always including the one that
+    makes the low, each with the running balance_after. omitted {count, net} is
+    the rest, so events is not every movement: start_balance + the listed
+    amounts + omitted.net = end_balance. daily_uri, through read_series, is the
+    full daily series. materiality (a decimal string) lists only movements at
+    least that large.
+
+    Read coverage before you explain the line: schedules_active == 0 means a
+    flat line by construction, not a quiet month; suggestions_open is how many
+    candidate schedules await a decision ; matches_pending how many instances
+    are left out as already paid. opening_shortfall (only when true) says
+    today's balance is already below the floor. schedules_ending names schedules
+    whose last occurrence is inside the projection. amount_estimated and
+    date_estimated mark estimates. Looking BACKWARD is balance_history(account,
+    period).
+
+    Details:
+
+    The events array IS the chart: each entry carries the running balance_after,
+    so the step line and the narration come from the same data. coverage says
+    what the line is made of. matches_pending leaves instances out because the
+    bank transaction of an open match proposal's payment is in the balance
+    (matches_pending_net, their net, only when nonzero; list_unmatched names
+    each one's proposed_posted_id and match on that pair confirms it). Events
+    flagged projected are rule occurrences past the materialized horizon (no
+    instance row yet); overdue ones are still due and land today. Schedule
+    events carry certainty status and true-only amount_estimated/date_estimated
+    flags (omitted flags mean false); the daily resource carries full evidence
+    and original values. An event with basis 'statement' carries a card
+    statement balance someone recorded (record_statement_balance) and one with
+    'override' an amount the user set; 'statement_close' is a card payment whose
+    statement has closed (what remains of it after credits since),
+    'cycle_to_date' what is owed so far with no projection, and
+    'cycle_projection' the next statement projected to its close (a card with a
+    statement_close_day whose payment follows its statement). Without basis the
+    amount is the schedule's own (fixed or an estimate — later card payments
+    sized from the cycle are the average of past statements). opening_shortfall
+    shows what the low on day 0 can hide when a deposit is due today.
+    schedules_ending (present only when there are any) has last_date: income
+    that stops there is why a later balance falls. Schedules that share a name
+    are one entry, "Example Corp (3 schedules)", with the latest one's
+    schedule_id and last_date. truncated is true when the budget, not
+    materiality, left one out. daily_uri also reads with resources/read. Renders
+    as the forecast widget in MCP Apps hosts."""
 
     def op(session: Session) -> CallToolResult:
         from purser import schedules as service
@@ -514,16 +709,6 @@ async def forecast_balance(
                         # Only the amounts someone supplied (decision 80): the
                         # agent must be able to say where they came from.
                         **({"basis": event.basis} if event.basis in _SUPPLIED_BASES else {}),
-                        **(
-                            {
-                                "range": {
-                                    "low": _cents(event.range[0]),
-                                    "high": _cents(event.range[1]),
-                                }
-                            }
-                            if event.range is not None
-                            else {}
-                        ),
                     }
                 )
 
@@ -552,18 +737,25 @@ async def forecast_balance(
             **({"opening_shortfall": True} if fc.opening_shortfall else {}),
             "low": {"date": low_date, "balance": _cents(minimum.balance)},
             "coverage": coverage,
+            # Only when any ends (guardrail 6); the fitter counts its size.
+            **(
+                {
+                    "schedules_ending": [
+                        {
+                            "schedule_id": str(e.schedule_id),
+                            "name": e.name,
+                            "last_date": e.last_date.isoformat(),
+                        }
+                        for e in result["schedules_ending"]
+                    ]
+                }
+                if result["schedules_ending"]
+                else {}
+            ),
             "events": [],
             "truncated": False,
             "daily_uri": f"purser://forecast/{path}/{horizon}d",
         }
-        pessimistic, optimistic = fc.pessimistic_low, fc.optimistic_low
-        if pessimistic is not None and optimistic is not None:
-            # The estimate range band under the low (#247, decision 85).
-            base["low"]["range"] = {
-                "low": _cents(pessimistic.balance),
-                "high": _cents(optimistic.balance),
-                "low_date": pessimistic.date.isoformat(),
-            }
         links = presentation.grafana_links("upcoming-bills")
         if links:
             base["links"] = links
@@ -616,18 +808,6 @@ async def forecast_balance(
                 f"{path} stays above its {floor} floor for the next {horizon} days; "
                 f"projected low {payload['low']['balance']} on {payload['low']['date']}."
             )
-            if pessimistic is not None and pessimistic.balance < floor:
-                # The band straddles the floor: name what would take it under.
-                driver = _band_driver(fc, until=pessimistic.date)
-                headline += (
-                    f" It could dip to {_cents(pessimistic.balance)} on "
-                    f"{pessimistic.date.isoformat()}"
-                )
-                if driver is not None:
-                    headline += (
-                        f" if {driver.label} comes in {'high' if driver.amount < 0 else 'low'}"
-                    )
-                headline += "."
         headline += (
             f" Modeled from {coverage['schedules_active']} schedule(s): "
             f"{coverage['instances']} instance(s), {coverage['projected']} projected."
@@ -715,51 +895,62 @@ async def list_recurring() -> Annotated[CallToolResult, RecurringResult]:
 async def whats_new(
     since_cursor: str | None = None, materiality: str | None = None
 ) -> Annotated[CallToolResult, WhatsNewResult]:
-    """The morning brief: everything material since your last call in one
-    compact payload — new transactions (count/total, notable items above the
-    materiality threshold, default $50), confirmed bill matches (variance
-    breaches always itemized), subscription price changes, projected
-    shortfalls, bank-reported balance drift against the ledger (each line
-    names its basis: posted_only when that bank's balance leaves pending
-    charges out, else pending_inclusive; pinned: true when an admin pinned
-    that basis instead of it being learned), pending transactions the bank dropped
-    without a usable bank posting (transfers needing review name the destination
-    in review_transfer_to at any amount; retained_transfer_id identifies a transfer still
-    in the register alongside any new bank transactions; other rows above the threshold are
-    itemized), symbols entered in Purser whose price turned
-    stale or that have none (stale_prices; record_price fixes one), feed
-    positions the feed sends with no value that no recorded close prices
-    (unpriced_holdings; record_price under the ticker values one, except
-    one marked unpriceable: its feed symbol is no ticker, so no close can
-    value it), brokerage accounts switched back to the feed whose
-    holdings entered in Purser still count because no fetch has arrived since
-    (open_manual_periods: check the connection or the account mapping),
-    accounts whose bank re-sent transactions with the opposite sign
-    (sign_changes: it may have changed how it signs amounts; tell the
-    person, never change a setting yourself; the sign_change item in
-    needs_attention says what to do), balance adjustments that equal what
-    rows imported with the wrong sign produce (suspect_true_ups: the rows
-    named may be backwards), charges voided while pending that the bank
-    has posted (voided_pendings_posted: the posted row counts; void it if it
-    should not),
+    """The morning brief: everything material since your last call in one compact
+    payload. Pass the returned cursor as since_cursor on your next call to get
+    only new material; a first call without one looks back 7 days. Transactions
+    above materiality (default $50) are itemized. Every line carries its entity
+    id, so you can drill in without a search. Narrate this in your own voice;
+    the digest widget is the visual receipt.
+
+    It covers new transactions, confirmed bill matches, subscription price
+    changes, projected shortfalls, balance drift against the bank, pending
+    transactions the bank dropped, stale and missing prices, budget lines over
+    or projected to go over, matches Purser made or took back on its own, the
+    week's expected bills, sync failures and the bank feed problems open now
+    (repeated on every call until fixed).
+
+    What the person must settle, tell them and change nothing yourself: a bank
+    login to sign in to again (feed), or an account whose bank re-sent
+    transactions with the opposite sign (sign_changes; its sign_change item in
+    needs_attention says what to do). voided_pendings_posted names charges
+    voided while pending that the bank has posted: the posted row counts.
+
+    Details:
+
+    What each part carries: new transactions (count/total, notable items above
+    the materiality threshold), confirmed bill matches (variance breaches always
+    itemized), subscription price changes, projected shortfalls, bank-reported
+    balance drift against the ledger (each line names its basis: posted_only
+    when that bank's balance leaves pending charges out, else pending_inclusive;
+    pinned: true when an admin pinned that basis instead of it being learned),
+    pending transactions the bank dropped without a usable bank posting
+    (transfers needing review name the destination in review_transfer_to at any
+    amount; retained_transfer_id identifies a transfer still in the register
+    alongside any new bank transactions; other rows above the threshold are
+    itemized), symbols entered in Purser whose price turned stale or that have
+    none (stale_prices; record_price fixes one), feed positions the feed sends
+    with no value that no recorded close prices (unpriced_holdings; record_price
+    under the ticker values one, except one marked unpriceable: its feed symbol
+    is no ticker, so no close can value it), brokerage accounts switched back to
+    the feed whose holdings entered in Purser still count because no fetch has
+    arrived since (open_manual_periods: check the connection or the account
+    mapping), accounts whose bank re-sent transactions with the opposite sign
+    (sign_changes), balance adjustments that equal what rows imported with the
+    wrong sign produce (suspect_true_ups: the rows named may be backwards),
+    charges voided while pending that the bank has posted
+    (voided_pendings_posted: the posted row counts; void it if it should not),
     the active budget's spending lines that went over or are projected to
     (budget: a count and the largest overages, each with its period), bank
-    transactions the import matched on its own to a split entry
-    (splits_backed: a count and the largest, each with the split's
-    transaction_id; get_transaction names its merge_id, unmerge undoes a wrong
-    one), automatic matches taken back because the bank transaction turned out to be
-    one side of a transfer (splits_unattached: it is back and a
-    split_backing suggestion asks), the week's expected bills, sync
-    failures, and bank feed problems open now (feed: logins that need the
-    user to log in again at the bank, a connection whose SimpleFIN Bridge
-    refused Purser's access (code con.access: renew it at the Bridge),
-    accounts the bank fails to deliver,
-    accounts whose bank balance has
-    stopped updating; repeated on every call until fixed).
-    Pass the returned cursor on your next call to get only new material; a
-    first call without a cursor looks back 7 days. Every line carries its
-    entity id so you can drill without a search. Narrate this in your own
-    voice; the digest widget is the visual receipt."""
+    transactions the import matched on its own to a split entry (splits_backed:
+    a count and the largest, each with the split's transaction_id;
+    get_transaction names its merge_id, unmerge undoes a wrong one), automatic
+    matches taken back because the bank transaction turned out to be one side of
+    a transfer (splits_unattached: it is back and a split_backing suggestion
+    asks), the week's expected bills, sync failures, and bank feed problems open
+    now (feed: logins that need the user to log in again at the bank, a
+    connection whose SimpleFIN Bridge refused Purser's access (code con.access:
+    renew it at the Bridge), accounts the bank fails to deliver, accounts whose
+    bank balance has stopped updating)."""
 
     def op(session: Session) -> CallToolResult:
         from purser import digest as digest_service

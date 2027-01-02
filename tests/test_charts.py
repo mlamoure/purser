@@ -211,8 +211,7 @@ class TestBalanceChart:
 
         foot = chart["footnote"]
         assert foot["scheduled_count"] == forecast["coverage"]["schedules_active"]
-        assert foot["flat"] is False and foot["banded"] is False
-        assert foot["could_dip"] is None
+        assert foot["flat"] is False
 
     def test_coming_up_and_the_balance_card_agree(
         self, ledger: dict[str, str], client: TestClient
@@ -369,25 +368,21 @@ class TestBalanceChart:
             horizon_days=30,
             items=[
                 core_forecasting.ExpectedItem(date=t, amount=Decimal("500.00"), label="Pay"),
-                # An estimate whose worst case would dip under zero later.
                 core_forecasting.ExpectedItem(
-                    date=t + timedelta(days=5),
-                    amount=Decimal("-100.00"),
-                    label="Power",
-                    range=(Decimal("-600.00"), Decimal("-50.00")),
+                    date=t + timedelta(days=5), amount=Decimal("-100.00"), label="Power"
                 ),
             ],
         )
         assert forecast.first_shortfall is None  # day 0 already holds the deposit
         # What the agent reads (/forecast, the MCP forecast tool) says so too.
         assert forecast.opening_shortfall is True
-        assert forecast.pessimistic_low is not None and forecast.pessimistic_low.balance < 0
         monkeypatch.setattr(
             schedules,
             "forecast_account",
             lambda session, *, account_ref, horizon_days, today: {
                 "forecast": forecast,
                 "coverage": {"schedules_active": 1, "suggestions_open": 0},
+                "schedules_ending": [],
             },
         )
         monkeypatch.setattr(networth, "account_first_activity", lambda session, account: None)
@@ -408,8 +403,6 @@ class TestBalanceChart:
         )
         assert alert["opening"] is True
         assert chart["tiles"]["lowest"]["value"] == Decimal("-50.00")
-        # "Could dip to" is not said beside what the balance already is.
-        assert chart["footnote"]["could_dip"] is None
 
     def test_refusals(self, ledger: dict[str, str], client: TestClient) -> None:
         url = f"/accounts/{ledger['checking']}/charts/balance"
@@ -482,6 +475,170 @@ class TestBalanceChart:
             params={"history": "off", "forecast": 90, "withhold": "payee"},
         )
         assert hidden.status_code == 200 and "Example Utility" not in hidden.text
+
+
+class TestSchedulesEnding:
+    """#1903: the forecast names the schedules that end inside the period."""
+
+    def _schedule(self, client: TestClient, name: str, **over: Any) -> str:
+        body = {
+            "account": "assets.checking",
+            "payee": name,
+            "category": "expenses.groceries",
+            "rrule": "FREQ=WEEKLY",
+            "dtstart": (today() + timedelta(days=1)).isoformat(),
+            "amount": "-10.00",
+            **over,
+        }
+        return _make(client, "/schedules", body)
+
+    def _ending(self, client: TestClient, account: str, days: int) -> list[tuple[str, str]]:
+        chart = _chart(client, account, history="3m", forecast=days)
+        found = chart["schedules_ending"]
+        # /forecast sends the same list, and each date is a marked day.
+        assert _get(client, "/forecast", account=account, days=days)["schedules_ending"] == found
+        marked = {m["date"] for m in chart["markers"] if m["kind"] == "scheduled"}
+        assert {e["last_date"] for e in found} <= marked
+        return [(e["name"], e["last_date"]) for e in found]
+
+    def test_names_the_schedules_whose_last_occurrence_is_in_the_period(
+        self, ledger: dict[str, str], client: TestClient
+    ) -> None:
+        checking, t = ledger["checking"], today()
+        day = lambda n: (t + timedelta(days=n)).isoformat()  # noqa: E731
+        # Weekly from day 1; the end date falls between two occurrences.
+        ends = self._schedule(client, "Example Payroll", amount="900.00", ends_on=day(19))
+        self._schedule(client, "Example Gym", rrule="FREQ=WEEKLY;COUNT=2")
+        # Named by its memo when it has no payee, as the day's card does.
+        self._schedule(client, "", payee=None, memo="Example plan", rrule="FREQ=DAILY;COUNT=3")
+        self._schedule(client, "Example Later", ends_on=day(60))
+        self._schedule(client, "Example Always")
+        # One occurrence is not a schedule that ends.
+        self._schedule(client, "Example Once", rrule=None, once=True)
+
+        chart = _chart(client, checking, history="3m", forecast=30)
+        assert chart["schedules_ending"][2]["schedule_id"] == ends
+        found = self._ending(client, checking, 30)
+        assert found == [
+            ("Example plan", day(3)),
+            ("Example Gym", day(8)),
+            ("Example Payroll", day(15)),
+        ]
+        # A longer look ahead reaches the other's end; a shorter one, fewer.
+        assert ("Example Later", day(57)) in self._ending(client, checking, 90)
+        assert self._ending(client, checking, 7) == [("Example plan", day(3))]
+        # Nothing without a forecast, on another account, or once paused.
+        assert _chart(client, checking, history="3m")["schedules_ending"] == []
+        assert self._ending(client, ledger["card"], 30) == []
+        assert client.post(f"/schedules/{ends}/pause").is_success
+        assert "Example Payroll" not in dict(self._ending(client, checking, 30))
+
+    def test_schedules_that_share_a_name_are_one_entry(
+        self, ledger: dict[str, str], client: TestClient
+    ) -> None:
+        day = lambda n: (today() + timedelta(days=n)).isoformat()  # noqa: E731
+        ids = [
+            self._schedule(client, "Example Corp", amount=amount, rrule=f"FREQ=WEEKLY;COUNT={n}")
+            for amount, n in (("900.00", 2), ("50.00", 4), ("20.00", 3))
+        ]
+        self._schedule(client, "Example Corp", ends_on=day(60))  # ends later: not counted
+        self._schedule(client, "Example Gym", rrule="FREQ=WEEKLY;COUNT=3")
+        # One entry on the last day of them all, in its place by that day.
+        assert self._ending(client, ledger["checking"], 30) == [
+            ("Example Gym", day(15)),
+            ("Example Corp (3 schedules)", day(22)),
+        ]
+        chart = _chart(client, ledger["checking"], history="3m", forecast=30)
+        assert chart["schedules_ending"][1]["schedule_id"] == ids[1]
+        assert self._ending(client, ledger["checking"], 10) == [("Example Corp", day(8))]
+
+    def test_follows_a_skipped_and_a_moved_last_occurrence(
+        self, ledger: dict[str, str], client: TestClient
+    ) -> None:
+        checking, t = ledger["checking"], today()
+        sid = self._schedule(client, "Example Gym", rrule="FREQ=WEEKLY;COUNT=3")
+        rows = {
+            i["occurrence_date"]: i["transaction_id"]
+            for i in _get(client, f"/schedules/{sid}")["instances"]
+        }
+        last = rows[(t + timedelta(days=15)).isoformat()]
+        moved = client.patch(
+            f"/transactions/{last}", json={"date": (t + timedelta(days=17)).isoformat()}
+        )
+        assert moved.is_success, moved.text
+        when = (t + timedelta(days=17)).isoformat()
+        assert self._ending(client, checking, 30) == [("Example Gym", when)]
+        # Moved past the period, the schedule still has an occurrence to come.
+        assert self._ending(client, checking, 16) == []
+        # Skipped, the one before it is the last.
+        skipped = client.post(f"/expected/{last}/skip", json={})
+        assert skipped.is_success, skipped.text
+        assert self._ending(client, checking, 30) == [
+            ("Example Gym", (t + timedelta(days=8)).isoformat())
+        ]
+        # The same when the period stops before the skipped one.
+        assert self._ending(client, checking, 10) == [
+            ("Example Gym", (t + timedelta(days=8)).isoformat())
+        ]
+        # What is left is late: no occurrence of the period is its last.
+        for days in (1, 8):
+            row = rows[(t + timedelta(days=days)).isoformat()]
+            late = {"date": (t - timedelta(days=9 - days)).isoformat()}
+            assert client.patch(f"/transactions/{row}", json=late).is_success
+        assert self._ending(client, checking, 30) == []
+
+    def test_follows_a_schedule_whose_timing_varies(
+        self, ledger: dict[str, str], client: TestClient
+    ) -> None:
+        checking, t = ledger["checking"], today()
+        self._schedule(client, "Example Produce", rrule="FREQ=WEEKLY;COUNT=5", timing_varies=True)
+        assert self._ending(client, checking, 28) == []
+        assert self._ending(client, checking, 30) == [
+            ("Example Produce", (t + timedelta(days=29)).isoformat())
+        ]
+
+    def test_an_occurrence_without_an_amount_still_counts(
+        self, ledger: dict[str, str], client: TestClient
+    ) -> None:
+        """A card payment with No estimate plans no amount after the next one,
+        and the schedule goes on all the same."""
+        assert client.patch(
+            f"/accounts/{ledger['card']}", json={"statement_close_day": 5}
+        ).is_success
+        t = today()
+        _make(
+            client,
+            "/schedules",
+            {
+                "account": "assets.checking",
+                "counterparty_account": "liabilities.card",
+                "memo": "Card payment",
+                "rrule": "FREQ=WEEKLY;COUNT=12",
+                "dtstart": (t + timedelta(days=2)).isoformat(),
+                "amount_type": "estimated",
+                "payment_amount": "cycle_to_date",
+                "later_estimate": "none",
+            },
+        )
+        chart = _chart(client, ledger["checking"], history="off", forecast=90)
+        landed = [p["date"] for p in chart["points"] for e in p["events"] or [] if e["schedule_id"]]
+        (row,) = chart["schedules_ending"]
+        assert landed and max(landed) < row["last_date"]
+        assert row["last_date"] == (t + timedelta(days=2 + 11 * 7)).isoformat()
+
+    def test_a_withheld_payee_is_withheld_here_too(
+        self, ledger: dict[str, str], client: TestClient
+    ) -> None:
+        self._schedule(client, "Example Gym", rrule="FREQ=WEEKLY;COUNT=2")
+        for url in (
+            f"/accounts/{ledger['checking']}/charts/balance?forecast=30",
+            "/forecast?account=assets.checking&days=30",
+        ):
+            for field in ("payee", "description"):
+                hidden = client.get(f"{url}&withhold={field}")
+                assert hidden.status_code == 200, hidden.text
+                (row,) = hidden.json()["schedules_ending"]
+                assert row["last_date"] and row.get("name") != "Example Gym", field
 
 
 class TestNetWorthChart:

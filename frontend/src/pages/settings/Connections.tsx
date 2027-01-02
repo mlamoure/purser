@@ -1192,7 +1192,9 @@ export default function Connections() {
                     server says so for the ones without. A removed connection
                     has nothing to maintain. */}
                 {c.supports_refetch !== false && <OlderHistoryCard connection={c} />}
-                {c.supports_refetch !== false && <RefetchCard connectionId={c.id} />}
+                {c.supports_refetch !== false && (
+                  <RefetchCard connectionId={c.id} inventory={inventoryOf(c)} />
+                )}
                 {isAdmin && <ComparisonCard connectionId={c.id} fetched={!!c.last_fetch_at} />}
                 {isAdmin && c.provider === "simplefin" && (
                   <RemoveConnectionCard connection={c} onRemoved={setRemovedNote} />

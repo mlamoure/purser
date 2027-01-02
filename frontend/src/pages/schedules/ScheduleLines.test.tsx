@@ -1,9 +1,9 @@
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it } from "vitest";
 import { apiMock, mockApi, ok } from "../../test/api";
-import { accountOut } from "../../test/fixtures";
+import { accountOut, brief, tagOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import ScheduleLines, { type LinesState, linesBody, linesProblem } from "./ScheduleLines";
 
@@ -24,6 +24,9 @@ function names() {
     ]),
   });
 }
+
+const WORK = brief(tagOut("Work"));
+const LAKE = tagOut("Lake house");
 
 const PAYCHECK: LinesState = {
   lines: [
@@ -86,7 +89,47 @@ describe("ScheduleLines", () => {
     expect(screen.getByText("Choose the category the difference goes to.")).toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText("When the amount differs"), "ask");
     expect(body()).toMatchObject({ on_difference: "ask", difference_target: null });
-    expect(body().lines[0]).toEqual({ category: "income.salary", amount: "4000.00", memo: "Gross pay" });
+    expect(body().lines[0]).toEqual({ category: "income.salary", amount: "4000.00", memo: "Gross pay", tags: [] });
+  });
+
+  it("leaves a new split's difference uncategorized unless someone chooses (#1838)", async () => {
+    names();
+    const user = userEvent.setup();
+    renderWithProviders(<Harness initial={{ ...PAYCHECK, on_difference: "" }} />);
+    const rule = screen.getByLabelText("When the amount differs");
+    expect(rule).toHaveDisplayValue("Leave it uncategorized");
+    expect(within(rule).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Leave it uncategorized",
+      "Add it to a line",
+      "Put it in its own category",
+      "Ask me",
+    ]);
+    expect(screen.queryByRole("checkbox", { name: "Takes the difference" })).not.toBeInTheDocument();
+    // Untouched, the server's default decides.
+    expect(body()).not.toHaveProperty("on_difference");
+    expect(body()).not.toHaveProperty("difference_target");
+    await user.selectOptions(rule, "line");
+    await user.selectOptions(rule, "uncategorized");
+    expect(body()).toMatchObject({ on_difference: "uncategorized", difference_target: null });
+  });
+
+  it("keeps a new loan payment's difference on its interest line (#1838)", () => {
+    names();
+    renderWithProviders(
+      <Harness
+        initial={{
+          lines: [
+            { category: "[liabilities.example_loan]", amount: "-1200", memo: "", fromLoanTerms: true },
+            { category: "expenses.interest", amount: "-300", memo: "", fromLoanTerms: true },
+          ],
+          on_difference: "",
+          difference_target: "",
+        }}
+        amount="-1500"
+      />,
+    );
+    expect(screen.getByLabelText("When the amount differs")).toHaveDisplayValue("Add it to a line");
+    expect(screen.getByText(/The interest line takes the difference/)).toBeInTheDocument();
   });
 
   it("names the line that takes the difference", async () => {
@@ -118,9 +161,9 @@ describe("ScheduleLines", () => {
     expect(screen.getByText("Mark the loan account and its interest category.")).toBeInTheDocument();
     await user.click(screen.getByRole("checkbox", { name: "Line 2 from the loan's terms" }));
     expect(body().lines).toEqual([
-      { category: "[liabilities.example_loan]", amount: "-1200", memo: null, from_loan_terms: true },
-      { category: "expenses.interest", amount: "-300", memo: null, from_loan_terms: true },
-      { category: "expenses.escrow", amount: "-200", memo: null },
+      { category: "[liabilities.example_loan]", amount: "-1200", memo: null, from_loan_terms: true, tags: [] },
+      { category: "expenses.interest", amount: "-300", memo: null, from_loan_terms: true, tags: [] },
+      { category: "expenses.escrow", amount: "-200", memo: null, tags: [] },
     ]);
   });
 
@@ -138,7 +181,7 @@ describe("ScheduleLines", () => {
           account_path: "assets.checking",
           lines: [
             { target: "income.salary", amount: "3000.00", memo: null },
-            { target: "expenses.taxes", amount: "-520.00", memo: "Federal" },
+            { target: "expenses.taxes", amount: "-520.00", memo: "Federal", tags: [WORK] },
           ],
         },
       }),
@@ -151,13 +194,35 @@ describe("ScheduleLines", () => {
     await user.click(pick);
     await waitFor(() =>
       expect(body().lines).toEqual([
-        { category: "income.salary", amount: "3000.00", memo: null },
-        { category: "expenses.taxes", amount: "-520.00", memo: "Federal" },
+        { category: "income.salary", amount: "3000.00", memo: null, tags: [] },
+        { category: "expenses.taxes", amount: "-520.00", memo: "Federal", tags: [WORK.id] },
       ]),
     );
     expect(apiMock.GET).toHaveBeenCalledWith("/transactions", {
       params: { query: { account: "assets.checking", payee: "Acme Payroll", limit: 50 } },
     });
+  });
+
+  it("gives each line its own tags, and keeps a typed one on its line when another goes (#1728)", async () => {
+    names();
+    mockApi({ "GET /tags": ok([LAKE, WORK]) });
+    const user = userEvent.setup();
+    const [salary, taxes, savings] = PAYCHECK.lines;
+    renderWithProviders(
+      <Harness
+        initial={{ ...PAYCHECK, lines: [{ key: 1, ...salary, tags: [WORK] }, { key: 2, ...taxes }, { key: 3, ...savings }] }}
+      />,
+    );
+    const field = (n: number) => screen.getByRole("combobox", { name: `Line ${n} tags` });
+    await user.type(field(2), "lake");
+    await user.click(await screen.findByRole("option", { name: "Lake house" }));
+    expect(body().lines.map((l: { tags: string[] }) => l.tags)).toEqual([[WORK.id], [LAKE.id], []]);
+    await user.type(field(3), "wor");
+    await user.click(screen.getByRole("button", { name: "Remove line 1" }));
+    expect(field(1)).toHaveValue("");
+    expect(field(2)).toHaveValue("wor");
+    await user.click(screen.getByRole("button", { name: "Remove Lake house" }));
+    expect(body().lines.map((l: { tags: string[] }) => l.tags)).toEqual([[], []]);
   });
 
   it("checks what it sends", () => {

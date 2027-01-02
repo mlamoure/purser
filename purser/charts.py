@@ -13,6 +13,7 @@ on the wire (guardrail 1).
 
 from __future__ import annotations
 
+import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -74,9 +75,8 @@ def balance_chart(
     The caller opens the read's snapshot first (``start_forecast_snapshot``
     with a forecast, else ``consistent_read``), so history and forecast are
     one committed state. Values are plotted values: on a credit card or loan
-    what is owed (the ledger balance negated, an estimate band's low and high
-    swapped); forecast events keep the account's ledger sign, as
-    ``/forecast`` sends them."""
+    what is owed (the ledger balance negated); forecast events keep the
+    account's ledger sign, as ``/forecast`` sends them."""
     from purser import schedules
 
     # One ledger day for the whole read (history, forecast, alerts).
@@ -96,12 +96,14 @@ def balance_chart(
 
     fc: core_forecasting.Forecast | None = None
     coverage: dict[str, Any] = {}
+    ending: list[schedules.ScheduleEnding] = []
     if forecast_days is not None:
         result = schedules.forecast_account(
             session, account_ref=str(account.id), horizon_days=forecast_days, today=today
         )
         fc = result["forecast"]
         coverage = result["coverage"]
+        ending = result["schedules_ending"]
 
     points: list[_Point] = []
     hist = chart_history.history if chart_history is not None else None
@@ -247,24 +249,11 @@ def balance_chart(
     footnote: dict[str, Any] | None = None
     if fc is not None:
         scheduled = coverage["schedules_active"]
-        could_dip = None
-        floor = fc.min_balance if fc.min_balance is not None else ZERO
-        # Not beside an alert the opening balance already makes.
-        if (
-            not owed
-            and fc.pessimistic_low is not None
-            and fc.pessimistic_low.balance < floor
-            and fc.first_shortfall is None
-            and not any(a["opening"] for a in alerts)
-        ):
-            could_dip = {"date": fc.pessimistic_low.date, "value": fc.pessimistic_low.balance}
         footnote = {
             "scheduled_count": scheduled,
             "flat": scheduled == 0 and all(not d.events for d in fc.days),
-            "banded": any(d.low is not None and d.high is not None for d in fc.days),
             "suggestions_open": coverage["suggestions_open"],
             "matches_pending": coverage.get("matches_pending", 0),
-            "could_dip": could_dip,
         }
 
     def point_out(p: _Point) -> dict[str, Any]:
@@ -279,10 +268,7 @@ def balance_chart(
             out["put_in"] = put_in[p.date]
             out["gain"] = p.balance - put_in[p.date]
         if p.day is not None:
-            low, high = p.day.low, p.day.high
-            if owed and low is not None and high is not None:
-                low, high = -high, -low
-            out.update(low=low, high=high, scheduled=len(p.day.events), events=p.day.events)
+            out.update(scheduled=len(p.day.events), events=p.day.events)
         return out
 
     return {
@@ -301,6 +287,7 @@ def balance_chart(
         "alerts": alerts,
         "tiles": tiles,
         "footnote": footnote,
+        "schedules_ending": ending,
     }
 
 
@@ -370,12 +357,14 @@ def spending_chart(
     limit: int,
     previous: tuple[date, date] | None,
     account_filters: PostingAccountFilters,
+    tag_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Spending by top-level category for a period: the largest ``limit``
     categories as bars with their share of the total, the rest as one
     "everything else" bar, income, what is left over, and, with
     ``previous``, each figure's change from that period. Every figure is
-    ``ledger.spending_summary``'s, as ``/spending/summary`` reports it."""
+    ``ledger.spending_summary``'s, as ``/spending/summary`` reports it. With
+    ``tag_id`` every figure is that tag's."""
 
     def summary(
         window: tuple[date, date],
@@ -396,6 +385,7 @@ def spending_chart(
             account_filters=account_filters,
             previous=previous,
             with_adjustments=adjustments,
+            tag_id=tag_id,
         )
 
     # The period's balance adjustments are read once, beside its spending.

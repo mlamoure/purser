@@ -49,8 +49,10 @@ tool descriptions are the server docstrings verbatim._
 
 Connect any MCP client to `https://<purser-host>/mcp` (streamable HTTP) with
 `Authorization: Bearer <api-token>` — see [Connect an agent](../../how-to/connect-an-agent/).
-Recommended agent scopes: `read + write`. Call `describe` first in every
-fresh session; a running instance also serves this guide at `GET /llms.txt`.
+A `read` token lets an agent see your finances and answer requests from the
+Purser app; a `read + write` token also lets it make changes. Which one you give
+it is your choice. Call `describe` first in every fresh session; a running
+instance also serves this guide at `GET /llms.txt`.
 
 Each tool lists its display title and the behaviour hints `tools/list`
 publishes, which hosts use to decide what to run without asking. A read-only
@@ -135,6 +137,10 @@ def _render_markdown(tools: list[dict[str, Any]]) -> str:
                 default = f"`{json.dumps(prop['default'])}`" if "default" in prop else "—"
                 lines.append(f"| `{name}` | {type_str} | {req} | {default} |")
             lines.append("")
+            described = [(n, p["description"]) for n, p in properties.items() if "description" in p]
+            if described:
+                lines.extend(f"- `{name}`: {said}" for name, said in described)
+                lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
 

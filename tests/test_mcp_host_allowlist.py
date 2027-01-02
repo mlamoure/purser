@@ -15,18 +15,24 @@ Two facts shape the integration tests:
 import asyncio
 import json
 import os
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import Engine, text
+from sqlalchemy import Engine, select, text
+from sqlalchemy.orm import Session
 from starlette.applications import Starlette
 from starlette.routing import Match, Mount, Route
 
 import purser.config
+from purser import audit
+from purser.api.middleware import AuditMiddleware
 from purser.mcp.mount import BareMount, _host_origin_allowlist
+from purser.models import AuditLog
+from tests.conftest import today
 
 PUBLIC_URL = "https://purser.example.com"
 PUBLIC_HOST = "purser.example.com"
@@ -134,6 +140,26 @@ def _initialize(
     if origin is not None:
         headers["Origin"] = origin
     return client.post(path, json=INITIALIZE, headers=headers, follow_redirects=False)
+
+
+def _call(
+    client: TestClient, token: str, path: str, tool: str, arguments: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """One tool call at ``path``; its JSON-RPC result."""
+    resp = client.post(
+        path,
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments or {}},
+        },
+        headers={**MCP_HEADERS, "Host": PUBLIC_HOST, "Authorization": f"Bearer {token}"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 200, resp.text
+    data = next(x for x in resp.text.splitlines() if x.startswith("data: "))
+    return dict(json.loads(data[6:])["result"])
 
 
 class TestHostOriginGuard:
@@ -371,29 +397,8 @@ class TestWithAndWithoutTheTrailingSlash:
     ) -> None:
         """A read token reads and is refused a write tool, and each call
         leaves the one audit row a tool call leaves, not a REST one."""
-
-        def call(tool: str) -> dict[str, Any]:
-            resp = mcp_client.post(
-                path,
-                json={
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": tool, "arguments": {}},
-                },
-                headers={
-                    **MCP_HEADERS,
-                    "Host": PUBLIC_HOST,
-                    "Authorization": f"Bearer {read_token}",
-                },
-                follow_redirects=False,
-            )
-            assert resp.status_code == 200, resp.text
-            data = next(x for x in resp.text.splitlines() if x.startswith("data: "))
-            return dict(json.loads(data[6:])["result"])
-
-        assert not call("list_accounts").get("isError")
-        refused = call("trigger_sync")
+        assert not _call(mcp_client, read_token, path, "list_accounts").get("isError")
+        refused = _call(mcp_client, read_token, path, "trigger_sync")
         assert refused["isError"]
         assert "write" in json.dumps(refused["content"])
         with migrated_engine.connect() as conn:
@@ -408,6 +413,76 @@ class TestWithAndWithoutTheTrailingSlash:
             ("mcp.list_accounts", "mcp", "read", "empty"),
             ("mcp.trigger_sync", "mcp", "write", "denied"),
         ]
+
+    def test_a_payee_reference_reaches_the_tool_as_sent(
+        self,
+        admin_client: TestClient,
+        mcp_client: TestClient,
+        read_token: str,
+        db_session: Session,
+        path: str,
+    ) -> None:
+        """#1796: the tool call itself resolves references, so the REST step
+        that does it (DisclosureMiddleware) leaves the body alone. If it did
+        not, the call and its audit row would hold the payee's name."""
+        for kind, body in (
+            ("accounts", {"path": "assets.cash", "name": "Cash", "type": "cash"}),
+            (
+                "categories",
+                {"path": "expenses.food", "name": "Food", "type": "category_expense"},
+            ),
+        ):
+            assert admin_client.post(f"/{kind}", json=body).is_success
+        made = admin_client.post(
+            "/transactions",
+            json={
+                "account": "assets.cash",
+                "category": "expenses.food",
+                "amount": "-3.00",
+                "date": today().isoformat(),
+                "payee": "Zephyrine Bakery",
+            },
+        )
+        assert made.is_success, made.text
+
+        def search(**arguments: Any) -> list[dict[str, Any]]:
+            result = _call(mcp_client, read_token, path, "search_transactions", arguments)
+            assert not result.get("isError"), result
+            return list(result["structuredContent"]["items"])
+
+        (row,) = search(withhold=["payee"])
+        ref = row["payee"]
+        assert ref.startswith("py_")
+        assert [r["id"] for r in search(payee=ref)] == [row["id"]]
+        logged = db_session.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "mcp.search_transactions")
+            .order_by(AuditLog.seq.desc())
+        ).first()
+        assert logged is not None and logged.detail is not None
+        assert logged.detail["args"]["payee"] == ref
+
+    def test_the_rest_audit_passes_it_by(self, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+        """#1796: AuditMiddleware writes one row per REST call whose route
+        names an actor, and leaves MCP to the tool calls' own rows. The MCP
+        routes name none, so the test above passes without this skip; here
+        the app names one."""
+        rows: list[str] = []
+        monkeypatch.setattr(audit, "record_call", lambda **row: rows.append(row["action"]))
+        monkeypatch.setattr(audit, "record_receipt", lambda *_: None)
+
+        async def inner(scope: Any, receive: Any, send: Any) -> None:
+            scope["state"]["audit_actor"] = uuid.uuid4()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"{}"})
+
+        async def send(message: Any) -> None:
+            pass
+
+        for at in (path, "/accounts"):
+            scope = {"type": "http", "method": "POST", "path": at, "state": {}}
+            asyncio.run(AuditMiddleware(inner)(scope, None, send))  # type: ignore[arg-type]
+        assert rows == ["POST /accounts"]
 
 
 class TestTheRouteWithoutTheSlash:

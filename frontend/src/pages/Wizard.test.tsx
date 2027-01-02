@@ -121,10 +121,17 @@ describe("Wizard (first-run flow across the steps)", () => {
     // 6. Connect the agent: a read + write token, shown with setup snippets
     expect(await screen.findByRole("heading", { name: "Connect your AI agent" })).toBeInTheDocument();
     // The desktop recommendation is available even if the person skips agent setup.
-    const linuxApp = screen.getByRole("link", { name: "Purser for Linux" });
-    expect(linuxApp).toHaveAttribute("href", "https://mlamoure.github.io/purser/how-to/clients/");
-    expect(linuxApp).toHaveAttribute("target", "_blank");
-    expect(linuxApp).toHaveAttribute("rel", "noopener noreferrer");
+    expect(screen.getByRole("heading", { name: "Using Linux or a Mac?" })).toBeInTheDocument();
+    for (const platform of ["Linux", "Mac"]) {
+      const app = screen.getByRole("link", { name: `Purser for ${platform}` });
+      expect(app).toHaveAttribute(
+        "href",
+        `https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-${platform.toLowerCase()}`,
+      );
+      expect(app).toHaveAttribute("target", "_blank");
+      expect(app).toHaveAttribute("rel", "noopener noreferrer");
+    }
+    expect(screen.getByText(/You can also keep using Purser in this browser/)).toBeInTheDocument();
     expect(screen.getByText(/Signed-in devices → Connect a device/)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Create agent token" }));
     expect(await screen.findByText("synthetic-agent-token")).toBeInTheDocument();

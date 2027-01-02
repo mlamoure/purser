@@ -10,7 +10,8 @@
  * Checking, money out → category Fitness" — with paths turned into names. A
  * clause this parser does not recognize is shown as the server wrote it, so
  * a new clause shape degrades to the raw text, never to nothing. The raw
- * form stays on the page for whoever needs it. A clause on the description
+ * form stays on the page for whoever needs it. A rename rule's name and tags
+ * are fields of their own, which the page draws. A clause on the description
  * reads "bank text" (#1488): the words the bank sent. */
 
 import { formatDate } from "../../lib/dates";
@@ -87,10 +88,11 @@ export function predicateWords(predicate: string, name: PathName): string {
 /** The action as words: "category Fitness", "transfer to Savings". */
 export function actionWords(action: string, name: PathName): string {
   let m: RegExpExecArray | null;
-  if ((m = /^-> payee "(.*)"$/.exec(action))) return `rename the payee to "${m[1]}"`;
   if ((m = /^-> \[(.+)\]$/.exec(action))) return `transfer to ${name(m[1])}`;
   // A deleted rule whose category was deleted since (#1609).
   if (action === "-> a deleted category") return "a deleted category";
+  // A deleted rename rule whose only tag was deleted with it (#1728).
+  if (action === "-> a deleted tag") return "add a deleted tag";
   if ((m = /^-> (.+)$/.exec(action))) return `category ${name(m[1])}`;
   if ((m = /^link (.+) <-> (.+)$/.exec(action)))
     return `link transfers between ${name(m[1])} and ${name(m[2])}`;

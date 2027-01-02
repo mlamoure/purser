@@ -25,6 +25,7 @@ EXPECTED_JOB_IDS = {
     "agent_requests.sweep",
     "sessions.cleanup",
     "audit.prune_daily",
+    "updates.check_due",
     "webhooks.prune_daily",
 }
 

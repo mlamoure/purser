@@ -533,6 +533,9 @@ fail, so a container that keeps restarting means you should read
 
 ## Upgrade
 
+These are the server's steps in [Upgrade Purser](../upgrade/), the standard
+procedure for every release.
+
 Each release publishes its own compose files under its tag. To upgrade:
 
 1. Take a backup, and keep the image tag you run now; there is no downgrade.

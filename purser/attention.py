@@ -17,8 +17,8 @@ them from here.
 - Uncategorized transactions have two numbers: every flagged row (the
   type's ``count``, as ``review.flagged_rows`` finds them) and the rows whose
   transaction date is within the last ``attention_uncategorized_days`` days of
-  the ledger day (what the type adds to ``counted``). Nothing is hidden or
-  marked; every row stays listed (decision 141 stands).
+  the ledger day (what the type adds to ``counted``). The web page shows
+  recent rows and links to older ones in Transactions.
 - A suggestion kind ``TYPES`` does not name (a kind added later) becomes its
   own type at level ``decide``, titled from the kind and counted, so it shows
   until someone classifies it; its items keep their headline and url and
@@ -62,6 +62,7 @@ LATE_BILLS = "late_bills"
 # occurrences a schedule entered on their date (#1453, decision 398):
 # waiting for a bank row that has not come, never a bill.
 UNMATCHED_ENTRIES = "unmatched_entries"
+LATE_TRANSFERS = "late_transfers"
 AUTO_CONFIRMED = "auto_confirmed"
 REVIEW = "review"
 # Bank logins that need the person (#688): SimpleFIN and Plaid alike.
@@ -134,6 +135,7 @@ class AttentionType:
     kinds: tuple[str, ...] = ()
     # ...or the one other source it holds.
     source: str | None = None
+    short_help: str | None = None
 
 
 # THE table (#750): every type, in order (levels in LEVELS order).
@@ -145,6 +147,7 @@ TYPES: tuple[AttentionType, ...] = (
         "Planned payments and deposits past their date with nothing recorded yet. "
         "Find the payment or say what happened.",
         source=LATE_BILLS,
+        short_help="Past their date, nothing recorded",
     ),
     AttentionType(
         "unmatched_entries",
@@ -153,6 +156,15 @@ TYPES: tuple[AttentionType, ...] = (
         "Entries you or a schedule recorded that no bank transaction has matched. "
         "Find the transaction or correct the entry.",
         source=UNMATCHED_ENTRIES,
+        short_help="Entered, but no bank transaction yet",
+    ),
+    AttentionType(
+        LATE_TRANSFERS,
+        "Late transfers",
+        "problem",
+        "Transfers still waiting to clear past their account's reminder setting.",
+        source=LATE_TRANSFERS,
+        short_help="Waiting past the account's reminder",
     ),
     AttentionType(
         "reconciliation_adjustments",
@@ -160,6 +172,7 @@ TYPES: tuple[AttentionType, ...] = (
         "problem",
         "A reconcile posted a difference nobody has explained or accepted.",
         source=REVIEW_ADJUSTMENT,
+        short_help="A difference nobody has explained",
     ),
     AttentionType(
         "sign_changes",
@@ -168,6 +181,7 @@ TYPES: tuple[AttentionType, ...] = (
         "A bank re-sent transactions with the opposite sign: new ones on that account may be "
         "landing backwards.",
         kinds=("sign_change",),
+        short_help="Sent again with the opposite sign",
     ),
     AttentionType(
         "bank_connections",
@@ -175,6 +189,7 @@ TYPES: tuple[AttentionType, ...] = (
         "problem",
         "A bank login needs you: sign in again at SimpleFIN Bridge.",
         source=BANK_CONNECTIONS,
+        short_help="A bank login needs you",
     ),
     AttentionType(
         "rules_to_closed_accounts",
@@ -183,6 +198,7 @@ TYPES: tuple[AttentionType, ...] = (
         "An active rule sends rows to an account that is closed, so it files nothing. "
         "Reopen the account or change the rule.",
         source=RULES_TO_CLOSED,
+        short_help="A rule files to a closed account",
     ),
     AttentionType(
         "payment_variations",
@@ -190,6 +206,7 @@ TYPES: tuple[AttentionType, ...] = (
         "decide",
         "Compare bank transactions with their planned payments before confirming.",
         kinds=("match",),
+        short_help="Is this the planned payment?",
     ),
     AttentionType(
         "possible_transfers",
@@ -198,6 +215,7 @@ TYPES: tuple[AttentionType, ...] = (
         "Bank transactions that may be one movement between your accounts, or the bank transaction "
         "of a split's account line.",
         kinds=("transfer_pair", "split_backing"),
+        short_help="One movement between your accounts?",
     ),
     AttentionType(
         "split_entries",
@@ -206,21 +224,32 @@ TYPES: tuple[AttentionType, ...] = (
         "A bank transaction that equals several split lines counted before it came. Review and "
         "match it with the lines it covers.",
         source=SPLIT_ENTRIES,
+        short_help="One bank transaction for several split lines?",
     ),
     AttentionType(
         "uncategorized",
         "Uncategorized transactions",
         "decide",
-        "Bank transactions with no category. Only recent ones count toward the total; "
-        "every one stays listed.",
+        "Bank transactions with no category. Find older ones in Transactions.",
         source=REVIEW_UNCATEGORIZED,
+        short_help="No category yet",
     ),
     AttentionType(
         "recommended_schedules",
         "Recommended scheduled transactions",
         "recommended",
-        "Repeating payments Purser found, to add to your forecast.",
+        "Repeating payments to schedule for your forecast. "
+        "Creating a scheduled transaction sends no payment.",
         kinds=("schedule",),
+        short_help="Repeating payments to add to your forecast",
+    ),
+    AttentionType(
+        "schedule_changes",
+        "Proposed schedule changes",
+        "recommended",
+        "Changes your agent suggests for existing scheduled transactions.",
+        kinds=("schedule_update",),
+        short_help="Changes your agent suggests",
     ),
     AttentionType(
         "category_rules",
@@ -229,6 +258,7 @@ TYPES: tuple[AttentionType, ...] = (
         "Ways to file incoming transactions like ones you filed before. "
         "A new rule stays a draft until you activate it.",
         kinds=("split", "trade_rule"),
+        short_help="File transactions like these the same way",
     ),
     AttentionType(
         "uncategorized_other",
@@ -237,6 +267,7 @@ TYPES: tuple[AttentionType, ...] = (
         "Transactions with no category that need no review, such as imported history. "
         "Categorize them for complete reports.",
         source=UNCATEGORIZED_OTHER,
+        short_help="Older transactions with no category",
     ),
     AttentionType(
         "stale_prices",
@@ -245,6 +276,7 @@ TYPES: tuple[AttentionType, ...] = (
         "Holdings still valued at an old price, so the account's value and net worth may be "
         "off. Record a newer price.",
         source=STALE_PRICES,
+        short_help="Still valued at an old price",
     ),
     AttentionType(
         "confirmed_automatically",
@@ -252,6 +284,7 @@ TYPES: tuple[AttentionType, ...] = (
         "done",
         "Matched by a schedule's rule, or to a split entry, in the last 7 days. Nothing to decide.",
         source=AUTO_CONFIRMED,
+        short_help="Matched for you in the last 7 days",
     ),
 )
 
@@ -267,6 +300,7 @@ LEGACY_KEYS: dict[str, str] = {
     "split_backing": "possible_transfers",
     "split": "category_rules",
     "schedule": "recommended_schedules",
+    "schedule_update": "schedule_changes",
     "transfer_link": "category_rules",
     "trade_rule": "category_rules",
     "auto_confirmed": "confirmed_automatically",
@@ -334,6 +368,11 @@ SUGGESTION_ACTIONS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
         ("Snooze 30d", _SNOOZE),
         ("Reject this one", _REJECT),
         ("Never for this payee", _NEVER),
+    ),
+    "schedule_update": (
+        ("Apply changes", _ACCEPT),
+        ("Snooze 30d", _SNOOZE),
+        ("Reject", _REJECT),
     ),
     "schedule": (
         ("Create scheduled transaction", _ACCEPT),
@@ -542,10 +581,8 @@ def uncategorized_other_hidden() -> bool:
 
 
 def dismisses_all(type_key: str) -> bool:
-    """Whether ``type_key`` takes Dismiss all (#1192, decision 235): a type
-    at the ``recommended`` level that holds suggestion cards. Problems and
-    To decide wait for a decision, so they never do."""
-    return any(t.key == type_key and t.level == "recommended" and t.kinds for t in TYPES)
+    """Whether ``type_key`` takes Dismiss all (#1192, decision 235)."""
+    return type_key in {"recommended_schedules", "category_rules"}
 
 
 def dismiss(
@@ -675,9 +712,8 @@ def transactions_url(q: str, *, account: object | None = None) -> str:
 # rules (#638 phase 1): a fixed phrase, never bank text.
 SIGN_CHANGE_ADVICE = (
     "Check the account's new transactions. Copies of transactions Purser already had were "
-    "skipped. If the bank now sends every kind of transaction with the opposite sign, flip "
-    "the account's feed setting 'the bank sends amounts with the opposite sign' "
-    "(feed_invert), then correct any new transaction that landed backwards."
+    "skipped. If the bank now sends every kind of transaction with the opposite sign, choose "
+    "Reverse amounts in Bank feed settings, then correct any new transaction that landed backwards."
 )
 # The mirrored pairs an item shows (the card shows more).
 SIGN_CHANGE_PAIRS_SHOWN = 3
@@ -821,6 +857,7 @@ class _Tally:
     rules_to_closed: int = 0
     # Brokerage accounts with a line valued at a stale price (#1457).
     stale_prices: int = 0
+    late_transfers: tuple[dict[str, Any], ...] = ()
 
     def count(self, t: AttentionType) -> int:
         if t.kinds:
@@ -828,6 +865,7 @@ class _Tally:
         return {
             LATE_BILLS: self.late,
             UNMATCHED_ENTRIES: self.entries,
+            LATE_TRANSFERS: len(self.late_transfers),
             REVIEW_UNCATEGORIZED: self.uncategorized,
             REVIEW_ADJUSTMENT: self.adjustments,
             AUTO_CONFIRMED: self.confirmed,
@@ -854,23 +892,20 @@ class _Tally:
 
 def _tally(session: Session, account_ref: str | None) -> _Tally:
     """Count queries only: the suggestions by kind (one), late bills and
-    unmatched entries (one each),
+    unmatched entries (one each), the batched evidence for due transfers,
     the review reasons, the recent uncategorized rows and the rows with no
     category that need no review (one) and what rules confirmed this week
     (one), the accounts with a stale price (one), plus resolving
     ``account_ref``. A pending row an API token wrote
     is no type here (decision 226): it is a pending row like any other."""
-    from purser import appsettings, clock, matching, review, split_backing
     from purser import ledger as ledger_service
+    from purser import matching, review, split_backing, transfer_alerts
     from purser import suggestions as suggestions_service
-    from purser.models import Posting, Transaction
+    from purser.models import Transaction
 
     account = ledger_service.resolve_account(session, account_ref) if account_ref else None
     account_id = account.id if account is not None else None
-    days = int(appsettings.effective().attention_uncategorized_days)
-    # The day N days ago is inside the window (by transaction date, against
-    # the ledger day).
-    since = clock.ledger_today() - timedelta(days=days)
+    since, days = review.attention_cutoff()
 
     uncategorized = recent = adjustments = 0
     other: dict[str, Any] = {"count": 0}
@@ -880,7 +915,7 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
         # One statement over the predicate's rows: both reasons, the recent
         # uncategorized ones, and the rows with no category that need no
         # review (#796).
-        rows = review.review_rows().subquery("review_rows")
+        rows = review.review_rows(account_id=account_id).subquery("review_rows")
         is_uncategorized = rows.c.reason == review.REASON_UNCATEGORIZED
         is_other = review.is_uncategorized_other(rows)
         reasons = (
@@ -895,12 +930,6 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
             .select_from(rows)
             .join(Transaction, Transaction.id == rows.c.id)
         )
-        if account_id is not None:
-            reasons = reasons.where(
-                Transaction.id.in_(
-                    select(Posting.transaction_id).where(Posting.account_id == account_id)
-                )
-            )
         uncategorized, recent, adjustments, other_count, oldest, newest = session.execute(
             reasons
         ).one()
@@ -912,7 +941,10 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
     if account is not None:
         # Narrowed to one account: the logins of the connection it is fed by.
         bank_logins = [
-            login for login in bank_logins if login["connection_id"] == account.connection_id
+            login
+            for login in bank_logins
+            if login["connection_id"] == account.connection_id
+            and login.get("account_id") in (None, account.id)
         ]
     from purser import merges
     from purser import rules as rules_service
@@ -926,6 +958,9 @@ def _tally(session: Session, account_ref: str | None) -> _Tally:
         suggestions=suggestions_service.open_counts(session, account_ref=account_ref),
         late=matching.late_expected_count(session, account_id=account_id),
         entries=matching.late_expected_count(session, account_id=account_id, entries=True),
+        late_transfers=tuple(
+            item.model_dump(mode="json") for item in transfer_alerts.late_items(session, account_id)
+        ),
         uncategorized=int(uncategorized),
         uncategorized_recent=int(recent),
         adjustments=int(adjustments),
@@ -1070,6 +1105,7 @@ def summary(session: Session, *, account_ref: str | None = None) -> dict[str, An
             "key": t.key,
             "title": t.title,
             "help": t.help,
+            **({"short_help": t.short_help} if t.short_help else {}),
             "level": t.level,
             "count": tally.count(t),
             "counted": tally.counted(t),
@@ -1226,6 +1262,7 @@ def picture(
             "key": t.key,
             "title": t.title,
             "help": t.help,
+            **({"short_help": t.short_help} if t.short_help else {}),
             "level": t.level,
             "count": count,
             "counted": counted,
@@ -1301,8 +1338,10 @@ def picture(
                     date=row["date"].isoformat(),
                     aging_days=row["aging_days"],
                 )
-                if row["amount_estimated"] or row["date_estimated"]:
+                if row["amount_estimated"]:
                     item["estimated"] = True
+                if row["date_estimated"]:
+                    item["date_estimated"] = True
                 if row["schedule_status"] == "paused":
                     item["paused"] = True
                 item["url"] = page_url(t.key, row["transaction_id"])
@@ -1318,6 +1357,60 @@ def picture(
                 )
                 items.append(item)
             group["more"] = {"tool": "list_unmatched", "arguments": {"direction": "expected"}}
+
+        elif t.source == LATE_TRANSFERS:
+            for transfer in tally.late_transfers[:limit]:
+                account = transfer["account_id"]
+                transaction = transfer["transaction_id"]
+                actions = []
+                if transfer["find_transaction"]:
+                    if transfer["find_transaction"] == "expected":
+                        actions.append(
+                            {
+                                "label": FIND_TRANSACTION,
+                                "tool": "payment_candidates",
+                                "arguments": {"transaction_id": transaction, "account": account},
+                            }
+                        )
+                    else:
+                        actions.append(
+                            {
+                                "label": FIND_TRANSACTION,
+                                "tool": "search_transactions",
+                                "arguments": {"account": account},
+                            }
+                        )
+                actions.extend(
+                    [
+                        {
+                            "label": "Mark cleared",
+                            "tool": "mark_cleared",
+                            "arguments": {
+                                "transaction_id": transaction,
+                                "account": account,
+                                "cleared": True,
+                            },
+                        },
+                        {
+                            "label": "Transfer settings…",
+                            "tool": "update_account",
+                            "arguments": {"account": account},
+                            "needs": ["transfer_alert_days"],
+                        },
+                    ]
+                )
+                items.append(
+                    {
+                        **transfer,
+                        "account": transfer["account_name"],
+                        "url": register_url(account, transaction=transaction),
+                        "actions": actions,
+                    }
+                )
+            group["more"] = {
+                "tool": "needs_attention",
+                "arguments": {"kind": LATE_TRANSFERS, **account_arg},
+            }
 
         elif t.source in (REVIEW_UNCATEGORIZED, REVIEW_ADJUSTMENT):
             # The rows themselves, newest first, from the review batch the
@@ -1388,7 +1481,16 @@ def picture(
                         "provider": login["provider"],
                         "code": login["code"],
                         **({"action": login["action"]} if login["action"] else {}),
-                        "url": page_url(t.key, login_id),
+                        **(
+                            {"account_id": str(login["account_id"])}
+                            if login.get("account_id")
+                            else {}
+                        ),
+                        "url": (
+                            feed_settings_url(login["account_id"])
+                            if login.get("account_id")
+                            else page_url(t.key, login_id)
+                        ),
                         "actions": actions_for(BANK_CONNECTIONS, {"id": login_id}),
                     }
                 )

@@ -106,6 +106,23 @@ describe("RowHistoryButton (#981)", () => {
     expect(historyCalls()).toHaveLength(1);
   });
 
+  it("says who put a tag on and who took one off (#1728)", async () => {
+    const { user } = renderButton(
+      ok(
+        history({
+          changes: [
+            change({ action: "edited", label: "Tag removed", detail: "Gift", actor: you }),
+            change({ action: "edited", label: "Tag added", detail: "Maine 2026", actor: myAgent }),
+          ],
+        }),
+      ),
+    );
+    await user.click(screen.getByRole("button", { name: BUTTON }));
+    const entry = async (text: string) => (await screen.findByText(text)).closest("li");
+    expect(await entry("Tag removed")).toHaveTextContent(/Gift.*You/);
+    expect(await entry("Tag added")).toHaveTextContent(/Maine 2026.*my-agent/);
+  });
+
   it("opens pinned with Enter or Space, and the button or × closes it", async () => {
     const { user } = renderButton();
     const button = screen.getByRole("button", { name: BUTTON });

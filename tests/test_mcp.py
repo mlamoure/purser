@@ -57,6 +57,8 @@ EXPECTED_TOOLS = {
     "get_transaction_history",
     "list_categories",
     "list_schedules",
+    "get_schedule_history",
+    "preview_schedule_payments",
     "list_unmatched",
     "search_docs",
     "present",
@@ -116,6 +118,8 @@ EXPECTED_TOOLS = {
     "categorize_transactions",
     # tools_rules
     "list_rules",
+    "find_payees",
+    "correct_payee_display_name",
     "preview_rule",
     "preview_link_rule",
     "propose_rule",
@@ -150,12 +154,16 @@ EXPECTED_TOOLS = {
     "keep_split_entries",
     "void_transaction",
     "set_memo",
+    "create_tag",
+    "list_tags",
+    "set_tags",
     "mark_cleared",
     "reconcile_account",
     "set_starting_balance",
     "update_account",
     "reopen_account",
     "map_feed_accounts",
+    "disconnect_bank_feed",
     "trigger_sync",
     "refetch_feed",
 }
@@ -194,6 +202,13 @@ def live_server(migrated_engine: Engine) -> Iterator[LiveServer]:
     server.start()
     yield server
     server.stop()
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
+def test_invalid_utf8_authorization(live_server: LiveServer, path: str) -> None:
+    resp = httpx2.post(live_server.url + path, headers=[(b"authorization", b"Bearer \xff")])
+    assert resp.status_code == 401
+    assert resp.json() == {"error": "invalid or missing bearer token"}
 
 
 @pytest.fixture
@@ -453,6 +468,55 @@ class TestMcpServer:
         tools = _mcp_list_tools(live_server.url, seeded_tokens["reader"])
         assert set(tools) == EXPECTED_TOOLS
 
+    def test_bank_feed_tools_explain_and_confirm_disconnection(
+        self,
+        admin_client: TestClient,
+        seeded_tokens: dict[str, str],
+        live_server: LiveServer,
+    ) -> None:
+        from purser import db
+        from purser import ledger as ledger_service
+        from purser.models import Connection
+
+        account = "assets.checking"
+        with db.get_sessionmaker()() as session:
+            target = ledger_service.resolve_account(session, account)
+            connection = Connection(provider="simplefin", status="active")
+            session.add(connection)
+            session.flush()
+            target.connection_id = connection.id
+            target.external_id = "synthetic-checking"
+            session.commit()
+        status, refused = _mcp_call(
+            live_server.url,
+            seeded_tokens["agent"],
+            [
+                ("feed_status", {"account": account}),
+                ("disconnect_bank_feed", {"account": account, "confirm": True}),
+            ],
+        )
+        assert status["state"] == "sync_problem" and status["cause"] == "unverified"
+        assert "synthetic-checking" not in str(status)
+        assert "admin" in refused["error"].lower()
+
+        response = admin_client.post("/tokens", json={"name": "bank review", "scopes": ["admin"]})
+        assert response.status_code == 201
+        token = response.json()["token"]
+        before, disconnected, repeated, after = _mcp_call(
+            live_server.url,
+            token,
+            [
+                ("disconnect_bank_feed", {"account": account}),
+                ("disconnect_bank_feed", {"account": account, "confirm": True}),
+                ("disconnect_bank_feed", {"account": account, "confirm": True}),
+                ("feed_status", {"account": account}),
+            ],
+        )
+        assert "confirm" in before["error"].lower()
+        assert disconnected == repeated
+        assert disconnected["state"] == after["state"] == "manual"
+        assert admin_client.get("/transactions", params={"account": account}).json()["total"] == 4
+
     def test_bad_token_rejected(
         self, seeded_tokens: dict[str, str], live_server: LiveServer
     ) -> None:
@@ -577,6 +641,7 @@ class TestMcpServer:
             "hidden": True,
             "favorite": False,
             "min_balance": None,
+            "transfer_alert": account["transfer_alert"],
         }
         assert favored == {**renamed, "favorite": True}
         (listed,) = [a for a in listing["result"] if a["id"] == account["id"]]
@@ -1413,7 +1478,8 @@ class TestMcpServer:
         side. Running balance requires a selected account."""
         (page,) = _mcp_call(live_server.url, seeded_tokens["reader"], [("search_transactions", {})])
         assert page["items"], "fixture seeds transactions"
-        row = page["items"][0]
+        # A row dated ahead has no clearing mark yet; early in a month the newest is one.
+        row = next(r for r in page["items"] if r["date"] <= today().isoformat())
         assert set(row) == {
             "id",
             "date",
@@ -1793,7 +1859,7 @@ class TestMcpServer:
     def test_override_instance_on_a_card_payment(
         self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
     ) -> None:
-        """#350: override_instance on a counterparty_balance card payment —
+        """#350: override_instance on a current-balance card payment —
         amount, date, and both — moves both legs and pins the instance."""
         client.post(
             "/accounts",
@@ -1817,8 +1883,8 @@ class TestMcpServer:
                 "counterparty_account": "liabilities.rewards",
                 "rrule": "FREQ=WEEKLY",
                 "dtstart": (today() - timedelta(days=3)).isoformat(),
-                "amount_type": "estimated",
-                "estimate_basis": "counterparty_balance",
+                "amount_from": "current_balance",
+                "amount": "412.00",
             },
         ).json()
         first, second = client.get(f"/schedules/{created['id']}").json()["instances"][:2]
@@ -2062,6 +2128,51 @@ class TestMcpServer:
         instance_event = next(e for e in long["events"] if e["transaction_id"])
         assert "projected" not in instance_event and "overdue" not in instance_event
 
+    def test_forecast_names_the_schedules_that_end(
+        self, seeded_tokens: dict[str, str], live_server: LiveServer, client: TestClient
+    ) -> None:
+        """The same list as /forecast (#1903), sent only when one ends; a
+        withheld payee or description is withheld in it."""
+        ask = {"account": "assets.checking", "days": 30}
+        reader = seeded_tokens["reader"]
+        (none,) = _mcp_call(live_server.url, reader, [("forecast_balance", ask)])
+        assert "schedules_ending" not in none
+        for count in (1, 2):  # the two share a name, so they are one entry
+            made = client.post(
+                "/schedules",
+                json={
+                    "payee": "Example Payroll",
+                    "account": "assets.checking",
+                    "rrule": f"FREQ=WEEKLY;COUNT={count + 1}",
+                    "dtstart": (today() + timedelta(days=1)).isoformat(),
+                    "amount": "900.00",
+                    "category": "expenses.dining",
+                },
+            )
+            assert made.status_code == 201, made.text
+        fc, *withheld = _mcp_call(
+            live_server.url,
+            reader,
+            [
+                ("forecast_balance", ask),
+                ("forecast_balance", {**ask, "withhold": ["payee"]}),
+                ("forecast_balance", {**ask, "withhold": ["description"]}),
+            ],
+        )
+        last = (today() + timedelta(days=15)).isoformat()
+        assert fc["schedules_ending"] == [
+            {
+                "schedule_id": made.json()["id"],
+                "name": "Example Payroll (2 schedules)",
+                "last_date": last,
+            }
+        ]
+        rest = client.get("/forecast", params=ask).json()
+        assert fc["schedules_ending"] == rest["schedules_ending"]
+        for answer in withheld:
+            (row,) = answer["schedules_ending"]
+            assert row["last_date"] == last and "Example Payroll" not in json.dumps(answer)
+
     def test_net_worth_and_forecast_composed(
         self, seeded_tokens: dict[str, str], live_server: LiveServer
     ) -> None:
@@ -2124,6 +2235,143 @@ def test_no_tool_description_reads_as_an_html_event_handler() -> None:
     snapshot = json.loads((Path(__file__).parent / "fixtures/mcp_tools_snapshot.json").read_text())
     handler = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
     assert [t["name"] for t in snapshot if handler.search(t["description"] or "")] == []
+
+
+# OpenClaw gives its model the first 1,200 characters of a tool's description
+# and nothing after them (#1957); other clients may cut too, and none promises
+# a length. So a longer description opens with what an agent must know to use
+# the tool correctly, then "Details:" on a line of its own, then the rest.
+DESCRIPTION_SEEN = 1200
+DETAILS = "\n\nDetails:"
+# What the registry adds to the tools that take withhold and include. It is
+# the same text on each of them, and ``describe`` explains it.
+DISCLOSURE = ("\n\nwithhold: fields to leave out", '\n\ninclude: ["external_ids"]')
+
+# Each tool whose description is longer than that, with the words its opening
+# has to hold: the arguments that are easy to get wrong and the rule an agent
+# must not break. A tool whose description grows past the limit is added here.
+OPENING_WORDS: dict[str, tuple[str, ...]] = {
+    "asset_mix": ("as_of", "asset_class", "location", "never guess", "never say what to buy"),
+    "balance_history": ("period", "start and end", "END-OF-DAY", "Never reconstruct"),
+    "budget_status": ("period", "scheduled_remaining", "yearly_lines", "truncated", "status_uri"),
+    "categorize_transactions": ("rows=[", "transaction_ids", "dry_run=true", "refused"),
+    "confirm_transfer": ("outgoing_id", "incoming_id", "remainder_category", "create_rule=true"),
+    "create_schedule": (
+        "propose=true",
+        "counterparty_account",
+        "never write UNTIL",
+        "negative = money out",
+        "payee_match_texts",
+        "tags",
+    ),
+    "decide_suggestion": ("edit_then_accept", "edits", "snooze_until", "reject_scope", "durable"),
+    "feed_status": ("needs_login", "not_connected", "map_feed_accounts", "Never ask"),
+    "forecast_balance": ("days", "omitted", "daily_uri", "schedules_active", "materiality"),
+    "get_transaction": ("split_transaction takes", "unbacked", "no_counterpart", "unmerge"),
+    "get_transaction_history": ("limit 1-50", "next_cursor", "may_be_incomplete"),
+    "investment_performance": ("money_added", "your_return", "investment_return", "by=account"),
+    "list_accounts": ("negative when owed", "net_worth", "investment_kind", "value_stale"),
+    "list_awards": ("award", "never in net worth", "unvested_known false", "next_cursor"),
+    "list_holdings": ("next_cursor", "no_price", "unpriceable", "never add positions up"),
+    "list_lots": ("unallocated", "null unless every share", "status", "next_cursor"),
+    "list_rules": ("EVALUATION order", "state='draft'", "tags to add"),
+    "list_schedules": ("next due dates", "payee_match_texts", "amount_from", "tags"),
+    "list_suggestions": ("decide_suggestion", "kind", "failed", "open_by_kind", "offset"),
+    "list_unmatched": ("direction=posted", "late=true", "proposed_posted_id", "payment_candidates"),
+    "map_feed_accounts": ("no arguments first", "their yes", "TYPE CANNOT BE CHANGED", "account ("),
+    "mark_cleared": ("cleared=false", "account names", "no bank feed"),
+    "match": ("expected_id", "posted_id", "add_payee_match_text", "only when the person said so"),
+    "merge_split_entries": ("entries: [", "row_ids", "equal exactly", "dry_run=true", "unmerge"),
+    "needs_attention": ("actions: [", "needs", "late_bills", "payment_candidates", "Never change"),
+    "payment_candidates": ("Compare payee, date and amount", "match(", "wider_days"),
+    "propose_rule": (
+        "activate=true when the user asked",
+        "send tags alone",
+        "match_field='payee'",
+        "match_text",
+        "past_transactions",
+    ),
+    "recategorize_with_ai": ("only when the person asks", "dry_run=true", "daily limit"),
+    "reconcile_account": (
+        "AS THE STATEMENT SHOWS IT",
+        "dry_run=true",
+        "included_ids",
+        'component="cash" is REQUIRED',
+    ),
+    "record_buy": ("funded_from='cash'", "cash_already_recorded", "pass lot", "dry_run=true"),
+    "record_position": ("as_of", "TOTAL basis", "moves no cash", "BTC-USD"),
+    "record_position_events": ("dry_run=true is the default", "expect_hash=plan_hash", "award"),
+    "record_sale": ("proceeds_to='none'", "cash_already_recorded", "'unallocated'", "lot_method"),
+    "record_split": ("NEW:OLD", "cash_in_lieu", "reverse_position_event"),
+    "record_statement_balance": ("positive", "due_date", "statement_date", "override_instance"),
+    "record_value_change": ("the CHANGE", "reconcile_account", 'kind="capital"', "reference"),
+    "record_vest": ("withheld_quantity is REQUIRED", "Never infer", "pass lot", "dry_run=true"),
+    "save_budget": ("starts_on", "activate=true only", "FROM THE CURRENT MONTH", "effective_from"),
+    "search_transactions": (
+        "amount:>100",
+        "tag:",
+        "date:2026-10",
+        "status",
+        "spending_summary",
+        "never derive one by summing",
+    ),
+    "sell_estimate": ("records nothing", "method", "'unallocated'", "1099-B", "lots_next_offset"),
+    "set_starting_balance": ("never a figure", "remove=true", "reset=true", "dry_run=true"),
+    "set_symbol_settings": ("exactly 100", "Never guess", "coinbase", "skip_providers"),
+    "spending_summary": ("tag (", "group_by='tag'", "baseline=last_year", "period", "never add up"),
+    "split_transaction": ("WHOLE split", "exactly", "in brackets", "tags", "dry_run=true"),
+    "suggest_budget": ("lookback_months", "never add a parent", "omitted", "save_budget"),
+    "tax_summary": ("section", "1099-B", "_next_offset", "without_gain", "feed_accounts"),
+    "update_account": ("min_balance", "credit_limit", "statement_close_day", "admin token"),
+    "update_occurrence_certainty": ("schedule_id plus occurrence_date", "Confirm only", "clear"),
+    "update_schedule": (
+        "only the fields sent change",
+        "add_payee_match_text",
+        "ALL the split lines",
+        "WHOLE list",
+        "override_instance",
+    ),
+    "update_transaction": ("category='[account path]'", "account='the side", "only change"),
+    "upsert_lots": (
+        "dry_run=true is the default",
+        "expect_hash=plan_hash",
+        "complete only when",
+        "never 0",
+        "never invent one",
+    ),
+    "void_transaction": ("update_transaction", "never void a row to hide", "restore=true"),
+    "whats_new": ("since_cursor", "materiality", "change nothing yourself"),
+}
+
+
+def _opening(description: str) -> str:
+    """A description up to its details, or up to what the registry adds."""
+    for end in (DETAILS, *DISCLOSURE):
+        description = description.partition(end)[0]
+    return description
+
+
+def test_a_long_tool_description_opens_with_what_an_agent_must_know() -> None:
+    """Only the first 1,200 characters reach an agent on OpenClaw (#1957):
+    the live tag evals failed because search_transactions explained
+    ``amount:>100`` from character 1,674 on. This pins that each opening ends
+    (at a full stop) inside them and holds its tool's words; whether those
+    are the right words, and read well, is for the reviewer."""
+    from pathlib import Path
+
+    snapshot = json.loads((Path(__file__).parent / "fixtures/mcp_tools_snapshot.json").read_text())
+    long = {
+        t["name"]: t["description"] for t in snapshot if len(t["description"]) > DESCRIPTION_SEEN
+    }
+    assert set(OPENING_WORDS) == set(long)
+    for name, words in OPENING_WORDS.items():
+        opening = _opening(long[name])
+        # "Details:" itself is seen too, so an agent knows there was more.
+        marker = len(DETAILS) if DETAILS in long[name] else 0
+        assert len(opening) + marker <= DESCRIPTION_SEEN, (name, len(opening) + marker)
+        assert opening.endswith("."), (name, opening[-60:])
+        flat = " ".join(opening.split())
+        assert [w for w in words if w not in flat] == [], name
 
 
 def test_search_docs_tool(
@@ -3215,3 +3463,32 @@ def test_list_accounts_reads_a_consistent_payoff_during_a_date_edit(
     row = next(row for row in listed if row["id"] == loan_id)
     assert changed
     assert row["loan_projected_payoff_on"] == "2027-02-01"
+
+
+def test_shared_payee_correction_over_mcp(
+    seeded_tokens: dict[str, str], live_server: LiveServer
+) -> None:
+    (found,) = _mcp_call(
+        live_server.url, seeded_tokens["reader"], [("find_payees", {"q": "various"})]
+    )
+    [payee] = found["items"]
+    assert payee["payee"] == "Various Restaurants"
+    change = {"payee_id": payee["id"], "expected": payee["payee"], "payee": "Various Dining"}
+    (denied,) = _mcp_call(
+        live_server.url, seeded_tokens["reader"], [("correct_payee_display_name", change)]
+    )
+    assert "requires scope: write" in denied["error"]
+    edited, private_edit, shown = _mcp_call(
+        live_server.url,
+        seeded_tokens["agent"],
+        [
+            ("correct_payee_display_name", change),
+            ("correct_payee_display_name", {**change, "withhold": ["payee"]}),
+            ("find_payees", {"q": "various", "withhold": ["payee"]}),
+        ],
+    )
+    assert edited == {"id": payee["id"], "payee": "Various Dining", "aliases": 0, "corrected": True}
+    assert private_edit["payee"] == shown["items"][0]["payee"]
+    assert private_edit["withheld"] == ["payee"]
+    assert shown["items"][0]["payee"].startswith("py_")
+    assert "Various" not in str(shown)

@@ -1,13 +1,29 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, errorDetail } from "../lib/api";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../components/ui";
+
+const ssoMessages = new Map([
+  ["cancelled", "Single sign-on was cancelled or declined."],
+  ["expired", "This sign-in attempt is no longer valid."],
+  ["provider", "Purser could not verify your sign-in with your provider."],
+  ["account", "Purser could not link your sign-in to an account."],
+  ["disabled", "You can’t sign in because this account is disabled."],
+]);
 
 export default function Login({ onLogin }: { onLogin: () => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+  const [error, setError] = useState(() => ssoMessages.get(params.get("sso") ?? "") ?? null);
+  // A later sign-out must not replay this failed attempt.
+  useEffect(() => {
+    if (!params.has("sso")) return;
+    const next = new URLSearchParams(params);
+    next.delete("sso");
+    setParams(next, { replace: true });
+  }, [params, setParams]);
   const [busy, setBusy] = useState(false);
   const methods = useQuery({
     queryKey: ["auth-methods"],

@@ -1,7 +1,7 @@
 ---
-// The feature tour (#1528): TourPanel children, one per area. Without
-// JavaScript the panels are stacked sections, each with its heading and
-// screenshot. The script below turns them into tabs: one panel shown at a
+// The feature and skill tours: one panel per area. Without
+// JavaScript the panels are stacked sections, each with its own
+// heading. The script below turns them into tabs: one panel shown at a
 // time, the tab buttons built from each panel's label, operable with the
 // arrow, Home and End keys (the WAI-ARIA tabs pattern, automatic activation).
 interface Props {
@@ -30,6 +30,7 @@ const { label } = Astro.props;
 			tab.setAttribute('role', 'tab');
 			tab.setAttribute('aria-controls', panel.id);
 			panel.setAttribute('role', 'tabpanel');
+			panel.tabIndex = 0;
 			panel.setAttribute('aria-labelledby', tab.id);
 			list.append(tab);
 			return tab;

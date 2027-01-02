@@ -9,34 +9,27 @@ export const PUT_IN_COLOR = "var(--color-muted-foreground)";
 export const PUT_IN_HINT = "The value with the market taken out: the gap above it is your gain.";
 
 /** A legend key (#1490: charts prefer legends to sentences): a swatch in the
- * series' colour and dash, or a shaded box for a band, then its words. With
+ * series' colour and dash, then its words. With
  * `hint` the key explains itself in a tooltip on hover and keyboard focus
  * (decision 210). */
 export function LegendItem({
   color,
   dashed = false,
-  band = false,
   hint,
   children,
 }: {
   color: string;
   dashed?: boolean;
-  /** A shaded area (a range), drawn as a small filled box. */
-  band?: boolean;
   hint?: string;
   children: ReactNode;
 }) {
   const key = (
     <span className="inline-flex items-center gap-1.5 rounded-sm">
-      {band ? (
-        <span aria-hidden="true" className="inline-block h-2.5 w-4 rounded-[2px]" style={{ background: color }} />
-      ) : (
-        <span
-          aria-hidden="true"
-          className="inline-block w-4 border-t-2"
-          style={{ borderColor: color, borderTopStyle: dashed ? "dashed" : "solid" }}
-        />
-      )}
+      <span
+        aria-hidden="true"
+        className="inline-block w-4 border-t-2"
+        style={{ borderColor: color, borderTopStyle: dashed ? "dashed" : "solid" }}
+      />
       {children}
     </span>
   );

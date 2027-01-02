@@ -9,7 +9,7 @@ from typing import Any, Literal
 from fastapi import APIRouter, BackgroundTasks, HTTPException, status
 from pydantic import BaseModel, Field
 
-from purser import networth
+from purser import inert, networth
 from purser.admin import grants, security
 from purser.admin.auth import AdminToken, ReadToken, WriteToken, role_refused
 from purser.api.accounts import InvestmentKind
@@ -102,6 +102,7 @@ class ProposalOut(BaseModel):
 
 
 class DiscoveredOut(BaseModel):
+    verifies_mapping: bool | None = None
     external_id: str
     name: str | None
     # The last characters of the account number, where the provider states
@@ -195,6 +196,10 @@ class InventoryAccountOut(BaseModel):
 
 
 class InventoryLoginOut(BaseModel):
+    attention_id: str | None = None
+    account_id: uuid.UUID | None = None
+    settings_url: str | None = None
+    cause: Literal["account_missing", "provider_failure"] | None = None
     institution: str | None
     # SimpleFIN v2 conn_id; null for v1 fetches and for tokens that withhold
     # external ids.
@@ -205,7 +210,7 @@ class InventoryLoginOut(BaseModel):
     # `simplefin_bridge` (sign in again at SimpleFIN Bridge), `repair` (a
     # Plaid link: Repair in Settings -> Connections) or `link_again` (Plaid no
     # longer has the link). Null when nothing is asked.
-    action: Literal["simplefin_bridge", "repair", "link_again"] | None = None
+    action: Literal["simplefin_bridge", "repair", "link_again", "relink", "retry"] | None = None
     # A Plaid link: how many of the Item's accounts are bank or card
     # accounts, which this version does not read (only investment accounts).
     other_accounts: int = 0
@@ -213,6 +218,7 @@ class InventoryLoginOut(BaseModel):
 
 
 class InventoryConnectionOut(BaseModel):
+    verifies_mapping: bool | None = None
     # Null for tokens that withhold external ids.
     connection_id: uuid.UUID | None = None
     # simplefin or plaid.
@@ -240,6 +246,7 @@ class MapRequest(BaseModel):
     # decision 40). The form proposes the day after an existing account's
     # last posted row (decision 207); omitted, the feed start is left as it is.
     feed_start: date | None = None
+    use_available_history: bool | None = None
 
 
 class IgnoreRequest(BaseModel):
@@ -493,7 +500,7 @@ class BackfillOut(BaseModel):
 
 
 def _wrap(exc: Exception) -> HTTPException:
-    if isinstance(exc, EncryptionKeyMissing):
+    if isinstance(exc, (EncryptionKeyMissing, service.MappingConflict)):
         return HTTPException(status.HTTP_409_CONFLICT, str(exc))
     return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
 
@@ -522,17 +529,21 @@ def create_connection(
 
 @router.get("/inventory", dependencies=[disclose(NOTHING)])
 @live(FEEDS, LEDGER, CLOCK)
-def feed_inventory(token: ReadToken, session: DbSession) -> list[InventoryConnectionOut]:
+def feed_inventory(
+    token: ReadToken, session: DbSession, attention: bool = False
+) -> list[InventoryConnectionOut]:
     """Every account SimpleFIN delivers, connected or not, grouped by bank
     login: the login's issue, and per account whether it feeds a ledger
     account, how old its bank balance is, whether holdings and transactions
-    arrive, and any account-level issue. Read scope; account numbers and
-    SimpleFIN ids are withheld from non-admin API tokens (#482)."""
+    arrive, and any account-level issue. In attention mode only the login
+    problems counted in Needs attention and sync timestamps are returned.
+    Read scope; account numbers and SimpleFIN ids are withheld from non-admin API tokens (#482)."""
     from purser.feed import inventory
 
     redact = security.withholds_external_ids(token.kind, token.scopes)
+    read = inventory.attention_inventory if attention else inventory.feed_inventory
     return [
-        InventoryConnectionOut(**row) for row in inventory.feed_inventory(session, redact=redact)
+        InventoryConnectionOut(**row, verifies_mapping=True) for row in read(session, redact=redact)
     ]
 
 
@@ -675,7 +686,7 @@ def discovered_accounts(
         # or on a device they approved as administrator; both are sessions.
         # A device without that approval never gets here (AdminToken).
         rows = [{**r, "mask": None} for r in rows]
-    return [DiscoveredOut(**r) for r in rows]
+    return [DiscoveredOut(**r, verifies_mapping=True) for r in rows]
 
 
 @router.post("/{connection_id}/map")
@@ -691,10 +702,13 @@ def map_account(
             create=body.create,
             starting_balance=body.starting_balance,
             feed_start=body.feed_start,
+            use_available_history=bool(body.use_available_history),
             actor_token_id=token.id,
         )
     except service.FeedError as exc:
         raise _wrap(exc) from exc
+    except inert.InertError:
+        raise
     except Exception as exc:  # ledger errors (bad type/path)
         raise HTTPException(422, str(exc)) from exc
     from purser import starting_balance
@@ -746,6 +760,10 @@ class MapAccountItem(BaseModel):
         "rows: the later of its own feed start and the day after its last posted row, so a "
         "bank account that comes back under a new id cannot bring that history in twice "
         "(decision 207).",
+    )
+    use_available_history: bool | None = Field(
+        default=None,
+        description="Clear the start date to import available history. Omit feed_start when set.",
     )
     investment_kind: InvestmentKind | None = Field(
         default=None,
@@ -818,6 +836,8 @@ def map_accounts(body: MapAccountsRequest, token: WriteToken, session: DbSession
         )
     except service.FeedError as exc:
         raise _wrap(exc) from exc
+    except inert.InertError:
+        raise
     except Exception as exc:  # ledger errors (bad type/path), mapping errors
         raise HTTPException(422, str(exc)) from exc
     if not body.dry_run:

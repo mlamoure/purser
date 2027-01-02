@@ -1,6 +1,6 @@
 [project]
 name = "purser"
-version = "2027.1.0"
+version = "2027.1.1"
 description = "The privately hosted finance back-end, designed for use by your personal AI Agent"
 readme = "README.md"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -11,7 +11,7 @@ dependencies = [
     "uvicorn[standard]>=0.56",  # ssl_context_factory (the HTTPS port, #1332)
     "sqlalchemy>=2.1",
     "psycopg[binary]>=3.2",
-    "pydantic>=2.7",
+    "pydantic>=2.14",  # opt-in response fields use the missing sentinel
     "pydantic-settings>=2.3",
     "alembic>=1.13",
     "apscheduler>=3.10,<4",
@@ -26,6 +26,7 @@ dependencies = [
     "fastmcp>=4.1.2,<5",
     "mcp>=2,<3",
     "joserfc>=1.7.7,<2",
+    "markdown-it-py>=4.4,<5",  # plain-text previews of agent answers
 ]
 
 [project.scripts]

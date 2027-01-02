@@ -2,7 +2,8 @@
 
 import base64
 import uuid
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from datetime import date as date_type
@@ -10,29 +11,46 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import MISSING, BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, clock, ledger, lineage, memos, splits, transaction_identity
+from purser import (
+    audit,
+    balances,
+    clock,
+    ledger,
+    lineage,
+    memos,
+    splits,
+    tags,
+    transaction_identity,
+    transfer_clearing,
+)
 from purser import history as history_service
 from purser.admin import security
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.posting_accounts import PostingAccountsQuery
+from purser.api.tags import TAG_REFS_HELP, TagBrief
 from purser.clearing import ClearingMark, ClearingStatus
 from purser.core import ledger as core
 from purser.db import DbSession, consistent_read, id_in
 from purser.decimals import PlainDecimal
 from purser.ledger import SortDirection, SortKey
-from purser.live.topics import LEDGER, SCHEDULES, live
+from purser.ledger import register as register_read
+from purser.live.topics import CLOCK, FINANCE, LEDGER, SCHEDULES, live
 from purser.logging import get_logger
-from purser.models import Posting, Transaction
+from purser.models import Account, Posting, Transaction
+from purser.tags import PageTags
+from purser.transfer_clearing import TransferClearing
 
 # Why a row needs review (decision 141); review.REASONS.
 ReviewReason = Literal["uncategorized", "reconciliation_adjustment"]
 
 log = get_logger(__name__)
+# Pydantic skips an absent opt-in field while keeping explicit nulls.
+_ABSENT: Any = MISSING
 
 router = APIRouter(prefix="/transactions", tags=["transactions"])
 
@@ -156,6 +174,7 @@ class SplitBriefLine(BaseModel):
         "account until that account's own bank transaction matches it (#1042), as the detail's "
         "split line says (#1114); false on a category line",
     )
+    tags: list[TagBrief] = Field(default_factory=list, description="the line's own tags, by name")
 
 
 class RowTransferCard(BaseModel):
@@ -216,6 +235,16 @@ class TransactionOut(BaseModel):
         description="The person's or the agent's own note on the row (decision 413): the "
         "register's second line. `PUT /transactions/{id}/memo` sets it.",
     )
+    tags: list[TagBrief] = Field(
+        default_factory=list,
+        description="The tags on the transaction itself, by name; on a split they cover every "
+        "line. `PUT /transactions/{id}/tags` sets them.",
+    )
+    line_tags: list[TagBrief] = Field(
+        default_factory=list,
+        description="The tags on a split's lines that the transaction itself does not have, "
+        "once each, by name: a row lists `tags`, then these.",
+    )
     status: str
     origin: str
     amount: PlainDecimal | None = Field(
@@ -223,10 +252,24 @@ class TransactionOut(BaseModel):
         "to that account. Zero means the postings net to zero. Null means no flat amount "
         "is available."
     )
+    amount_estimated: bool | None = Field(
+        default=None,
+        description="Whether the amount is an estimate, shown with an approximately-equal sign "
+        "(decision 504): true or false on a payment a schedule still waits for (planned, or "
+        "entered and waiting for the bank); null on every other row.",
+    )
+    amount_source: str | None = Field(
+        default=None,
+        description="Where that payment's amount comes from, in words to show as they are; "
+        "null on every other row.",
+    )
     # Stored running balance AFTER this row from the perspective account's
     # register (decision 37); filled only for perspective queries, and only
     # for chain-head pending|posted rows — None otherwise.
     balance: PlainDecimal | None = None
+    register_state: register_read.RegisterState = Field(default=_ABSENT)
+    projected_balance: PlainDecimal | None = Field(default=_ABSENT)
+    projected_balance_date: date_type | None = Field(default=_ABSENT)
     account_path: str | None
     category_path: str | None
     transfer_account_path: str | None  # transfers: the other real leg
@@ -243,6 +286,11 @@ class TransactionOut(BaseModel):
         default=None,
         description="The account a split transaction splits (its real leg keeps the bank's "
         "amount); null for every other row.",
+    )
+    transfer_clearing: TransferClearing | None = Field(
+        default=None,
+        description="Confirmation on each account side, the server's overdue transfer count "
+        "and label, and its summary. Null for a row with no recorded transfer.",
     )
     split_unbacked: bool = Field(
         default=False,
@@ -442,6 +490,7 @@ class TransactionOut(BaseModel):
         clearing_mark: ClearingMark | None = None,
         waiting_for_bank: bool = False,
         memo: str | None = None,
+        tagged: PageTags | None = None,
         schedule: dict[str, Any] | None = None,
     ) -> "TransactionOut":
         """``securities_trade_locked`` None (a caller that did not look):
@@ -474,10 +523,10 @@ class TransactionOut(BaseModel):
             amount = real[0].amount
             account_path = real[0].account.path
         elif is_transfer:
-            outgoing = min(real, key=lambda p: p.amount)
+            outgoing = transfers.outgoing_leg(t)
             amount = abs(outgoing.amount)
             account_path = outgoing.account.path
-            incoming = max(real, key=lambda p: p.amount)
+            incoming = next(p for p in real if p is not outgoing)
             transfer_account_path = incoming.account.path
         if len(virtual) == 1 and t.split_account_id is None:
             category_path = virtual[0].account.path
@@ -485,9 +534,11 @@ class TransactionOut(BaseModel):
         return cls(
             id=transaction_identity.outward_id(t),
             date=t.date,
-            payee=t.payee.name if t.payee else None,
+            payee=t.payee.label if t.payee else None,
             description=t.description,
             memo=memo,
+            tags=TagBrief.many(tagged.of(t)) if tagged is not None else [],
+            line_tags=TagBrief.many(tagged.of_lines(t)) if tagged is not None else [],
             status=t.status,
             origin=t.origin,
             amount=amount,
@@ -546,6 +597,7 @@ class SplitLineOut(BaseModel):
         description="the line's share of the row's amount (flat-form sign)"
     )
     memo: str | None = None
+    tags: list[TagBrief] = Field(default_factory=list, description="the line's own tags, by name")
     backing_ids: list[uuid.UUID] = Field(
         default_factory=list, description="bank transactions backing an account line's leg"
     )
@@ -594,6 +646,7 @@ class TransactionDetail(TransactionOut):
     lines with their backing rows."""
 
     split: SplitOut | None = None
+    change_note: str | None = None
     postings: list[PostingOut]
     content_hash: str | None
     source_fetch_id: uuid.UUID | None
@@ -623,10 +676,13 @@ class TransactionDetail(TransactionOut):
         clearing_mark: ClearingMark | None = None,
         waiting_for_bank: bool = False,
         memo: str | None = None,
+        tagged: PageTags | None = None,
+        unmatched: str | None = None,
     ) -> "TransactionDetail":
         base = TransactionOut.from_model(
             t,
             memo=memo,
+            tagged=tagged,
             perspective_account_id=perspective_account_id,
             balance=balance,
             has_linked_originals=has_linked_originals,
@@ -638,6 +694,7 @@ class TransactionDetail(TransactionOut):
             balance_adjustment=balance_adjustment,
             void=void,
             merge=merge,
+            unmatched=unmatched,
         )
         split = None
         if split_lines is not None and base.split_account_path is not None:
@@ -648,6 +705,7 @@ class TransactionDetail(TransactionOut):
         return cls(
             **base.model_dump(),
             split=split,
+            change_note=t.change_note,
             postings=[PostingOut.from_model(p, with_path=True) for p in t.postings],
             content_hash=t.content_hash,
             source_fetch_id=t.source_fetch_id,
@@ -682,11 +740,13 @@ class SavedTransactionDetail(TransactionDetail):
     )
 
 
-def _saved(session: Session, tx_id: uuid.UUID) -> SavedTransactionDetail:
+def _saved(
+    session: Session, tx_id: uuid.UUID, *, include_transfer_clearing: bool = True
+) -> SavedTransactionDetail:
     """``_detail`` plus the row's transfer candidates (decision 242)."""
     from purser import transfers
 
-    detail = _detail(session, tx_id)
+    detail = _detail(session, tx_id, include_transfer_clearing=include_transfer_clearing)
     try:
         found = transfers.save_candidates(session, ledger.get_transaction(session, tx_id))
     except Exception:
@@ -731,9 +791,14 @@ class TransactionCreate(BaseModel):
         "characters; empty clears it. An annotation: setting it on a posted row writes no "
         "correction.",
     )
+    tags: list[str] = Field(default_factory=list, description=f"its tags. {TAG_REFS_HELP}")
     status: Literal["expected", "pending", "posted"] = Field(
         default="pending",
-        description="A manual transaction is pending through today and expected if dated ahead.",
+        description=(
+            "A manual transaction is pending through today and expected if dated ahead. "
+            "On a loan or property with a bank feed, posted is recorded as pending, "
+            "or expected if dated ahead."
+        ),
     )
 
 
@@ -754,6 +819,7 @@ class TransferCreate(BaseModel):
         "characters; empty clears it. An annotation: setting it on a posted row writes no "
         "correction.",
     )
+    tags: list[str] = Field(default_factory=list, description=f"its tags. {TAG_REFS_HELP}")
     status: Literal["expected", "pending", "posted"] = Field(
         default="pending",
         description=(
@@ -764,6 +830,11 @@ class TransferCreate(BaseModel):
 
 
 class TransactionUpdate(BaseModel):
+    note: str | None = Field(
+        default=None,
+        max_length=200,
+        description="reason for a planned payment, with or without an edit",
+    )
     # Unknown fields are refused: `description` (bank text) is the bank's, no
     # longer written by hand (decision 413), and a client sending it learns so.
     model_config = ConfigDict(extra="forbid")
@@ -788,6 +859,12 @@ class TransactionUpdate(BaseModel):
         "absent leaves it. A memo alone is an annotation: it writes no correction on a posted "
         "row, whatever the row's status.",
     )
+    tags: list[str] | None = Field(
+        default=None,
+        description="the tags the transaction itself has from now on; an empty list removes "
+        "them, absent or null leaves them. As the memo, tags alone write no correction. "
+        f"{TAG_REFS_HELP}",
+    )
     account: str | None = Field(
         default=None,
         description=(
@@ -807,6 +884,18 @@ class TransactionUpdate(BaseModel):
             "category it should have (false needs that category). Refused (422) on any other "
             "account, a transfer, a split, an expected row and a recorded trade's cash."
         ),
+    )
+
+
+class RegisterOut(BaseModel):
+    today: date_type
+    forecast_days: int
+    forecast_state: register_read.ForecastState | None
+    today_balance: PlainDecimal | None
+    forecast_only_count: int | None
+    today_index: int | None = Field(
+        description="on an unsectioned date page, insert Today before this item; "
+        "the item count places it after the last row; null when the seam is elsewhere"
     )
 
 
@@ -830,24 +919,32 @@ class SearchPage(BaseModel):
             "stays exact; `word~` asks for typo tolerance)"
         ),
     )
+    register_data: RegisterOut = Field(default=_ABSENT, alias="register")
 
 
-def _cursor(tx: Transaction) -> str:
+def _cursor(tx: Transaction, in_history: bool | None = None) -> str:
     """``next_cursor`` for a page that ends on ``tx``: its place in the
     register's order, not its id, so it holds when the row is purged."""
     place = f"{tx.date.isoformat()} {tx.created_at.astimezone(UTC).isoformat()} {tx.id}"
+    if in_history is not None:
+        place += " history" if in_history else " ahead"
     return base64.urlsafe_b64encode(place.encode()).decode().rstrip("=")
 
 
 def _cursor_position(cursor: str) -> balances.RegisterPosition:
     try:
         padded = cursor.encode("ascii") + b"=" * (-len(cursor) % 4)
-        day, at, row_id = base64.urlsafe_b64decode(padded).decode("ascii").split(" ")
+        day, at, row_id, *sections = base64.urlsafe_b64decode(padded).decode("ascii").split(" ")
         created_at = datetime.fromisoformat(at)
         if created_at.tzinfo is None:
             raise ValueError("no time zone")
+        if sections not in ([], ["history"], ["ahead"]):
+            raise ValueError("unknown register section")
         return balances.RegisterPosition(
-            date_type.fromisoformat(day), created_at, uuid.UUID(row_id)
+            date_type.fromisoformat(day),
+            created_at,
+            uuid.UUID(row_id),
+            sections == ["history"] if sections else None,
         )
     except ValueError as exc:
         raise HTTPException(422, "after is not a next_cursor this list returned") from exc
@@ -868,14 +965,22 @@ def _detail(
     perspective: uuid.UUID | None = None,
     *,
     today: date_type | None = None,
+    annotate_register: bool = False,
+    include_transfer_clearing: bool = True,
 ) -> TransactionDetail:
-    from purser import clearing, due_entries, transfers, voids
+    from purser import clearing, due_entries, occurrences, transfers, voids
     from purser import review as review_service
 
     tx = ledger.get_transaction(session, tx_id)
     locked, adjusted = _trade_flags(session, [tx])
-    marks = clearing.classify(session, [tx], today or clock.ledger_today())
-    return TransactionDetail.from_model_detail(
+    day = today or clock.ledger_today()
+    marks = clearing.classify(session, [tx], day)
+    unmatched = (
+        ledger.unmatched_kinds(session, [tx], perspective, today=day).get(tx.id)
+        if annotate_register
+        else None
+    )
+    out = TransactionDetail.from_model_detail(
         tx,
         perspective_account_id=perspective,
         balance=balances.balances_for_transactions(session, perspective, [tx.id]).get(tx.id)
@@ -892,7 +997,25 @@ def _detail(
         clearing_mark=clearing.from_perspective(tx, perspective, marks),
         waiting_for_bank=tx.id in due_entries.waiting_for_bank(session, [tx]),
         memo=memos.effective(session, tx),
+        tagged=tags.tags_for(session, [tx]),
+        unmatched=unmatched,
     )
+    out.amount_estimated, out.amount_source = occurrences.amount_answers(
+        session, [tx], perspective
+    ).get(tx.id, (None, None))
+    if include_transfer_clearing:
+        out.transfer_clearing = transfer_clearing.read(session, [tx], day).get(tx.id)
+    if annotate_register:
+        account = session.get(Account, perspective) if perspective is not None else None
+        waiting = register_read.waiting_rows(session, [tx], account, day)
+        out.register_state = register_read.row_state(
+            tx,
+            day,
+            late=tx.id in register_read.late_rows(session, [tx], day, waiting),
+            voided=out.void is not None,
+            waiting=tx.id in waiting,
+        )
+    return out
 
 
 def _merge_fields(
@@ -941,7 +1064,7 @@ def _merge_fields(
 
 
 def _split_briefs(
-    session: Session, rows: list[Transaction]
+    session: Session, rows: list[Transaction], tagged: PageTags
 ) -> dict[uuid.UUID, list[dict[str, Any]]]:
     """A page's splits -> their lines, largest first (#1080): each leg but
     the split account's own, as a category path or ``[account path]``, in
@@ -1002,12 +1125,13 @@ def _split_briefs(
     }
     out: dict[uuid.UUID, list[dict[str, Any]]] = {}
     for tx_id, postings in legs.items():
-        lines: list[tuple[str, Decimal, bool]] = []
+        lines: list[tuple[str, Decimal, bool, list[TagBrief]]] = []
         for p in postings:
             account = held[p.id][0] if p.id in held else p.account
             amount = -Decimal(p.amount)
+            line_tags = TagBrief.many(tagged.lines.get(p.id, []))
             if account.is_virtual:
-                lines.append((str(account.path), amount, False))
+                lines.append((str(account.path), amount, False, line_tags))
                 continue
             target = f"[{account.path}]"
             unbacked = p.id not in held
@@ -1020,11 +1144,11 @@ def _split_briefs(
                 if found is not None:
                     described.remove(found)
                     unbacked = found[2]
-            lines.append((target, amount, unbacked))
+            lines.append((target, amount, unbacked, line_tags))
         lines.sort(key=lambda line: (-abs(line[1]), line[0]))
         out[tx_id] = [
-            {"target": target, "amount": amount, "unbacked": unbacked}
-            for target, amount, unbacked in lines
+            {"target": target, "amount": amount, "unbacked": unbacked, "tags": line_tags}
+            for target, amount, unbacked, line_tags in lines
         ]
     return out
 
@@ -1157,7 +1281,7 @@ def _split_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
 
     states = split_backing.line_states(session, tx)
     out = []
-    for line in splits.describe_lines(session, tx):
+    for line in _tagged_lines(session, splits.describe_lines(session, tx)):
         line = {k: v for k, v in line.items() if k not in ("account_id", "legacy_backing_ids")}
         if line["kind"] == "account":
             state = states.get((line["target"], line["amount"]), {})
@@ -1173,6 +1297,18 @@ def _split_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
             }
         out.append(line)
     return out
+
+
+def _tagged_lines(session: Session, lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A split's lines with their tags in place of the tags' ids."""
+    found = {t.id: t for t in tags.by_ids(session, {i for x in lines for i in x["tag_ids"]})}
+    return [
+        {
+            **{k: v for k, v in line.items() if k not in ("tag_ids", "posting_id")},
+            "tags": TagBrief.many([found[i] for i in line["tag_ids"]]),
+        }
+        for line in lines
+    ]
 
 
 def _trade_flags(
@@ -1194,10 +1330,12 @@ def _trade_flags(
 def create_transaction(
     body: TransactionCreate, token: WriteToken, session: DbSession
 ) -> SavedTransactionDetail:
-    """Create from the flat form, with the requested status (#436). The
-    answer lists the row's transfer candidates (`transfer_candidates`,
+    """Create from the flat form, with the requested status (#436).
+    On a loan or property with a bank feed, posted is recorded as pending,
+    or expected if dated ahead. The response lists transfer candidates (`transfer_candidates`,
     decision 242)."""
     try:
+        chosen = tags.resolve(session, body.tags)
         tx = ledger.create_flat_transaction(
             session,
             account_ref=body.account,
@@ -1209,10 +1347,11 @@ def create_transaction(
             token=token,
         )
         memos.set_memo(session, tx=tx, memo=body.memo, token_id=token.id)
+        tags.set_tags(session, tx=tx, tags=chosen, token_id=token.id)
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _saved(session, tx.id)
+    return _saved(session, tx.id, include_transfer_clearing=security.can_read(token.scopes))
 
 
 @router.post("/transfer", status_code=status.HTTP_201_CREATED)
@@ -1221,6 +1360,7 @@ def create_transfer(
 ) -> TransactionDetail:
     """One transaction, two real-account postings — never two mirrored rows."""
     try:
+        chosen = tags.resolve(session, body.tags)
         tx = ledger.create_transfer(
             session,
             from_account_ref=body.from_account,
@@ -1232,10 +1372,11 @@ def create_transfer(
             token=token,
         )
         memos.set_memo(session, tx=tx, memo=body.memo, token_id=token.id)
+        tags.set_tags(session, tx=tx, tags=chosen, token_id=token.id)
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _detail(session, tx.id)
+    return _detail(session, tx.id, include_transfer_clearing=security.can_read(token.scopes))
 
 
 @dataclass(frozen=True)
@@ -1250,6 +1391,24 @@ class _TransactionFilters:
         None
     )
     payee: Annotated[str | None, Query()] = None
+    tag: Annotated[
+        str | None,
+        Query(
+            description="a tag's id, or its name in any case: the rows with it on the "
+            "transaction or on a line of it; with `category`, those where it covers a posting "
+            "of that category. 422 when no tag has the name"
+        ),
+    ] = None
+    untagged: Annotated[
+        bool,
+        Query(
+            description="only the rows no tag covers: none on the transaction, nor on at least "
+            "one of a split's lines (with `category`, one of that category's lines). On its own "
+            "that includes income and transfers: the rows behind *No tag* in spending by tag are "
+            "those with the report's `category`, or `category=expenses` when it has none, and its "
+            "dates and account filters"
+        ),
+    ] = False
     q: Annotated[
         str | None,
         Query(
@@ -1257,7 +1416,8 @@ class _TransactionFilters:
                 "search: words all found in payee, description or memo "
                 '("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: '
                 "scope one; "
-                "payee:py_... is that payee), plus account:, category:, "
+                "payee:py_... is that payee), plus account:, category:, tag: "
+                '(tag:maine, tag:"work expense", -tag:maine), '
                 "amount:>100 (magnitude; is:debit or is:credit for direction), "
                 "amount:10..20, date:2026-10, date:2026-01..2026-03, "
                 "status:pending,posted, is:needs-review (-is:needs-review: every other row). "
@@ -1308,6 +1468,8 @@ class _TransactionFilters:
             "account_ref": self.account,
             "category_subtree": self.category,
             "payee": self.payee,
+            "tag": self.tag,
+            "untagged": self.untagged,
             "q": self.q,
             "start": self.start,
             "end": self.end,
@@ -1325,6 +1487,14 @@ class _TransactionFilters:
 
 
 TransactionFilters = Annotated[_TransactionFilters, Depends()]
+
+RegisterViewQuery = Annotated[
+    register_read.RegisterView | None,
+    Query(description="activity for one account's All activity, or annotated for row states"),
+]
+ForecastDaysQuery = Annotated[
+    int | None, Query(ge=0, le=365, description="All activity look-ahead; 0 is Off")
+]
 
 
 def _correction_steps_read_once(session: DbSession) -> Iterator[None]:
@@ -1350,6 +1520,7 @@ def _correction_steps_read_once(session: DbSession) -> Iterator[None]:
                 ),
                 amount=(
                     "items[].amount",
+                    "items[].amount_source",
                     "items[].remainder_amount",
                     "items[].value_change",
                     "items[].balance_adjustment",
@@ -1359,13 +1530,18 @@ def _correction_steps_read_once(session: DbSession) -> Iterator[None]:
                     "items[].split_card.lines[].amount",
                     "items[].split_card.copied_from_amount",
                     "items[].transfer_card.amount",
+                    "items[].transfer_clearing.sides[].amount",
                 ),
-                balance=("items[].balance",),
+                balance=(
+                    "items[].balance",
+                    "items[].projected_balance",
+                    "register.today_balance",
+                ),
             )
         ),
     ],
 )
-@live(LEDGER, SCHEDULES)
+@live(*FINANCE)
 def search_transactions(
     request: Request,
     token: ReadToken,
@@ -1418,58 +1594,112 @@ def search_transactions(
             "refused with any other `sort` or `direction`"
         ),
     ] = None,
+    register_view: RegisterViewQuery = None,
+    forecast_days: ForecastDaysQuery = None,
+    register_section: Annotated[
+        register_read.RegisterSection | None,
+        Query(
+            description="for newest first, ahead gives the full block above Today and history "
+            "gives the paged rows below; omit for one paged list"
+        ),
+    ] = None,
 ) -> SearchPage:
     from purser import clearing
     from purser.search.textcache import consistent_search
 
     today = clock.ledger_today()
-    position = _cursor_position(after) if after is not None else None
+    unpaged = register_view == "activity" and register_section == "ahead"
+    position = _cursor_position(after) if after is not None and not unpaged else None
     include_total = include_total and position is None
     # A cursor is a place in the default order; another order pages by offset.
     by_place = sort == "date" and direction == "desc"
-    suggestion = None
     disclosure = getattr(request.state, "disclosure", None)
     withheld = disclosure.requested if disclosure is not None else frozenset()
-    with consistent_search(session, filters.q) as text_store:
-        perspective_account_id: uuid.UUID | None = None
-        if filters.account is not None:
+    forecast_requested = register_read.wants_projection(register_view, register_section, sort)
+    date_union = forecast_requested and register_section is None
+    try_history = date_union and direction == "asc" and filters.only_account()
+
+    type SearchRead = tuple[
+        register_read.Activity | None,
+        Account | None,
+        list[Transaction],
+        int | None,
+        bool,
+        str | None,
+        register_read.DatePage | None,
+    ]
+
+    def read_page(start: register_read.SnapshotStart | None, history_probe: bool) -> SearchRead:
+        with consistent_search(session, filters.q, start=start) as text_store:
+            perspective: Account | None = None
             try:
-                perspective = ledger.resolve_account(session, filters.account)
+                activity = register_read.activity_for(
+                    session, register_view, filters.account, today, forecast_days, register_section
+                )
+                if activity is not None:
+                    perspective = activity.account
+                elif filters.account is not None:
+                    perspective = ledger.resolve_account(session, filters.account)
+                rows, total = ledger.search_transactions(
+                    session,
+                    **filters.search(),
+                    # The extra row locates Today at a page boundary or says
+                    # there are more rows when the count was skipped.
+                    limit=None if unpaged else limit + int(date_union or not include_total),
+                    offset=0 if unpaged else offset,
+                    today=today,
+                    snapshot_read=True,
+                    text_store=text_store,
+                    with_total=include_total and not unpaged,
+                    sort=sort,
+                    direction=direction,
+                    after=position,
+                    activity=activity,
+                    history_probe=history_probe,
+                )
             except ledger.LedgerError as exc:
                 raise _handle(exc) from exc
-            # Categories are virtual and have no running-balance rows by
-            # construction (DESIGN §3.5), so a category perspective yields a
-            # blank Balance column either way — skip the lookup rather than
-            # issue a query that can only come back empty.
-            perspective_account_id = None if perspective.is_virtual else perspective.id
-        try:
-            rows, total = ledger.search_transactions(
-                session,
-                **filters.search(),
-                # Without the count, one row more says whether rows follow.
-                limit=limit if include_total else limit + 1,
-                offset=offset,
-                today=today,
-                snapshot_read=True,
-                text_store=text_store,
-                with_total=include_total,
-                sort=sort,
-                direction=direction,
-                after=position,
+            dated = (
+                register_read.date_page(
+                    session,
+                    activity,
+                    rows,
+                    limit=limit,
+                    direction=direction,
+                    first_page=offset == 0 and position is None,
+                )
+                if date_union and activity is not None
+                else None
             )
-        except ledger.LedgerError as exc:
-            raise _handle(exc) from exc
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-        if total is not None:
-            has_more = offset + len(rows) < total
-        if position is not None:
-            # A text search counts what it matched: here, what follows.
-            total = None
-        elif filters.q and total == 0 and not withheld & {"payee", "description"}:
-            suggestion = ledger.did_you_mean(
-                session, filters.q, snapshot_read=True, text_store=text_store
-            )
+            has_more = not unpaged and len(rows) > limit
+            if unpaged:
+                total = len(rows) if include_total else None
+            else:
+                rows = rows[:limit]
+            if total is not None and not unpaged:
+                has_more = offset + len(rows) < total
+            suggestion = None
+            if position is not None:
+                # A text search counts what it matched: here, what follows.
+                total = None
+            elif filters.q and total == 0 and not withheld & {"payee", "description"}:
+                suggestion = ledger.did_you_mean(
+                    session, filters.q, snapshot_read=True, text_store=text_store
+                )
+        return activity, perspective, rows, total, has_more, suggestion, dated
+
+    result, snapshot = register_read.search_snapshot(
+        session,
+        read_page,
+        projection=forecast_requested,
+        try_history=try_history,
+        days=forecast_days,
+    )
+    activity, perspective, rows, total, has_more, suggestion, dated = result
+    # Category perspectives have no running-balance rows.
+    if perspective is not None and perspective.is_virtual:
+        perspective = None
+    perspective_account_id = perspective.id if perspective is not None else None
     balances_map: dict[uuid.UUID, PlainDecimal] = {}
     if rows and perspective_account_id is not None:
         balances_map = balances.balances_for_transactions(
@@ -1561,12 +1791,14 @@ def search_transactions(
 
     void_info = voids.describe(session, [t.id for t in rows])
     # Split entries and coverages, read once for everything below (#1434).
-    from purser import due_entries, merges, split_backing
+    from purser import due_entries, merges, occurrences, split_backing
 
     page = merges.PageReads(session)
+    transfer_states = transfer_clearing.read(session, rows, today, page=page)
     waiting = split_backing.unbacked_waiting(session, rows, page)
     records, entry_states = _merge_fields(session, rows, perspective_account_id, page)
-    briefs = _split_briefs(session, rows)
+    tagged = tags.tags_for(session, rows)
+    briefs = _split_briefs(session, rows, tagged)
     # The page's correction roots: the identity both card kinds name a row by.
     roots = lineage.correction_roots(session, [t.id for t in rows]) if rows else {}
     split_cards = _open_split_cards(session, rows, roots)
@@ -1582,42 +1814,110 @@ def search_transactions(
         session, rows, perspective_account_id, today=today, page=page
     )
     waiting_for_bank = due_entries.waiting_for_bank(session, rows)
+    answers = occurrences.amount_answers(session, rows, perspective_account_id)
     marks = clearing.classify(session, rows, today)
     notes = memos.memos_for(session, rows)
-    return SearchPage(
-        items=[
-            TransactionOut.from_model(
-                t,
-                perspective_account_id=perspective_account_id,
-                has_linked_originals=t.id in linked,
-                category_source=provenance.get(str(t.id)),
-                review_reason=reasons.get(t.id),
-                balance=balances_map.get(t.id),
-                securities_trade_locked=t.id in locked,
-                balance_adjustment=t.id in adjusted,
-                void=void_info.get(t.id),
-                split_unbacked=t.id in waiting,
-                split_brief=briefs.get(t.id),
-                split_card=split_cards.get(t.id),
-                transfer_card=transfer_cards.get(t.id),
-                merge=records.get(t.id),
-                split_entry=entry_states.get(t.id),
-                unmatched=unmatched.get(t.id),
-                waiting_for_bank=t.id in waiting_for_bank,
-                clearing_mark=clearing.from_perspective(t, perspective_account_id, marks),
-                transfer_editable=t.id in editable,
-                memo=notes.get(t.stable_id),
-                schedule=schedule_briefs.get(t.id),
+    register_waiting = (
+        dated.waiting
+        if dated is not None
+        else (
+            register_read.waiting_rows(
+                session,
+                rows,
+                perspective,
+                today,
+                activity.section if activity else None,
             )
-            for t in rows
-        ],
+            if register_view is not None
+            else set()
+        )
+    )
+    register_late = (
+        register_read.late_rows(session, rows, today, register_waiting)
+        if register_view is not None
+        else set()
+    )
+    today_index = dated.index if dated is not None else None
+    forecast = (
+        register_read.read_forecast(session, activity, snapshot)
+        if activity is not None and forecast_requested and (dated is None or dated.needs_forecast)
+        else None
+    )
+    items = []
+    for t in rows:
+        item = TransactionOut.from_model(
+            t,
+            perspective_account_id=perspective_account_id,
+            has_linked_originals=t.id in linked,
+            category_source=provenance.get(str(t.id)),
+            review_reason=reasons.get(t.id),
+            balance=balances_map.get(t.id),
+            securities_trade_locked=t.id in locked,
+            balance_adjustment=t.id in adjusted,
+            void=void_info.get(t.id),
+            split_unbacked=t.id in waiting,
+            split_brief=briefs.get(t.id),
+            split_card=split_cards.get(t.id),
+            transfer_card=transfer_cards.get(t.id),
+            merge=records.get(t.id),
+            split_entry=entry_states.get(t.id),
+            unmatched=unmatched.get(t.id),
+            waiting_for_bank=t.id in waiting_for_bank,
+            clearing_mark=clearing.from_perspective(t, perspective_account_id, marks),
+            transfer_editable=t.id in editable,
+            memo=notes.get(t.stable_id),
+            tagged=tagged,
+            schedule=schedule_briefs.get(t.id),
+        )
+        item.transfer_clearing = transfer_states.get(t.id)
+        item.amount_estimated, item.amount_source = answers.get(t.id, (None, None))
+        if register_view is not None:
+            item.register_state = register_read.row_state(
+                t,
+                today,
+                late=t.id in register_late,
+                voided=t.id in void_info,
+                waiting=t.id in register_waiting,
+            )
+        if forecast_requested:
+            projected = (
+                forecast.rows.get(t.id)
+                if forecast is not None and item.register_state != "void"
+                else None
+            )
+            item.projected_balance = projected.balance if projected else None
+            item.projected_balance_date = projected.date if projected else None
+        items.append(item)
+    out = SearchPage(
+        items=items,
         total=total,
         has_more=has_more,
-        next_cursor=_cursor(rows[-1]) if has_more and rows and by_place else None,
+        next_cursor=(
+            _cursor(
+                rows[-1],
+                register_read.in_history(rows[-1], today, register_waiting) if date_union else None,
+            )
+            if has_more and rows and by_place
+            else None
+        ),
         limit=limit,
-        offset=offset,
+        offset=0 if unpaged else offset,
         did_you_mean=suggestion,
     )
+    if activity is not None:
+        out.register_data = RegisterOut(
+            today=today,
+            forecast_days=activity.days,
+            forecast_state=forecast.forecast_state if forecast else None,
+            today_balance=(
+                forecast.today_balance
+                if forecast and (not date_union or today_index is not None)
+                else None
+            ),
+            forecast_only_count=forecast.forecast_only_count if forecast else None,
+            today_index=today_index,
+        )
+    return out
 
 
 # NOTE: these literal paths MUST be declared before /{tx_id} below.
@@ -1654,6 +1954,7 @@ class UncategorizedOther(BaseModel):
 
 
 class ReviewSummary(BaseModel):
+    account_id: uuid.UUID | None = None
     total: int = Field(description="rows that need review, each counted once")
     uncategorized: int = Field(description="of them, bank transactions with no category")
     reconciliation_adjustments: int = Field(
@@ -1676,7 +1977,9 @@ class ReviewSummary(BaseModel):
 
 @router.get("/review-summary", dependencies=[disclose(NOTHING)])
 @live(LEDGER, SCHEDULES)
-def review_summary(token: ReadToken, session: DbSession) -> ReviewSummary:
+def review_summary(
+    token: ReadToken, session: DbSession, account: str | None = None
+) -> ReviewSummary:
     """How many transactions need review, by reason (decision 141: a
     bank transaction with no category, a reconciliation adjustment nobody has
     explained or accepted), and on which accounts. Transfers count once
@@ -1684,7 +1987,13 @@ def review_summary(token: ReadToken, session: DbSession) -> ReviewSummary:
     summed."""
     from purser import review as review_service
 
-    return ReviewSummary(**review_service.summary(session))
+    try:
+        account_id = ledger.resolve_account(session, account).id if account is not None else None
+        return ReviewSummary(
+            account_id=account_id, **review_service.summary(session, account_id=account_id)
+        )
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
 
 
 class ReviewBatchRow(BaseModel):
@@ -1696,7 +2005,20 @@ class ReviewBatchRow(BaseModel):
     amount: PlainDecimal | None = Field(description="the account leg (negative = money out)")
     status: str
     reason: ReviewReason
-    category: str | None = Field(description="the category path; null for a split")
+    category: str | None = Field(description="the category path when there is one")
+    account_id: uuid.UUID | None = None
+    account_name: str | None = None
+    currency: str | None = None
+    is_split: bool | None = Field(
+        default=None, description="true if the row has no single editable category"
+    )
+
+
+class OlderReviewRows(BaseModel):
+    count: int
+    q: str = Field(
+        description="the Transactions search for uncategorized review rows before the window"
+    )
 
 
 class ReviewBatch(BaseModel):
@@ -1705,10 +2027,14 @@ class ReviewBatch(BaseModel):
     )
     rows: list[ReviewBatchRow]
     remaining: int = Field(description="rows after this page")
+    older: OlderReviewRows | None = Field(
+        default=None, description="older uncategorized review rows in attention mode"
+    )
 
 
 @router.get(
     "/review-batch",
+    response_model_exclude_unset=True,
     dependencies=[
         disclose(
             Emits(
@@ -1720,7 +2046,7 @@ class ReviewBatch(BaseModel):
         )
     ],
 )
-@live(LEDGER, SCHEDULES)
+@live(LEDGER, SCHEDULES, CLOCK)
 def review_batch(
     token: ReadToken,
     session: DbSession,
@@ -1733,6 +2059,9 @@ def review_batch(
     offset: Annotated[
         int, Query(ge=0, description="skip the rows of earlier pages (same order)")
     ] = 0,
+    attention: Annotated[
+        bool, Query(description="page recent uncategorized rows and count the older ones")
+    ] = False,
 ) -> ReviewBatch:
     """The rows that need review, newest first, with their reason and what it
     takes to fix them — the same payload as the MCP tool `review_batch`, from
@@ -1743,7 +2072,12 @@ def review_batch(
     try:
         return ReviewBatch(
             **review_service.batch(
-                session, limit=limit, account_ref=account, reason=reason, offset=offset
+                session,
+                limit=limit,
+                account_ref=account,
+                reason=reason,
+                offset=offset,
+                attention=attention,
             )
         )
     except ledger.LedgerError as exc:  # unknown (404) or malformed (422, #214) account
@@ -1872,6 +2206,7 @@ def selection(
     token: ReadToken,
     session: DbSession,
     ids: Annotated[list[uuid.UUID], Query(alias="id", max_length=SELECTION_MAX)],
+    register_view: Annotated[Literal["annotated"] | None, Query()] = None,
 ) -> list[TransactionDetail]:
     """The rows an agent showed the person with `present` (MCP tool or
     `POST /transactions/present`; #437, #613), in full detail and in the
@@ -1888,7 +2223,8 @@ def selection(
         if missing is not None:
             raise ledger.NotFoundError(f"transaction {missing} not found")
         return [
-            _detail(session, tx_id) for tx_id in dict.fromkeys(resolved[value] for value in ids)
+            _detail(session, tx_id, annotate_register=register_view is not None)
+            for tx_id in dict.fromkeys(resolved[value] for value in ids)
         ]
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
@@ -1935,20 +2271,17 @@ class SelectionTotalsOut(BaseModel):
     )
 
 
-@router.post("/selection/totals", dependencies=[disclose(NOTHING)])
-def selection_totals(
-    body: SelectionTotalsIn, filters: TransactionFilters, token: ReadToken, session: DbSession
-) -> SelectionTotalsOut:
-    """What a selection of transactions adds up to (#1590): the count, and the
-    total per currency. Send `transaction_ids` for a list of rows, or send
-    `{}` with the filters of `GET /transactions` as query parameters for every
-    row they select, with `excluded_ids` for the rows left out.
-
-    A row counts once, by the `amount` `GET /transactions` gives it for the
-    same `account`: a split by its whole amount; a transfer by its signed side
-    on that account, and with no account as money out (negative), the way a
-    list across accounts shows it, though its `amount` there is positive. A
-    read: nothing changes."""
+@contextmanager
+def _selection(
+    session: Session,
+    body: SelectionTotalsIn,
+    filters: _TransactionFilters,
+    register_view: register_read.RegisterView | None,
+    forecast_days: int | None,
+) -> Iterator[tuple[set[uuid.UUID] | None, dict[str, Any]]]:
+    """The one reading of a selection: the exact rows it names, or None and
+    the keywords of `ledger.totals_of_filter` for the rows its filters list.
+    A ledger refusal in the block is answered as one."""
     from purser.search.textcache import consistent_search
 
     ids = body.transaction_ids
@@ -1960,31 +2293,166 @@ def selection_totals(
     with consistent_search(session, filters.q) as text_store:
         try:
             if ids is not None:
-                wanted = set(ids)
-                resolved = transaction_identity.resolve_many(session, wanted)
+                resolved = transaction_identity.resolve_many(session, set(ids))
                 missing = next((tx_id for tx_id in ids if tx_id not in resolved), None)
                 if missing is not None:
                     raise ledger.NotFoundError(f"transaction {missing} not found")
-                out = ledger.totals_of_rows(
-                    session, set(resolved.values()), account_ref=filters.account
-                )
+                yield set(resolved.values()), {}
             else:
                 excluded = transaction_identity.resolve_many(session, set(body.excluded_ids))
-                out = ledger.totals_of_filter(
-                    session,
-                    excluded=set(excluded.values()),
-                    **filters.search(),
-                    today=clock.ledger_today(),
-                    snapshot_read=True,
-                    text_store=text_store,
+                today = clock.ledger_today()
+                yield (
+                    None,
+                    {
+                        "excluded": set(excluded.values()),
+                        **filters.search(),
+                        "today": today,
+                        "snapshot_read": True,
+                        "text_store": text_store,
+                        "activity": register_read.activity_for(
+                            session, register_view, filters.account, today, forecast_days
+                        ),
+                    },
                 )
         except ledger.LedgerError as exc:
             raise _handle(exc) from exc
+
+
+@router.post("/selection/totals", dependencies=[disclose(NOTHING)])
+def selection_totals(
+    body: SelectionTotalsIn,
+    filters: TransactionFilters,
+    token: ReadToken,
+    session: DbSession,
+    register_view: RegisterViewQuery = None,
+    forecast_days: ForecastDaysQuery = None,
+) -> SelectionTotalsOut:
+    """What a selection of transactions adds up to (#1590): the count, and the
+    total per currency. Send `transaction_ids` for a list of rows, or send
+    `{}` with the filters of `GET /transactions` as query parameters for every
+    row they select, with `excluded_ids` for the rows left out.
+
+    A row counts once, by the `amount` `GET /transactions` gives it for the
+    same `account`: a split by its whole amount; a transfer by its signed side
+    on that account, and with no account as money out (negative), the way a
+    list across accounts shows it, though its `amount` there is positive. A
+    read: nothing changes."""
+    with _selection(session, body, filters, register_view, forecast_days) as (ids, selected):
+        out = (
+            ledger.totals_of_rows(session, ids, account_ref=filters.account)
+            if ids is not None
+            else ledger.totals_of_filter(session, **selected)
+        )
     return SelectionTotalsOut(
         count=out.count,
         totals=[CurrencyTotalOut(currency=code, total=total) for code, total in out.totals],
         without_amount=out.without_amount,
     )
+
+
+class TagShare(TagBrief):
+    count: int = Field(
+        description="how many of the selected transactions have it on the transaction itself"
+    )
+
+
+class SelectionTagsOut(BaseModel):
+    count: int = Field(
+        description="the selected transactions that take tags: every one but those voided while "
+        "pending"
+    )
+    tags: list[TagShare] = Field(
+        description="each tag any of them has, by name. Its `count` is the transactions with it "
+        "on the transaction itself: all when that is the selection's `count`, some when it is "
+        "less (0 when it is only on lines of splits), and a tag not listed is on none"
+    )
+
+    @classmethod
+    def read(
+        cls, session: Session, row_ids: Collection[uuid.UUID], **more: Any
+    ) -> "SelectionTagsOut":
+        count, shares = tags.shares(session, row_ids)
+        return cls(
+            count=count,
+            tags=[
+                TagShare(**brief.model_dump(), count=held)
+                for brief, (_, held) in zip(
+                    TagBrief.many([tag for tag, _ in shares]), shares, strict=True
+                )
+            ],
+            **more,
+        )
+
+
+class SelectionTagsIn(SelectionTotalsIn):
+    add: list[str] = Field(default_factory=list, description=f"tags to put on. {TAG_REFS_HELP}")
+    remove: list[str] = Field(
+        default_factory=list,
+        description="tags to take off, from the transaction and from its lines; named as in "
+        "`add`. One in both is taken off first, then put on the transaction",
+    )
+
+
+class SelectionTagged(SelectionTagsOut):
+    changed: int = Field(description="how many of them the call changed")
+
+
+@router.post("/selection/tags/state", dependencies=[disclose(NOTHING)])
+def selection_tags(
+    body: SelectionTotalsIn,
+    filters: TransactionFilters,
+    token: ReadToken,
+    session: DbSession,
+    register_view: RegisterViewQuery = None,
+    forecast_days: ForecastDaysQuery = None,
+) -> SelectionTagsOut:
+    """Which tags a selection of transactions has: all, some or none of them.
+    The selection is the one `POST /transactions/selection/totals` takes. A
+    read: nothing changes."""
+    with _selection(session, body, filters, register_view, forecast_days) as (ids, selected):
+        rows = ids if ids is not None else ledger.rows_of_filter(session, **selected)
+        return SelectionTagsOut.read(session, rows)
+
+
+@router.post(
+    "/selection/tags",
+    response_model=SelectionTagged,
+    responses={204: {"description": "Tag change saved by a write-only token."}},
+)
+def tag_selection(
+    body: SelectionTagsIn,
+    filters: TransactionFilters,
+    token: WriteToken,
+    session: DbSession,
+    register_view: RegisterViewQuery = None,
+    forecast_days: ForecastDaysQuery = None,
+) -> SelectionTagged | Response:
+    """Put tags on, and take tags off, many transactions at once: the rows
+    `transaction_ids` names, or with the filters of `GET /transactions` as
+    query parameters every row they list but `excluded_ids`. `add` puts a
+    tag on the transaction itself, and leaves the tags of its lines alone;
+    `remove` takes it off the lines too. One voided while pending is
+    passed over. One History entry per transaction changed, and no
+    correction. The answer carries the selection's tags afterwards."""
+    with _selection(session, body, filters, register_view, forecast_days) as (ids, selected):
+        rows = ids if ids is not None else ledger.rows_of_filter(session, **selected)
+    # Outside the block: with a search text it holds the lock every search waits for.
+    try:
+        changed = tags.change_many(
+            session,
+            rows,
+            add=tags.resolve(session, body.add),
+            remove=tags.resolve(session, body.remove),
+            token_id=token.id,
+        )
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    if not security.can_read(token.scopes):
+        session.commit()
+        return Response(status_code=204)
+    out = SelectionTagged.read(session, rows, changed=changed)
+    session.commit()
+    return out  # type: ignore[return-value]
 
 
 @router.get(
@@ -1996,6 +2464,7 @@ def selection_totals(
                 description=(
                     "description",
                     "memo",
+                    "change_note",
                     "postings[].memo",
                     "split.lines[].memo",
                     "void.note",
@@ -2003,6 +2472,7 @@ def selection_totals(
                 ),
                 amount=(
                     "amount",
+                    "amount_source",
                     "postings[].amount",
                     "split.lines[].amount",
                     "remainder_amount",
@@ -2010,6 +2480,7 @@ def selection_totals(
                     "balance_adjustment",
                     "void.amount",
                     "merge.covers[].amount",
+                    "transfer_clearing.sides[].amount",
                 ),
                 balance=("balance",),
             )
@@ -2022,13 +2493,18 @@ def get_transaction(
     token: ReadToken,
     session: DbSession,
     account: Annotated[str | None, Query(description="show the signed leg on this account")] = None,
+    register_view: Annotated[Literal["annotated"] | None, Query()] = None,
 ) -> TransactionDetail:
     today = clock.ledger_today()
     consistent_read(session)
     try:
         perspective = ledger.resolve_account(session, account).id if account else None
         return _detail(
-            session, transaction_identity.resolve(session, tx_id), perspective, today=today
+            session,
+            transaction_identity.resolve(session, tx_id),
+            perspective,
+            today=today,
+            annotate_register=register_view is not None,
         )
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
@@ -2082,6 +2558,7 @@ def transaction_history(
 @router.patch(
     "/{tx_id}",
     response_model=SavedTransactionDetail,
+    dependencies=[disclose(Emits(description=("change_note",), amount=("change_note",)))],
     responses={204: {"description": "Transaction updated by a write-only token."}},
 )
 def update_transaction(
@@ -2117,18 +2594,22 @@ def update_transaction(
             account_ref=body.account,
             securities_trade=body.securities_trade,
             addressed_as=tx_id,
+            change_note=body.note,
         )
 
     try:
         ledger_edit = payee is not None or any(
-            value is not None for name, value in body if name != "memo"
+            value is not None for name, value in body if name not in ("memo", "tags")
         )
-        if ledger_edit or "memo" not in body.model_fields_set:
+        chosen = tags.resolve(session, body.tags) if body.tags is not None else None
+        if ledger_edit or not body.model_fields_set & {"memo", "tags"}:
             tx = transaction_identity.write(session, tx_id, edit)
         else:
             tx = ledger.get_transaction(session, transaction_identity.resolve(session, tx_id))
         if "memo" in body.model_fields_set:
             memos.set_memo(session, tx=tx, memo=body.memo, token_id=token.id)
+        if chosen is not None:
+            tags.set_tags(session, tx=tx, tags=chosen, token_id=token.id)
         proposed = (
             suggestions.propose_trade_rule(session, tx=tx, token=token)
             if body.securities_trade
@@ -2164,7 +2645,7 @@ def post_transaction(tx_id: uuid.UUID, token: WriteToken, session: DbSession) ->
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _detail(session, tx.id)
+    return _detail(session, tx.id, include_transfer_clearing=security.can_read(token.scopes))
 
 
 class UnlinkResult(BaseModel):
@@ -2205,6 +2686,11 @@ class SplitLineIn(BaseModel):
         " money out); the lines sum to the row's amount",
     )
     memo: str | None = Field(default=None, max_length=splits.MAX_MEMO_CHARS)
+    tags: list[str] | None = Field(
+        default=None,
+        description="the line's own tags; an empty list removes them. Left out, the line keeps "
+        f"the tags of the one it replaces. {TAG_REFS_HELP}",
+    )
     takes_difference: bool | None = Field(
         default=None,
         description="category line that takes any difference when the bank transaction "
@@ -2281,7 +2767,8 @@ def split_transaction(
     A request whose lines equal the split's current lines and differ only in
     `backing_ids` attaches and detaches those rows without a correction pair
     (`replaces_id` null, the split keeps its id; decision 180); a detach is
-    remembered, so the row is never attached again automatically.
+    remembered, so the row is never attached again automatically. So does one
+    that differs only in the lines' `tags`.
     `dry_run` validates and writes nothing."""
     from purser import splits
 
@@ -2300,6 +2787,9 @@ def split_transaction(
                     backing_ids=tuple(backing.get(row, row) for row in line.backing_ids),
                     backing_supplied="backing_ids" in line.model_fields_set,
                     takes_difference=bool(line.takes_difference),
+                    tags=tuple(t.id for t in tags.resolve(session, line.tags))
+                    if line.tags is not None
+                    else None,
                 )
                 for line in body.lines
             ],
@@ -2313,13 +2803,17 @@ def split_transaction(
         raise _handle(exc) from exc
     if body.dry_run:
         session.rollback()
-        result["lines"] = [_line_state(line) for line in result.get("lines", [])]
+        result["lines"] = [
+            _line_state(line) for line in _tagged_lines(session, result.get("lines", []))
+        ]
     else:
         session.commit()
         # The lines as GET shows them (unbacked, merge, automatic backing).
         head = session.get(Transaction, uuid.UUID(str(result["transaction_id"])))
         if head is not None and head.split_account_id is not None:
             result["lines"] = _split_lines(session, head)
+        else:
+            result["lines"] = _tagged_lines(session, result.get("lines", []))
     return SplitResult(**result)
 
 
@@ -2441,6 +2935,7 @@ _VOID_EMITS = Emits(
     ),
     amount=(
         "amount",
+        "amount_source",
         "postings[].amount",
         "split.lines[].amount",
         "remainder_amount",
@@ -2499,7 +2994,11 @@ def void_transaction(
         session.rollback()
     else:
         session.commit()
-    detail = _detail(session, outcome.voided_id or outcome.original_id)
+    detail = _detail(
+        session,
+        outcome.voided_id or outcome.original_id,
+        include_transfer_clearing=security.can_read(token.scopes),
+    )
     return VoidResult(
         **detail.model_dump(),
         voided_id=outcome.voided_id,
@@ -2536,7 +3035,9 @@ def restore_transaction(tx_id: uuid.UUID, token: WriteToken, session: DbSession)
         raise _handle(exc) from exc
     session.commit()
     assert outcome.restored_id is not None
-    detail = _detail(session, outcome.restored_id)
+    detail = _detail(
+        session, outcome.restored_id, include_transfer_clearing=security.can_read(token.scopes)
+    )
     return RestoreResult(
         **detail.model_dump(),
         restored_id=outcome.restored_id,
@@ -2625,9 +3126,10 @@ def set_cleared(
     check, like the bank's, dated the day it was marked. Any row the
     account's Not cleared view lists can be marked (decision 457): a manual
     transaction, a transfer's side and a split's account line waiting for
-    their bank transactions included. The mark changes what is cleared and nothing
-    else: such an entry still waits for its bank transaction (`unmatched`, late rows,
-    matching), and once the two match the money counts once. On an account no
+    their bank transactions included. A recorded waiting transfer side on an investment
+    account can also be marked. A marked side leaves the transfer clearing label.
+    It still waits for its bank transaction for matching, and once the two match the
+    money counts once. On an account no
     bank feeds nothing waits, and the mark is the only evidence (decision
     461). A transfer still `expected` is entered (`pending`) first, and a row
     a file left uncleared is posted. 422 for one the bank lists as pending,
@@ -2651,7 +3153,9 @@ def set_cleared(
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _detail(session, exact, account_id)
+    return _detail(
+        session, exact, account_id, include_transfer_clearing=security.can_read(token.scopes)
+    )
 
 
 class MemoIn(BaseModel):
@@ -2685,6 +3189,43 @@ def set_memo(
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
+    return _detail(session, exact, include_transfer_clearing=security.can_read(token.scopes))
+
+
+class TagsIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    tags: list[str] = Field(
+        description="every tag the transaction itself has from now on; an empty list removes "
+        f"them. {TAG_REFS_HELP}"
+    )
+
+
+@router.put(
+    "/{tx_id}/tags",
+    response_model=TransactionDetail,
+    responses={204: {"description": "Tag change saved by a write-only token."}},
+)
+def set_tags(
+    tx_id: uuid.UUID, body: TagsIn, token: WriteToken, session: DbSession
+) -> TransactionDetail | Response:
+    """Set the tags of a live row (decision 510), whatever its status: an
+    annotation, so a posted row gets no correction. A split's lines keep
+    their own tags (`PUT /transactions/{id}/split` sets those). A call that
+    changes nothing writes nothing; a change is audited `transaction.tags`."""
+    try:
+        exact = transaction_identity.resolve(session, tx_id)
+        tags.set_tags(
+            session,
+            tx=ledger.get_transaction(session, exact),
+            tags=tags.resolve(session, body.tags),
+            token_id=token.id,
+        )
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    session.commit()
+    if not security.can_read(token.scopes):
+        return Response(status_code=204)
     return _detail(session, exact)
 
 
@@ -2706,4 +3247,4 @@ def reset_instance(tx_id: uuid.UUID, token: WriteToken, session: DbSession) -> T
     except ledger.LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _detail(session, tx.id)
+    return _detail(session, tx.id, include_transfer_clearing=security.can_read(token.scopes))

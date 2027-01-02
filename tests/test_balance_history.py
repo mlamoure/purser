@@ -8,14 +8,14 @@ server-side.
 """
 
 import uuid
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from tests.conftest import today
+from tests.conftest import PinnedClock, today
 
 
 @pytest.fixture
@@ -75,9 +75,19 @@ def _history(client: TestClient, account_id: str, **params: object) -> dict:
     return resp.json()
 
 
+@pytest.mark.parametrize(
+    ("january_day", "expected_ranges"),
+    [(1, ["all"]), (2, ["ytd", "all"]), (21, ["all"])],
+)
 def test_postings_account_is_a_daily_series_with_change_and_extremes(
-    seeded: dict[str, str], client: TestClient
+    seeded: dict[str, str],
+    client: TestClient,
+    pinned_clock: PinnedClock,
+    january_day: int,
+    expected_ranges: list[str],
 ) -> None:
+    # YTD is empty on January 1 and duplicates All on January 21, when history starts January 1.
+    pinned_clock.set(datetime(2027, 1, january_day, 12, tzinfo=UTC))
     checking = seeded["assets.checking"]
     _post_row(client, checking, "100.00", today() - timedelta(days=20))
     _post_row(client, checking, "-130.00", today() - timedelta(days=10))
@@ -87,7 +97,7 @@ def test_postings_account_is_a_daily_series_with_change_and_extremes(
     assert body["method"] == "postings"
     # Twenty days of history do not cover a month: it answers as all (#1208).
     assert body["range"] == "all"
-    assert body["ranges"] == ["all"]
+    assert body["ranges"] == expected_ranges
     # The start clamps forward to the first activity, so no flat run of zeros.
     assert body["first_activity"] == (today() - timedelta(days=20)).isoformat()
     assert body["start"] == body["first_activity"]

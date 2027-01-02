@@ -148,9 +148,13 @@ class TestFeed:
         client = harness.client
         connection = _connect_loan(harness, "-200000.00")
         before = _rows(client, LOAN)
-        # This connection's fetches only: raw_fetches outlive reset_db.
+        # This connection's fetches only: raw_fetches outlive reset_db. Not the
+        # check of the bank's account list that mapping made: it holds no
+        # transactions and is never imported (#1887).
         with db.get_sessionmaker()() as session:
-            mine = select(RawFetch).where(RawFetch.connection_id == uuid.UUID(connection))
+            mine = select(RawFetch).where(
+                RawFetch.connection_id == uuid.UUID(connection), RawFetch.bank_link_check.is_(False)
+            )
             for raw in session.execute(mine.order_by(RawFetch.fetched_at)).scalars().all():
                 importer.import_fetch(session, raw, window_start=None)
             session.commit()

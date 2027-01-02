@@ -31,6 +31,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from fastmcp.tools import Tool, ToolResult
 from mcp.types import (
+    CallToolRequestParams,
     CallToolResult,
     Icon,
     InputRequiredResult,
@@ -250,13 +251,41 @@ class _ToolsByName(Middleware):
         return sorted(await call_next(context), key=lambda tool: tool.name)
 
 
+# Arguments of the schedule tools that amount_from and estimate_from replaced
+# (#1900). A saved prompt can still send one; the refusal names the new ones.
+_OLD_AMOUNT_ARGUMENTS = frozenset(
+    {"amount_type", "estimate_basis", "payment_amount", "later_estimate", "later_window"}
+)
+_AMOUNT_TOOLS = frozenset({"create_schedule", "update_schedule"})
+
+
+class _RenamedArguments(Middleware):
+    """Refuses a renamed argument by naming what replaced it, before the
+    schema check that would only call it unexpected."""
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        sent = _OLD_AMOUNT_ARGUMENTS & set(context.message.arguments or ())
+        if sent and context.message.name in _AMOUNT_TOOLS:
+            raise ToolError(
+                f"{', '.join(sorted(sent))}: no longer an argument. Send amount_from (fixed, "
+                "estimate, or for a credit card payment statement_balance, current_balance, "
+                "minimum_due; a loan payment also takes current_balance) and estimate_from (last, "
+                "average with estimate_count, last_year, typed, none)"
+            )
+        return await call_next(context)
+
+
 mcp = FastMCP(
     "purser",
     # requestState (#722) sealed under the instance key, not a per-process one.
     request_state_security=asking.request_state_security(),
     version=purser.__version__,
     icons=SERVER_ICONS,
-    middleware=[_ToolsByName()],
+    middleware=[_ToolsByName(), _RenamedArguments()],
     instructions=(
         "Purser is a double-entry personal-finance ledger presented through a flat "
         "API. Call describe first in a fresh session: it returns the data model, "

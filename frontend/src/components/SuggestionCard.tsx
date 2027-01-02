@@ -32,17 +32,19 @@
  * headline names them, and the card's own lines turn the draft's paths into
  * names with the #541 helpers. The draft keeps the paths accepting needs. */
 
-import { useEffect, useId, useState } from "react";
+import { useContext, useEffect, useId, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, errorDetail } from "../lib/api";
+import { ATTENTION_KEY } from "../lib/attention";
 import { absMoney, compareMoney, formatMoney, moneySign, negateMoney, percentOf, sumMoney } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import type { components } from "../api/schema";
 import { Badge, Button, ErrorText, Input, Label, Table, Td, Th } from "./ui";
 import SplitEditor from "./SplitEditor";
 import { DetailCard, Explainer, Hint } from "./Tooltip";
-import { RecommendedMatchBody, RecommendedSplitBody, RecommendedTransferBody } from "./Recommended";
+import { differenceBody, MatchDecision, useChoicePreview, useDifferenceChoice } from "./MatchDecision";
+import { RecommendedSplitBody, RecommendedTransferBody } from "./Recommended";
 import BankTextOffer, { type BankTextAnswer } from "./BankTextOffer";
 import PaidPicker from "./PaidPicker";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
@@ -51,12 +53,18 @@ import { PayeeInput } from "./PayeeInput";
 import { LinkRuleOptions } from "./LinkRule";
 import { accountNamesQuery, useAccountNames, usePathNames } from "../lib/names";
 import MatchEvidence from "./MatchEvidence";
+import { cadenceLabel } from "../pages/schedules/cadence";
+import { AttentionMore, AttentionRow, AttentionRows } from "./AttentionRow";
+import { MenuItem, MenuSeparator } from "./Menu";
 
 export type SuggestionOut = components["schemas"]["SuggestionOut"];
 type Decision = components["schemas"]["DecisionRequest"];
 type DecisionOut = components["schemas"]["DecisionOut"];
 
 const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** A draft names its tags: "tag Lake house", "tags Lake house, Work". */
+const tagWords = (tags: string[]) => `${tags.length === 1 ? "tag" : "tags"} ${tags.join(", ")}`;
 
 function sourceLabel(source: string): string {
   if (source === "account_added") return "new account";
@@ -277,17 +285,23 @@ function RejectButtons({
   pending,
   neverLabel,
   neverTitle,
+  accountOnly,
   onReject,
   onCancel,
 }: {
   pending: boolean;
   neverLabel: string;
   neverTitle: string;
+  accountOnly?: boolean;
   onReject: (scope: "exact" | "counterparty") => void;
   onCancel: () => void;
 }) {
   return (
     <>
+      <p className="w-full text-xs text-muted-foreground">
+        Reject this one remembers this pattern. {neverLabel} also suppresses future patterns
+        for this account{accountOnly ? "" : " and payee"}. Neither changes bank transactions.
+      </p>
       <Button size="sm" variant="destructive" disabled={pending} onClick={() => onReject("exact")}>
         Reject this one
       </Button>
@@ -296,10 +310,6 @@ function RejectButtons({
           {neverLabel}
         </Button>
       </Hint>
-      <p className="w-full text-xs text-muted-foreground">
-        Reject this one remembers this pattern. Never suggest again also suppresses future patterns
-        for this account and payee. Neither changes bank transactions.
-      </p>
       <Button size="sm" variant="ghost" onClick={onCancel}>
         Cancel
       </Button>
@@ -310,18 +320,31 @@ function RejectButtons({
 export function SuggestionCard({
   suggestion,
   outcome,
-  bankText,
+  matchOffers,
   onDecided,
+  onChosen,
 }: {
   suggestion: SuggestionOut;
-  /** A match card's decision made outside it (a bulk confirm, #705), and
-   * what its answer said about the bank's text. */
+  /** A match decision made outside the card, such as a bulk confirmation. */
   outcome?: MatchOutcome;
-  bankText?: BankTextAnswer;
-  onDecided?: (outcome?: MatchOutcome) => void;
+  matchOffers?: MatchOffers;
+  onDecided?: (outcome?: MatchOutcome, offers?: MatchOffers) => void;
+  /** Whether a match card holds a category for its difference that is not
+   * confirmed yet. */
+  onChosen?: (chosen: boolean) => void;
 }) {
+  if (suggestion.kind === "schedule_update")
+    return <ScheduleChangeCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "match")
-    return <MatchCard suggestion={suggestion} outcome={outcome} bankText={bankText} onDecided={onDecided} />;
+    return (
+      <MatchCard
+        suggestion={suggestion}
+        outcome={outcome}
+        matchOffers={matchOffers}
+        onDecided={onDecided}
+        onChosen={onChosen}
+      />
+    );
   if (suggestion.kind === "transfer_pair")
     return <TransferPairCard suggestion={suggestion} onDecided={onDecided} />;
   if (suggestion.kind === "split")
@@ -333,6 +356,201 @@ export function SuggestionCard({
   if (suggestion.kind === "split_backing")
     return <SplitBackingCard suggestion={suggestion} onDecided={onDecided} />;
   return <ScheduleCard suggestion={suggestion} onDecided={onDecided} />;
+}
+
+const scheduleFields: Record<string, string> = {
+  name: "Name",
+  payee: "Payee",
+  memo: "Memo",
+  category_path: "Category",
+  tags: "Tags",
+  counterparty_account_id: "Other account",
+  rrule: "Repeats",
+  dtstart: "Starts from",
+  timing_varies: "Timing varies",
+  amount: "Amount",
+  amount_from: "Amount",
+  estimate_from: "Estimate from",
+  autopost_policy: "When to enter",
+  amount_match: "Amount match",
+  within_amount: "Amount tolerance",
+  within_percent: "Percent tolerance",
+  match_days: "Days from expected date",
+  payee_match: "Bank text match",
+  payee_match_texts: "Bank text",
+  lines: "Split lines",
+  on_difference: "When the amount differs",
+  difference_target: "Put the difference on",
+};
+
+/** The stored settings the two amount choices stand for (#1900): a card that
+ * names a choice shows it alone. */
+const AMOUNT_SETTINGS = [
+  "amount_type", "estimate_basis", "estimate_window", "payment_amount", "later_estimate", "later_window",
+];
+
+/** The fields a schedule change shows, with an average and its count as one. */
+function shownChanges({ current, proposed }: ScheduleChange) {
+  const keys = new Set(Object.keys(proposed));
+  keys.delete("date_type"); // still accepted, and changes nothing (decision 504)
+  if (["amount_from", "estimate_from", "estimate_count"].some((key) => keys.has(key)))
+    AMOUNT_SETTINGS.forEach((key) => keys.delete(key));
+  if (keys.delete("estimate_count")) keys.add("estimate_from");
+  const value = (from: Record<string, unknown>, field: string) =>
+    field === "estimate_from" && from.estimate_count != null
+      ? `${scheduleOptions.estimate_from.average} ${String(from.estimate_count)}`
+      : from[field];
+  return [...keys].map((field) => ({ field, before: value(current, field), after: value(proposed, field) }));
+}
+
+const scheduleOptions: Record<string, Record<string, string>> = {
+  amount_from: {
+    fixed: "Fixed amount", estimate: "Estimate", statement_balance: "Statement balance",
+    current_balance: "Current balance", minimum_due: "Minimum due",
+  },
+  estimate_from: {
+    last: "The last one", average: "Average of the last", last_year: "Same time last year",
+    typed: "An amount you type", none: "No estimate",
+  },
+  autopost_policy: { auto_post: "On the due date", wait_for_match: "Wait for a match" },
+  amount_match: { exact: "Exact amount", within: "Within a tolerance", any: "Any amount" },
+  payee_match: { automatic: "Looks like the payee", contains: "Contains any of", equals: "Equals" },
+  on_difference: {
+    uncategorized: "Leave it uncategorized",
+    line: "Add to a split line",
+    category: "Add to a category",
+    ask: "Ask",
+  },
+};
+
+type ScheduleChange = {
+  schedule_id: string;
+  currency?: string;
+  current: Record<string, unknown>;
+  proposed: Record<string, unknown>;
+};
+
+function ScheduleChangeCard({
+  suggestion, onDecided,
+}: { suggestion: SuggestionOut; onDecided?: () => void }) {
+  const draft = suggestion.draft as unknown as ScheduleChange;
+  const summary = suggestion.evidence_summary as Summary;
+  const name = usePathNames();
+  const accounts = useQuery(accountNamesQuery);
+  const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
+  const { decide, error } = useDecide(suggestion.id, () => {
+    void qc.invalidateQueries({ queryKey: ["schedule", draft.schedule_id] });
+    void qc.invalidateQueries({ queryKey: ["schedules"] });
+    onDecided?.();
+  });
+  const stale = error?.startsWith("schedule_change_withdrawn:");
+  useEffect(() => {
+    if (!stale) return;
+    void qc.invalidateQueries({ queryKey: ATTENTION_KEY });
+    void qc.invalidateQueries({ queryKey: ["suggestions"] });
+  }, [qc, stale]);
+
+  const targetName = (target: string) =>
+    target.startsWith("[") && target.endsWith("]") ? name(target.slice(1, -1)) : name(target);
+
+  const showValue = (field: string, value: unknown) => {
+    if (value == null || value === "") return "None";
+    const currency = draft.currency;
+    if (field === "lines" && Array.isArray(value)) {
+      const lines = value as { category: string | null; amount: string; memo?: string;
+        takes_difference?: boolean; from_loan_terms?: boolean; tags?: string[] }[];
+      return lines.length ? <ul className="space-y-1">
+        {lines.map((line, i) => <li key={i}>
+          {line.category ? targetName(line.category) : "None"} · {formatMoney(line.amount, { currency })}
+          {line.memo ? ` · ${line.memo}` : ""}
+          {line.tags?.length ? ` · ${tagWords(line.tags)}` : ""}
+          {line.takes_difference ? " · Takes the difference" : ""}
+          {line.from_loan_terms ? " · From loan terms" : ""}
+        </li>)}
+      </ul> : "None";
+    }
+    if (field === "tags" && Array.isArray(value)) return value.join(", ") || "None";
+    if (field === "payee_match_texts" && Array.isArray(value)) {
+      const texts = value as { text: string; anywhere: boolean }[];
+      return texts.length ? <ul className="space-y-1">
+        {texts.map(({ text, anywhere }, i) => <li key={i}>{text}{anywhere && " · Anywhere"}</li>)}
+      </ul> : "None";
+    }
+    if (typeof value === "boolean") return value ? "Yes" : "No";
+    if (typeof value !== "string" && typeof value !== "number") return "—";
+    if (field === "amount" || field === "within_amount") return formatMoney(String(value), { currency });
+    if (field === "within_percent") return `${value}%`;
+    if (field === "dtstart") return formatDate(String(value));
+    if (field === "category_path" || field === "difference_target") return targetName(String(value));
+    if (field === "counterparty_account_id") {
+      return accounts.data?.find((account) => account.id === value)?.name ?? "Account unavailable";
+    }
+    if (field === "rrule") return <>
+      {cadenceLabel(String(value))}
+      <code className="block whitespace-pre-wrap break-all text-xs text-muted-foreground">{value}</code>
+    </>;
+    return scheduleOptions[field]?.[value] ?? String(value);
+  };
+
+  const act = (decision: "accept" | "snooze" | "reject") =>
+    decide.mutate({ decision, reject_scope: "exact" });
+
+  const details = <>
+      <Link className="break-words font-medium underline" to={`/schedules?schedule=${draft.schedule_id}`}>
+        {suggestion.headline}
+      </Link>
+      <Table className="text-sm">
+        <thead><tr><Th>Field</Th><Th>Current</Th><Th>Proposed</Th></tr></thead>
+        <tbody>
+          {shownChanges(draft).map(({ field, before, after }) => (
+            <tr key={field}>
+              <Th scope="row" className="whitespace-normal">
+                {scheduleFields[field] ?? field.replaceAll("_", " ")}
+              </Th>
+              <Td className="break-words">{showValue(field, before)}</Td>
+              <Td className="break-words">{showValue(field, after)}</Td>
+            </tr>
+          ))}
+        </tbody>
+      </Table>
+      {summary.note && <p className="whitespace-pre-wrap break-words text-sm">{summary.note}</p>}
+  </>;
+  if (selection) {
+    const result = decisionResult(decide);
+    const fields = shownChanges(draft).map(({ field }) => scheduleFields[field] ?? field.replaceAll("_", " "));
+    const name = suggestion.headline.replace(/^Proposed schedule change for /, "");
+    return <>
+      <AttentionRow id={suggestion.id} name={name}
+        why={`${fields.join(", ")}${suggestion.source === "agent" ? " · suggested by your agent" : ""}`}
+        result={result && <span role="status">{decide.variables?.decision === "accept" ? "Changes applied." : result}</span>}
+        actions={!result && <>
+          <Button size="sm" disabled={decide.isPending || stale} onClick={() => act("accept")}>Apply changes</Button>
+          <Button size="sm" variant="outline" disabled={decide.isPending || stale} onClick={() => act("snooze")}>Snooze 30d</Button>
+          <AttentionMore name={name}><MenuItem disabled={decide.isPending || stale} onSelect={() => act("reject")}>Reject</MenuItem></AttentionMore>
+        </>}
+        details={details}
+      />
+      {error && <ErrorText>{error.replace(/^schedule_change_withdrawn:\s*/, "")}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="space-y-3">
+      {details}
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={decide.isPending || stale} onClick={() => act("accept")}>
+          Apply changes
+        </Button>
+        <Button size="sm" variant="ghost" disabled={decide.isPending || stale} onClick={() => act("snooze")}>
+          Snooze 30d
+        </Button>
+        <Button size="sm" variant="ghost" disabled={decide.isPending || stale} onClick={() => act("reject")}>
+          Reject
+        </Button>
+      </div>
+      {error && <ErrorText>{error.replace(/^schedule_change_withdrawn:\s*/, "")}</ErrorText>}
+    </div>
+  );
 }
 
 type SplitBackingDraft = {
@@ -363,6 +581,7 @@ function SplitBackingCard({
   onDecided?: () => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as SplitBackingDraft;
   const { decide, error } = useDecide(suggestion.id, () => {
@@ -372,9 +591,8 @@ function SplitBackingCard({
   });
   const several = draft.rows.length > 1;
   const [linking, setLinking] = useState(false);
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
+  const details = <>
+      {!selection && <CardHeader suggestion={suggestion} />}
       <p className="mt-1 text-xs text-muted-foreground">
         The split of {formatDate(draft.split_date)} on {accountName(draft.split_account)}
         {draft.payee ? ` (${draft.payee})` : ""} has a split entry on {accountName(draft.account)} of{" "}
@@ -423,6 +641,33 @@ function SplitBackingCard({
           />
         </div>
       )}
+  </>;
+  if (selection) {
+    const from = accountName(draft.split_account);
+    const to = accountName(draft.account);
+    const last = draft.rows.at(-1);
+    const result = decisionResult(decide);
+    const name = `${from} → ${to}`;
+    return <>
+      <AttentionRow id={suggestion.id} name={name}
+        why={`Entered ${formatDate(draft.split_date)}${last ? ` · arrived ${formatDate(last.date)}` : ""}`}
+        date={draft.split_date} amount={formatMoney(negateMoney(draft.line_amount))}
+        result={result && <span role="status">{decide.variables?.decision === "accept" ? "Matched to the split entry." : result}</span>}
+        actions={!result && <>
+          <Button size="sm" disabled={decide.isPending}
+            onClick={() => { setLinking(true); selection.setOpen(suggestion.id); }}>Match to the split entry…</Button>
+          <Button size="sm" variant="outline" disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}>Not this one</Button>
+          <SuggestionMore name={name} decide={decide} />
+        </>}
+        details={details}
+      />
+      {error && <ErrorText>{error}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      {details}
       <div className="mt-3 flex flex-wrap gap-2">
         {!linking && (
           <Hint text="The bank transaction becomes the split entry's record on that account, without changing the split">
@@ -485,6 +730,7 @@ function SplitCard({
   onDecided?: () => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const pathName = usePathNames();
   const draft = suggestion.draft as unknown as SplitDraft;
   const [rejecting, setRejecting] = useState(false);
@@ -499,9 +745,17 @@ function SplitCard({
   const lineName = (target: string) =>
     /^\[(.*)\]$/.test(target) ? `To ${pathName(target.slice(1, -1))}` : pathName(target);
 
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
+  const rejectChoices = (
+    <RejectButtons
+      pending={decide.isPending}
+      neverLabel="Never for this payee"
+      neverTitle="Never suggest splitting this payee's rows on this account again"
+      onReject={(scope) => decide.mutate({ decision: "reject", reject_scope: scope })}
+      onCancel={() => setRejecting(false)}
+    />
+  );
+  const details = <>
+      {!selection && <CardHeader suggestion={suggestion} />}
       <p className="mt-1 text-xs text-muted-foreground">
         {formatMoney(draft.amount)} on {pathName(draft.account)} · {formatDate(draft.date)}
         {draft.payee ? ` · ${draft.payee}` : ""}
@@ -576,6 +830,39 @@ function SplitCard({
           />
         </div>
       )}
+  </>;
+  if (selection) {
+    const result = decisionResult(decide);
+    const name = draft.payee || pathName(draft.account);
+    return <>
+      <AttentionRow id={suggestion.id} name={name}
+        why={`Split into ${plural(draft.lines.length, "line")}`}
+        result={result && <span role="status">{decide.variables?.decision.includes("accept") ? "Split applied." : result}</span>}
+        actions={!result && <>
+          <Button size="sm" disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}>Split like this</Button>
+          <Button size="sm" variant="outline" onClick={() => {
+            setRejecting(false);
+            setEditing(true);
+            selection.setOpen(suggestion.id);
+          }}>Edit…</Button>
+          <SuggestionMore name={name} decide={decide} onReject={() => {
+            setEditing(false);
+            setRejecting(true);
+            selection.setOpen(suggestion.id);
+          }} />
+        </>}
+        details={<>
+          {details}
+          {rejecting && !result && <div className="flex flex-wrap gap-2">{rejectChoices}</div>}
+        </>}
+      />
+      {error && <ErrorText>{error}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      {details}
       <div className="mt-3 flex flex-wrap gap-2">
         {!rejecting && !editing && (
           <>
@@ -613,15 +900,7 @@ function SplitCard({
             </Button>
           </>
         )}
-        {rejecting && (
-          <RejectButtons
-            pending={decide.isPending}
-            neverLabel="Never for this payee"
-            neverTitle="Never suggest splitting this payee's rows on this account again"
-            onReject={(scope) => decide.mutate({ decision: "reject", reject_scope: scope })}
-            onCancel={() => setRejecting(false)}
-          />
-        )}
+        {rejecting && rejectChoices}
       </div>
       {error && <ErrorText>{error}</ErrorText>}
     </div>
@@ -655,6 +934,7 @@ function TransferPairCard({
   onDecided?: () => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as TransferPairDraft;
   const accounts = useQuery(accountNamesQuery);
@@ -673,8 +953,7 @@ function TransferPairCard({
       ? "same day"
       : `${draft.date_gap_days} day${draft.date_gap_days === 1 ? "" : "s"} apart`;
 
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+  const details = <>
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h4 className="font-semibold">Possible transfer</h4>
         <Badge>Equal and opposite amounts</Badge>
@@ -712,6 +991,29 @@ function TransferPairCard({
           />
         </div>
       )}
+  </>;
+  if (selection) {
+    const name = `${accountName(draft.from_account)} → ${accountName(draft.to_account)}`;
+    const result = decisionResult(decide);
+    return <>
+      <AttentionRow id={suggestion.id} name={name}
+        why={`Left ${formatDate(draft.outgoing_date)} · arrived ${formatDate(draft.incoming_date)}`}
+        date={draft.outgoing_date} amount={formatMoney(draft.amount, { currency })}
+        result={result && <span role="status">{decide.variables?.decision === "accept" ? "Linked as transfer." : result}</span>}
+        actions={!result && <>
+          <Button size="sm" disabled={decide.isPending} onClick={() => { setLinking(true); selection.setOpen(suggestion.id); }}>Link as transfer…</Button>
+          <Button size="sm" variant="outline" disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}>Not a transfer</Button>
+          <SuggestionMore name={name} decide={decide} />
+        </>}
+        details={details}
+      />
+      {error && <ErrorText>{error}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      {details}
       <div className="mt-3 flex flex-wrap gap-2">
         {!rejecting && !linking && (
           <>
@@ -785,11 +1087,28 @@ export type MatchDraft = {
   posted_description?: string | null;
   note?: string | null;
   amount_estimated?: boolean;
+  amount_source?: string | null;
   reason?: string | null;
+  // Decision 491: absent from a server before it.
+  failed?: ("bank_text" | "amount" | "date")[] | null;
+  price_changed?: boolean;
 };
 type AmountMatchOffer = components["schemas"]["AmountMatchOfferOut"];
 type PriceChangeOffer = components["schemas"]["PriceChangeOfferOut"];
 export type MatchOutcome = "accepted" | "rejected";
+
+export function attentionMatchWords(
+  difference: components["schemas"]["AttentionDifferenceOut"] | null | undefined,
+  currency: string | undefined,
+  fallback: string,
+) {
+  if (!difference) return fallback;
+  const { direction, amount, percent, days } = difference;
+  const money = direction === "same" ? "Same amount" :
+    `${formatMoney(amount, { currency })} ${direction}${percent != null && percent >= 10 ? ` (${percent}%)` : ""}`;
+  const when = days ? `${plural(Math.abs(days), "day")} ${days < 0 ? "early" : "late"}` : "on the day";
+  return `${money} · ${when}`;
+}
 
 /** Days from one ISO date to another (calendar arithmetic on dates, never money). */
 function daysBetween(from: string, to: string): number {
@@ -798,10 +1117,13 @@ function daysBetween(from: string, to: string): number {
 }
 
 /** How far a match card's bank row is from what was scheduled, in words
- * (#705): "$587.13 less (55%) · 1 day early". `large` is a difference of a
+ * (#705): "$583.20 less (55%) · 1 day early". `large` is a difference of a
  * quarter of the scheduled amount or more — the server's variance threshold —
  * which the card colours and the bulk confirm leaves to the person. */
-export function matchDifference(draft: MatchDraft, currency?: string): { text: string; large: boolean } {
+export function matchDifference(
+  draft: MatchDraft,
+  currency?: string,
+): { text: string; amount: string; when: string; large: boolean } {
   const more = sumMoney([absMoney(draft.posted_amount), negateMoney(absMoney(draft.expected_amount))]);
   const sign = moneySign(more);
   const percent = percentOf(more, draft.expected_amount);
@@ -811,10 +1133,46 @@ export function matchDifference(draft: MatchDraft, currency?: string): { text: s
       ? "Same amount"
       : `${formatMoney(absMoney(more), { currency })} ${sign > 0 ? "more" : "less"}` +
         (percent !== null && percent >= 10 ? ` (${percent}%)` : "");
+  const when = daysApart(draft);
+  return { text: amount + (when && ` · ${when}`), amount, when, large };
+}
+
+/** "4 days early", "" on the day itself. */
+function daysApart(draft: MatchDraft): string {
   const days = daysBetween(draft.expected_date, draft.posted_date);
-  const when =
-    days === 0 ? "" : ` · ${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ${days < 0 ? "early" : "late"}`;
-  return { text: amount + when, large };
+  return days === 0 ? "" : `${Math.abs(days)} day${Math.abs(days) === 1 ? "" : "s"} ${days < 0 ? "early" : "late"}`;
+}
+
+/** The badges of a match card: each criterion the server says the bank
+ * transaction does not meet (decision 491). By how much the amount differs is
+ * the card's text to say; with nothing failed there is no badge for it. */
+export function matchBadges(draft: MatchDraft, currency?: string): { text: string; warns: boolean }[] {
+  const same = moneySign(draft.variance) === 0;
+  if (draft.reason === "ambiguous") return [{ text: "Competing match", warns: true }];
+  if (draft.failed?.length) {
+    const words = {
+      bank_text: "Check bank text",
+      amount: draft.price_changed ? "Price changed" : "Amount differs",
+      date: daysApart(draft),
+    };
+    return draft.failed.map((criterion) => ({ text: words[criterion], warns: true }));
+  }
+  if (!draft.failed && draft.reason === "payee") return [{ text: "Check bank text", warns: true }];
+  if (!draft.failed && draft.reason === "price_changed") return [{ text: "Price changed", warns: true }];
+  if (!same) return draft.failed ? [] : [{ text: "Amount differs", warns: matchDifference(draft, currency).large }];
+  if (draft.reason === "recommend") return [{ text: "Amount and payee match", warns: false }];
+  const asScheduled = draft.failed && draft.schedule_id && draft.posted_date === draft.expected_date;
+  return [{ text: asScheduled ? "Matches the schedule" : "Same amount", warns: false }];
+}
+
+/** What a match card says under its name about the difference, leaving out
+ * what a badge says already, and the amount where the sentence about the
+ * difference has it (`said`). */
+export function matchCompared(draft: MatchDraft, currency?: string, said = false): string {
+  const badges = matchBadges(draft, currency);
+  const { amount, when } = matchDifference(draft, currency);
+  const agrees = moneySign(draft.variance) === 0 && badges.some((badge) => !badge.warns);
+  return [agrees || said ? "" : amount, badges.some((badge) => badge.text === when) ? "" : when].filter(Boolean).join(" · ");
 }
 
 /** Why the matcher asked instead of confirming, said only when it changes
@@ -822,7 +1180,6 @@ export function matchDifference(draft: MatchDraft, currency?: string): { text: s
 const REASON_TEXT: Record<string, string> = {
   ambiguous: "Another bank transaction looks just as likely.",
   payee: "The bank's text doesn't name it the same way.",
-  price_changed: "The amount changed: the bank posted a different amount than expected.",
 };
 
 /** A certain match the household option holds for approval (#1047): said so,
@@ -835,15 +1192,21 @@ const RECOMMEND_TEXT =
 export function confirmableInBulk(suggestion: SuggestionOut): boolean {
   if (suggestion.kind !== "match") return false;
   const draft = suggestion.draft as unknown as MatchDraft;
-  return !(draft.reason && draft.reason in REASON_TEXT) && !matchDifference(draft).large;
+  const closer = ["ambiguous", "payee", "price_changed"].includes(draft.reason ?? "");
+  return !closer && !matchDifference(draft).large;
 }
 
 /** After a confirm (#705): offer to confirm this schedule automatically from
  * now on, within the percentage its history fits, or at any amount. */
-function AmountMatchPrompt({ offer, label }: { offer: AmountMatchOffer; label: string }) {
+type OfferPromptProps<T> = {
+  offer: T;
+  label: string;
+  resolution?: string | null;
+  onResolved: (resolution: string | null) => void;
+};
+
+function AmountMatchPrompt({ offer, label, resolution, onResolved }: OfferPromptProps<AmountMatchOffer>) {
   const qc = useQueryClient();
-  const [done, setDone] = useState<string | null>(null);
-  const [skipped, setSkipped] = useState(false);
   const save = useMutation({
     mutationFn: async (body: components["schemas"]["ScheduleUpdate"]) => {
       const { error } = await api.PATCH("/schedules/{schedule_id}", {
@@ -856,15 +1219,15 @@ function AmountMatchPrompt({ offer, label }: { offer: AmountMatchOffer; label: s
       qc.invalidateQueries({ queryKey: ["schedules"] });
       qc.invalidateQueries({ queryKey: ["suggestions"] });
       qc.invalidateQueries({ queryKey: ["auto-confirmed"] });
-      setDone(
+      onResolved(
         body.amount_match === "any"
           ? `${label} is now confirmed automatically at any amount.`
           : `${label} is now confirmed automatically within ${offer.suggested_percent}%.`,
       );
     },
   });
-  if (skipped) return null;
-  if (done) return <p className="w-full text-xs text-muted-foreground">{done}</p>;
+  if (resolution === null) return null;
+  if (resolution !== undefined) return <p className="w-full text-xs text-muted-foreground">{resolution}</p>;
   return (
     <div className="flex w-full flex-wrap items-center gap-2 text-xs">
       <span>Confirm {label} automatically from now on?</span>
@@ -888,7 +1251,7 @@ function AmountMatchPrompt({ offer, label }: { offer: AmountMatchOffer; label: s
       >
         Any amount
       </Button>
-      <Button size="sm" variant="ghost" onClick={() => setSkipped(true)}>
+      <Button size="sm" variant="ghost" onClick={() => onResolved(null)}>
         No thanks
       </Button>
       {save.error && <ErrorText>{save.error.message}</ErrorText>}
@@ -898,10 +1261,8 @@ function AmountMatchPrompt({ offer, label }: { offer: AmountMatchOffer; label: s
 
 /** After a confirm whose bank amount differs from a fixed schedule's
  * (decision 197): offer to make it the schedule's amount from now on. */
-function PriceChangePrompt({ offer, label }: { offer: PriceChangeOffer; label: string }) {
+function PriceChangePrompt({ offer, label, resolution, onResolved }: OfferPromptProps<PriceChangeOffer>) {
   const qc = useQueryClient();
-  const [done, setDone] = useState(false);
-  const [skipped, setSkipped] = useState(false);
   const save = useMutation({
     mutationFn: async () => {
       const { error } = await api.PATCH("/schedules/{schedule_id}", {
@@ -912,16 +1273,11 @@ function PriceChangePrompt({ offer, label }: { offer: PriceChangeOffer; label: s
     },
     onSuccess: () => {
       for (const key of ["schedules", "suggestions"]) qc.invalidateQueries({ queryKey: [key] });
-      setDone(true);
+      onResolved(`${label} is now ${formatMoney(offer.to_amount)}.`);
     },
   });
-  if (skipped) return null;
-  if (done)
-    return (
-      <p className="w-full text-xs text-muted-foreground">
-        {label} is now {formatMoney(offer.to_amount)}.
-      </p>
-    );
+  if (resolution === null) return null;
+  if (resolution !== undefined) return <p className="w-full text-xs text-muted-foreground">{resolution}</p>;
   return (
     <div className="flex w-full flex-wrap items-center gap-2 text-xs">
       <span>
@@ -930,7 +1286,7 @@ function PriceChangePrompt({ offer, label }: { offer: PriceChangeOffer; label: s
       <Button size="sm" variant="outline" disabled={save.isPending} onClick={() => save.mutate()}>
         Update the schedule
       </Button>
-      <Button size="sm" variant="ghost" onClick={() => setSkipped(true)}>
+      <Button size="sm" variant="ghost" onClick={() => onResolved(null)}>
         No thanks
       </Button>
       {save.error && <ErrorText>{save.error.message}</ErrorText>}
@@ -971,6 +1327,7 @@ function SignChangeCard({
   onDecided?: () => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as SignChangeDraft;
   const [done, setDone] = useState(false);
@@ -982,8 +1339,7 @@ function SignChangeCard({
   const name = accountName(draft.account);
   const rows = plural(draft.count, "transaction");
   const more = draft.count - draft.pairs.length;
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+  const details = <>
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
         <span className="font-medium">The bank re-sent {rows} with the opposite sign</span>
         <span className="text-xs text-muted-foreground">{name}</span>
@@ -1027,6 +1383,27 @@ function SignChangeCard({
         &ldquo;The bank sends amounts with the opposite sign&rdquo; in the account&apos;s feed
         settings, then correct any new transaction that landed backwards.
       </p>
+  </>;
+  if (selection) {
+    return <>
+      <AttentionRow id={suggestion.id} name={name}
+        why={`The bank re-sent ${rows} with the opposite sign`}
+        result={done && <span role="status">Acknowledged.</span>}
+        actions={!done && <>
+          <Button size="sm" disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}>Acknowledge</Button>
+          <Link to={`/accounts/${encodeURIComponent(draft.account_id)}?feed_settings=1`} className="text-sm underline">
+            Open {name}&apos;s feed settings
+          </Link>
+        </>}
+        details={details}
+      />
+      {error && <ErrorText>{error}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      {details}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {!done && (
           <>
@@ -1064,45 +1441,86 @@ function SignChangeCard({
  * picked. Nothing to edit, and no snooze: an open proposal already counts as
  * settled in the forecast. `outcome` is a decision made for the card from
  * outside it (the group's bulk confirm). */
+export type MatchOffers = {
+  bankText?: BankTextAnswer;
+  amount?: AmountMatchOffer | null;
+  price?: PriceChangeOffer | null;
+};
+
+function offersFromDecision(data: DecisionOut | undefined): MatchOffers {
+  return { bankText: data?.match?.bank_text, amount: data?.amount_match_offer, price: data?.price_change_offer };
+}
+
 function MatchCard({
   suggestion,
   outcome: decidedOutside,
-  bankText: answeredOutside,
+  matchOffers: offeredOutside,
   onDecided,
+  onChosen,
 }: {
   suggestion: SuggestionOut;
   outcome?: MatchOutcome;
-  bankText?: BankTextAnswer;
-  onDecided?: (outcome?: MatchOutcome) => void;
+  matchOffers?: MatchOffers;
+  onDecided?: (outcome?: MatchOutcome, offers?: MatchOffers) => void;
+  onChosen?: (chosen: boolean) => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as MatchDraft;
   const accounts = useQuery(accountNamesQuery);
   const currency = accounts.data?.find((account) => account.path === draft.account)?.currency;
   const [outcome, setOutcome] = useState<MatchOutcome | "picked" | null>(decidedOutside ?? null);
-  const [offer, setOffer] = useState<AmountMatchOffer | null>(null);
-  const [priceOffer, setPriceOffer] = useState<PriceChangeOffer | null>(null);
-  const [bankText, setBankText] = useState<BankTextAnswer>(answeredOutside);
+  const [followUps, setFollowUps] = useState<MatchOffers>(offeredOutside ?? {});
+  const [answers, setAnswers] = useState<Partial<Record<keyof MatchOffers, string | null>>>({});
+  const answer = (kind: keyof MatchOffers, resolution: string | null) =>
+    setAnswers((old) => ({ ...old, [kind]: resolution }));
   const [picking, setPicking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // What confirming records (#1836): one read answers every open proposal.
+  const proposed = useQuery({
+    queryKey: ["proposed-matches"],
+    queryFn: async () => (await api.GET("/matching/proposed")).data ?? [],
+    enabled: outcome === null,
+  });
+  const live = proposed.data?.find(
+    (m) => m.expected_id === draft.expected_id && m.posted_id === draft.posted_id,
+  );
+  const shown = outcome === null ? live : undefined;
+  const [choice, setChoice] = useDifferenceChoice(shown?.id ?? null);
+  const { current } = useChoicePreview(shown?.id, choice);
+  const chosen = choice.category !== "";
+  useEffect(() => {
+    if (!chosen) return;
+    onChosen?.(true);
+    return () => onChosen?.(false);
+    // Told when a choice appears and when it goes, not at every render.
+  }, [chosen]);
   useEffect(() => {
     if (!decidedOutside) return;
     setOutcome(decidedOutside);
-    if (answeredOutside) setBankText(answeredOutside);
-  }, [decidedOutside, answeredOutside]);
+    if (offeredOutside) {
+      setFollowUps(offeredOutside);
+      setAnswers({});
+    }
+  }, [decidedOutside, offeredOutside]);
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["suggestions"] });
     qc.invalidateQueries({ queryKey: ["late-bills"] });
     qc.invalidateQueries({ queryKey: ["schedules"] });
     qc.invalidateQueries({ queryKey: ["needs-review"] });
+    qc.invalidateQueries({ queryKey: ["proposed-matches"] });
     qc.invalidateQueries({ queryKey: ["register"] });
   };
   const decide = useMutation({
     mutationFn: async (decision: "accept" | "reject") => {
       const { data, error: err } = await api.POST("/suggestions/{suggestion_id}/decide", {
         params: { path: { suggestion_id: suggestion.id } },
-        body: { decision, reject_scope: "exact" },
+        body: {
+          decision,
+          reject_scope: "exact",
+          ...(decision === "accept" ? differenceBody(choice) : {}),
+        },
       });
       if (err) throw new Error(errorDetail(err));
       return data as DecisionOut;
@@ -1111,11 +1529,11 @@ function MatchCard({
       setError(null);
       const done: MatchOutcome = decision === "accept" ? "accepted" : "rejected";
       setOutcome(done);
-      setOffer(data.amount_match_offer ?? null);
-      setPriceOffer(data.price_change_offer ?? null);
-      setBankText(decision === "accept" ? data.match?.bank_text : null);
+      const offered = decision === "accept" ? offersFromDecision(data) : {};
+      setFollowUps(offered);
+      setAnswers({});
       refresh();
-      onDecided?.(done);
+      onDecided?.(done, offered);
     },
     onError: (e: Error) => setError(e.message),
   });
@@ -1129,9 +1547,8 @@ function MatchCard({
     onSuccess: () => {
       setError(null);
       setOutcome(null);
-      setOffer(null);
-      setPriceOffer(null);
-      setBankText(null);
+      setFollowUps({});
+      setAnswers({});
       refresh();
     },
     onError: (e: Error) => setError(e.message),
@@ -1147,13 +1564,16 @@ function MatchCard({
     onSuccess: (data) => {
       setError(null);
       setPicking(false);
-      setBankText(data?.bank_text);
+      setFollowUps({ bankText: data?.bank_text });
+      setAnswers({});
       setOutcome("picked");
       refresh();
     },
     onError: (e: Error) => setError(e.message),
   });
   const difference = matchDifference(draft, currency);
+  const said = shown?.difference_placement?.against === "scheduled";
+  const compared = matchCompared(draft, currency, said);
   const reason =
     draft.reason === "recommend"
       ? RECOMMEND_TEXT
@@ -1164,30 +1584,31 @@ function MatchCard({
           : undefined;
   const busy = decide.isPending || undo.isPending || pick.isPending;
 
-  return (
-    <article className="min-w-0 break-words rounded-lg border border-border bg-card p-3 text-sm sm:p-4">
-      <header>
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h4 className="font-semibold">{draft.label}</h4>
-          <Badge variant={difference.large || REASON_TEXT[draft.reason ?? ""] ? "amber" : "default"}>
-            {draft.reason === "ambiguous" ? "Competing match"
-              : draft.reason === "payee" ? "Check bank text"
-              : draft.reason === "price_changed" ? "Price changed"
-              : draft.reason === "recommend" && draft.variance && moneySign(draft.variance) === 0 ? "Amount and payee match"
-              : draft.variance && moneySign(draft.variance) === 0 ? "Same amount" : "Amount differs"}
-          </Badge>
+  const badges = matchBadges(draft, currency).map((badge) => (
+    <Badge key={badge.text} variant={badge.warns ? "amber" : "default"}>{badge.text}</Badge>
+  ));
+  const comparison = <>
+      {shown && (
+        <div className="mt-3">
+          <MatchDecision
+            key={shown.id}
+            match={shown}
+            amount={draft.posted_amount}
+            currency={currency}
+            accountPath={draft.account}
+            choice={choice}
+            onChoice={setChoice}
+            warns={difference.large}
+            adjacentCategory={!!selection}
+          />
         </div>
-        <p className="mt-1 text-xs text-muted-foreground">
-          <span>{draft.account_name ?? accountName(draft.account)}</span> ·{" "}
-          <span className={difference.large ? "text-warning" : undefined}>{difference.text}</span>
-        </p>
-      </header>
+      )}
       <MatchEvidence rows={[
         {
           source: "Scheduled",
           date: draft.expected_date,
           description: draft.note ?? draft.label,
-          amount: draft.amount_estimated ? <EstimatedAmount value={draft.expected_amount} currency={currency} /> : formatMoney(draft.expected_amount, { currency }),
+          amount: draft.amount_estimated ? <EstimatedAmount value={draft.expected_amount} source={draft.amount_source} currency={currency} /> : formatMoney(draft.expected_amount, { currency }),
         },
         {
           source: "Bank",
@@ -1197,14 +1618,92 @@ function MatchCard({
         },
       ]} />
       {reason && <p className="mt-2 text-xs text-warning">{reason}</p>}
+  </>;
+  const canOfferBankText = outcome === "accepted" || outcome === "picked";
+  const questionWaiting = Boolean(
+    (canOfferBankText && followUps.bankText?.offer && answers.bankText === undefined) ||
+    (outcome === "accepted" && (
+      (followUps.price && answers.price === undefined) || (followUps.amount && answers.amount === undefined)
+    )),
+  );
+  const offers = <>
+    {canOfferBankText && <BankTextOffer answer={followUps.bankText} label={draft.label}
+      resolution={answers.bankText} onResolved={(resolution) => answer("bankText", resolution)} />}
+    {outcome === "accepted" && followUps.price && <PriceChangePrompt offer={followUps.price} label={draft.label}
+      resolution={answers.price} onResolved={(resolution) => answer("price", resolution)} />}
+    {outcome === "accepted" && followUps.amount && <AmountMatchPrompt offer={followUps.amount} label={draft.label}
+      resolution={answers.amount} onResolved={(resolution) => answer("amount", resolution)} />}
+  </>;
+  const picker = <>
+      {outcome === "rejected" && picking && (
+        <div className="mt-2">
+          <PaidPicker
+            accountPath={draft.account}
+            around={draft.expected_date}
+            onPick={(postedId) => pick.mutate(postedId)}
+            onCancel={() => setPicking(false)}
+          />
+        </div>
+      )}
+  </>;
+  if (selection) {
+    const result = outcome === "accepted" ? "Confirmed." : outcome === "rejected" ? "Not this one."
+      : outcome === "picked" ? "Matched to the transaction you picked." : null;
+    return <>
+      <AttentionRow id={suggestion.id}
+        name={<>{draft.label} <span className="inline-flex flex-wrap gap-1">{badges}</span></>}
+        why={`${draft.account_name ?? accountName(draft.account)} · ${attentionMatchWords(suggestion.attention_difference, currency, difference.text)}`}
+        date={draft.posted_date} negative={moneySign(draft.posted_amount) < 0} amount={formatMoney(draft.posted_amount, { currency })}
+        result={result && <span role="status">{result}</span>}
+        questionWaiting={questionWaiting}
+        actions={<>
+          {outcome === null && <>
+            <Button size="sm" disabled={busy || !current} onClick={() => decide.mutate("accept")}>Confirm match</Button>
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => decide.mutate("reject")}>Not this one</Button>
+          </>}
+          {(outcome === "accepted" || outcome === "rejected") &&
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => undo.mutate()}>Undo</Button>}
+          {outcome === "rejected" && !picking && (
+            <Button size="sm" variant="outline" disabled={busy} onClick={() => { setPicking(true); selection.setOpen(suggestion.id); }}>
+              Pick the right one
+            </Button>
+          )}
+          <AttentionMore name={draft.label}>
+            <MenuItem asChild><Link to={`/selection?id=${draft.expected_id}&id=${draft.posted_id}`}>Details</Link></MenuItem>
+          </AttentionMore>
+        </>}
+        details={<>{comparison}{offers}{picker}</>}
+      />
+      {error && <ErrorText>{error}</ErrorText>}
+    </>;
+  }
+
+  return (
+    <article className="min-w-0 break-words rounded-lg border border-border bg-card p-3 text-sm sm:p-4">
+      <header>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h4 className="font-semibold">{draft.label}</h4>
+          <span className="flex flex-wrap gap-1.5">
+            {badges}
+          </span>
+        </div>
+        <p className="mt-1 text-xs text-muted-foreground">
+          <span>{draft.account_name ?? accountName(draft.account)}</span>
+          {compared && (
+            <>
+              {" · "}
+              <span className={difference.large && !said ? "text-warning" : undefined}>{compared}</span>
+            </>
+          )}
+        </p>
+      </header>
+      {comparison}
       <div className="mt-3 flex flex-wrap items-center gap-2">
         {outcome === null && (
           <>
-            <DetailCard card={<MatchPreview draft={draft} currency={currency} />}>
-              <Button size="sm" disabled={busy} onClick={() => decide.mutate("accept")}>
-                Confirm match
-              </Button>
-            </DetailCard>
+            <Button size="sm" disabled={busy || !current} onClick={() => decide.mutate("accept")}>
+              Confirm match
+            </Button>
             <Button size="sm" variant="ghost" disabled={busy} onClick={() => decide.mutate("reject")}>
               Not this one
             </Button>
@@ -1238,56 +1737,11 @@ function MatchCard({
         >
           Details
         </Link>
-        {(outcome === "accepted" || outcome === "picked") && (
-          <BankTextOffer answer={bankText} label={draft.label} />
-        )}
-        {outcome === "accepted" && priceOffer && (
-          <PriceChangePrompt offer={priceOffer} label={draft.label} />
-        )}
-        {outcome === "accepted" && offer && <AmountMatchPrompt offer={offer} label={draft.label} />}
+        {offers}
       </div>
-      {outcome === "rejected" && picking && (
-        <div className="mt-2">
-          <PaidPicker
-            accountPath={draft.account}
-            around={draft.expected_date}
-            onPick={(postedId) => pick.mutate(postedId)}
-            onCancel={() => setPicking(false)}
-          />
-        </div>
-      )}
+      {picker}
       {error && <ErrorText>{error}</ErrorText>}
     </article>
-  );
-}
-
-/** What confirming a match card makes of the bank row (#1486): the same
- * preview as the register's Recommended match. Its category or lines come
- * from the proposal's read, asked for only when the preview opens. */
-function MatchPreview({ draft, currency }: { draft: MatchDraft; currency?: string }) {
-  const pathName = usePathNames();
-  const proposed = useQuery({
-    queryKey: ["proposed-matches"],
-    queryFn: async () => (await api.GET("/matching/proposed")).data ?? [],
-  });
-  const live = proposed.data?.find((m) => m.expected_id === draft.expected_id && m.posted_id === draft.posted_id);
-  return (
-    <RecommendedMatchBody
-      match={{
-        schedule_name: live?.schedule_name ?? (draft.schedule_id ? draft.label : null),
-        expected_payee: draft.label,
-        expected_description: null,
-        expected_date: draft.expected_date,
-        expected_row_amount: draft.expected_amount,
-        variance: draft.variance,
-        recorded_category: live?.recorded_category ?? null,
-        recorded_lines: live?.recorded_lines ?? [],
-        asks_first: live?.asks_first ?? false,
-      }}
-      amount={draft.posted_amount}
-      currency={currency}
-      pathName={pathName}
-    />
   );
 }
 
@@ -1310,11 +1764,15 @@ function ScheduleCard({
   onDecided?: () => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const [editing, setEditing] = useState(false);
   const [rejecting, setRejecting] = useState(false);
   const formId = useId();
   const accountName = useAccountNames();
   const draft = suggestion.draft as Record<string, string | null>;
+  const tags = (suggestion.draft as { tags?: string[] | null }).tags ?? [];
+  const accounts = useQuery(accountNamesQuery);
+  const currency = accounts.data?.find((account) => account.path === draft.account)?.currency;
   // The category picker's value (#552, as on the schedule form): a category
   // path, or "[account path]" for a transfer — the draft's
   // counterparty_account. A schedule is one or the other, never both.
@@ -1363,23 +1821,7 @@ function ScheduleCard({
     decide.mutate({ decision: "edit_then_accept", edits: changed, reject_scope: "exact" });
   };
 
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
-      <EvidenceLine suggestion={suggestion} noun="occurrences" />
-      <p className="mt-2 text-xs text-muted-foreground">
-        Creates an active scheduled transaction on {accountName(draft.account)}; no payment is
-        sent. First date:{" "}
-        {formatDate(edits.dtstart)}. Amount:{" "}
-        {draft.amount_type === "estimated" && edits.amount ? (
-          <EstimatedAmount value={edits.amount} />
-        ) : (
-          formatMoney(edits.amount)
-        )}
-        {edits.amount === draft.amount ? earlierCharges(draft, suggestion.evidence_summary as Summary) : ""}
-        . Pause or edit it from Bills &amp; income.
-      </p>
-
+  const editor = <>
       {editing && (
         <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-3">
           {(["payee", "memo", "rrule", "dtstart", "amount", "target"] as const).map((key) => (
@@ -1429,6 +1871,76 @@ function ScheduleCard({
           ))}
         </div>
       )}
+  </>;
+  const occurrenceSummary = suggestion.evidence_summary as Summary;
+  const warnings = [
+    occurrenceSummary.warning,
+    occurrenceSummary.price_changed
+      ? `Recent amount changed to ${formatMoney(occurrenceSummary.latest_amount, { currency })}. Verify the current price before creating a schedule.`
+      : undefined,
+  ].filter(Boolean);
+  const name = draft.payee || draft.name || "Scheduled transaction";
+  if (selection) {
+    const result = decisionResult(decide);
+    const facts = [
+      suggestion.attention_cadence ?? (draft.rrule ? cadenceLabel(draft.rrule) : occurrenceSummary.cadence),
+      accountName(draft.account),
+      tags.length ? tagWords(tags) : null,
+      occurrenceSummary.count ? `seen ${plural(occurrenceSummary.count, "time")}` : null,
+      suggestion.source === "agent" ? "suggested by your agent" : null,
+    ].filter(Boolean).join(" · ");
+    const hasCharges = (suggestion.attention_charges?.length ?? occurrenceSummary.count ?? 0) > 0;
+    const expanded = selection.open === suggestion.id;
+    return <>
+      <AttentionRow id={suggestion.id} name={name}
+        why={<>
+          {facts}
+          {!expanded && warnings.map((warning) => <p key={warning} className="text-warning">{warning}</p>)}
+        </>}
+        date={suggestion.attention_next_date === undefined ? draft.dtstart : suggestion.attention_next_date} negative={moneySign(draft.amount) < 0} amount={draft.amount && (draft.amount_type === "estimated"
+          ? <EstimatedAmount value={draft.amount} currency={currency} />
+          : formatMoney(draft.amount, { currency }))}
+        result={result && <span role="status">{decide.variables?.decision.includes("accept") ? "Scheduled transaction created." : result}</span>}
+        actions={!result && (editing ? <>
+          <Button size="sm" disabled={decide.isPending} onClick={submitEdits}>Create with edits</Button>
+          <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>
+        </> : <>
+          <Button size="sm" disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}>Create scheduled transaction</Button>
+          <Button size="sm" variant="outline" onClick={() => {
+            setEditing(true);
+            selection.setOpen(suggestion.id);
+          }}>Edit first…</Button>
+          <SuggestionMore name={name} decide={decide} neverForPayee />
+        </>)}
+        details={hasCharges || warnings.length || occurrenceSummary.note || (editing && !result) ? <>
+          {warnings.map((warning) => <p key={warning} className="text-warning">{warning}</p>)}
+          {hasCharges && <ScheduleCharges suggestion={suggestion} account={accountName(draft.account)} currency={currency} />}
+          {occurrenceSummary.note && <p>{occurrenceSummary.note}</p>}
+          {!result && editor}
+        </> : null}
+      />
+      {error && <ErrorText>{error}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      <CardHeader suggestion={suggestion} />
+      <EvidenceLine suggestion={suggestion} noun="occurrences" />
+      <p className="mt-2 text-xs text-muted-foreground">
+        Creates an active scheduled transaction on {accountName(draft.account)}; no payment is
+        sent. First date:{" "}
+        {formatDate(edits.dtstart)}. Amount:{" "}
+        {draft.amount_type === "estimated" && edits.amount ? (
+          <EstimatedAmount value={edits.amount} />
+        ) : (
+          formatMoney(edits.amount)
+        )}
+        {edits.amount === draft.amount ? earlierCharges(draft, suggestion.evidence_summary as Summary) : ""}
+        {tags.length ? `, ${tagWords(tags)}` : ""}. Pause or edit it from Bills &amp; income.
+      </p>
+
+      {editor}
 
       <div className="mt-3 flex flex-wrap gap-2">
         {!editing && !rejecting && (
@@ -1481,6 +1993,90 @@ function ScheduleCard({
   );
 }
 
+function ScheduleCharges({ suggestion, account, currency }: {
+  suggestion: SuggestionOut; account: string; currency?: string;
+}) {
+  const detail = useQuery({
+    queryKey: ["suggestion", suggestion.id],
+    enabled: suggestion.attention_charges == null,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/suggestions/{suggestion_id}", {
+        params: { path: { suggestion_id: suggestion.id } },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data;
+    },
+  });
+  const legacy = detail.data?.evidence?.occurrences as Occurrence[] | undefined;
+  const charges = suggestion.attention_charges ??
+    legacy?.map((occurrence) => ({ ...occurrence, account })) ?? [];
+  if (detail.error) return <ErrorText>{detail.error.message}</ErrorText>;
+  if (detail.isLoading) return <p role="status">Loading evidence…</p>;
+  if (!charges.length) return <p className="text-sm text-muted-foreground">No occurrence history attached.</p>;
+  const total = (suggestion.evidence_summary as Summary).count ?? charges.length;
+  return (
+    <>
+      {total > charges.length && <p className="text-xs text-muted-foreground">
+        The latest {charges.length} of {total} occurrences
+      </p>}
+      <Table className="text-xs">
+        <thead><tr><Th>Charged</Th><Th>Account</Th><Th className="text-right">Amount</Th></tr></thead>
+        <tbody>{charges.map((charge, i) => (
+          <tr key={`${charge.date}-${charge.transaction_id ?? i}`}>
+            <Td className="whitespace-nowrap">{charge.transaction_id ? (
+              <Link className="underline" to={`/selection?id=${charge.transaction_id}`}>{formatDate(charge.date)}</Link>
+            ) : formatDate(charge.date)}</Td>
+            <Td>{charge.account ?? account}</Td>
+            <Td className="text-right tabular-nums">{formatMoney(charge.amount, { currency })}</Td>
+          </tr>
+        ))}</tbody>
+      </Table>
+    </>
+  );
+}
+
+type SuggestionDecision = ReturnType<typeof useDecide>["decide"];
+
+function decisionResult(decide: SuggestionDecision) {
+  if (!decide.isSuccess) return null;
+  switch (decide.variables.decision) {
+    case "snooze": return "Snoozed.";
+    case "reject": return decide.variables.reject_scope === "exact" ? "Rejected." : "Hidden.";
+    default: return "Accepted.";
+  }
+}
+
+function SuggestionMore({ name, decide, neverForPayee, onReject }: {
+  name: string;
+  decide: SuggestionDecision;
+  neverForPayee?: boolean;
+  onReject?: () => void;
+}) {
+  const explanationId = useId();
+  return (
+    <AttentionMore name={name}>
+      <MenuItem disabled={decide.isPending} onSelect={() => decide.mutate({ decision: "snooze", reject_scope: "exact" })}>
+        Snooze 30d
+      </MenuItem>
+      {onReject && <MenuItem disabled={decide.isPending} onSelect={onReject}>Reject</MenuItem>}
+      {neverForPayee && <>
+        <MenuSeparator />
+        <MenuItem disabled={decide.isPending} onSelect={() => decide.mutate({ decision: "reject", reject_scope: "exact" })}>
+          Reject this one
+        </MenuItem>
+        <MenuItem aria-label="Never for this payee" aria-describedby={explanationId}
+          className="max-w-60 flex-col items-start gap-0"
+          disabled={decide.isPending} onSelect={() => decide.mutate({ decision: "reject", reject_scope: "counterparty" })}>
+          Never for this payee
+          <span id={explanationId} className="text-xs text-muted-foreground">
+            Also suppresses future patterns for this account and payee.
+          </span>
+        </MenuItem>
+      </>}
+    </AttentionMore>
+  );
+}
+
 type TradeRuleDraft = {
   account: string;
   account_id: string;
@@ -1516,6 +2112,7 @@ function TradeRuleCard({
   onDecided?: () => void;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
   const accountName = useAccountNames();
   const draft = suggestion.draft as unknown as TradeRuleDraft;
   const [editing, setEditing] = useState(false);
@@ -1527,6 +2124,7 @@ function TradeRuleCard({
     direction: draft.direction ?? "",
   });
   const [created, setCreated] = useState<{ id: string; projected: number } | null>(null);
+  const [finished, setFinished] = useState<string | null>(null);
   const [activationError, setActivationError] = useState<string | null>(null);
 
   const finish = () => {
@@ -1538,6 +2136,7 @@ function TradeRuleCard({
     if (data.rule) {
       qc.invalidateQueries({ queryKey: ["rules"] });
       setCreated({ id: data.rule.id, projected: data.projected_matches ?? 0 });
+      if (selection) onDecided?.();
       return;
     }
     finish();
@@ -1550,7 +2149,10 @@ function TradeRuleCard({
       });
       if (err) throw new Error(errorDetail(err));
     },
-    onSuccess: finish,
+    onSuccess: () => {
+      setFinished("Rule activated.");
+      finish();
+    },
     onError: (e: Error) => setActivationError(e.message),
   });
 
@@ -1575,7 +2177,7 @@ function TradeRuleCard({
         ? "money in (sells)"
         : "either direction";
 
-  if (created) {
+  if (created && !selection) {
     return (
       <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
         <CardHeader suggestion={suggestion} />
@@ -1601,21 +2203,7 @@ function TradeRuleCard({
     );
   }
 
-  return (
-    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
-      <CardHeader suggestion={suggestion} />
-      <p className="mt-1 text-xs">
-        On {accountName(draft.account)}: {MATCH_FIELD_LABEL[draft.match_field]}{" "}
-        {MATCH_MODE_LABEL[draft.match_mode]} <span className="font-medium">"{draft.match_text}"</span>{" "}
-        · {direction} → Securities trade
-      </p>
-      <RuleCountLine
-        count={(suggestion.evidence_summary as Summary).projected_matches}
-        verb="mark"
-        noun="row"
-      />
-      <EvidenceLine suggestion={suggestion} noun="marked row(s)" />
-
+  const editor = <>
       {editing && (
         <div className="mt-3 grid grid-cols-2 gap-2 md:grid-cols-4">
           <div>
@@ -1680,6 +2268,80 @@ function TradeRuleCard({
         </div>
       )}
 
+  </>;
+  const rejectChoices = (
+    <RejectButtons
+      pending={decide.isPending}
+      neverLabel="Never for this account"
+      neverTitle="Never suggest a securities-trade rule for this account again"
+      accountOnly
+      onReject={(scope) => decide.mutate({ decision: "reject", reject_scope: scope })}
+      onCancel={() => setRejecting(false)}
+    />
+  );
+  if (selection) {
+    const name = accountName(draft.account);
+    const why = `Mark ${MATCH_FIELD_LABEL[draft.match_field]} ${MATCH_MODE_LABEL[draft.match_mode]} “${draft.match_text}” as securities trades`;
+    const result = finished ?? (created ? "Draft rule created." : decisionResult(decide));
+    return <>
+      <AttentionRow id={suggestion.id} name={name} why={why}
+        result={result && <span role="status">{result}</span>}
+        questionWaiting={Boolean(created && !finished)}
+        actions={!result && (editing ? <>
+          <Button size="sm" disabled={decide.isPending || !edits.match_text.trim()} onClick={submitEdits}>Create with edits</Button>
+          <Button size="sm" variant="ghost" onClick={() => setEditing(false)}>Cancel</Button>
+        </> : <>
+          <Button size="sm" disabled={decide.isPending}
+            onClick={() => decide.mutate({ decision: "accept", reject_scope: "exact" })}>Create draft rule</Button>
+          <Button size="sm" variant="outline" onClick={() => {
+            setRejecting(false);
+            setEditing(true);
+            selection.setOpen(suggestion.id);
+          }}>Edit & accept</Button>
+          <SuggestionMore name={name} decide={decide} onReject={() => {
+            setEditing(false);
+            setRejecting(true);
+            selection.setOpen(suggestion.id);
+          }} />
+        </>)}
+        details={<>
+          <p>{direction} → Securities trade</p>
+          <RuleCountLine count={created?.projected ?? (suggestion.evidence_summary as Summary).projected_matches}
+            verb="mark" noun="row" />
+          {!created && <EvidenceLine suggestion={suggestion} noun="marked row(s)" />}
+          {created && !finished && <>
+            <p>Activate this rule to mark new bank transactions as securities trades?</p>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" disabled={activate.isPending} onClick={() => activate.mutate(created.id)}>Activate</Button>
+              <Button size="sm" variant="outline" onClick={() => { setFinished("Left as draft."); finish(); }}>Leave as draft</Button>
+              <AttentionMore name={name}>
+                <MenuItem asChild><Link to="/settings/rules">Review on the Rules page</Link></MenuItem>
+              </AttentionMore>
+            </div>
+          </>}
+          {!result && editor}
+          {rejecting && !result && <div className="flex flex-wrap gap-2">{rejectChoices}</div>}
+        </>}
+      />
+      {(activationError || error) && <ErrorText>{activationError || error}</ErrorText>}
+    </>;
+  }
+  return (
+    <div className="min-w-0 break-words rounded-lg border border-border p-3 text-sm">
+      <CardHeader suggestion={suggestion} />
+      <p className="mt-1 text-xs">
+        On {accountName(draft.account)}: {MATCH_FIELD_LABEL[draft.match_field]}{" "}
+        {MATCH_MODE_LABEL[draft.match_mode]} <span className="font-medium">"{draft.match_text}"</span>{" "}
+        · {direction} → Securities trade
+      </p>
+      <RuleCountLine
+        count={(suggestion.evidence_summary as Summary).projected_matches}
+        verb="mark"
+        noun="row"
+      />
+      <EvidenceLine suggestion={suggestion} noun="marked row(s)" />
+
+      {editor}
       <div className="mt-3 flex flex-wrap gap-2">
         {!editing && !rejecting && (
           <>
@@ -1722,15 +2384,7 @@ function TradeRuleCard({
             </Button>
           </>
         )}
-        {rejecting && (
-          <RejectButtons
-            pending={decide.isPending}
-            neverLabel="Never for this account"
-            neverTitle="Never suggest a securities-trade rule for this account again"
-            onReject={(scope) => decide.mutate({ decision: "reject", reject_scope: scope })}
-            onCancel={() => setRejecting(false)}
-          />
-        )}
+        {rejecting && rejectChoices}
       </div>
       {error && <ErrorText>{error}</ErrorText>}
     </div>

@@ -135,6 +135,11 @@ _WARNINGS: tuple[tuple[str, str], ...] = (
         "imported as an ordinary row in its own register, as Quicken's balances count it.",
     ),
     (
+        "tags_not_found",
+        "Tags were not found: Purser cannot tell from this file which transactions its tags "
+        "are on. Everything else is imported, without tags.",
+    ),
+    (
         "wal_standalone",
         "The file is a write-ahead-log database that arrived without its 'data-wal' file. "
         "If Quicken was open or did not quit cleanly, its most recent changes are missing: "
@@ -1117,7 +1122,7 @@ def preview(
         **base,
         "accounts": accounts_out,
         "file": {"model_version": source.model_version, **source.stats},
-        "warnings": [*file_warnings(source), *_overlap_warnings(overlaps)],
+        "warnings": [*file_warnings(source), *base["warnings"], *_overlap_warnings(overlaps)],
         "overlaps": overlaps,
         "category_details": import_mapping.category_details(
             session, parsed, options, category_map, balance_names
@@ -1254,7 +1259,11 @@ def commit(
         **result,
         "accounts_created": result.get("accounts_created", []),
         "accounts_found": sorted(mapping.found.values()),
-        "warnings": [*file_warnings(source), *_overlap_warnings(overlaps)],
+        "warnings": [
+            *file_warnings(source),
+            *result["warnings"],
+            *_overlap_warnings(overlaps),
+        ],
         "overlaps": overlaps,
         "reconciliation": _reconciliation(
             session,

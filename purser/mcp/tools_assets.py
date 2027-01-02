@@ -70,24 +70,30 @@ async def record_value_change(
     reference: str | None = None,
     kind: str = "revaluation",
 ) -> dict[str, Any]:
-    """Record a change in a hand-valued asset's value (a house, a car: an
-    account of type property) or in a loan's balance (write scope). amount
-    is a signed decimal string in ledger sign: "25000.00" when an asset
-    gained value or a loan's balance owed fell, "-4000.00" the other way.
-    as_of is YYYY-MM-DD, today or earlier; a backdated change moves every
-    balance after it, like any transaction. Purser posts one entry against
-    the system account equity.revaluation, so net worth moves and spending
-    does not. note says where the figure came from. reference (letters,
-    digits, . _ : - only) makes a retry safe: a reference already used on the
-    account posts nothing and answers with the first change (created=false).
-    To set the value on a date ("worth X"), use reconcile_account with the
-    value as statement_balance; it posts the difference the same way. A wrong
-    change is undone with reverse_value_change. The answer's balance is the
-    asset's value now. On an asset only, kind="capital" records money put in instead of a
-    change in market value: the purchase price before the user's records, or
-    an improvement paid in cash (never a gain). An improvement paid from a
-    tracked account is a transfer to the asset (update_transaction with
-    category="[asset path]"), not a value change."""
+    """Record a change in a hand-valued asset's value (a house, a car: an account
+    of type property) or in a loan's balance (write scope). amount is the
+    CHANGE, not the new value: a signed decimal string in ledger sign,
+    "25000.00" when an asset gained value or a loan's balance owed fell,
+    "-4000.00" the other way. To set the value on a date ("worth X"), use
+    reconcile_account with the value as statement_balance. as_of is YYYY-MM-DD,
+    today or earlier; a backdated change moves every balance after it.
+
+    kind="capital", on an asset only, records money put in instead of a change
+    in market value: the purchase price before the user's records, or an
+    improvement paid in cash (never a gain). An improvement paid from a tracked
+    account is a transfer to the asset (update_transaction with category="[asset
+    path]"), not a value change.
+
+    reference (letters, digits, . _ : - only) makes a retry safe: a reference
+    already used on the account posts nothing and answers with the first change
+    (created=false). A wrong change is undone with reverse_value_change. note
+    says where the figure came from.
+
+    Details:
+
+    Purser posts one entry against the system account equity.revaluation, so net
+    worth moves and spending does not. The answer's balance is the asset's value
+    now."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import assets

@@ -57,8 +57,9 @@ It is left out for an error about a value itself (text that is not a number
 or a date, a number too large), whose message quotes the value, and for any
 kind of error not on that list.
 
-- **Bank data:** the archive of every payload received from the bank feed, and
-  the bank-feed credentials: SimpleFIN access URLs, which are the
+- **Bank data:** the archive of every payload received from the bank feed,
+  each account's saved bank link verification and update status, and the
+  bank-feed credentials. These include SimpleFIN access URLs, which are the
   credentials to your bank data, the access token of each Plaid link, your
   Plaid client id and secret, and the address of a Plaid link page that is
   waiting to be opened.
@@ -87,7 +88,7 @@ kind of error not on that list.
 The numbers stay plaintext: amounts, dates, statuses, currencies, balances,
 category and account paths, account names, holdings and prices, and the ids
 that link records. So do some short texts: the names of budgets, the
-descriptions of categories, and, for a Plaid link, the institution's name and
+names and descriptions of tags, the descriptions of categories, and, for a Plaid link, the institution's name and
 each account's name and last characters of its number. Every total, balance, forecast and ledger check is computed
 by the database on these columns, and PostgreSQL cannot compute on values only
 the application can decrypt. For the same reason, a direct database reader,

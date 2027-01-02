@@ -11,7 +11,7 @@ from decimal import Decimal
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from purser.core import cycles
+from purser.core import amounts, cycles
 
 D = Decimal
 
@@ -150,21 +150,6 @@ class TestPlan:
             cycles.statement_balances(history, 15, today, 6)
         )
 
-    def test_a_fixed_payment_never_pays_more_than_the_statement(self) -> None:
-        history = self._card()
-        today = date(2027, 6, 25)
-        figures = cycles.plan_payments(
-            [(date(2027, 7, 10), date(2027, 6, 10)), (date(2027, 8, 10), date(2027, 7, 10))],
-            plan=_plan(payment_amount=cycles.PAYMENT_FIXED, fixed_amount=D("1500.00")),
-            history=history,
-            current_owed=history.owed_at(today),
-            today=today,
-        )
-        assert figures[date(2027, 7, 10)].amount == D("900.0000")
-        assert figures[date(2027, 8, 10)] == cycles.SlotFigure(
-            D("1500.00"), cycles.BASIS_FIXED, date(2027, 7, 15)
-        )
-
     def test_current_balance_pays_the_balance_once_then_the_later_estimate(self) -> None:
         history = self._card()
         today = date(2027, 6, 25)
@@ -212,7 +197,10 @@ class TestPlan:
             today=today,
         )
         assert figures[date(2027, 9, 10)] == cycles.SlotFigure(
-            D("4321.0000"), cycles.BASIS_SAME_CYCLE_LAST_YEAR, date(2027, 8, 15)
+            D("4321.0000"),
+            cycles.BASIS_SAME_CYCLE_LAST_YEAR,
+            amounts.statement_last_year(date(2026, 8, 15)),
+            date(2027, 8, 15),
         )
 
     def test_no_history_falls_back_to_the_schedules_estimate(self) -> None:

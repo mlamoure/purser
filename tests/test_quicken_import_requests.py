@@ -328,6 +328,21 @@ class TestCutoffCheck:
         assert by_cutoff["2024-04-12"]["left_out"] == {"rows": 2, "total": "-50.0000"}
         assert by_cutoff["2024-04-12"]["file_balance"] == "-250.0000"
 
+        # The Import page keeps the file's uncleared rule when changing targets
+        # (#1748). Even with options supplied, the mapped row gives the feed date.
+        remapped = ok(
+            post(
+                admin_client,
+                path,
+                {
+                    "account_map": {CHECKING: "assets.example_checking"},
+                    "account_options": {CHECKING: {"uncleared": {"action": "post", "days": 90}}},
+                },
+                preview=True,
+            )
+        )
+        assert _account(remapped, CHECKING)["default_cutoff"] == "2024-04-15"
+
         # A cutoff the request gives after the feed's start books rows twice.
         later = ok(
             post(

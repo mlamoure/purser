@@ -104,13 +104,16 @@ Problems:
 - **Unmatched entries** (`unmatched_entries`): a purchase the user recorded
   after the fact, or a scheduled transaction entered on its due date, that
   no bank transaction has matched, listed only 7 days past it (the household's
-  entry match window, 5 days unless changed, plus 2). A transfer recorded
-  as pending is listed from the day after its date. Entries on accounts with
-  no bank feed are never listed. For a purchase or a
-  transfer nothing is owed; for a scheduled one, ask whether it was paid, paid from
+  entry match window, 5 days unless changed, plus 2). Entries on accounts
+  with no bank feed are never listed here. For a purchase nothing is owed.
+  For a scheduled transaction, ask whether it was paid, paid from
   another account or came in at another amount. "Find transaction" works like "Find payment": a tip or a typo
   usually explains why the amounts differ. To correct the entry itself,
   offer its `url`.
+- **Late transfers** (`late_transfers`): a recorded transfer still waiting
+  to clear after the affected account's `transfer_alert_days` (3, 7, 14 or
+  30 days). The `bill.late` event follows the same wait. Never (0) turns
+  off both for that account. Nothing is owed.
 - **Reconciliation adjustments** (`reconciliation_adjustments`): the
   difference a reconcile posted that nobody has explained. Its buttons are
   "Set category" (recategorize it to what it really was; a split is made in
@@ -162,9 +165,9 @@ To decide:
   category. `count` is all of them; `counted` is only those dated within the
   last `days` days (the look-back window, 90 unless the user changed it under
   Settings -> General), and only those add to `total`. Say both when they
-  differ ("12 from the last 90 days, 340 in all"); older rows still need a
-  category and stay listed, they just do not count. Lead with the recent
-  ones. "Set category" is the button:
+  differ ("12 from the last 90 days, 340 in all"). The web page lists recent
+  rows and links to older ones in Transactions. Lead with the recent ones.
+  "Set category" is the button:
   `update_transaction(transaction_id, category=<path>)`. When the payee will
   recur, propose a rule matching the bank's wording: check it with
   `preview_rule(match_field="payee", match_mode="contains",
@@ -185,6 +188,9 @@ To decide:
   applying it to history (Purser UI) makes payee memory read the old names
   together, but past rows keep their names, so a categorize rule for them
   needs the same `prefix` or `contains` predicate.
+  "From now on tag these as X" is a `rename` rule too: `tags=["X"]`, with
+  `payee_name` left out unless the name should change. Its answer says how
+  many `past_transactions` it would tag; ask before tagging those.
 - **Split entries to match** (`split_entries`): one item per account whose
   bank transaction equals several split lines counted before it came. Each of its
   `combinations` is the evidence for one match: the bank transaction (`row`), the

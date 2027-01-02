@@ -18,9 +18,9 @@ export interface WidgetFixture {
 function forecastResult(days: number): Record<string, unknown> {
   const events = [
     { date: "2026-07-14", name: "Mortgage", amount: "-2400.00", balance_after: "1048.00", transaction_id: "11111111-1111-4111-8111-111111111111" },
-    { date: "2026-07-19", name: "Car insurance", amount: "-1190.00", balance_after: "-142.00", transaction_id: "22222222-2222-4222-8222-222222222222", certainty: { status: "estimated", amount_estimated: true }, range: { low: "-1290.00", high: "-1100.00" } },
+    { date: "2026-07-19", name: "Car insurance", amount: "-1190.00", balance_after: "-142.00", transaction_id: "22222222-2222-4222-8222-222222222222", certainty: { status: "estimated", amount_estimated: true } },
     { date: "2026-07-20", name: "Payroll", amount: "3100.00", balance_after: "2958.00", transaction_id: "33333333-3333-4333-8333-333333333333" },
-    { date: "2026-08-01", name: "Rent", amount: "-1800.00", balance_after: "1158.00", transaction_id: "44444444-4444-4444-8444-444444444444", certainty: { status: "estimated", amount_estimated: true }, range: { low: "-1900.00", high: "-1750.00" } },
+    { date: "2026-08-01", name: "Rent", amount: "-1800.00", balance_after: "1158.00", transaction_id: "44444444-4444-4444-8444-444444444444", certainty: { status: "estimated", amount_estimated: true } },
     { date: "2026-08-03", name: "Payroll", amount: "3100.00", balance_after: "4258.00", transaction_id: "55555555-5555-4555-8555-555555555555" },
   ];
   const horizonEnd = new Date(Date.parse("2026-07-08") + days * 86_400_000).toISOString().slice(0, 10);
@@ -32,11 +32,7 @@ function forecastResult(days: number): Record<string, unknown> {
     start_balance: "3448.00",
     end_balance: listed.length ? listed[listed.length - 1].balance_after : "3448.00",
     min_balance: "500.00",
-    low: {
-      date: "2026-07-19",
-      balance: "-142.00",
-      ...(listed.some((e) => "range" in e) ? { range: { low: "-242.00", high: "-52.00", low_date: "2026-07-19" } } : {}),
-    },
+    low: { date: "2026-07-19", balance: "-142.00" },
     events: listed,
     coverage: {
       schedules_active: 4,
@@ -51,34 +47,19 @@ function forecastResult(days: number): Record<string, unknown> {
   };
 }
 
-/* The pessimistic / optimistic balance after each event (decision 85): every
- * ranged event at its low / its high, worked out by hand from the events. */
-const BAND_AFTER: Record<string, [string, string]> = {
-  "2026-07-14": ["1048.00", "1048.00"],
-  "2026-07-19": ["-242.00", "-52.00"],
-  "2026-07-20": ["2858.00", "3048.00"],
-  "2026-08-01": ["958.00", "1298.00"],
-  "2026-08-03": ["4058.00", "4398.00"],
-};
-
 function forecastDaily(days: number): Record<string, unknown> {
   const result = forecastResult(days) as {
     end_balance: string;
     low: { date: string; balance: string };
-    events: { date: string; balance_after: string; range?: unknown }[];
+    events: { date: string; balance_after: string }[];
   };
-  const banded = result.events.some((e) => e.range !== undefined);
-  const out: { date: string; balance: string; low?: string; high?: string; events: unknown[] }[] = [];
+  const out: { date: string; balance: string; events: unknown[] }[] = [];
   let balance = "3448.00";
-  let band: [string, string] = ["3448.00", "3448.00"];
   for (let offset = 0; offset <= days; offset += 1) {
     const date = new Date(Date.parse("2026-07-08") + offset * 86_400_000).toISOString().slice(0, 10);
     const hit = result.events.find((e) => e.date === date);
-    if (hit) {
-      balance = hit.balance_after;
-      band = BAND_AFTER[date];
-    }
-    out.push({ date, balance, ...(banded ? { low: band[0], high: band[1] } : {}), events: [] });
+    if (hit) balance = hit.balance_after;
+    out.push({ date, balance, events: [] });
   }
   return {
     account: "assets.checking",

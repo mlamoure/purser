@@ -136,3 +136,26 @@ def test_forward_upgrade_captures_existing_pending_lines(
             ),
             {"s": schedule_id},
         ).scalars().all() == [False, False]
+
+
+def test_a_difference_may_stay_uncategorized_from_0162(
+    scratch_db: tuple[Config, sa.Engine],
+) -> None:
+    """Decision 492: no row changes, and the downgrade refuses while a
+    schedule uses the rule the older code does not know."""
+    cfg, engine = scratch_db
+    command.upgrade(cfg, "0161")
+    with engine.begin() as conn:
+        schedule_id = _schedule(conn)
+    command.upgrade(cfg, "0162")
+    rule = sa.text("SELECT on_difference FROM schedules WHERE id = :s")
+    with engine.begin() as conn:
+        assert conn.execute(rule, {"s": schedule_id}).scalar_one() == "line"
+        conn.execute(sa.text("UPDATE schedules SET on_difference = 'uncategorized'"))
+    with pytest.raises(RuntimeError, match="leave a difference uncategorized"):
+        command.downgrade(cfg, "0161")
+    with engine.begin() as conn:
+        conn.execute(sa.text("UPDATE schedules SET on_difference = 'ask'"))
+    command.downgrade(cfg, "0161")
+    with pytest.raises(sa.exc.IntegrityError), engine.begin() as conn:
+        conn.execute(sa.text("UPDATE schedules SET on_difference = 'uncategorized'"))

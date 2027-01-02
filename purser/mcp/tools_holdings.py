@@ -161,45 +161,55 @@ def _page(
 async def list_holdings(
     account: str | None = None, cursor: str | None = None
 ) -> Annotated[CallToolResult, HoldingsResult]:
-    """Brokerage holdings: each open brokerage account's newest snapshot set
-    — what its value adds on top of its cash in net worth — with its source
-    (feed: the bank's snapshots; manual: positions entered in Purser and
-    priced daily), the set's date and total, how many positions it holds and
-    how many of those sit on a stale close (stale_price) or have no price at
-    all (no_price: market_value null, adding nothing — never a silent 0), or
-    a close at which the value is too large to store (value_out_of_range:
-    check the share count; recording a close cannot fix it).
-    top itemizes the largest positions (symbol, quantity, market_value,
-    crypto: true for a coin; a
-    manual one adds price and price_as_of, unrealized_gain when its cost
-    basis is known, stale: true when its close is old), fitted to the
-    response budget; truncated says some were left out. totals.market_value
-    is the sum over every open account, listed or not. A feed position the
-    feed sends with no value (0 or none: a plan-only fund no provider
-    prices) is valued from a close recorded with record_price under its
-    ticker: it shows price, price_as_of and price_source; with no recorded
-    close it counts in no_price. One whose feed symbol is no ticker at all
-    (a description) counts in unpriceable and is marked unpriceable: no
-    close can value it, so never record one for it. in_transit on a manual
-    line is a trade's cash that has not landed on the account yet (a sale's
-    proceeds, or minus a cash-funded buy's cost), already inside its
-    market_value until the cash date; a line with quantity 0 is such cash
-    after a sale of every share.
+    """Brokerage holdings. Without account: each open brokerage account with its
+    source (feed: the bank's snapshots; manual: positions entered in Purser and
+    priced daily), the date, total and largest positions (top; truncated says
+    some were left out). For every position of one account, each with its
+    cost_basis, pass account (UUID or path), then next_cursor as cursor until it
+    is null.
 
-    Pass account (UUID or path) for that account's positions, in symbol
-    order, each with its cost_basis (null when unknown), one page at a time:
-    a page holds what fits the same budget; next_cursor is the cursor to
-    call with for the next page (the last symbol listed), null on the last.
-    Paging by symbol never repeats a position, but each page reads the
-    newest set when called: a position added meanwhile with a symbol before
-    the cursor is not listed, and the daily price job can move later pages
-    to a newer set. With account named, totals.market_value is that account's own
-    value; a closed account shows its last set with closed: true and totals
-    0.00 (net worth no longer counts it). An account with equity awards
-    adds unvested: per symbol, the units not yet vested, their value at the
-    latest close and the next vest — informational, never inside
+    market_value is what the holdings add on top of the account's cash in net
+    worth. totals.market_value is the sum over every open account, listed or not
+    (with account, that account's own): never add positions up yourself.
+
+    Counted beside the value: no_price (no close at all, market_value null,
+    adding nothing; record_price gives it one), stale_price (valued at an old
+    close), value_out_of_range (check the share count) and unpriceable (its feed
+    symbol is no ticker: never record a close for it). cost_basis is null when
+    unknown. in_transit is a trade's cash that has not landed yet, already
+    inside market_value. unvested equity awards are informational, never inside
     market_value, totals or net worth. Lot detail is list_lots; awards are
-    list_awards."""
+    list_awards.
+
+    Details:
+
+    Each account shows its newest snapshot set: the set's date and total, how
+    many positions it holds and how many of those sit on a stale close
+    (stale_price) or have no price at all (no_price), or a close at which the
+    value is too large to store (value_out_of_range: check the share count;
+    recording a close cannot fix it). top itemizes the largest positions
+    (symbol, quantity, market_value, crypto: true for a coin; a manual one adds
+    price and price_as_of, unrealized_gain when its cost basis is known, stale:
+    true when its close is old), fitted to the response budget; truncated says
+    some were left out. A feed position the feed sends with no value (0 or none:
+    a plan-only fund no provider prices) is valued from a close recorded with
+    record_price under its ticker: it shows price, price_as_of and price_source;
+    with no recorded close it counts in no_price. One whose feed symbol is no
+    ticker at all (a description) counts in unpriceable and is marked
+    unpriceable. in_transit on a manual line is a trade's cash that has not
+    landed on the account yet (a sale's proceeds, or minus a cash-funded buy's
+    cost), inside its market_value until the cash date; a line with quantity 0
+    is such cash after a sale of every share.
+
+    With account, the positions come in symbol order, one page at a time: a page
+    holds what fits the same budget, and next_cursor is the last symbol listed.
+    Paging by symbol never repeats a position, but each page reads the newest
+    set when called: a position added meanwhile with a symbol before the cursor
+    is not listed, and the daily price job can move later pages to a newer set.
+    A closed account shows its last set with closed: true and totals 0.00 (net
+    worth no longer counts it). An account with equity awards adds unvested: per
+    symbol, the units not yet vested, their value at the latest close and the
+    next vest."""
 
     def op(session: Session) -> CallToolResult:
         from purser import appsettings
@@ -464,32 +474,44 @@ async def record_position(
     source_note: str | None = None,
     kind: Literal["security", "crypto"] | None = None,
 ) -> Annotated[CallToolResult, RecordPositionResult]:
-    """Record that a brokerage account whose holdings are entered in Purser
-    holds quantity shares of symbol on as_of (write scope). "I hold 412.5
-    ACME as of 2026-10-14" is one call: it opens the position if the account has none
-    open in that symbol, then records a set_quantity event. The account must
-    be a brokerage account whose holdings_source is manual (set when the
-    account is created, or by an admin later). quantity is a decimal string
-    (up to 10 places); as_of is YYYY-MM-DD, today or earlier — a backdated
-    call re-values history from that date, and is refused if it would leave
-    the position below zero on a later date, or if the position would then hold shares on a day a
-    CLOSED position in the symbol on that account held them or sold out
-    (positions never overlap; a conflict error: start after that day).
-    cost_basis (decimal string) is the TOTAL basis of the quantity, for
-    unrealized gain; omitted, a re-count of the count held
-    just before keeps the basis, a changed count makes it unknown, and 0
-    shares have a basis of 0. source_note says where the figure came from,
-    e.g. "broker holdings page, 2026-10-14". The answer carries the
-    close in effect today and the market value; warning says when the
-    position adds nothing to net worth: no price yet (until record_price or
-    the daily provider fetch supplies one), or value_out_of_range, a value
-    too large to store at its close, where the share count is the likely
-    error (recording a close cannot fix it). kind="crypto" records a coin
-    (quantity in coins; enter it rounded to 10 places): it makes the symbol crypto for
-    every holding of it, priced from Coinbase as its USD pair (BTC-USD; BAT
-    is asked as BAT-USD; a symbol such as BITCOIN needs set_symbol_settings
-    with a coinbase ticker). To hold both the ETF BTC and bitcoin, record
-    bitcoin as BTC-USD. Omitted, the symbol keeps its type."""
+    """Record that a brokerage account whose holdings are entered in Purser holds
+    quantity shares of symbol on as_of (write scope). "I hold 412.5 ACME as of
+    2026-10-14" is one call. It sets the count and moves no cash: a purchase is
+    record_buy, a sale record_sale. The account's holdings_source must be
+    manual.
+
+    quantity is a decimal string (up to 10 places); as_of is YYYY-MM-DD, today
+    or earlier, and a backdated call re-values history from that date.
+    cost_basis (decimal string) is the TOTAL basis of the quantity, not per
+    share; omitted, a changed count makes it unknown. source_note says where the
+    figure came from, e.g. "broker holdings page, 2026-10-14".
+
+    kind="crypto" records a coin (quantity in coins), priced from Coinbase as
+    its USD pair; to hold both the ETF BTC and bitcoin, record bitcoin as
+    BTC-USD.
+
+    Read warning in the answer: it says when the position adds nothing to net
+    worth, for want of a price (record_price) or as value_out_of_range, where
+    the share count is the likely error. Refused when the position would fall
+    below zero on a later date or overlap a closed one in the symbol.
+
+    Details:
+
+    The call opens the position if the account has none open in that symbol,
+    then records a set_quantity event. holdings_source is set when the account
+    is created, or by an admin later. A backdated call is also refused if the
+    position would then hold shares on a day a CLOSED position in the symbol on
+    that account held them or sold out (positions never overlap; a conflict
+    error: start after that day). cost_basis is for unrealized gain; omitted, a
+    re-count of the count held just before keeps the basis, and 0 shares have a
+    basis of 0. The answer carries the close in effect today and the market
+    value; warning: no price yet (until record_price or the daily provider fetch
+    supplies one), or value_out_of_range, a value too large to store at its
+    close (recording a close cannot fix it). kind="crypto" makes the symbol
+    crypto for every holding of it (enter the quantity rounded to 10 places; BTC
+    is asked as BTC-USD; BAT is asked as BAT-USD; a symbol such as BITCOIN needs
+    set_symbol_settings with a coinbase ticker). Omitted, the symbol keeps its
+    type."""
 
     def op(session: Session) -> CallToolResult:
         from purser import appsettings
@@ -608,38 +630,46 @@ async def record_sale(
     lot_method: str | None = None,
 ) -> Annotated[CallToolResult, RecordSaleResult]:
     """Record a sale of quantity shares of symbol at price on trade_date
-    (YYYY-MM-DD, today or earlier) on a brokerage account whose holdings
-    are entered in Purser (write scope). The net proceeds (quantity x price - fees, rounded to
-    the cent) land on the account's cash on trade_date, the day the shares
-    leave the holdings (settle_date posts them on a later settlement date
-    instead), booked against the system account equity.securities — never
-    income. proceeds_to='none' records the sale without cash (shares
-    withheld for tax). If the account already shows a pending or posted row
-    of exactly that amount around the settlement date (the broker's own
-    "SOLD" cash), the call is refused with cash_already_recorded naming that
-    row: when it is the sale's cash, call again with transaction_id set to
-    that row's id to link it (a linked row must be posted, so link a pending
-    one once it posts, and hold exactly the net proceeds, to the cent);
-    when it is a different payment of the same amount, call again with
-    force_cash=true to post the sale's cash as well (audited). When the
-    broker's own transaction for exactly that cash arrives AFTER the sale, the import
-    links it in place of Purser's row by itself: nothing to repair. A sale
-    that would leave the position below zero on
-    any date is refused, naming the date. dry_run=true answers with what the
-    call would do — shares before and after, the cash and its settlement
-    date, and already_recorded when the double-count check finds the cash —
-    and writes nothing. quantity, price and fees are decimal strings.
+    (YYYY-MM-DD, today or earlier) on a brokerage account whose holdings are
+    entered in Purser (write scope). quantity, price and fees are decimal
+    strings. dry_run=true answers what the call would do and writes nothing.
 
-    On a position that tracks lots (list_lots) the sale draws on lots: lots
-    [{lot, quantity}] where lot is a lot_id from list_lots or the broker's lot
-    reference, or 'unallocated' for shares outside every lot; or lot_method
-    fifo (oldest first), lifo or hifo (highest basis per share first). Use
-    the broker's own lot choice when it shows one. A method never takes
-    unallocated shares. With neither, a sale whose shares are all in lots
-    that day uses the account's lot_method (fifo unless update_account
-    changed it); one with shares outside every lot is refused
-    (allocation_required). The answer's lots summarizes the dispositions
-    (basis, proceeds and realized gain where known, terms)."""
+    Cash: the net proceeds (quantity x price - fees) land on the account's cash,
+    never as income; proceeds_to='none' records the sale without cash (shares
+    withheld for tax). If the account already shows a row of exactly that
+    amount, the call is refused with cash_already_recorded naming it: pass
+    transaction_id to link that row when it is the sale's cash, or
+    force_cash=true when it is a different payment.
+
+    Lots: on a position that tracks lots (list_lots), name the ones the broker
+    sold: lots [{lot, quantity}], where lot is a lot_id, the broker's lot
+    reference or 'unallocated' (shares outside every lot); or lot_method fifo,
+    lifo or hifo. With neither, the account's lot_method applies when every
+    share is in a lot that day, else the sale is refused (allocation_required).
+    A sale that would leave the position below zero on any date is refused. Undo
+    with reverse_position_event.
+
+    Details:
+
+    The proceeds, rounded to the cent, land on trade_date, the day the shares
+    leave the holdings (settle_date posts them on a later settlement date
+    instead), booked against the system account equity.securities.
+    cash_already_recorded looks at pending and posted rows around the settlement
+    date (the broker's own "SOLD" cash). A linked row must be posted, so link a
+    pending one once it posts, and hold exactly the net proceeds, to the cent;
+    force_cash=true posts the sale's cash beside the other row (audited). When
+    the broker's own transaction for exactly that cash arrives AFTER the sale,
+    the import links it in place of Purser's row by itself: nothing to repair. A
+    dry run answers with the shares before and after, the cash and its
+    settlement date, and already_recorded when the double-count check finds the
+    cash.
+
+    On a position that tracks lots the sale draws on them: lot_method fifo
+    (oldest first), lifo or hifo (highest basis per share first). Use the
+    broker's own lot choice when it shows one. A method never takes unallocated
+    shares. The account's lot_method is fifo unless update_account changed it.
+    The answer's lots summarizes the dispositions (basis, proceeds and realized
+    gain where known, terms)."""
 
     def op(session: Session) -> CallToolResult:
         import uuid
@@ -875,44 +905,52 @@ async def record_buy(
 ) -> Annotated[CallToolResult, RecordBuyResult]:
     """Record a purchase of quantity shares of symbol at price on trade_date
     (YYYY-MM-DD, today or earlier) on a brokerage account whose holdings are
-    entered in Purser (write scope); the first buy of a symbol opens its
-    position. quantity, price and fees are decimal strings. Cash:
-    funded_from='none' (the default: the money came from outside the
-    account, e.g. a payroll plan deduction) moves none; funded_from='cash'
-    takes the cost (quantity x price + fees, to the cent) from the account's
-    cash on trade_date (settle_date: a later settlement date), against
-    equity.securities. If the account already shows a row of exactly that
-    amount, the call is refused with cash_already_recorded naming it: pass
-    transaction_id to link that row when it is this purchase's cash, or
+    entered in Purser (write scope). quantity, price and fees are decimal
+    strings. dry_run=true answers what the call would do and writes nothing.
+
+    Cash: funded_from='none' (the default: the money came from outside the
+    account, e.g. a payroll plan deduction) moves none; funded_from='cash' takes
+    the cost from the account's cash. If the account already shows a row of
+    exactly that amount, the call is refused with cash_already_recorded naming
+    it: pass transaction_id to link that row when it is this purchase's cash, or
     force_cash=true when it is a different payment.
 
-    On a position that tracks lots (list_lots), a purchase is one lot. When
-    the broker's lot list was already captured (upsert_lots), the purchase
-    IS one of those lots: pass lot (its lot_id or the broker's lot
-    reference) to link it. No second lot opens and the cash moves as usual;
-    the lot must be acquired on trade_date (or acquired_on), hold the bought
-    shares (fewer if some were sold before the capture), and its basis must
-    agree with the price paid (an unknown basis takes it). The capture's
-    count already holds the shares: a purchase no later count absorbs is
-    refused (link_not_absorbed: record_position the broker's count first).
-    Otherwise the buy opens a lot (lot_ref, plan, acquisition, acquired_on
-    describe it; basis = the price paid with fees), beside any other lot of
-    that day: a purchase a captured lot list already shows is linked (lot);
-    unlinked, it is refused (coverage) when a complete capture dated later
-    already counts its shares, and otherwise adds them again.
-    unallocated=true keeps the shares outside every lot. A later capture
-    that lists the purchase gives its lot the broker's reference and plan.
-    On a position that tracks no lots, lot_ref, plan, acquisition and
-    acquired_on are refused: they would start lot tracking (its earlier
-    shares outside every lot, its basis unknown, every later sale naming
-    lots); pass start_lot_tracking=true only when that is meant. The lot
-    then counts from the buy's date; unallocated_before_capture lists
-    sales between the buy and the capture day recorded before the link that
-    drew on no lot: reverse and record them again to draw on it.
-    dry_run=true answers with what the call would do (shares before and
-    after, the lot, the cash, already_recorded) and writes nothing. Undo
-    with reverse_position_event (the cash goes with it; a linked lot stays,
-    released)."""
+    Lots (list_lots): when the broker's lot list was already captured
+    (upsert_lots), the purchase IS one of those lots: pass lot (its lot_id or
+    the broker's lot reference) to link it, or its shares can count twice.
+    Otherwise the buy opens a lot, which lot_ref, plan, acquisition and
+    acquired_on describe; on a position that tracks no lots those four are
+    refused. Undo with reverse_position_event.
+
+    Details:
+
+    The first buy of a symbol opens its position. funded_from='cash' takes the
+    cost (quantity x price + fees, to the cent) from the account's cash on
+    trade_date (settle_date: a later settlement date), against
+    equity.securities.
+
+    On a position that tracks lots (list_lots), a purchase is one lot. When lot
+    links a captured one, no second lot opens and the cash moves as usual; the
+    lot must be acquired on trade_date (or acquired_on), hold the bought shares
+    (fewer if some were sold before the capture), and its basis must agree with
+    the price paid (an unknown basis takes it). The capture's count already
+    holds the shares: a purchase no later count absorbs is refused
+    (link_not_absorbed: record_position the broker's count first). Otherwise the
+    buy opens a lot (lot_ref, plan, acquisition, acquired_on describe it; basis
+    = the price paid with fees), beside any other lot of that day: a purchase a
+    captured lot list already shows is linked (lot); unlinked, it is refused
+    (coverage) when a complete capture dated later already counts its shares,
+    and otherwise adds them again. unallocated=true keeps the shares outside
+    every lot. A later capture that lists the purchase gives its lot the
+    broker's reference and plan. On a position that tracks no lots, lot_ref,
+    plan, acquisition and acquired_on are refused: they would start lot tracking
+    (its earlier shares outside every lot, its basis unknown, every later sale
+    naming lots); pass start_lot_tracking=true only when that is meant. The lot
+    then counts from the buy's date; unallocated_before_capture lists sales
+    between the buy and the capture day recorded before the link that drew on no
+    lot: reverse and record them again to draw on it. A dry run answers with the
+    shares before and after, the lot, the cash and already_recorded. Undoing
+    takes the cash with it; a linked lot stays, released."""
 
     def op(session: Session) -> CallToolResult:
         import uuid
@@ -1125,29 +1163,38 @@ async def record_split(
     lot_method: str | None = None,
     note: str | None = None,
 ) -> Annotated[CallToolResult, RecordSplitResult]:
-    """Record a stock split of symbol on a brokerage account (write scope):
-    one whose holdings are entered in Purser, or one whose holdings come
-    from the feed and whose lots were captured (the feed's count already
-    split; the split splits the lots, with no cash_in_lieu there). ratio
-    is new:old shares — '2:1' for a 2-for-1 forward split, '1:10' for a
-    1-for-10 reverse split; effective_date
-    (YYYY-MM-DD, today or earlier) is the first day the shares trade split.
-    At the start of that day every share held the day before becomes that
-    many (six decimal places); each lot keeps its total basis, acquisition
-    date and term, so its basis per share is divided by the ratio. Value
-    stays continuous: a close from before the split is divided by the ratio.
+    """Record a stock split of symbol on a brokerage account (write scope). ratio
+    is NEW:OLD shares: '2:1' for a 2-for-1 forward split, '1:10' for a 1-for-10
+    reverse split. effective_date (YYYY-MM-DD, today or earlier) is the first
+    day the shares trade split. Every share held the day before becomes that
+    many; each lot keeps its total basis, acquisition date and term.
 
-    cash_in_lieu (a decimal string, in cents): the cash the broker paid for
-    the fractional share the split left. The fraction leaves in a sale whose
-    proceeds are exactly that cash, recorded and later reversed with the
-    split; settle_date, transaction_id (link the broker's own cash transaction),
-    force_cash and, on a position that tracks lots, lots or lot_method
-    (fifo, lifo, hifo) apply to it as in record_sale, including the
-    cash_already_recorded refusal. A wrong split is undone with
-    reverse_position_event(event_id), which restores the shares, the lots
-    and the cash exactly; then record the right one. Refused when the
-    position holds nothing the day before, for a second split on one day,
-    and for cash_in_lieu when the split leaves a whole number of shares."""
+    The account's holdings are entered in Purser, or come from the feed with
+    their lots captured: the feed's count is already split, so there the split
+    changes the lots only and takes no cash_in_lieu.
+
+    cash_in_lieu (a decimal string, in cents) is the cash the broker paid for
+    the fractional share the split left. When the account already shows that
+    cash the call is refused with cash_already_recorded: transaction_id links
+    the broker's own cash transaction, force_cash=true is for a different
+    payment.
+
+    A wrong split is undone with reverse_position_event(event_id), which
+    restores the shares, the lots and the cash exactly; then record the right
+    one. Refused when the position holds nothing the day before, for a second
+    split on one day, and for cash_in_lieu when the split leaves a whole number
+    of shares.
+
+    Details:
+
+    The split takes effect at the start of that day, to six decimal places; a
+    lot's basis per share is divided by the ratio. Value stays continuous: a
+    close from before the split is divided by the ratio.
+
+    With cash_in_lieu the fraction leaves in a sale whose proceeds are exactly
+    that cash, recorded and later reversed with the split; settle_date,
+    transaction_id, force_cash and, on a position that tracks lots, lots or
+    lot_method (fifo, lifo, hifo) apply to it as in record_sale."""
 
     def op(session: Session) -> CallToolResult:
         import uuid
@@ -1222,37 +1269,41 @@ async def record_position_events(
     expect_hash: str | None = None,
     detail_offset: int | None = None,
 ) -> Annotated[CallToolResult, RecordPositionEventsResult]:
-    """Record up to 500 events of one holding all or nothing (write scope), on
-    a brokerage account whose holdings are entered in Purser: load a
-    broker's history in one call, including behind a lot capture already
-    recorded. Each of events is the body of POST /positions/{id}/events:
-    {kind (set_quantity, buy, sell, vest, transfer_out, split), occurred_on
-    (YYYY-MM-DD), quantity, price, fees, cost_basis, proceeds_to,
+    """Record up to 500 events of one holding, all or nothing (write scope), on a
+    brokerage account whose holdings are entered in Purser: a broker's history
+    in one call. dry_run=true is the default: it writes nothing and answers
+    plan_hash. Commit with the same events, dry_run=false and
+    expect_hash=plan_hash.
+
+    Each event: {kind (set_quantity, buy, sell, vest, transfer_out, split),
+    occurred_on (YYYY-MM-DD), quantity, price, fees, cost_basis, proceeds_to,
     funded_from, settle_on, transaction_id, force_cash, lot_method or lots
     [{lot_id or external_ref or unallocated, quantity}], lot {acquisition,
-    external_ref, plan, acquired_on, basis_per_share, cost_basis},
-    unallocated, link_lot, gross_quantity, withheld_quantity,
-    split_numerator, split_denominator, cash_in_lieu, note, source_note};
-    decimals as strings. Record a vest of an award with award (its id or
-    grant reference) and ordinal, with gross_quantity, withheld_quantity and
-    price as the fair market value, as record_vest takes them: the award's
-    vest is then marked vested. A vest event without award adds the shares
-    and their lot but leaves the award's schedule untouched, so use award
-    whenever the vest belongs to one. The holding's open position is used,
-    or opened.
+    external_ref, plan, acquired_on, basis_per_share, cost_basis}, unallocated,
+    link_lot, gross_quantity, withheld_quantity, split_numerator,
+    split_denominator, cash_in_lieu, note, source_note}; decimals as strings.
 
-    Events go in date order; events of one day keep the order given (a buy
-    before the sale it funds). Each moves its cash as the single call would
-    (the cash_already_recorded check included); the rules over the whole
-    history (never below zero, lots, links) are checked once, after the last
-    event. dry_run=true (the default) writes nothing and answers counts,
-    plan_hash, and refused (the first refusal and its item index) when one
-    would be refused. Commit with dry_run=false and expect_hash=plan_hash:
-    refused with preview_stale when the holding changed since, and nothing
-    is written when any event is refused. The exact same request again is a
-    no-op answering the first commit (retry), even after its events were
-    reversed; change note to record them again. detail_offset pages the
-    per-event detail, 20 at a time."""
+    The vest of an award needs award (its id or grant reference), ordinal,
+    gross_quantity, withheld_quantity and price (the fair market value): without
+    award the award's schedule stays untouched. When the lot list was already
+    captured, link_lot names the lot a buy or an award's vest is. Events of one
+    day keep the order given (a buy before the sale it funds).
+
+    Details:
+
+    Events may go behind a lot capture already recorded. Each is the body of
+    POST /positions/{id}/events, recorded in date order. A vest with award takes
+    its figures as record_vest does, and the award's vest is then marked vested.
+    The holding's open position is used, or opened.
+
+    Each moves its cash as the single call would (the cash_already_recorded
+    check included); the rules over the whole history (never below zero, lots,
+    links) are checked once, after the last event. refused carries the first
+    refusal and its item index. A commit is refused with preview_stale when the
+    holding changed since, and nothing is written when any event is refused. The
+    exact same request again is a no-op answering the first commit (retry), even
+    after its events were reversed; change note to record them again.
+    detail_offset pages the per-event detail, 20 at a time."""
 
     def op(session: Session) -> CallToolResult:
         from pydantic import ValidationError
@@ -1592,32 +1643,42 @@ async def set_symbol_settings(
     skip_providers: bool | None = None,
     mix: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Set how a symbol is priced and what it holds (write scope); an
-    argument left out keeps what is stored. kind: security (the default) or
-    crypto. A crypto symbol is priced only from Coinbase, as a USD pair, and
-    never sent to the stock providers; a security never to Coinbase. An
-    existing symbol can be made crypto: its holdings and history stay as
-    they are. coinbase: the symbol's Coinbase pair when the symbol is not one
-    (BITCOIN -> BTC-USD); without it a bare coin is asked as {SYMBOL}-USD
-    (BAT -> BAT-USD) and a pair such as BTC-USD as itself; USD pairs only; ""
-    clears it. To hold both the ETF BTC and bitcoin, record bitcoin as
-    BTC-USD. skip_providers: true when no provider is asked and the closes
-    are entered by hand (record_price), as for a coin Coinbase does not list.
-    Changing the pair asks for the symbol's dates again; changing the type
-    also removes the closes the old type's providers stored for the symbol
-    (never closes entered by hand) and asks the new provider for its dates.
+    """Set how a symbol is priced and what it holds (write scope); an argument left
+    out keeps what is stored.
 
-    mix: what the security holds, as each asset class's percent in a
-    string ({"us_stocks": "54.5", "bonds": "45.5"}): us_stocks,
-    international_stocks, bonds, cash, real_estate, commodities, crypto,
-    other (a class left out is 0; up to 4 decimal places). The shares must
-    add up to exactly 100. If a fact sheet's figures do not (rounding, or a
-    negative cash line), put the difference in the largest class and set
-    cash to 0. {} clears the mix: the holding is Unclassified again. A mix
-    applies wherever the security is held; no download replaces it. Purser
-    never guesses one: take it from the fund's fact sheet or prospectus. A
-    fund the bank names by a description instead of a ticker takes a mix
-    and nothing else: pass the description as symbol."""
+    mix: what the security holds, as each asset class's percent in a string
+    ({"us_stocks": "54.5", "bonds": "45.5"}): us_stocks, international_stocks,
+    bonds, cash, real_estate, commodities, crypto, other. A class left out is 0,
+    and the shares must add up to exactly 100. Never guess one: take it from the
+    fund's fact sheet or prospectus. {} clears it. A fund the bank names by a
+    description instead of a ticker takes a mix and nothing else: pass the
+    description as symbol.
+
+    kind: security (the default) or crypto. A crypto symbol is priced only from
+    Coinbase, as a USD pair; a security never. coinbase: the symbol's Coinbase
+    pair when the symbol is not one (BITCOIN -> BTC-USD); "" clears it. To hold
+    both the ETF BTC and bitcoin, record bitcoin as BTC-USD. skip_providers:
+    true when no provider is asked and the closes are entered by hand
+    (record_price).
+
+    Changing the type removes the closes the old type's providers stored for the
+    symbol (never closes entered by hand) and asks the new provider for its
+    dates.
+
+    Details:
+
+    A crypto symbol is never sent to the stock providers, nor a security to
+    Coinbase. An existing symbol can be made crypto: its holdings and history
+    stay as they are. Without coinbase a bare coin is asked as {SYMBOL}-USD (BAT
+    -> BAT-USD) and a pair such as BTC-USD as itself; USD pairs only.
+    skip_providers suits a coin Coinbase does not list. Changing the pair asks
+    for the symbol's dates again.
+
+    A mix takes up to 4 decimal places. If a fact sheet's figures do not add up
+    to 100 (rounding, or a negative cash line), put the difference in the
+    largest class and set cash to 0. A holding whose mix is cleared is
+    Unclassified again. A mix applies wherever the security is held; no download
+    replaces it."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.holdings import prices as price_service
@@ -1784,46 +1845,53 @@ async def investment_performance(
     benchmark: list[str] | None = None,
     by: Literal["account", "holding", "tax_treatment", "asset_class"] | None = None,
 ) -> CallToolResult:
-    """Investment performance, computed by Purser so you never do the
-    arithmetic: what the investments earned apart from the money put in.
+    """Investment performance, computed by Purser so you never do the arithmetic:
+    what the investments earned apart from the money put in.
 
-    Scope: every investment account (default), an account group (group:
-    brokerage, retirement, other), a tax type (tax_treatment), one account
-    (UUID or path), a holding (symbol, across the accounts or in the account named), or one
-    lot (lot id, since it was acquired). Period: 1m 3m 6m ytd 1y 3y 5y all,
-    or start and end (ISO dates; end alone is "as of"). A period starting
-    before the scope's history is clamped to its first day (clamped_from).
+    Scope: every investment account (default), group (brokerage, retirement,
+    other), tax_treatment, account (UUID or path), symbol (one holding) or lot
+    (a lot id). period: 1m 3m 6m ytd 1y (default) 3y 5y all, or start and end
+    (ISO dates). by=account, holding, tax_treatment or asset_class adds rows.
 
-    figures: start_value, end_value, money_added (net of withdrawals:
-    transfers, contributions, employer match, shares that arrived with no
-    cash at that day's value), joined (accounts that joined or left
-    tracking), gain (end - start - money added - joined), income (dividends
-    and other income), fees, market_gain; your_return (money-weighted: the
-    whole period up to a year, a yearly rate after; a percentage),
-    investment_return (time-weighted). steps: where the change came from,
-    in cents, summing exactly. benchmarks: up to two symbols (default: the
-    first configured) given the same dated deposits, total return; reason
-    when there are no figures (no_provider, pending, no_closes,
-    no_total_return). benchmark mix:target is "Your target mix": one ETF
-    per class the scope's target weights (set_target_mix), at that weight,
-    rebalanced daily, today's target applied to the whole period (name,
-    legs, note); it compares the whole scope only, so rows, a holding and a
-    lot have none against it (scope_only), and no_target or
-    no_class_benchmark say why it has no figures. by=account, by=holding, by=tax_treatment or
-    by=asset_class adds rows (at most 12: the largest, and one row of kind
-    others that sums the rest, with their count and no return; a holding
-    table ends with "Cash and other" so it adds up; a holding row's gain
-    counts the dividends it paid, as its return does). By asset class,
-    each holding counts in each class by its mix
+    figures: gain is what was earned (end_value - start_value - money_added -
+    joined); money_added is deposits net of withdrawals, never earnings. Two
+    returns, in percent: your_return is money-weighted, the whole period up to a
+    year and a yearly rate after; investment_return is time-weighted. A period
+    starting before the scope's history is clamped to its first day
+    (clamped_from).
+
+    benchmarks compares up to two symbols (default: the first configured) given
+    the same dated deposits, total return; benchmark mix:target is the person's
+    own target mix (set_target_mix), for the whole scope only. Every figure
+    Purser cannot work out is null with a reason: never fill it in.
+
+    Details:
+
+    A holding is counted across the accounts or in the account named; a lot
+    since it was acquired. end alone is "as of". figures: start_value,
+    end_value, money_added (transfers, contributions, employer match, shares
+    that arrived with no cash at that day's value), joined (accounts that joined
+    or left tracking), gain, income (dividends and other income), fees,
+    market_gain; your_return, investment_return. steps: where the change came
+    from, in cents, summing exactly. benchmarks: reason when there are no
+    figures (no_provider, pending, no_closes, no_total_return). benchmark
+    mix:target is "Your target mix": one ETF per class the scope's target
+    weights (set_target_mix), at that weight, rebalanced daily, today's target
+    applied to the whole period (name, legs, note); it compares the whole scope
+    only, so rows, a holding and a lot have none against it (scope_only), and
+    no_target or no_class_benchmark say why it has no figures. by adds rows (at
+    most 12: the largest, and one row of kind others that sums the rest, with
+    their count and no return; a holding table ends with "Cash and other" so it
+    adds up; a holding row's gain counts the dividends it paid, as its return
+    does). By asset class, each holding counts in each class by its mix
     (set_symbol_settings mix), in Unclassified without one; Cash holds the
-    account cash and everything else the holdings do not carry. A holding
-    adds holding: gain_on_it (with the dividends paid), paid_out (dividends
-    paid, reinvested or not), security_return, and the first benchmark's own total return
-    over the same days with the points between them (benchmark_return,
+    account cash and everything else the holdings do not carry. A holding adds
+    holding: gain_on_it (with the dividends paid), paid_out (dividends paid,
+    reinvested or not), security_return, and the first benchmark's own total
+    return over the same days with the points between them (benchmark_return,
     security_vs_benchmark_points); a lot adds lot: unrealized_gain and
-    total_return. Every figure Purser cannot work out
-    is null with a reason. The full daily series is at series_uri, with
-    the first configured benchmark beside it, never the target mix."""
+    total_return. The full daily series is at series_uri, with the first
+    configured benchmark beside it, never the target mix."""
 
     def op(session: Session) -> CallToolResult:
         import uuid as uuid_module
@@ -1931,44 +1999,49 @@ async def asset_mix(
     location: Literal["tax_treatment", "group"] | None = None,
     offset: int = 0,
 ) -> CallToolResult:
-    """The asset mix of the investments, computed by Purser: how much sits
-    in US stocks, international stocks, bonds, cash, real estate,
-    commodities, crypto and other. Purser counts a fund by what it holds:
-    each holding by the mix set for it (set_symbol_settings mix), a crypto
-    symbol as crypto, account cash as cash. A holding with no mix set is
-    unclassified: Purser never guesses one.
+    """The asset mix of the investments, computed by Purser: how much sits in US
+    stocks, international stocks, bonds, cash, real estate, commodities, crypto
+    and other. Each holding counts by the mix set for it (set_symbol_settings
+    mix), a crypto symbol as crypto, account cash as cash. A holding with no mix
+    set is unclassified: never guess one.
 
-    Scope: every open brokerage account (default), an account group
-    (group), a tax type (tax_treatment) or one account (UUID or path).
-    as_of (ISO date): the mix on a past day, from the holdings then,
-    counted with today's mixes.
+    Scope: every open brokerage account (default), an account group (group), a
+    tax type (tax_treatment) or one account (UUID or path). as_of (ISO date) is
+    the mix on a past day, counted with today's mixes.
+
+    classes: each class's value and share of the total (percent). asset_class
+    lists that class's holdings instead. location (tax_treatment or group) adds
+    where each class sits. offset pages a list: symbols_next_offset or
+    parts_next_offset is where the next page starts.
+
+    target is present only when the person set one for exactly this scope
+    (set_target_mix); drift_points is share less target. A drift is a distance
+    from the person's own target, never advice: never say what to buy or sell.
+    truncated says something was left out.
+
+    Details:
+
     total is the Holdings total for the same scope and day.
 
     classes: each class's value, share of the total (percent) and how many
     holdings it counts. unclassified: its value and share, and its symbols,
-    largest first, up to 12 at a time (symbols_omitted counts the rest):
-    after classifying them with set_symbol_settings(mix=...), read again
-    for the next. asset_class lists that class's holdings instead (symbol,
-    value, share, weight: the percent of the holding counted in the class,
-    source: set, crypto or cash; account cash has no symbol), up to 12
-    (parts_omitted). offset skips that many of the list, largest first:
-    symbols_next_offset (parts_next_offset) is where the next page starts.
-    A classified holding leaves the unclassified list, so to page past
-    ones you could not classify, pass the number you left. location adds
-    where each class sits: a row per class with its value by tax type or by
-    account group, and the column totals.
-    target: present when the person set a target for exactly this scope
-    (set_target_mix; a tax type and a past as_of never have one): its scope, who set it, and
-    a row per class with a value or a target, with target (percent),
-    share, drift_points (share less target) and drift_value (value less the
-    target's share of the total); unclassified has no target, so the
-    drift_values and its value add up to 0. A drift is a distance from the
-    person's own target, never advice: never say what to buy or sell.
-    truncated says something was left out. Money in cents, rounded so that
-    every set adds up: the classes to the total, a class's holdings to the
-    class, the grid to its rows and columns. series_uri is the mix over
-    time (every day of the year to as_of, through read_series), which
-    applies today's mixes to past holdings."""
+    largest first, up to 12 at a time (symbols_omitted counts the rest): after
+    classifying them with set_symbol_settings(mix=...), read again for the next.
+    asset_class lists that class's holdings instead (symbol, value, share,
+    weight: the percent of the holding counted in the class, source: set, crypto
+    or cash; account cash has no symbol), up to 12 (parts_omitted). offset skips
+    that many of the list, largest first. A classified holding leaves the
+    unclassified list, so to page past ones you could not classify, pass the
+    number you left. location adds where each class sits: a row per class with
+    its value by tax type or by account group, and the column totals. target (a
+    tax type and a past as_of never have one): its scope, who set it, and a row
+    per class with a value or a target, with target (percent), share,
+    drift_points (share less target) and drift_value (value less the target's
+    share of the total); unclassified has no target, so the drift_values and its
+    value add up to 0. Money in cents, rounded so that every set adds up: the
+    classes to the total, a class's holdings to the class, the grid to its rows
+    and columns. series_uri is the mix over time (every day of the year to
+    as_of, through read_series), which applies today's mixes to past holdings."""
 
     def op(session: Session) -> CallToolResult:
         from purser import ledger

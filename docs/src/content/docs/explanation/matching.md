@@ -102,8 +102,11 @@ Scheduled bills are matched differently, by the criteria on their schedule: see
 An account's register has three views, as tabs above its rows. The view is
 part of the page's address, so a view can be bookmarked or linked.
 
-- **All activity** opens with pending and posted rows and manual transactions,
-  through today. The **All / Pending / Posted** filter narrows the view.
+- **All activity** opens at **Today** in the default newest-first order. Recent activity is below
+  the line. Plans and transactions recorded with a later date are above it.
+  Scroll up for the rest of the forecast range. Sort oldest first to page
+  through the history, then Today and the forecast in date order. The
+  **All / Pending / Posted** filter narrows the view.
 - **Not cleared** lists items through today whose side on this account is
   waiting for the bank. That includes manual transactions and amounts Purser already
   counts. A bank-pending row joins this view when the online balance excludes
@@ -119,7 +122,16 @@ part of the page's address, so a view can be bookmarked or linked.
   destination account and contributes to that account's total. Its clearing
   mark still follows the bank evidence.
 - **Upcoming** lists schedule occurrences, a file import's uncleared rows
-  and transactions dated after today.
+  and transactions dated after today, at any forecast range.
+
+Shaded rows are planned or waiting to clear. Hover over one to see its
+status, which a screen reader also announces. A scheduled payment still expected after its due date
+sits next to Today and shows **Late** beside its original date.
+Recorded activity dated ahead stays in the list even with **Forecast** Off.
+Transactions waiting to clear keep their place in history.
+The Balance column shows a labelled projection for a row ahead when the
+forecast covers that date. Any sort other than Date leaves out the Today line
+and the Balance values.
 
 The Purser UI shows a check for a transaction the bank posted, a half ring for one
 pending at the bank, and an empty ring for one still waiting for its bank
@@ -176,9 +188,16 @@ a transfer is under **Not cleared** until you mark it. On a loan, or an asset
 whose feed reports its value, nothing waits for a bank transaction either, so a
 transaction you enter there is never **Not cleared** or late.
 
-Over REST the views are `status` values of `GET /transactions`:
-`status=pending&status=posted&status=unmatched` is All activity,
-`status=unmatched` is Not cleared and `status=upcoming` is Upcoming. Each row of
+Over REST, ask for All activity with `GET /transactions?account={id}&register_view=activity&forecast_days=30`.
+For newest first, use `register_section=history` to page through history and `register_section=ahead`
+for the rows above Today. The ahead response supplies the Today-line balance,
+projected balances and a count of additional scheduled transactions without
+rows. For oldest first, use `sort=date&direction=asc` and omit the section.
+`register.today_index` gives the Today line's position on an unsectioned date
+page when the line falls on that page. The `search_transactions` tool accepts these filters and pages either
+section. For Not cleared use `status=unmatched`, and for Upcoming use
+`status=upcoming`. Add `register_view=annotated` for the row classifications.
+Each REST row of
 the answer carries `unmatched`, which says why it is waiting: `hand_entry`,
 `transfer_side` or `split_entry` (null on every other row, and on every pending or posted row of
 an account with no bank feed or of a loan or property, where nothing waits for a bank). With `account`
@@ -199,11 +218,9 @@ the payee on the bank's transaction. An entry you split gives the bank's transac
 lines. A category that a
 rule, the payee's history or the AI model gave the bank's transaction is replaced,
 because you named the category of this very transaction. A category you or an
-agent already chose on the bank's transaction stays. The register shows the category
-with a quiet **manual** tag. When the bank's transaction was still pending and you (or
+agent already chose on the bank's transaction stays. When the bank's transaction was still pending and you (or
 an agent) changed its category before it posted, the posted row takes that
-choice instead, tagged **manual** too: either way a person or an API token
-chose it, and the row's history says who and when. A posted bank transaction is never edited: the
+choice instead. Either way the row's history says who chose it and when. A posted bank transaction is never edited: the
 change is a correction (a reversal and a replacement), exactly as when you
 recategorize it yourself. A transfer or a split's account line is matched without
 moving any category.
@@ -434,8 +451,8 @@ accounting entry, not a bank payment, and cannot match an expected bill.
 
 ## Occurrence certainty and review
 
-Amount and date estimates are tracked independently, and the forecast says so.
-They do not change how a scheduled transaction is matched: an estimated amount
+Whether a payment's amount or date is an estimate does not change how a
+scheduled transaction is matched: an estimated amount
 starts with an amount match of **any**, and the criteria decide from there.
 Account, direction, currency and counterparty compatibility are checked even for
 manual confirmation.
@@ -443,4 +460,4 @@ manual confirmation.
 The original estimate and its provenance remain available beside the linked
 actual and amount/timing variance. Unmatching keeps confirmation evidence on the
 replacement occurrence; reset explicitly returns it to the rule. It never creates
-another posted transaction. See [Occurrence estimates](../../how-to/schedules-and-bills/#estimate-certainty-on-one-occurrence).
+another posted transaction. See [Known and estimated payments](../../how-to/schedules-and-bills/#known-and-estimated-payments).

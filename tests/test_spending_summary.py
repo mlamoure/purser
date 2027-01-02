@@ -522,3 +522,18 @@ def test_previous_period_refusals(ledger: TestClient) -> None:
         {"previous_start": whole["previous_end"], "previous_end": whole["previous_start"]},
     ):
         assert ledger.get("/spending/summary", params=params).status_code == 422
+
+
+def test_refund_month_and_period_total_keep_their_signs(ledger: TestClient) -> None:
+    day = _month_start(1).replace(day=20)
+    _post(ledger, CHECKING, "expenses.groceries", "225.00", day, "Refund Desk")
+    view = _summary(ledger, group_by="month", category="expenses")
+    earlier, later = view["groups"]
+    assert Decimal(earlier["total"]) == Decimal("221.50")
+    assert later["key"] == day.isoformat()[:7]
+    assert Decimal(later["total"]) == Decimal("-30.75")
+    assert Decimal(view["grand_total"]) == SPENDING - Decimal("225.00")
+
+    chart = ledger.get("/charts/spending", params={"start": view["start"], "end": view["end"]})
+    assert chart.status_code == 200, chart.text
+    assert chart.json()["tiles"]["spending"] == view["grand_total"]

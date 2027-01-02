@@ -1,6 +1,6 @@
 ---
 title: Transactions and search
-description: The Transactions page lists every account's transactions; one search syntax serves its search box, the register's, the REST q parameter and the agent's search_transactions tool — words, phrases, field scopes, amounts, dates and statuses.
+description: The Transactions page lists every account's transactions; one search syntax serves its search box, the register's, the REST q parameter and the agent's search_transactions tool — words, phrases, field scopes, tags, amounts, dates and statuses.
 ---
 
 The **Transactions** page lists every account's transactions, newest first
@@ -22,6 +22,8 @@ On a synced account, it counts from its date and appears under **Not cleared**
 until the bank's transaction matches it; on a checking, savings, cash or credit-card
 account with no bank feed, until you mark it cleared. The status filter offers **All activity**,
 **Posted only**, **Pending only**, **Not cleared** and **Upcoming**.
+Planned rows in the results are shaded. Hover over one to read its status,
+which a screen reader also announces.
 On a list across accounts, each mark describes the account the row shows.
 See [Register views](../../explanation/matching/#register-views).
 
@@ -56,8 +58,53 @@ you scroll. Transactions in two currencies show two totals.
   selected but add nothing. The line says how many, such as `2 not added`.
 
 Moving to another page or sorting keeps the selection. Changing the view, a filter or the
-search clears it. **Done** or **Escape** leaves selecting. It changes no
-transaction.
+search clears it. **Done** or **Escape** leaves selecting. Selecting changes no
+transaction; **Tag…** does (below).
+
+## Tag your transactions
+
+A tag is a label you put on transactions to find them again, whatever their
+category: a trip, a house project, what you claim back from work. A
+transaction can have several. Tags never change a balance, a category's total
+or a budget (see [Categories and tags](../../explanation/categories/#categories-and-tags)).
+
+- **On one transaction**: use the **Tags** field in **Add transaction** or the
+  row's **Edit transaction…**. Type to find a tag, or to create one. On a posted
+  transaction a change of tags is saved at once and makes no correction.
+- **On part of a transaction**: each line of a
+  [split](../../how-to/split-transactions/) has its own **Tags** field.
+- **On many at once**: [select](#select-transactions-and-add-them-up) them and
+  press **Tag…**. A tick is a tag all of them have, a dash one that some have
+  (or that is only on split lines), with the count beside it. Tick a tag to put it on all of them, clear it to
+  take it off them and their split lines, and press **Apply**. A dash you leave alone changes nothing.
+- **On a bill or a paycheck**: the **Tags** field in a
+  [scheduled transaction's](../../how-to/schedules-and-bills/#rules-and-instances)
+  form tags each transaction it enters or is matched to.
+- **On new bank transactions**: ask your agent for a
+  [rule](../../how-to/rules/) that adds a tag, such as "tag everything from City
+  Power & Light as Lake house".
+- **From a file**: the classes of a
+  [QIF file](../../how-to/import-qif-csv/#classes-become-tags) and the tags of a
+  [Quicken for Mac file](../../how-to/move-from-quicken-mac/#tags) arrive as tags.
+
+A row shows its tags under the category, its split lines' tags among them.
+Point at one to read its description; click it to list every transaction that
+has it. On the **Transactions** page, **All tags** does the same, with **No
+tag** for the ones without any, and `tag:maine` finds them in any search box. To
+see what a tag adds up to, use the
+[Spending page](../../how-to/review-spending/#compare-your-tags). The row's **History** says who put a
+tag on or took one off, and when.
+
+**Settings → Tags** lists your tags with how many transactions have each.
+**New tag** makes one with a name, a colour and a description. A tag's menu
+(**⋯**) has:
+
+- **Edit…**: its transactions keep it under the new name.
+- **Merge into…**: everything with this tag gets the other one, scheduled
+  transactions and rules too, and this tag is deleted. Use it for two tags that mean the same.
+- **Delete…**: says how many transactions, scheduled transactions and rules the
+  tag comes off, then takes it off all of them. They stay, except a rule that
+  does nothing but add this tag: it is deleted too.
 
 ## Words and phrases
 
@@ -98,9 +145,10 @@ refused with a message saying so.
 | `memo:lunch` | the memos only: the row's own and its split lines' |
 | `account:checking` | rows on an account whose name or path contains "checking" |
 | `category:dining` | rows in a category whose name or path contains "dining", subcategories included |
+| `tag:maine` | rows with the [tag](#tag-your-transactions) "maine", or, when no tag has exactly that name, with a tag whose name contains it, on the row or on a split line; `tag:"work expense"` for a name with a space |
 
 Put a minus in front of any of them to exclude instead: `-payee:costco`,
-`-category:groceries`.
+`-category:groceries`, `-tag:maine`.
 
 A word with a colon that is not one of these fields is ordinary text, because
 bank text often contains colons (`REF:12345`). A field name one letter
@@ -219,10 +267,36 @@ Transactions page shows it; its `amount` in that list is the amount moved, a
 positive number. `without_amount` counts the selected rows left out of the total: void
 rows, and rows whose `amount` is null.
 
+## Tags over the API
+
+`GET /tags` lists the tags with their counts; `POST /tags`, `PATCH
+/tags/{id}`, `DELETE /tags/{id}` and `POST /tags/{id}/merge` with `{"into":
+"<tag id>"}` change them (write scope). A tag has a `name`, a `color` (`grey`,
+`blue`, `teal`, `green`, `olive`, `amber`, `rust` or `pink`; left out, Purser
+picks one) and an optional `description`.
+
+- **On one transaction**: `PUT /transactions/{id}/tags` with `{"tags":
+  ["maine", "gift"]}` replaces its tags. `tags` is also a field of `POST
+  /transactions`, `POST /transactions/transfer` and `PATCH /transactions/{id}`.
+- **On many**: `POST /transactions/selection/tags` takes a selection as the
+  total above does, with `add` and `remove`.
+- **To find them**: `GET /transactions?tag=maine`, or `tag:` in `q`. With
+  `category` too, a split is found only when the tag covers a line of that
+  category. `untagged=true` finds the ones with an amount no tag covers, income
+  and transfers included; add `category=expenses` for spending alone.
+- **To add them up**: `GET /spending/summary` and `GET /charts/spending` take
+  `tag`, and the first groups by it with `group_by=tag` (see
+  [API-first](../../explanation/api-first/)).
+
+Name a tag by its `name`, in any case, or its `id`. It must exist: an unknown
+name is refused with a 422 that names the nearest ones, so a typing mistake
+never becomes a new tag. Rows carry `tags`, the transaction's own, and
+`line_tags`, those only on lines of its split.
+
 ## For agents
 
-`search_transactions` takes the same `q`, with `account`, `category`, `start`,
-`end` and `status` as separate arguments that combine with it. When payees are
+`search_transactions` takes the same `q`, with `account`, `category`, `tag`,
+`start`, `end` and `status` as separate arguments that combine with it. When payees are
 withheld, the tool returns references such as `py_8k2mq4x7ra`: search by one
 with `payee:py_8k2mq4x7ra` (or the reference on its own) to get exactly that
 payee's rows. An unknown reference, or a malformed clause, is a tool error
@@ -231,6 +305,22 @@ that says how to write it. A one-word search that finds nothing may carry
 with it, or add `~` to the word. It is left out when the call withholds payees
 or descriptions. Totals stay exact; for sums use `spending_summary`, not the
 rows.
+
+Agents work with your tags by name. `list_tags` lists them, and every
+transaction an agent reads carries the ones it has:
+
+| You ask | The agent calls |
+| --- | --- |
+| "What did the Maine trip cost?" | `spending_summary(tag="Maine trip")` |
+| "How did the lake house do this year against last?" | `spending_summary(tag="Lake house", period="this-year", baseline="last_year")` |
+| "Which tags did we spend the most on this year?" | `spending_summary(group_by="tag", period="this-year")` |
+| "List the work expenses over $100." | `search_transactions(q='tag:"work expense" amount:>100')` |
+| "Tag those as Maine trip." | `set_tags(transaction_ids=[...], add=["Maine trip"])` |
+
+`set_tags` takes up to 500 transactions and needs the `write` scope, as do
+`tags` on `create_transaction` and on a line of `split_transaction`. A name no
+tag has is refused with the nearest ones. An agent makes a new tag only with
+`create_tag`.
 
 Searching never changes what a response contains: withheld fields stay
 withheld (see [Privacy and agents](../../explanation/privacy-and-agents/)).

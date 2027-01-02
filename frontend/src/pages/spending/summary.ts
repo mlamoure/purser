@@ -30,18 +30,26 @@ export function useSpendingSummary(query: SummaryQuery, enabled = true) {
   });
 }
 
+/** What the address limits every figure on the page to: the account filters
+ * and the tag whose report it is (#1728). */
+function useReportFilters() {
+  const [params] = useSearchParams();
+  const tag = params.get("tag");
+  return { ...postingAccountsQuery(readPostingAccounts(params)), ...(tag ? { tag } : {}) };
+}
+
 /** The spending chart read (#1333) for a period and the one before it:
  * the Income, Spending and Left over tiles and Where it went by category
  * read the same answer. */
 export function useSpendingChart(range: DayRange, previous: DayRange) {
-  const [params] = useSearchParams();
+  const filters = useReportFilters();
   const query = {
+    ...filters,
     start: range.start,
     end: range.end,
     previous_start: previous.start,
     previous_end: previous.end,
     limit: SPENDING_CHART_LIMIT,
-    ...postingAccountsQuery(readPostingAccounts(params)),
   };
   return useQuery({
     queryKey: ["spending", "chart", query],
@@ -53,10 +61,9 @@ export function useSpendingChart(range: DayRange, previous: DayRange) {
   });
 }
 
-/** All figures on the Spending page share the account filters in the address. */
+/** A figure on the Spending page, with the page's filters. */
 export function useFilteredSpendingSummary(query: SummaryQuery) {
-  const [params] = useSearchParams();
-  return useSpendingSummary({ ...query, ...postingAccountsQuery(readPostingAccounts(params)) });
+  return useSpendingSummary({ ...useReportFilters(), ...query });
 }
 
 /** "$46.30 more than October", "$18.20 less than October", "the same as
@@ -82,8 +89,10 @@ export function sharePercent(pct: number | null | undefined, part: string): { la
 export function useSpendingTransactionsLink() {
   const [current] = useSearchParams();
   const postingAccounts = readPostingAccounts(current);
+  const tag = current.get("tag");
   return (filters: Record<string, string>) => {
     const params = new URLSearchParams(filters);
+    if (tag && !params.has("tag")) params.set("tag", tag);
     writePostingAccounts(params, postingAccounts);
     return `/transactions?${params.toString()}`;
   };

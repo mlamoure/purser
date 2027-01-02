@@ -16,6 +16,20 @@ import type { components } from "../api/schema";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 
+/** Row status comes from the server. The words and shade are shared by the lists. */
+export function registerRowTiming(state: TransactionOut["register_state"]) {
+  if (state === "planned" || state === "late") {
+    return { message: "Planned. Not in the balance yet.", shaded: true };
+  }
+  if (state === "waiting") {
+    return { message: "Waiting to clear. Not in the balance yet.", shaded: true };
+  }
+  if (state === "future_recorded") {
+    return { message: "Recorded. Already in the balance.", shaded: false };
+  }
+  return null;
+}
+
 export type RegisterStatus = "all" | "pending" | "posted" | "unmatched" | "upcoming";
 
 /** What each choice sends as `GET /transactions`'s `status`. */

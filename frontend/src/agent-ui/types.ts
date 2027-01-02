@@ -27,7 +27,7 @@ export type AgentCompose = {
   items: PickedItem[];
 };
 
-export type OpenPopover = (items: PickedItem[], mode?: AgentMode, text?: string, returnTo?: HTMLElement | null) => void;
+export type StartConversation = (items: PickedItem[], mode?: AgentMode, text?: string, returnTo?: HTMLElement | null) => void;
 
 export const MAX_ANCHORS = 20;
 export const MAX_REQUEST_TEXT = 4000;

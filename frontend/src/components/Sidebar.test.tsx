@@ -19,6 +19,7 @@ const ACCOUNTS = [
 const SESSION = {
   user: { id: "u-1", email: "pat@example.test", display_name: null, role: "admin" },
   scopes: ["read", "write", "admin"],
+  purser_version: "2027.1.0",
 };
 
 /** The current path and query, to assert where a link or a search lands. */
@@ -27,8 +28,16 @@ function Where() {
   return <output data-testid="where">{pathname + search}</output>;
 }
 
-function renderShell(route = "/", accounts: unknown = ok(ACCOUNTS)) {
-  mockApi({ "GET /accounts": accounts as ReturnType<typeof ok> });
+function renderShell(
+  route = "/",
+  accounts: unknown = ok(ACCOUNTS),
+  session = SESSION,
+  available: { version: string; url: string } | null = null,
+) {
+  mockApi({
+    "GET /accounts": accounts as ReturnType<typeof ok>,
+    "GET /updates": ok({ available }),
+  });
   const view = renderWithProviders(
     <AppShell>
       <h1>Page</h1>
@@ -37,7 +46,7 @@ function renderShell(route = "/", accounts: unknown = ok(ACCOUNTS)) {
     { route },
   );
   // App loads the session before the shell renders; the shell only reads it.
-  act(() => view.queryClient.setQueryData(["me"], SESSION));
+  act(() => view.queryClient.setQueryData(["me"], session));
   return view;
 }
 
@@ -81,6 +90,34 @@ describe("Sidebar", () => {
     expect(href("All accounts")).toBe("/accounts");
     expect(href("Import")).toBe("/import");
     expect(href("Settings")).toBe("/settings");
+  });
+
+  it("shows release notes in the desktop sidebar", async () => {
+    const url = "https://github.com/mlamoure/purser/releases/tag/v2027.2.0";
+    renderShell("/", ok(ACCOUNTS), SESSION, { version: "2027.2.0", url });
+    const link = await within(sidebar()).findByRole("link", { name: "2027.2.0 available" });
+    expect(link).toHaveAttribute("href", url);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link).toHaveAttribute("rel", "noopener noreferrer");
+    expect(within(sidebar()).getByText("Purser 2027.1.0")).toBeVisible();
+  });
+
+  it("shows only the installed version when no newer release is available", async () => {
+    renderShell();
+    await waitFor(() => expect(apiMock.GET).toHaveBeenCalledWith("/updates"));
+    expect(within(sidebar()).getByText("Purser 2027.1.0")).toBeVisible();
+    expect(within(sidebar()).queryByRole("link", { name: /available/ })).not.toBeInTheDocument();
+  });
+
+  it("shows members the installed version without reading update status", async () => {
+    renderShell("/", ok(ACCOUNTS), {
+      ...SESSION,
+      scopes: ["read", "write"],
+      user: { ...SESSION.user, role: "member" },
+    });
+    expect(await within(sidebar()).findByText("Purser 2027.1.0")).toBeVisible();
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/updates");
+    expect(within(sidebar()).queryByRole("link", { name: /available/ })).not.toBeInTheDocument();
   });
 
   it("marks the current page, exactly for Overview and by prefix for Settings", async () => {
@@ -244,6 +281,17 @@ describe("Phone drawer", () => {
     return () => {
       matches.mockRestore();
     };
+  });
+
+  it("shows the installed version and release notes in the menu", async () => {
+    const { user } = renderShell("/", ok(ACCOUNTS), SESSION, {
+      version: "2027.2.0",
+      url: "https://github.com/mlamoure/purser/releases/tag/v2027.2.0",
+    });
+    await user.click(screen.getByRole("button", { name: "Menu" }));
+    const menu = screen.getByRole("dialog", { name: "Menu" });
+    expect(within(menu).getByText("Purser 2027.1.0")).toBeVisible();
+    expect(await within(menu).findByRole("link", { name: "2027.2.0 available" })).toBeVisible();
   });
 
   it("opens as a modal dialog with focus inside, and Escape returns focus to Menu", async () => {

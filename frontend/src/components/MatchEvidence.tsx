@@ -22,7 +22,7 @@ export default function MatchEvidence({ rows }: { rows: EvidenceRow[] }) {
           className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-1 px-3 py-2 sm:grid-cols-[4.5rem_6rem_minmax(0,1fr)_auto]"
         >
           <span className="font-medium text-muted-foreground">{source}</span>
-          <time className="text-right text-muted-foreground sm:text-left" dateTime={date}>
+          <time className="whitespace-nowrap text-right text-muted-foreground sm:text-left" dateTime={date}>
             {oneYear ? comparisonDate(date) : formatDate(date)}
           </time>
           <span className="min-w-0 break-words">{description}</span>

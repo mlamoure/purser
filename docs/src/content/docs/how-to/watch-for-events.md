@@ -15,10 +15,13 @@ This page is about agents subscribing for themselves: the **Event
 subscriptions** card on **Settings -> Agents & API -> Events**. To have
 Purser post events to a place you choose, without an agent asking (your
 OpenClaw gateway, or a receiver you run), add a webhook under **Webhooks** on
-the same tab instead: see [Send events to OpenClaw](../openclaw-webhooks/). A
-webhook can filter by account, category, amount, money in or out and words in
+the same tab instead: see [Send events to OpenClaw](../openclaw-webhooks/).
+[Connect OpenClaw](../connect-openclaw/#get-told-when-something-happens) says
+which of the two we recommend there. A webhook can filter by account, category, amount, money in or out and words in
 the payee or description, carries the payee and the bank's description, and
 skips the corrections an edit writes unless asked for them.
+
+If your client lacks the Events extension, ask it to check for changes during a conversation or on a schedule. See [what each client supports](../../explanation/agents-and-purser/#what-your-client-supports).
 
 ## What you can watch
 

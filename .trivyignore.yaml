@@ -22,6 +22,9 @@
 # 3.5.10-1~deb13u1; the other 16 IDs are still reported on the same versions, with no fixed version
 # in trixie. Statements that said Purser starts no process are corrected: with PURSER_SERVE_PROCESSES
 # above 1, serve starts copies of itself (#1435), and never any other program.
+# Re-reviewed 2026-12-30 (deploy run 25710): one new libsqlite3 ID on the same version, an FTS5 heap
+# overflow reached only by a column-filtered full-text query (CVE-2026-159452); Debian trixie has no
+# fixed version. The readers issue none and open no virtual table. No other ID or version changed.
 # Re-review reachability on code/image changes; never extend dates automatically.
 # Raw scan artifacts retain all findings. New versions and new IDs fail closed.
 vulnerabilities:
@@ -68,6 +71,12 @@ vulnerabilities:
     expired_at: 2027-01-31
     statement: >-
       Reviewed 2026-12-19, re-reviewed 2026-12-24. Heap overflow in FTS5's fts5MergePrefixLists(); needs a prefix full-text query (MATCH 'term*') on an FTS5 table whose index holds malformed position lists, which SQL or a crafted database file can leave. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection). No full-text query is issued and no virtual table the file defines is opened: a reader's name that is a virtual table is refused from the catalog before anything is read, and the readers' fixed SELECTs then run only on the plain tables the catalog check found, under a deny-by-default authorizer that allows reads of the columns they name in those tables, the schema pragmas they use on those tables, and no function but coalesce (tests/test_quicken_mac.py: an FTS5 table in the file is never opened). In the built image, libsqlite3.so.0 (3.46.1, FTS5 compiled in) is loaded only by Python's _sqlite3, which only the two readers import (SQLAlchemy's unused sqlite dialect aside; the database is Postgres), and by liblastlog2 for lslogins, which Purser never runs (it starts no program but its own Python serve processes); there is no sqlite3 shell. Debian has no fixed version, in trixie or in sid.
+    purls:
+      - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
+  - id: CVE-2026-159452
+    expired_at: 2027-01-31
+    statement: >-
+      Reviewed 2026-12-30. Heap overflow in FTS5's fts5PoslistFilterCallback(); needs a column-filtered full-text query (MATCH) on an FTS5 table whose index holds position lists with incomplete varints, which a crafted database file or a write to the shadow tables can leave. Purser's only SQLite use is reading a Quicken for Mac data file a person supplies (purser.core.quicken_mac, #810, and purser.core.quicken_mac_investments, #811, through the same hardened connection). No full-text query is issued and no virtual table the file defines is opened: a reader's name that is a virtual table is refused from the catalog before anything is read, and the readers' fixed SELECTs then run only on the plain tables the catalog check found, on a read-only connection, under a deny-by-default authorizer that allows reads of the columns they name in those tables, the schema pragmas they use on those tables, and no function but coalesce (tests/test_quicken_mac.py: an FTS5 table in the file is never opened). In the image built from 1fa785d3 (the same package version), libsqlite3.so.0 (3.46.1, FTS5 compiled in) is linked only by Python's _sqlite3, which only the two readers import (SQLAlchemy's unused sqlite dialect aside; the database is Postgres), and by liblastlog2 for lslogins, which Purser never runs (it starts no program but its own Python serve processes); there is no sqlite3 shell. Debian trixie has no fixed version (no-dsa, minor issue); fixed in sid's 3.55.0-1.
     purls:
       - pkg:deb/debian/libsqlite3-0@3.46.1-7%2Bdeb13u2
   - id: CVE-2026-146838

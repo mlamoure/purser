@@ -57,8 +57,12 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
         # The first row's account, by the link its row shows.
         page.locator("tbody a[href*='/accounts/']").first.click()
         page.get_by_role("tab", name="All activity").wait_for()
+        # The tab precedes the account response. Its forecast range sets the
+        # selection filters, so wait for the Today register before selecting.
+        register = page.get_by_role("region", name="Account register")
+        register.get_by_text("Today", exact=True).wait_for()
         page.get_by_role("button", name="Select", exact=True).click()
-        line.get_by_role("button", name=re.compile(r"^Select All \d")).click()
+        line.get_by_role("button", name="Select All", exact=True).click()
         expect(line).to_contain_text(re.compile(r"All [\d,]+ selected · -?\S*\d"))
         page.keyboard.press("Escape")
         expect(line).to_have_count(0)

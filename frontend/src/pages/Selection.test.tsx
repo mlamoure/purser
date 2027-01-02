@@ -27,7 +27,7 @@ describe("Selection (#437 present)", () => {
     expect(screen.getByText("largest this week")).toBeInTheDocument();
     expect(screen.getByText("-$12.50")).toBeInTheDocument();
     expect(apiMock.GET).toHaveBeenCalledWith("/transactions/selection", {
-      params: { query: { id: [ROW.id] } },
+      params: { query: { id: [ROW.id], register_view: "annotated" } },
     });
   });
 
@@ -122,7 +122,7 @@ describe("Selection: Send to AI for categorization (#776, #1046)", () => {
     // The selection now names the replacement, and the agent's note is kept.
     await waitFor(() =>
       expect(apiMock.GET).toHaveBeenCalledWith("/transactions/selection", {
-        params: { query: { id: [REPLACEMENT, OTHER.id] } },
+        params: { query: { id: [REPLACEMENT, OTHER.id], register_view: "annotated" } },
       }),
     );
     expect(screen.getByText("check these")).toBeInTheDocument();

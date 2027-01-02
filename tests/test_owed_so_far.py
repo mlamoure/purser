@@ -409,7 +409,7 @@ class TestAPaymentStillPending:
         )
         assert _figures(client, sid)[-1:] == self.NEXT
 
-    @pytest.mark.parametrize("payment_amount", ["statement_balance", "cycle_to_date", "fixed"])
+    @pytest.mark.parametrize("payment_amount", ["statement_balance", "cycle_to_date"])
     @pytest.mark.parametrize(("status", "sides"), [("posted", 1), ("pending", 1), ("pending", 2)])
     def test_a_proposed_payment_does_not_shrink_the_one_it_pays(
         self,
@@ -427,10 +427,7 @@ class TestAPaymentStillPending:
         _charge(client, "-417.35", _last_close())
         _charge(client, "-88.20", today())
         _set_close_day(client, _close_day())
-        extra = {"amount": "-500.00"} if payment_amount == "fixed" else {}
-        sid = _payment_schedule(
-            client, payment_amount=payment_amount, autopost_policy="auto_post", **extra
-        )
+        sid = _payment_schedule(client, payment_amount=payment_amount, autopost_policy="auto_post")
         first = _upcoming(client, sid)[0]
         travel(date.fromisoformat(first["date"]) - timedelta(days=1))
         self._bank(migrated_engine, status, sides=sides, amount="410.00")
@@ -498,7 +495,7 @@ class TestAPaymentStillPending:
         """The same for a payment sized from the statement. The statements
         themselves leave pending transactions out, as the bank's do."""
         _set_close_day(client, _close_day())
-        sid = _payment_schedule(client, payment_amount="statement_balance", later_estimate="none")
+        sid = _payment_schedule(client, payment_amount="statement_balance")
         card = _account(client, "liabilities.card")["id"]
         before = client.get(f"/accounts/{card}/statement-cycle").json()
         assert [D(s["owed"]) for s in before["statements"]] == [D("300")]
@@ -545,10 +542,23 @@ class TestThePaymentShowsOnOneAccountFirst:
         travel(date.fromisoformat(_upcoming(client, sid)[0]["date"]) - timedelta(days=1))
         return sid
 
+    def _events(self, client: TestClient) -> list[dict[str, Any]]:
+        params: dict[str, str | int] = {"account": self.PAYING, "days": 40}
+        days = client.get("/forecast", params=params).json()["days"]
+        return [e for day in days for e in day["events"]]
+
+    def _leaving(self, client: TestClient) -> list[Decimal]:
+        """Payments the card has and checking has not reported (#1804)."""
+        return [D(e["amount"]) for e in self._events(client) if not e["transaction_id"]]
+
     def _next(self, client: TestClient, sid: str) -> Decimal:
         """The next payment, in the forecast and on the schedule alike."""
         _nightly(client)
-        planned = [a for basis, a in _forecast(client, 40) if basis != "statement_close"]
+        planned = [
+            D(e["amount"])
+            for e in self._events(client)
+            if e["transaction_id"] and e["basis"] != "statement_close"
+        ]
         assert planned[0] in [D(i["amount"]) for i in _upcoming(client, sid)]
         return planned[0]
 
@@ -572,12 +582,15 @@ class TestThePaymentShowsOnOneAccountFirst:
             autopost_policy=policy,
         )  # fmt: skip
         owed = D(amount) - D("417.35") - D("88.20")  # 410.00 leaves 7.35 owed too
+        # Matched on the card first, this payment has still to leave checking.
+        matched_on_card = first == self.CARD and policy == "wait_for_match"
+        leaving = [-D(amount)] if matched_on_card else []
         self._side(migrated_engine, first, amount)
-        assert self._next(client, sid) == owed
+        assert (self._leaving(client), self._next(client, sid)) == (leaving, owed)
         travel(today() + timedelta(days=3))
-        assert self._next(client, sid) == owed
+        assert (self._leaving(client), self._next(client, sid)) == (leaving, owed)
         self._side(migrated_engine, self.PAYING if first == self.CARD else self.CARD, amount)
-        assert self._next(client, sid) == owed
+        assert (self._leaving(client), self._next(client, sid)) == ([], owed)
 
     def test_posted_and_paid_from_the_balance_now(
         self,

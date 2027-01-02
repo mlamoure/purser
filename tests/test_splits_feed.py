@@ -691,6 +691,7 @@ class TestRegisterRow:
             f"[{RETIREMENT}]",
         }
         assert all(line.get("amount") is None for line in withheld["split_brief"])
+        assert all(side.get("amount") is None for side in withheld["transfer_clearing"]["sides"])
 
     def test_an_account_line_says_whether_a_bank_row_settles_it(self, harness: FeedHarness) -> None:
         """#1114: a list row's account line carries `unbacked`, as the

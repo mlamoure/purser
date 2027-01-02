@@ -93,7 +93,7 @@ class McpAuthWrapper:
             await self.app(scope, receive, send)
             return
         headers = {k.lower(): v for k, v in scope.get("headers", [])}
-        auth = headers.get(b"authorization", b"").decode()
+        auth = headers.get(b"authorization", b"").decode(errors="replace")
         raw = auth.removeprefix("Bearer ").strip() if auth.startswith("Bearer ") else None
         principal = await anyio.to_thread.run_sync(_authenticate, raw) if raw else None
         if principal is None:

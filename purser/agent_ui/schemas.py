@@ -412,7 +412,9 @@ class Ref(Input):
     id: UUID
 
 
-class Change(Ref):
+class Change(Input):
+    kind: EntityKind | Literal["payee"]
+    id: UUID
     note: str = Field(max_length=200)
 
 
@@ -434,7 +436,7 @@ class ResolvedRef(Ref):
     label: str
 
 
-class CompactItem(BaseModel):
+class RequestPreview(BaseModel):
     id: UUID
     mode: Mode
     status: RequestStatus
@@ -443,6 +445,15 @@ class CompactItem(BaseModel):
     queued_at: datetime
     text_preview: str | None
     follow_up: bool
+
+
+class CompactItem(RequestPreview):
+    subject: str | None = Field(description="The first anchor's label, as in the conversation.")
+    subject_more: int = Field(description="Number of additional anchors.")
+    last_text: str | None = Field(description="First 120 characters of the latest message.")
+    last_from: Literal["person", "agent"]
+    last_own: bool = Field(description="Whether the reader wrote the latest message.")
+    last_at: datetime
 
 
 class HoldingPin(BaseModel):
@@ -471,15 +482,21 @@ class Entry(BaseModel):
     suggested_change: str | None
     mode: Mode | None
     outcome: Outcome | None
+    own: bool | None = Field(description="Whether the reader wrote this question or reply.")
+    worked_seconds: int | None = Field(
+        description="Seconds from the producing claim to the answer."
+    )
+    in_reply_to: UUID | None = Field(description="The message this answer's claim worked on.")
 
 
-class RequestOut(CompactItem):
+class RequestOut(RequestPreview):
     anchors: list[Anchor]
     view: View | None
     asker_name: str | None
     prompt: str | None
     prompt_version: str
     claim_id: UUID | None
+    working_on: UUID | None = Field(description="The message the current claim is working on.")
     claimed_by: UUID | None
     claimed_at: datetime | None
     lease_until: datetime | None
@@ -532,6 +549,9 @@ class Undo(BaseModel):
 
 
 class Record(BaseModel):
+    """Audited change. The before and after values can include a transaction's
+    cleared mark and a schedule's estimate_basis and payment_amount modes."""
+
     audit_id: UUID
     seq: int | None
     at: datetime
@@ -541,6 +561,8 @@ class Record(BaseModel):
     before: dict[str, JsonValue] | None
     after: dict[str, JsonValue] | None
     undo: Undo | None
+    answer_id: UUID | None = Field(description="The answer this change belongs to, if any yet.")
+    label: str | None = Field(description="The entity's reference label, when it can be resolved.")
 
 
 class ChangesOut(BaseModel):
@@ -553,6 +575,11 @@ class ChangesOut(BaseModel):
 class PanelChangesOut(ChangesOut):
     answer_record_counts: dict[UUID, int]
     active_record_count: int
+    answer_changed: dict[UUID, int] = Field(description="Distinct changed entities per answer.")
+    active_changed: int = Field(description="Distinct changed entities still awaiting an answer.")
+    overlap_answers: list[UUID] = Field(
+        description="Answers whose claims overlapped another request."
+    )
 
 
 class StartingQuestions(BaseModel):

@@ -81,10 +81,11 @@ class TestTheReadersStopAtTheCeiling:
             _read(_rows_qif([*targets, "[One more]"]))
 
     def test_categories_and_classes_are_bounded(self) -> None:
-        labels = [f"Food/Trip {i}" for i in range(CATEGORIES)]
-        assert len(_read(_rows_qif(labels)).transactions["Checking"]) == CATEGORIES
-        with pytest.raises(LedgerError, match="categories") as refused:
-            _read(_rows_qif([*labels, "Fuel"]))
+        for what, label in (("categories", "Food {}"), ("tags", "Food/Trip {}")):
+            labels = [label.format(i) for i in range(CATEGORIES)]
+            assert len(_read(_rows_qif(labels)).transactions["Checking"]) == CATEGORIES
+            with pytest.raises(LedgerError, match=what) as refused:
+                _read(_rows_qif([*labels, "Fuel/One more"]))
         assert "class" in str(refused.value)
 
     def test_split_lines_name_accounts_and_categories_too(self) -> None:

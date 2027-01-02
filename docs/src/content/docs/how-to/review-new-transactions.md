@@ -118,13 +118,13 @@ never flagged.
 
 ## Finding them
 
-In the web app, a row that needs review carries a **Needs review** tag in
+In the web app, a row that needs review carries a **Needs review** badge in
 its register, its reason (**no category** or **reconciliation adjustment**)
-in the tag's tooltip, and the **Needs review** button, which shows how many
+in the badge's tooltip, and the **Needs review** button, which shows how many
 rows need it, narrows the register to those rows.
 The **Needs attention** page lists them as two types, **Uncategorized
-transactions** and **Reconciliation adjustments**, by account, and links each
-account to its register narrowed that way.
+transactions** and **Reconciliation adjustments**. Choose a category on the
+transaction's row. A split and a reconciliation adjustment open the register.
 
 A manual transaction never needs category review. Use **Add transaction** to
 record it before the bank reports it. It counts from its date. On a synced
@@ -154,7 +154,7 @@ or removed among them), newest first, as
 far back as the audit log keeps them; an admin can open each change in the
 **Audit log**. Over REST it is `GET /transactions/{transaction_id}/history`.
 
-The register shows no tag for how a row got its category: the history says
+The register shows nothing for how a row got its category: the history says
 it. A rule's change names the rule ("Category set Groceries by the rule
 “Example Grocer → Groceries”", "Payee renamed from EXMPL GROCER 10234 to
 Example Grocer, by the rule “EXMPL GROCER → Example Grocer”"), an archived
@@ -212,12 +212,25 @@ A reconciliation adjustment is a problem: it counts toward the number beside
 **Needs attention** in the navigation for as long as it waits. A transaction
 with no category is a decision, and it counts only while it is recent: its
 transaction date is within the look-back window, the last 90 days unless an
-admin changes it under **Settings -> General**. Older ones still need review and
-stay listed under **Uncategorized transactions**, which shows how many there
-are in all; they just do not add to the number. That keeps the number about
-what is new after a first sync brings in years of history. See
+admin changes it under **Settings -> General**. Under **Uncategorized
+transactions**, the newest 25 appear first. **Show N more** loads the next
+rows. Use **Show in Transactions** beside the older count to find earlier
+uncategorized bank transactions. Transactions stay available in the register
+regardless of their age. See
 [What the number counts](../../how-to/suggestions/#what-the-number-counts)
 and [Change the look-back window](../../how-to/suggestions/#change-the-look-back-window).
+
+## Correct a payee's display name
+
+Open **Settings → Payees** and find the payee by its current name or a bank
+variant. Choose **Edit display name**, check which payee you are editing, and
+save the spelling you want. It appears on that payee's past and future
+transactions and schedules, including its aliases. Purser keeps the original
+bank text and posted records.
+
+If another payee already uses the spelling, choose a different name.
+**Restore original name** clears the correction. To change the payee on just
+one transaction, edit that transaction in the register.
 
 ## Edit a posted transaction
 
@@ -228,6 +241,10 @@ You can correct an existing transaction in a hidden or closed account. Setting
 categories on many transactions at once skips the ones in a closed account:
 [reopen it](../../explanation/ledger/#closed-and-reopened-accounts) first, or
 edit them one at a time.
+
+The **Memo** and the [**Tags**](../../how-to/search-transactions/#tag-your-transactions)
+are notes beside the transaction: changing only those saves at once with
+**Save**, with nothing to review and no correction.
 
 To take a payee off a transaction, clear the field and save. Over the API, send
 `"payee": null` to `PATCH /transactions/{id}`; leave `payee` out to keep it.
@@ -257,7 +274,7 @@ The row is not deleted. A posted row is corrected to zero, so it stays in the
 ledger as history, every balance counts it once, and no later sync, backfill
 or refetch brings it back. Voided rows are hidden from the register; turn on
 **Show voided** in the register's toolbar to see them, each with a **VOID**
-tag under its payee and its note in the tooltip on **Voided**. The row's
+badge under its payee and its note in the tooltip on **Voided**. The row's
 history says who voided it and when, with the note. **Restore** in the row's
 **More actions** menu undoes the void.
 A voided row matches no bill, whichever row of its history a match names,

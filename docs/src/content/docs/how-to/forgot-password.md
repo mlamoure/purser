@@ -76,9 +76,10 @@ What the command does:
    not matter) and a new password of at least 8 characters, twice.
 3. Choose **Set password**. You are signed in.
 
-The page works in a browser that is already signed in, too, and names that
-account: setting a password there signs that account out of the browser and
-signs it in as the account the code is for.
+The page also works in a browser that is already signed in. **Email** starts
+with the signed-in account's email. You can change it if your code is for
+another account. Setting a password signs this browser in as the account
+the code is for.
 
 Every other browser and app signed in to your account is signed out. Your API
 tokens keep working, so your agents stay connected. If you think someone else

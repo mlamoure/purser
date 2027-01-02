@@ -1350,3 +1350,56 @@ class TestEmailCase:
         op.extra_claims = {"email_verified": True, "email": "New.Person@example.com"}
         assert _callback(oidc_client).status_code == 303
         assert oidc_client.get("/auth/me").json()["user"]["email"] == "New.Person@example.com"
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("cancel", "cancelled"),
+        ("state", "expired"),
+        ("token", "provider"),
+        ("email", "provider"),
+        ("keys", "provider"),
+        ("discovery", "provider"),
+        ("signature", "provider"),
+        ("account", "account"),
+        ("unverified", "account"),
+    ],
+)
+def test_browser_refusal(
+    case: str, reason: str, oidc_client_no_provision: TestClient, op: mock_oidc.MockOP
+) -> None:
+    browser = oidc_client_no_provision
+    path = _start(browser)
+    if case == "cancel":
+        path = "/auth/oidc/callback?error=private-provider-text"
+    elif case == "state":
+        path = "/auth/oidc/callback?code=x&state=wrong"
+    elif case == "token":
+        op.token_response = {}
+    elif case == "email":
+        op.extra_claims = {"email": mock_oidc.DROP}
+    elif case == "keys":
+        op.jwks_status = 500
+    elif case == "discovery":
+        op.discovery_overrides = {"issuer": "https://wrong.example.com"}
+    elif case == "signature":
+        op.id_token_factory = lambda claims: "invalid"
+    elif case == "unverified":
+        browser.post("/auth/setup", json={**ADMIN_SETUP, "email": mock_oidc.EMAIL})
+        browser.cookies.clear()
+        op.extra_claims = {"email_verified": False}
+        path = _start(browser)
+    response = browser.get(path, headers={"Accept": "text/html"}, follow_redirects=False)
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/?sso={reason}"
+    assert SESSION_COOKIE not in browser.cookies
+
+
+def test_browser_refusal_before_redirect(oidc_client: TestClient, op: mock_oidc.MockOP) -> None:
+    op.discovery_overrides = {"issuer": "https://wrong.example.com"}
+    response = oidc_client.get(
+        "/auth/oidc/login", headers={"Accept": "text/html"}, follow_redirects=False
+    )
+    assert response.status_code == 303
+    assert response.headers["location"] == "/?sso=provider"

@@ -92,6 +92,7 @@ ENTITY_TOPICS: dict[str, frozenset[str]] = {
             "rule",
             "payee",
             "categorize",
+            "tag",
         ),
         frozenset({LEDGER}),
     ),

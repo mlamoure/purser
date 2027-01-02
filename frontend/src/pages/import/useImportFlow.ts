@@ -10,6 +10,7 @@ import {
   startingRequest,
   toSend,
   unresolved,
+  withQuickenCutoffs,
   withSuggestedOptions,
   type FileProblem,
   type Kind,
@@ -167,7 +168,7 @@ export function useImportFlow({ admin }: { admin: boolean }) {
     })) as Answer;
   }
 
-  /** The preview of a request, and the request it counted. When a QIF or CSV
+  /** The preview of a request, and the request it counted. When a
    * preview suggests a cutoff or a flip for an account the request says
    * nothing of, because its target was only now picked, the request takes the
    * suggestion and is counted again: the page shows it for the person to
@@ -181,8 +182,10 @@ export function useImportFlow({ admin }: { admin: boolean }) {
     known: Preview | null = base,
   ): Promise<{ answer: Answer; request: Request }> {
     const answer = await send(src, req, false, fmt, columns, known);
-    if (src.kind === "quicken" || answer.error || ticket !== latest.current) return { answer, request: req };
-    const request = withSuggestedOptions(req, answer.data as Preview);
+    if (answer.error || ticket !== latest.current) return { answer, request: req };
+    const request = src.kind === "quicken"
+      ? withQuickenCutoffs(req, answer.data as Preview)
+      : withSuggestedOptions(req, answer.data as Preview);
     if (request === req) return { answer, request };
     return { answer: await send(src, request, false, fmt, columns, known), request };
   }
@@ -351,7 +354,7 @@ export function useImportFlow({ admin }: { admin: boolean }) {
     setBusy(true);
     setError(null);
     try {
-      const answer = await send(source, request, false);
+      const { answer, request: next } = await countOf(source, request, ticket);
       if (ticket !== latest.current) return;
       if (answer.error) {
         // At the step the refusal names, when it names something of the
@@ -364,8 +367,9 @@ export function useImportFlow({ admin }: { admin: boolean }) {
         else if (named((base?.investments?.securities ?? []).map((x) => x.security))) setStep("investments");
         return;
       }
+      setRequest(next);
       setCurrent(answer.data as Preview);
-      setCounted(JSON.stringify(request));
+      setCounted(JSON.stringify(next));
       setStep("review");
     } finally {
       if (ticket === latest.current) setBusy(false);

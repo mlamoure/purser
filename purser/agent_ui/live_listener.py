@@ -8,7 +8,7 @@ from typing import Any
 
 import psycopg
 from cryptography.fernet import InvalidToken
-from sqlalchemy import text
+from sqlalchemy import Connection, text
 from sqlalchemy.orm import Session
 
 from purser import crypto
@@ -33,7 +33,7 @@ def _seal(notice: Notice) -> bytes:
     return crypto.encrypt(_NOTICE_CONTEXT + json.dumps(notice, separators=(",", ":")))
 
 
-def publish(session: Session, notice: Notice) -> None:
+def publish(session: Session | Connection, notice: Notice) -> None:
     # Database reporting clients can listen even without access to the tables
     # these notices describe. Only Purser can read or authenticate a notice.
     payload = _seal(notice)

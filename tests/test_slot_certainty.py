@@ -96,7 +96,7 @@ def financial_shape(value: dict) -> dict:
         ("-75", "estimated", False),
     ],
 )
-def test_fixed_models_accept_slot_estimates_without_changing_forecast(
+def test_a_note_on_a_fixed_amount_changes_no_mark_and_no_forecast_figure(
     seeded: None,
     client: TestClient,
     migrated_engine: Engine,
@@ -117,8 +117,9 @@ def test_fixed_models_accept_slot_estimates_without_changing_forecast(
             text("SELECT id, transaction_id, account_id, amount FROM postings ORDER BY id")
         ).all()
     result = write(client, sid, slot, amount=evidence("estimated", source="agent"))
-    assert result["amount_estimated"] is True
-    assert result["date_estimated"] == (date_mode == "estimated")
+    # The schedule's amount is fixed, so it is known; the note is kept (#1901).
+    assert result["amount_estimated"] is False
+    assert result["date_estimated"] is False
     assert result["slot"]["transaction_id"] is None
     assert Decimal(result["amount"]["value"]) == Decimal(amount)
     assert result["amount"]["note"] and result["amount"]["set_by"] and result["amount"]["set_at"]
@@ -132,7 +133,8 @@ def test_fixed_models_accept_slot_estimates_without_changing_forecast(
         if (e.get("certainty", {}).get("slot") or {}).get("occurrence_date") == slot.isoformat()
     )
     assert event["basis"] == "fixed"
-    assert event["certainty"]["amount_estimated"] is True
+    assert event["certainty"]["amount_estimated"] is False
+    assert event["certainty"]["amount"]["note"] == result["amount"]["note"]
     assert read(client, sid, slot + timedelta(days=7))["amount_estimated"] is False
     assert client.get(f"/schedules/{sid}").json()["amount_type"] == "fixed"
     with migrated_engine.connect() as conn:
@@ -168,7 +170,7 @@ def test_evidence_and_first_retained_original_survive_materialization_and_releas
     from purser import db, schedules
     from purser.models import Schedule
 
-    sid, slot = create(client)
+    sid, slot = create(client, kind="estimated")
     first = write(
         client,
         sid,
@@ -210,7 +212,7 @@ def test_evidence_and_first_retained_original_survive_materialization_and_releas
     assert rebuilt["amount_estimated"] is True
     assert rebuilt["amount"]["note"] == first["amount"]["note"]
     assert Decimal(rebuilt["amount"]["value"]) == Decimal("-120")
-    assert rebuilt["date_estimated"] is True
+    assert rebuilt["date"]["note"] == first["date"]["note"]
     with migrated_engine.connect() as conn:
         assert (
             conn.execute(
@@ -227,7 +229,7 @@ def test_evidence_and_first_retained_original_survive_materialization_and_releas
 def test_slot_address_never_changes_values_and_clear_is_metadata_only(
     seeded: None, client: TestClient, materialized: bool
 ) -> None:
-    sid, projected = create(client)
+    sid, projected = create(client, kind="estimated")
     slot = today() if materialized else projected
     before = financial_shape(forecast(client))
     for body in (
@@ -239,7 +241,8 @@ def test_slot_address_never_changes_values_and_clear_is_metadata_only(
     write(client, sid, slot, amount=evidence("estimated", "-100"))
     assert financial_shape(forecast(client)) == before
     cleared = write(client, sid, slot, clear=["amount"])
-    assert cleared["amount_estimated"] is False
+    assert cleared["amount_estimated"] is True
+    assert cleared["amount"]["note"] is None
     assert financial_shape(forecast(client)) == before
     assert any(h["amount"]["state"] == "estimated" for h in read(client, sid, slot)["history"])
 
@@ -286,14 +289,16 @@ def test_first_projected_snapshot_is_immutable_and_notes_encrypted(
         )
 
 
-def test_stale_projected_confirmation_becomes_estimate_with_provenance(
-    seeded: None, client: TestClient
+@pytest.mark.parametrize("kind", ["fixed", "estimated"])
+def test_a_stale_confirmation_falls_back_to_the_schedule_with_provenance(
+    seeded: None, client: TestClient, kind: str
 ) -> None:
-    sid, slot = create(client)
+    sid, slot = create(client, kind=kind)
     first = write(client, sid, slot, amount=evidence("confirmed"))
+    assert first["amount_estimated"] is False
     assert client.patch(f"/schedules/{sid}", json={"amount": "-125"}).status_code == 200
     result = read(client, sid, slot)
-    assert result["amount_estimated"] is True
+    assert result["amount_estimated"] is (kind == "estimated")
     assert Decimal(result["amount"]["value"]) == Decimal("-125")
     assert Decimal(result["amount"]["evidence_value"]) == Decimal("-100")
     assert result["original"] == first["original"]
@@ -303,7 +308,7 @@ def test_stale_projected_confirmation_becomes_estimate_with_provenance(
 def test_slot_mcp_write_read_and_privacy(
     seeded: None, client: TestClient, live_server: LiveServer
 ) -> None:
-    sid, slot = create(client)
+    sid, slot = create(client, kind="estimated")
     token = client.post(
         "/tokens", json={"name": "Example agent", "scopes": ["read", "write"]}
     ).json()["token"]
@@ -482,7 +487,7 @@ def test_concurrent_materialization_and_evidence_never_strands_metadata(
         list(pool.map(attempt, ["evidence", "materialize"]))
     result = read(client, sid, slot)
     assert result["slot"]["projected"] is False
-    assert result["amount_estimated"] is True
+    assert result["amount_estimated"] is False
     assert result["amount"]["note"] == evidence("estimated")["note"]
     assert result["original"] is not None
 
@@ -559,7 +564,7 @@ def test_slot_evidence_key_rotation_preserves_notes_history_and_original(
     from purser.admin.rotate_key import rotate
     from purser.config import get_settings
 
-    sid, slot = create(client)
+    sid, slot = create(client, kind="estimated")
     write(client, sid, slot, amount=evidence("estimated"), date=evidence("estimated"))
     write(client, sid, slot, amount=evidence("confirmed"))
     old_key = os.environ["PURSER_ENCRYPTION_KEY"]

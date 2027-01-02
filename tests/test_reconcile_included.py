@@ -553,17 +553,17 @@ def test_a_cleared_entry_matching_cannot_pair_is_still_in_needs_attention(
     assert (manual in _not_cleared(admin_client)) is not marked
 
 
-def test_a_transfer_cleared_on_one_account_is_still_late_for_the_other(
+def test_a_marked_transfer_remains_unmatched_until_bank_receipts_arrive(
     connected: Connected, admin_client: TestClient
 ) -> None:
     _, connection_id = connected
     _other_fed(connection_id)
     transfer = _transfer(admin_client, "60.00", "pending", days=-30)
-    assert _report(admin_client, transfer) == (True, "unmatched_entry")
+    assert _report(admin_client, transfer) == (False, None)
     for account in (PATH, OTHER):
         _ok(_mark(admin_client, transfer, account=account))
         assert transfer not in _not_cleared(admin_client, account)
-        assert _report(admin_client, transfer) == (True, "unmatched_entry")
+        assert _report(admin_client, transfer) == (False, None)
         assert _register(admin_client, transfer, account)["unmatched"] == "transfer_side"
 
 
@@ -595,7 +595,7 @@ def test_a_scheduled_transfer_reads_the_same_marked_but_for_its_clearing(
     assert before["clearing_status"] == "not_cleared"
     _ok(_mark(admin_client, transfer, account=OTHER))
     after = _register(admin_client, transfer, OTHER)
-    clearing_fields = ("clearing_status", "clearing_marked", "clearing_date")
+    clearing_fields = ("clearing_status", "clearing_marked", "clearing_date", "transfer_clearing")
     assert {k: v for k, v in after.items() if k not in clearing_fields} == {
         k: v for k, v in before.items() if k not in clearing_fields
     }

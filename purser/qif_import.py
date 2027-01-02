@@ -72,7 +72,7 @@ by batch-checking content hashes. Investment lot history is explicitly OUT
 
 import hashlib
 import uuid
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date as date_type
@@ -82,10 +82,10 @@ from typing import Any
 
 from sqlalchemy import any_, func, literal, or_, select, text
 from sqlalchemy import cast as sql_cast
-from sqlalchemy.dialects.postgresql import ARRAY, TEXT
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.dialects.postgresql import ARRAY, DATE, TEXT
+from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import audit, balances, clearing, clock, crypto, events
+from purser import audit, balances, clearing, clock, crypto, events, import_tags
 from purser import ledger as ledger_service
 from purser.admin import security
 from purser.config import get_settings
@@ -170,10 +170,11 @@ def _parse_content(
 
 
 def _count_names(parsed: core_qif.QifFile) -> None:
-    """The accounts and categories a file read beforehand names (#975), as
+    """The accounts, categories and tags a file read beforehand names (#975), as
     the parsers count them while they read."""
     accounts = core_qif.NameCounter("accounts", core_qif.MAX_FILE_ACCOUNTS)
     categories = core_qif.NameCounter("categories", core_qif.MAX_FILE_CATEGORIES)
+    tags = core_qif.NameCounter("tags", core_qif.MAX_FILE_CATEGORIES)
     for name, _type in parsed.accounts:
         accounts.add(name)
     for name, rows in parsed.transactions.items():
@@ -181,18 +182,22 @@ def _count_names(parsed: core_qif.QifFile) -> None:
         for t in rows:
             accounts.add(t.transfer_account)
             categories.add(t.category)
+            for tag in t.tags:
+                tags.add(tag)
             for line in t.splits:
                 accounts.add(line.transfer_account)
                 categories.add(line.category)
+                for tag in line.tags:
+                    tags.add(tag)
 
 
 def _too_many_names(exc: core_qif.TooManyNames) -> str:
-    if exc.what == "accounts":
-        how = "in !Account blocks, an account column, or as [Account] transfer targets"
-    else:
-        how = "a category with a class, Food/Trip, counts as its own"
+    how = {
+        "accounts": " (in !Account blocks, an account column, or as [Account] transfer targets)",
+        "tags": " (a QIF class, as in Food/Trip, is a tag)",
+    }.get(exc.what, "")
     return (
-        f"this file names more than {exc.limit:,} {exc.what} ({how}); one import takes at "
+        f"this file names more than {exc.limit:,} {exc.what}{how}; one import takes at "
         f"most {exc.limit:,}. Real files name far fewer: check that this is the export you "
         "meant, or import it in parts"
     )
@@ -574,6 +579,7 @@ class _SplitLineItem:
     category: str | None
     amount: Decimal
     memo: str | None
+    tags: tuple[str, ...] = ()
 
 
 @dataclass
@@ -602,6 +608,7 @@ class _RowItem:
     # balance imported from either form dedups against the other by this, not
     # by its payee happening to read "Opening Balance".
     alias_hash: str | None = None
+    tags: tuple[str, ...] = ()  # a split's are on its lines
 
 
 @dataclass
@@ -648,6 +655,11 @@ class _Leg:
     # Such a line's payee: what the preview's near misses of the overrides
     # (issue #892) are counted over.
     payee: str | None = None
+    tags: tuple[str, ...] = ()
+    # The label is a transfer with a class, ``[Savings]/Trip``. Purser read one
+    # as a category before it read tags, so the ledger may hold each side of
+    # this transfer as an ordinary row (``_classify_group``).
+    classed: bool = False
 
     def flat_hash_at(self, occurrence: int = 1) -> str:
         """The leg's one-leg identity, the ``occurrence``-th of its kind:
@@ -675,6 +687,11 @@ class _PendingLeg:
     # The source gave the other side's date (decision 168): the file names
     # this leg's counterpart, so it is never paired by date (issue #893).
     peer: bool = False
+
+
+# One side of a transfer: (the other side's file account, this side's date and
+# amount).
+_Side = tuple[str, date_type, Decimal]
 
 
 @dataclass
@@ -749,6 +766,7 @@ class _FlatCreate:
     # ordinary row: the commit gives it the left-out account's category
     # (issue #856) and the override report counts it (issue #855).
     leg: "_Leg | None" = None
+    tags: tuple[str, ...] = ()
 
 
 @dataclass
@@ -773,6 +791,7 @@ class _OpeningCreate:
     date: date_type
     payee: str | None
     content_hash: str
+    tags: tuple[str, ...] = ()
 
 
 @dataclass
@@ -784,6 +803,7 @@ class _TransferCreate:
     description: str | None
     content_hash: str
     status: core.Status
+    tags: tuple[str, ...] = ()
 
 
 @dataclass
@@ -881,6 +901,7 @@ def _collect(
     # Occurrence counters for this file (decision 68). Keys are occurrence-1
     # hashes, so "identical" means exactly what the content hash says it means.
     row_occurrence = core.OccurrenceCounter[str]()
+    alias_occurrence = core.OccurrenceCounter[str]()  # an opening balance's, as a flat row
     leg_flat_occurrence = core.OccurrenceCounter[tuple[str, str]]()
     pending_legs: list[_PendingLeg] = []
 
@@ -917,6 +938,7 @@ def _collect(
         placeholder: bool = False,
         lines: list[_SplitLineItem] | None = None,
         normalized: str | None = None,
+        tags: tuple[str, ...] = (),
     ) -> str:
         """A flat row, or a split row's category part: identified by the flat
         hash over the file's ``T`` (``hash_amount``) whatever amount it books.
@@ -946,6 +968,7 @@ def _collect(
                 cleared_mark=t.cleared,
                 placeholder=placeholder,
                 lines=lines or [],
+                tags=tags,
             )
         )
         return content_hash
@@ -965,6 +988,7 @@ def _collect(
         file_category: str | None = None,
         description: str | None = None,
         normalized: str | None = None,
+        tags: tuple[str, ...] = (),
     ) -> None:
         """One transfer leg. A split row passes its ``description`` and its
         ``normalized`` form, built once for the row and shared by every line
@@ -1013,6 +1037,9 @@ def _collect(
             override=override,
             file_category=file_category,
             payee=t.payee if override is not None else None,
+            tags=tags,
+            # A source with tags of its own gives the other side's date.
+            classed=bool(tags) and override is None and peer_date is None,
         )
         leg.flat_hash = leg.flat_hash_at()
         # Which transfer of several identical ones this leg belongs to is
@@ -1036,23 +1063,31 @@ def _collect(
         amount: Decimal,
     ) -> None:
         """Decompose a split row (decision 87, model B)."""
-        # (other account, amount, other side's date, override, file category)
-        transfer_lines: list[tuple[str, Decimal, date_type | None, int | None, str | None]] = []
+        # (other account, amount, other side's date, override, file category, tags)
+        transfer_lines: list[
+            tuple[str, Decimal, date_type | None, int | None, str | None, tuple[str, ...]]
+        ] = []
         lines: list[_SplitLineItem] = []
         for line in t.splits:
             share = _effective_amount(line.amount, opts)
             if share == 0:
                 continue
             if line.transfer_account is not None and line.transfer_account != qif_name:
-                transfer_lines.append((line.transfer_account, share, line.peer_date, None, None))
+                transfer_lines.append(
+                    (line.transfer_account, share, line.peer_date, None, None, line.tags)
+                )
             elif line.transfer_account is None and (
                 sent := sent_to(qif_name, t, share, line.category)
             ):
-                transfer_lines.append((sent[0], share, None, sent[1], line.category))
+                transfer_lines.append((sent[0], share, None, sent[1], line.category, line.tags))
             else:
                 # A blank line (or a "transfer" to the row's own account)
                 # goes to the placeholder, never to payee memory.
-                lines.append(_SplitLineItem(category=line.category, amount=share, memo=line.memo))
+                lines.append(
+                    _SplitLineItem(
+                        category=line.category, amount=share, memo=line.memo, tags=line.tags
+                    )
+                )
         transferred = sum((line[1] for line in transfer_lines), Decimal(0))
         remainder = amount - transferred - sum((line.amount for line in lines), Decimal(0))
         if remainder != 0:
@@ -1082,6 +1117,7 @@ def _collect(
                 qif_category=lines[0].category,
                 placeholder=lines[0].category is None,
                 normalized=normalized,
+                tags=lines[0].tags,
             )
         else:
             row_hash = add_row(
@@ -1096,7 +1132,9 @@ def _collect(
                 lines=lines,
                 normalized=normalized,
             )
-        for i, (other, share, peer_date, override, file_category) in enumerate(transfer_lines):
+        for i, (other, share, peer_date, override, file_category, tags) in enumerate(
+            transfer_lines
+        ):
             carved = not (carrier and i == 0)
             add_leg(
                 qif_name,
@@ -1112,6 +1150,7 @@ def _collect(
                 file_category=file_category,
                 description=description,
                 normalized=normalized,
+                tags=tags,
             )
             if carved:
                 split_transfer_counts[qif_name] = split_transfer_counts.get(qif_name, 0) + 1
@@ -1173,6 +1212,7 @@ def _collect(
                         cleared=cleared,
                         cleared_mark=t.cleared,
                         alias_hash=None if alias == content_hash else alias,
+                        tags=t.tags,
                     )
                 )
             elif t.splits:
@@ -1189,6 +1229,7 @@ def _collect(
                     peer_date=None,
                     override=sent[1],
                     file_category=t.category,
+                    tags=t.tags,
                 )
             elif t.transfer_account is None:
                 description = _description_of(t.payee, t.memo, fallback)
@@ -1202,6 +1243,7 @@ def _collect(
                     description=description,
                     kind="flat",
                     qif_category=t.category,
+                    tags=t.tags,
                 )
             elif t.transfer_account == qif_name:
                 # Self-transfer = Quicken's opening balance convention. It
@@ -1211,14 +1253,12 @@ def _collect(
                 if occurrence > 1:
                     content_hash = _opening_hash(qif_name, t.date, amount, occurrence)
                 # The identity a source that names opening balances gives
-                # this row: the register row it is, payee and memo included.
-                alias = _flat_hash(
-                    qif_name,
-                    t.date,
-                    amount,
-                    _description_of(t.payee, t.memo, fallback),
-                    occurrence,
-                )
+                # this row: the register row it is, payee and memo included, and
+                # numbered as one, among those alike in payee too.
+                described = _description_of(t.payee, t.memo, fallback)
+                alias = _flat_hash(qif_name, t.date, amount, described)
+                if (nth := alias_occurrence(alias)) > 1:
+                    alias = _flat_hash(qif_name, t.date, amount, described, nth)
                 all_hashes.update((content_hash, alias))
                 row_items.append(
                     _RowItem(
@@ -1234,6 +1274,7 @@ def _collect(
                         cleared=cleared,
                         cleared_mark=t.cleared,
                         alias_hash=None if alias == content_hash else alias,
+                        tags=t.tags,
                     )
                 )
             else:
@@ -1246,6 +1287,7 @@ def _collect(
                     amount=amount,
                     carved=False,
                     peer_date=t.peer_date,
+                    tags=t.tags,
                 )
 
     # An [Account] entry's legs whose other side is dated a few days away
@@ -1656,12 +1698,28 @@ def _unmapped_investment(
     return frozenset(name for name in parsed.investment_accounts if name not in mapped)
 
 
+def _unmapped_by_class(parsed: core_qif.QifFile, account_map: Mapping[str, str]) -> frozenset[str]:
+    """Accounts the request does not map and the file names only in transfers
+    with a class (``[Savings]/Trip``): left out like a skipped account. Before
+    Purser read tags such a row was a category's, so the request that imported
+    it names no account for it."""
+    classed: set[str] = set()
+    plain: set[str] = set()
+    for rows in parsed.transactions.values():
+        for row in rows:
+            for line in row.splits or (row,):
+                if line.transfer_account is not None:
+                    (classed if line.tags else plain).add(line.transfer_account)
+    return frozenset(classed - plain - parsed.transactions.keys() - account_map.keys())
+
+
 def _classify(
     collected: _Collected,
     existing: set[str],
     promotable: set[str],
     uncleared_rule: UnclearedRule | UnclearedRules | None = None,
     one_legs: dict[str, bool] | None = None,
+    unlinked: Counter[_Side] | None = None,
 ) -> tuple[dict[str, _Counts], list[_Action]]:
     """Deterministic dry-run: classify every row into exactly one bucket and
     emit the actions commit will execute. ``existing`` is the set of content
@@ -1683,7 +1741,9 @@ def _classify(
     the date it is booked.
 
     ``one_legs`` (:func:`_stored_one_legs`) says which stored one-leg rows a
-    transfer of this file can be completed from (#849).
+    transfer of this file can be completed from (#849), and ``unlinked``
+    (:func:`_unlinked_sides`) which sides of its transfers with a class an
+    earlier import left as ordinary rows.
 
     Fills ``collected.booked_early``, ``left_uncleared``, ``created`` and
     ``one_sided``."""
@@ -1730,6 +1790,16 @@ def _classify(
         claimed.add(content_hash)
         actions.append(_Promote(content_hash=content_hash))
         return True
+
+    ordinary = {item.content_hash for item in collected.row_items}
+
+    def _promote_leg(leg: _Leg, content_hash: str, cleared_mark: bool) -> bool:
+        """Promote ``leg``'s one-leg row, ``content_hash``. Not where its
+        transfer has a class and an ordinary row of this file has that
+        identity: the stored row is the ordinary one's."""
+        if leg.classed and content_hash in ordinary:
+            return False
+        return _promote(content_hash, cleared_mark)
 
     rules = _uncleared_rules(uncleared_rule)
 
@@ -1796,6 +1866,7 @@ def _classify(
                     date=item.date,
                     payee=item.payee,
                     content_hash=item.content_hash,
+                    tags=item.tags,
                 )
             )
         elif item.kind == "split":
@@ -1829,6 +1900,7 @@ def _classify(
                     content_hash=item.content_hash,
                     status=_status_for(cleared),
                     placeholder=item.placeholder,
+                    tags=item.tags,
                 )
             )
 
@@ -1847,11 +1919,13 @@ def _classify(
             planned,
             _seen,
             _promote,
+            _promote_leg,
             _whole,
             _stored,
             _old,
             collected,
             one_legs or {},
+            unlinked if unlinked is not None else Counter(),
         )
 
     return counts, actions
@@ -1864,11 +1938,13 @@ def _classify_group(
     planned: set[str],
     seen: Callable[[str], bool],
     promote: Callable[[str, bool], bool],
+    promote_leg: Callable[[_Leg, str, bool], bool],
     whole: Callable[[str | None], bool],
     stored: Callable[[str], bool],
     old: Callable[[Sequence[str], bool, date_type], str | None],
     collected: _Collected,
     one_legs: dict[str, bool],
+    unlinked: Counter[_Side],
 ) -> None:
     """Classify one transfer (both legs, or one if the file is single-sided).
 
@@ -1910,6 +1986,14 @@ def _classify_group(
     side unbooked, counted ``transfers_left_one_leg`` (and ``skipped_dedup``)
     on its leg; a stored row already merged or linked elsewhere dedups as
     before, its other side having taken it.
+
+    A transfer with a class (``[Savings]/Trip``) was a category's row before
+    Purser read tags, one in each register. When the file brings only one
+    side, that side never brings in the other one where an earlier import may
+    hold it: a side the ledger has is never completed, only posted by its own
+    mark as the ordinary row it is, and a new one is booked alone when the
+    other account has an ordinary row for it (``unlinked``), which leaves the
+    pairing to the auto-link pass.
     """
 
     def tally(leg: _Leg) -> _Counts:
@@ -1942,7 +2026,8 @@ def _classify_group(
                     (leg.booked, leg.date, leg.amount)
                 )
 
-    def _transfer(status: core.Status) -> _TransferCreate:
+    def _transfer(status: core.Status, legs: Sequence[_Leg]) -> _TransferCreate:
+        """The transfer, with the tags of ``legs``, the sides this run adds."""
         from_name, to_name = (
             (leg0.qif_name, leg0.other_name)
             if leg0.amount < 0
@@ -1956,21 +2041,24 @@ def _classify_group(
             description=leg0.description if leg0.has_description else None,
             content_hash=group.transfer_hash,
             status=status,
+            tags=tuple(dict.fromkeys(tag for leg in legs for tag in leg.tags)),
         )
 
     def _complete(held: list[_Leg]) -> None:
         """Book the transfer and absorb the one-leg rows ``held`` (#849)."""
         planned.add(group.transfer_hash)
+        new: list[_Leg] = []
         for leg in group.legs:
             if any(leg is stored_leg for stored_leg in held):
                 tally(leg).completed_transfers += 1
             else:
+                new.append(leg)
                 tally(leg).transfers += 1
                 collected.created.setdefault(leg.qif_name, []).append((leg.date, leg.amount))
         _booked_early()
         actions.append(
             _Complete(
-                transfer=_transfer(core.Status.POSTED),
+                transfer=_transfer(core.Status.POSTED, new),
                 one_legs=[(leg.qif_name, leg.flat_hash, leg.amount) for leg in held],
             )
         )
@@ -1992,6 +2080,9 @@ def _classify_group(
                 for leg in group.legs:
                     _dedup_or_promoted(leg, promoted)
                 _booked_early()  # the ledger holds it on the booked date
+            elif leg0.classed and len(group.legs) == 1:
+                marked = leg0.cleared_mark or rule == "post"
+                _dedup_or_promoted(leg0, promote_leg(leg0, leg0.flat_hash, marked))
             else:
                 held = [leg for leg in group.legs if stored(leg.flat_hash)]
                 missing = {leg0.qif_name, leg0.other_name} - {leg.qif_name for leg in held}
@@ -2009,10 +2100,15 @@ def _classify_group(
                     if kept and not stored(leg.flat_hash):
                         tally(leg).transfers_left_one_leg += 1
                     _dedup_or_promoted(
-                        leg, stored(leg.flat_hash) and promote(leg.flat_hash, leg.cleared_mark)
+                        leg,
+                        stored(leg.flat_hash) and promote_leg(leg, leg.flat_hash, leg.cleared_mark),
                     )
             return
-        if not any(whole(leg.row_hash) for leg in group.legs):
+        other_side = (leg0.other_name, leg0.date, leg0.amount)
+        alone = leg0.classed and len(group.legs) == 1 and unlinked[other_side] > 0
+        if alone:
+            unlinked[other_side] -= 1
+        elif not any(whole(leg.row_hash) for leg in group.legs):
             if rule == "leave_out":
                 for leg in group.legs:
                     tally(leg).skipped_old_uncleared += 1
@@ -2030,14 +2126,15 @@ def _classify_group(
                     tally(leg).old_uncleared_posted += 1
                 collected.created.setdefault(leg.qif_name, []).append((leg.date, leg.amount))
             _booked_early()
-            actions.append(_transfer(_status_for(cleared)))
+            actions.append(_transfer(_status_for(cleared), group.legs))
             return
 
     # Split: the leg on the older side degrades to a one-leg flat; the inside
     # side is skipped (the feed owns it). A leg whose whole row is already in
     # the ledger is skipped too, and its counterpart lands the same way. A
     # transfer the ledger already holds whole, booked by a run with other
-    # cutoffs, is never booked again as a one-leg row (#837).
+    # cutoffs, is never booked again as a one-leg row (#837). One side of a
+    # transfer with a class lands alone when the other is an ordinary row.
     if seen(group.transfer_hash):
         promoted = promote(
             group.transfer_hash, any(leg.cleared_mark for leg in group.legs if leg.self_older)
@@ -2060,7 +2157,8 @@ def _classify_group(
             collected.one_sided.setdefault(leg.qif_name, []).append(
                 (flat_hash, leg.date, leg.amount)
             )
-            _dedup_or_promoted(leg, promote(flat_hash, leg.cleared_mark or rule == "post"))
+            marked = leg.cleared_mark or rule == "post"
+            _dedup_or_promoted(leg, promote_leg(leg, flat_hash, marked))
             continue
         if whole(leg.row_hash):
             c.skipped_dedup += 1
@@ -2089,6 +2187,7 @@ def _classify_group(
                 content_hash=flat_hash,
                 status=_status_for(cleared),
                 leg=leg,
+                tags=leg.tags,
             )
         )
 
@@ -2250,6 +2349,76 @@ def _stored_one_legs(
     return states
 
 
+def _unlinked_sides(
+    session: Session,
+    collected: _Collected,
+    existing: set[str],
+    account_ids: dict[str, uuid.UUID | None],
+) -> Counter[_Side]:
+    """Of the transfers with a class that the file brings one new side of: how
+    many ordinary rows an earlier import left for the other side. Such a row is
+    on the other side's account and date, with a category line of this side's
+    amount (a split has one per transfer line), and is still live and one-sided
+    (through corrections, as :func:`_stored_one_legs`)."""
+    wanted: dict[tuple[uuid.UUID, date_type, Decimal], set[_Side]] = {}
+    for group in collected.groups:
+        leg = group.legs[0]
+        account_id = account_ids.get(leg.other_name)
+        if (
+            leg.classed
+            and len(group.legs) == 1
+            and account_id is not None
+            and existing.isdisjoint((group.transfer_hash, leg.flat_hash))
+        ):
+            side = (leg.other_name, leg.date, leg.amount)
+            wanted.setdefault((account_id, leg.date, leg.amount), set()).add(side)
+    if not wanted:
+        return Counter()
+    from purser import lineage as bank_lineage
+
+    own, line = aliased(Posting), aliased(Posting)
+    own_account, line_account = aliased(Account), aliased(Account)
+    dates = {when for _, when, _ in wanted}
+    found = [
+        (tx_id, wanted[key])
+        for tx_id, *held in session.execute(
+            select(Transaction.id, own.account_id, Transaction.date, line.amount)
+            .join(own, own.transaction_id == Transaction.id)
+            .join(own_account, own_account.id == own.account_id)
+            .join(line, line.transaction_id == Transaction.id)
+            .join(line_account, line_account.id == line.account_id)
+            .where(
+                id_in(own.account_id, {account_id for account_id, _, _ in wanted}),
+                Transaction.date == any_(literal(list(dates), ARRAY(DATE))),
+                Transaction.origin == core.Origin.IMPORT.value,
+                Transaction.source_fetch_id.is_(None),
+                own_account.is_virtual.is_(False),
+                line_account.is_virtual.is_(True),
+            )
+        )
+        if (key := (held[0], held[1], held[2])) in wanted
+    ]
+    current = bank_lineage.current_rows(session, {tx_id for tx_id, _ in found})
+    real = (
+        select(func.count())
+        .select_from(Posting)
+        .join(Account, Account.id == Posting.account_id)
+        .where(Posting.transaction_id == Transaction.id, Account.is_virtual.is_(False))
+        .scalar_subquery()
+    )
+    live = set(
+        session.scalars(
+            select(Transaction.id).where(
+                id_in(Transaction.id, set(current.values())),
+                Transaction.status.in_(("pending", "posted", "expected")),
+                Transaction.superseded_by.is_(None),
+                real == 1,
+            )
+        )
+    )
+    return Counter(side for tx_id, sides in found if current[tx_id] in live for side in sides)
+
+
 def _earliest_feed_date(session: Session, account_id: uuid.UUID) -> date_type | None:
     """Earliest feed-sourced (source_fetch_id set) transaction date on an
     account, any status including void — None when the feed hasn't touched it."""
@@ -2341,10 +2510,12 @@ def preview(
         parsed=parsed,
         skip=skip,
     )
+    unmatched = _map_warnings(parsed, category_map)
     options = account_options or {}
     account_map = account_map or {}
     effective_map = _rooted(parsed, options, effective_map)
-    skip = skip | _unmapped_investment(parsed, {**account_map, **dict.fromkeys(planned, "")})
+    named = {**account_map, **dict.fromkeys(planned, "")}
+    skip = skip | _unmapped_investment(parsed, named) | _unmapped_by_class(parsed, named)
 
     mapped: dict[str, Account] = {}
     for qif_name, ref in account_map.items():
@@ -2357,14 +2528,14 @@ def preview(
         parsed, options, skip=skip, fallback=_FALLBACK_DESCRIPTION[fmt], matcher=matcher
     )
     existing = _existing_hashes(session, collected.all_hashes)
+    account_ids: dict[str, uuid.UUID | None] = {name: acct.id for name, acct in mapped.items()}
     counts, _actions = _classify(
         collected,
         existing,
         _promotable_hashes(session, existing),
         uncleared_rule,
-        _stored_one_legs(
-            session, collected, existing, {name: acct.id for name, acct in mapped.items()}
-        ),
+        _stored_one_legs(session, collected, existing, account_ids),
+        _unlinked_sides(session, collected, existing, account_ids),
     )
     # The commit refuses to write to a closed account (the ledger's
     # read-only check): the preview refuses the same request (#1106 review).
@@ -2404,26 +2575,11 @@ def preview(
             }
         )
 
-    categories = sorted(
-        {
-            t.category
-            for txns in parsed.transactions.values()
-            for t in txns
-            if t.category and not t.investment
-        }
-        | {
-            line.category
-            for txns in parsed.transactions.values()
-            for t in txns
-            for line in t.splits
-            if line.category and not t.investment
-        }
-    )
     dates = [t.date for txns in parsed.transactions.values() for t in txns if not t.investment]
     return {
         "accounts": accounts_out,
         "new_transactions": new_transactions(_actions),
-        "categories": categories,
+        "categories": sorted(_file_categories(parsed)),
         "date_range": {
             "start": min(dates).isoformat() if dates else None,
             "end": max(dates).isoformat() if dates else None,
@@ -2432,7 +2588,42 @@ def preview(
         **override_report,
         **_balance_only_report(collected, _actions, decisions, effective_map, balance_names),
         **_planned_categories(session, _actions, decisions, effective_map, options, skip),
+        "tags": import_tags.ImportTags(session, _tagged(_actions)).report(),
+        "warnings": unmatched,
     }
+
+
+def _file_categories(parsed: core_qif.QifFile) -> set[str]:
+    """Every category a row or a split line of the file names."""
+    rows = [t for txns in parsed.transactions.values() for t in txns if not t.investment]
+    named = {t.category for t in rows} | {line.category for t in rows for line in t.splits}
+    return {category for category in named if category}
+
+
+# The most ``category_map`` entries the warning below names.
+_UNMATCHED_SHOWN = 10
+
+
+def _map_warnings(
+    parsed: core_qif.QifFile, category_map: Mapping[str, str | None] | None
+) -> list[dict[str, Any]]:
+    """The ``category_map`` entries that match no category in the file, as one
+    warning: in a saved request, a category since renamed, or one written with
+    a class (``Food/Trip`` is the category ``Food`` and the tag ``Trip``, so
+    those are named first)."""
+    unused = (category_map or {}).keys() - _file_categories(parsed)
+    if not unused:
+        return []
+    names = sorted(unused, key=lambda name: ("/" not in name, name))
+    shown = ", ".join(repr(name[:80]) for name in names[:_UNMATCHED_SHOWN])
+    more = len(names) - _UNMATCHED_SHOWN
+    message = (
+        f"{len(names):,} name(s) in category_map match no category in the file, so they do "
+        f"nothing: {shown}{f' and {more:,} more' if more > 0 else ''}."
+    )
+    if "/" in names[0]:
+        message += " In a QIF file what follows a slash is a tag: name the category without it."
+    return [{"code": "category_map_unmatched", "count": len(names), "message": message}]
 
 
 def new_transactions(actions: Sequence["_Action"]) -> int:
@@ -2446,6 +2637,22 @@ def new_transactions(actions: Sequence["_Action"]) -> int:
         )
         for action in actions
     )
+
+
+def _tagged(actions: Sequence["_Action"]) -> list[tuple[str, ...]]:
+    """The tags the file names on each transaction the plan adds, on it or
+    on its lines; one without any is left out."""
+    out = []
+    for action in actions:
+        if isinstance(action, _Promote):
+            continue
+        if isinstance(action, _SplitCreate):
+            tags = tuple(tag for line in action.lines for tag in line.tags)
+        else:
+            tags = action.transfer.tags if isinstance(action, _Complete) else action.tags
+        if tags:
+            out.append(tags)
+    return out
 
 
 def _written_accounts(actions: Sequence["_Action"]) -> set[str]:
@@ -2515,6 +2722,7 @@ def import_qif(
     check_request_accounts(account_map, account_options, category_map=category_map)
     check_category_map(session, category_map or {})
     balance_names = check_balance_only(balance_only_categories, category_map)
+    request_map = category_map
     category_map = balance_map(category_map, balance_names)
     matcher = _override_matcher(session, category_overrides)
     _check_left_out_categories(session, account_options or {})
@@ -2552,7 +2760,9 @@ def import_qif(
         account_map[qif_name] = str(created.id)
         accounts_created.append(created.path)
         created_for[qif_name] = created.path
-    skip = skip | _unmapped_investment(parsed, account_map)
+    skip = (
+        skip | _unmapped_investment(parsed, account_map) | _unmapped_by_class(parsed, account_map)
+    )
 
     resolved: dict[str, Account] = {}
     for qif_name in parsed.transactions:
@@ -2573,14 +2783,20 @@ def import_qif(
         parsed, options, skip=skip, fallback=_FALLBACK_DESCRIPTION[fmt], matcher=matcher
     )
     existing = _existing_hashes(session, collected.all_hashes)
+    # The other side of a transfer with a class is looked up below, its
+    # register in the file or not.
+    for group in collected.groups:
+        for leg in group.legs:
+            if leg.classed and leg.other_name in account_map:
+                _resolve(leg.other_name)
+    account_ids: dict[str, uuid.UUID | None] = {name: a.id for name, a in resolved.items()}
     counts, actions = _classify(
         collected,
         existing,
         _promotable_hashes(session, existing),
         uncleared_rule,
-        _stored_one_legs(
-            session, collected, existing, {name: acct.id for name, acct in resolved.items()}
-        ),
+        _stored_one_legs(session, collected, existing, account_ids),
+        _unlinked_sides(session, collected, existing, account_ids),
     )
     # Decided on the plan, before anything is written, so the preview's
     # numbers are the commit's (#812, decision 166).
@@ -2598,6 +2814,9 @@ def import_qif(
     transfers_created = 0
     # One-leg rows of transfers the file links to a mapped account (#985).
     named: dict[uuid.UUID, tuple[_Leg, Account]] = {}
+    # The tags the file names, made before the rows (decision 520).
+    file_tags = import_tags.ImportTags(session, _tagged(actions))
+    file_tags.create(parsed.tag_descriptions, token_id=actor)
     # The bank rows this import created: the result says how many of them
     # have no category (#796).
     created_rows: list[uuid.UUID] = []
@@ -2609,7 +2828,7 @@ def import_qif(
             # category: an opening balance is neither income nor spending
             # (issue #860). Its identity is unchanged.
             category = ledger_service.opening_balances_account(session)
-            ledger_service.create_flat_transaction(
+            tx = ledger_service.create_flat_transaction(
                 session,
                 account_ref=str(account.id),
                 category_ref=str(category.id),
@@ -2623,6 +2842,7 @@ def import_qif(
                 content_hash=action.content_hash,
                 system_leg=True,
             )
+            file_tags.on(tx.id, action.tags)
         elif isinstance(action, _FlatCreate):
             account = _resolve(action.qif_name)
             override = decisions.get((action.content_hash, 0))
@@ -2651,6 +2871,7 @@ def import_qif(
                 content_hash=action.content_hash,
             )
             created_rows.append(tx.id)
+            file_tags.on(tx.id, action.tags)
             if (
                 action.leg is not None
                 and action.leg.other_name not in skip
@@ -2690,6 +2911,7 @@ def import_qif(
                     ).id,
                     amount=line.amount,
                     memo=line.memo,
+                    tags=file_tags.ids(line.tags),
                 )
                 for target, line in zip(targets, action.lines, strict=True)
             ]
@@ -2707,17 +2929,20 @@ def import_qif(
                 content_hash=action.content_hash,
             )
             created_rows.append(tx.id)
+            if any(line.tags for line in action.lines):
+                file_tags.on_lines(tx.id)
             if decided:
                 _record_override(session, tx, actor=actor, fmt=fmt, split=True, decided=decided)
         elif isinstance(action, _Promote):
             _promote_cleared(session, action.content_hash, actor=actor, fmt=fmt)
         elif isinstance(action, _Complete):
-            _complete_transfer(session, action, _resolve, actor=actor)
+            tx = _complete_transfer(session, action, _resolve, actor=actor)
+            file_tags.on(tx.id, action.transfer.tags, joined=True)
             transfers_created += 1
         else:
             outgoing = _resolve(action.from_name)
             incoming = _resolve(action.to_name)
-            ledger_service.create_transfer(
+            tx = ledger_service.create_transfer(
                 session,
                 from_account_ref=str(outgoing.id),
                 to_account_ref=str(incoming.id),
@@ -2729,7 +2954,11 @@ def import_qif(
                 origin=core.Origin.IMPORT,
                 content_hash=action.content_hash,
             )
+            file_tags.on(tx.id, action.tags)
             transfers_created += 1
+
+    # Before the auto-link pass, which carries them to the transfer it makes.
+    file_tags.put(token_id=actor)
 
     per_account = {name: counts[name].as_dict() for name in parsed.transactions}
     stats: dict[str, Any] = {
@@ -2813,6 +3042,8 @@ def import_qif(
     result = {
         **stats,
         "categories_created": sorted(created_categories),
+        "tags": file_tags.report(),
+        "warnings": _map_warnings(parsed, request_map),
         "per_account": per_account,
         **({"accounts_created": accounts_created} if new_accounts else {}),
     }
@@ -3032,7 +3263,7 @@ def _complete_transfer(
     resolve: Callable[[str], Account],
     *,
     actor: uuid.UUID | None,
-) -> None:
+) -> Transaction:
     """Book the transfer ``action`` completes and absorb into it each one-leg
     row an earlier import left for it (#849), through the auto-link pass's
     own absorb (``transfer.absorb`` audit row, ``transfer.absorbed`` event,
@@ -3076,6 +3307,7 @@ def _complete_transfer(
             raise LedgerError(
                 f"transaction {head.id} changed during the import; run it again"
             ) from exc
+    return transfer
 
 
 def _promote_cleared(

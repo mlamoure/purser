@@ -161,7 +161,9 @@ kill switch: it disables SSO even when the environment configures it.
 ## Try it
 
 With all three set, the login page offers an SSO button that redirects to your
-provider and back through the callback URI above. If the round trip fails, log in
+provider and back through the callback URI above. If sign-in fails or you cancel, you return to the sign-in
+page with a short explanation. You can try again there, including when you
+started from a desktop app. If the problem persists, log in
 with a password, open **Settings -> Security**, and re-check the issuer URL and the
 redirect URI registered at the provider — those two are the usual culprits.
 

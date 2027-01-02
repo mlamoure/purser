@@ -5,16 +5,17 @@ only read."""
 
 import uuid
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date as date_type
 from datetime import timedelta
 from decimal import Decimal
+from enum import IntEnum
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import clock, matching
+from purser import amount_choice, clock, matching, schedule_timing
 from purser import ledger as ledger_service
 from purser import schedules as schedules_service
 from purser import suggestions as suggestions_service
@@ -47,6 +48,39 @@ def _words(row: Transaction, *, payee: bool = True) -> BankWords:
         payee=row.payee.name if payee and row.payee is not None else None,
         description=row.description or None,
     )
+
+
+class SearchPayeeAgreement(IntEnum):
+    NONE = 0
+    PARTIAL = 1
+    FULL = 2
+
+
+def search_payee_agreement(
+    rule: core_matching.PayeeRule | None,
+    payee: str | None,
+    side: core_matching.TransferSide | None,
+    row: Transaction,
+    *,
+    linked: bool | None,
+) -> SearchPayeeAgreement:
+    """Payee agreement for Find transaction. The schedule's bank text rule
+    gives full agreement. A distinctive part is the first normalized word
+    of both payee names, if it is the same word and consists of at least five
+    letters. That partial agreement affects order only."""
+    words = _words(row)
+    if core_criteria.bank_text_agrees(
+        rule, payee, side, row_payee=words.payee, description=words.description, linked=linked
+    ):
+        return SearchPayeeAgreement.FULL
+    first_word = core.normalize_payee(payee or "").partition(" ")[0]
+    if (
+        len(first_word) >= 5
+        and first_word.isalpha()
+        and first_word == core.normalize_payee(words.payee or "").partition(" ")[0]
+    ):
+        return SearchPayeeAgreement.PARTIAL
+    return SearchPayeeAgreement.NONE
 
 
 def bank_words(
@@ -206,65 +240,125 @@ class Form:
     payment_amount: str | None = None
     later_estimate: str | None = None
     later_window: int | None = None
+    # The amount as a person chooses it, in place of the settings above.
+    choice: amount_choice.Request | None = None
+    statement_close_day: int | None = None
+    statement_close_day_set: bool = False
     amount_match: str | None = None
     within_amount: Decimal | None = None
     within_percent: Decimal | None = None
     match_days: int | None = None
+    timing_varies: bool = False
     payee_match: str = "automatic"
     payee_match_texts: Sequence[core_matching.BankText] = ()
     schedule_id: uuid.UUID | None = None
 
 
+@dataclass(frozen=True)
+class Resolved:
+    """A form's accounts, repeat rule and first date, checked as a save would."""
+
+    account: Account
+    other: Account | None
+    saved: Schedule | None
+    rrule: str
+    dtstart: date_type
+
+    @property
+    def close_day(self) -> int | None:
+        return self.other.statement_close_day if self.other is not None else None
+
+
+def resolve(session: Session, form: Form) -> Resolved:
+    account = ledger_service.resolve_account(session, form.account)
+    if account.is_virtual:
+        raise LedgerError("schedules attach to real accounts")
+    saved = (
+        schedules_service.get_schedule(session, form.schedule_id)
+        if form.schedule_id is not None
+        else None
+    )
+    refuse_out_of_range(form.dtstart, "dtstart")
+    refuse_out_of_range(form.ends_on, "ends_on")
+    if form.once and form.dtstart is None:
+        raise LedgerError("once=true needs dtstart, the day it happens")
+    dtstart = form.dtstart or clock.ledger_today()
+    rrule = schedules_service._cadence_rule(
+        form.rrule,
+        once=form.once,
+        ends_on=form.ends_on,
+        ends_on_set=form.ends_on is not None,
+        dtstart=dtstart,
+    )
+    if rrule is None:
+        raise LedgerError("send rrule, or once=true for a one-time schedule")
+    schedules_service._validate_rule(rrule, dtstart)
+    other = schedules_service._resolve_counterparty(session, account, form.counterparty_account)
+    return Resolved(account, other, saved, rrule, dtstart)
+
+
+def close_day_of(form: Form, at: Resolved) -> int | None:
+    """The card's closing day as the form would save it."""
+    return form.statement_close_day if form.statement_close_day_set else at.close_day
+
+
+def unsaved(form: Form, at: Resolved) -> Schedule:
+    """The schedule the form would save, never added to the session: the
+    estimator reads a schedule's fields and its matched history, which it
+    finds by id. Raises ``AmountMissing`` while a needed amount is not typed."""
+    saved = amount_choice.Settings.of(at.saved) if at.saved is not None else None
+    if form.choice is not None:
+        settings = amount_choice.edited(saved, form.choice, kind=amount_choice.kind_of(at.other))
+        if form.choice == amount_choice.Request() and form.amount is not None:
+            settings = replace(settings, amount=form.amount)  # alone, it is stored as sent
+    else:
+        if form.amount is None and (
+            form.amount_type == "fixed"
+            or form.payment_amount == amount_choice.OLD_PAYMENT_FIXED
+            or form.later_estimate == core_cycles.LATER_FIXED
+        ):
+            raise amount_choice.AmountMissing("a fixed amount needs an amount")
+        settings = schedules_service.settings_by_old_names(
+            counterparty=at.other,
+            close_day=close_day_of(form, at),
+            saved=saved,
+            amount_type=form.amount_type,
+            amount=form.amount,
+            estimate_basis=form.estimate_basis,
+            payment_amount=form.payment_amount,
+            later_estimate=form.later_estimate,
+            later_window=form.later_window,
+        )
+    schedule = Schedule(
+        id=form.schedule_id or uuid.uuid4(),
+        account_id=at.account.id,
+        counterparty_account_id=at.other.id if at.other is not None else None,
+        rrule=at.rrule,
+        dtstart=at.dtstart,
+        timing_varies=form.timing_varies,
+    )
+    settings.put(schedule)
+    return schedule
+
+
 def _expected(
-    session: Session,
-    form: Form,
-    account: Account,
-    counterparty: Account | None,
-    rrule: str,
-    dtstart: date_type,
+    session: Session, form: Form, at: Resolved
 ) -> tuple[schedules_service.ScheduleEstimate | None, str]:
     """What the form's next occurrence would be, by the estimator the
     schedule uses, and its amount option. None while there is no amount to
     compare: none typed, or an estimate with no history and no fallback."""
-    fixed_modes = (form.payment_amount, form.later_estimate)
-    if form.amount is None and (
-        form.amount_type == "fixed" or core_cycles.PAYMENT_FIXED in fixed_modes
-    ):
-        kind = schedules_service.default_amount_match(form.amount_type, form.payment_amount)
+    try:
+        schedule = unsaved(form, at)
+    except amount_choice.AmountMissing:
+        if form.choice is None:
+            kind = schedules_service.default_amount_match(form.amount_type, form.payment_amount)
+        else:
+            typed = form.choice.estimate_from is not None
+            kind = schedules_service.DEFAULT_AMOUNT_MATCH["estimated" if typed else "fixed"]
         return None, form.amount_match or kind
-    basis = schedules_service._validate_amount_fields(
-        amount_type=form.amount_type,
-        amount=form.amount,
-        estimate_basis=form.estimate_basis,
-        has_counterparty=counterparty is not None,
-    )
-    cycle = schedules_service._validate_cycle_fields(
-        counterparty=counterparty,
-        payment_amount=form.payment_amount,
-        later_estimate=form.later_estimate,
-        later_window=form.later_window,
-        amount=form.amount,
-    )
-    if cycle.payment_amount is None and form.schedule_id is None:
-        cycle = schedules_service._default_cycle_fields(counterparty, form.amount_type)
-    # Never added to the session: the estimator reads a schedule's fields and
-    # its matched history, which it finds by id.
-    unsaved = Schedule(
-        id=form.schedule_id or uuid.uuid4(),
-        account_id=account.id,
-        counterparty_account_id=counterparty.id if counterparty is not None else None,
-        rrule=rrule,
-        dtstart=dtstart,
-        amount_type=form.amount_type,
-        amount=form.amount,
-        estimate_basis=basis,
-        payment_amount=cycle.payment_amount,
-        later_estimate=cycle.later_estimate,
-        later_window=cycle.later_window,
-    )
-    estimate = schedules_service.schedule_estimate(session, unsaved)
+    estimate = schedules_service.schedule_estimate(session, schedule, close_day_of(form, at))
     option = form.amount_match or schedules_service.default_amount_match(
-        form.amount_type, cycle.payment_amount
+        schedule.amount_type, schedule.payment_amount
     )
     return (estimate if estimate.amount != 0 else None), option
 
@@ -340,37 +434,49 @@ def preview(session: Session, form: Form) -> dict[str, Any]:
     criteria. A transaction is compared with the due date nearest to it, on
     the rule as if it had always run (``core.forecasting.pattern_dates``), and with
     the one amount the next occurrence would have."""
-    account = ledger_service.resolve_account(session, form.account)
-    if account.is_virtual:
-        raise LedgerError("schedules attach to real accounts")
-    if form.schedule_id is not None:
-        schedules_service.get_schedule(session, form.schedule_id)
-    refuse_out_of_range(form.dtstart, "dtstart")
-    refuse_out_of_range(form.ends_on, "ends_on")
-    if form.once and form.dtstart is None:
-        raise LedgerError("once=true needs dtstart, the day it happens")
+    at = resolve(session, form)
+    account, other, saved, rrule, dtstart = at.account, at.other, at.saved, at.rrule, at.dtstart
+    if saved is not None:
+        payee = schedules_service.original_payee_input(saved.payee, form.payee)
+        if payee != form.payee:
+            form = replace(form, payee=payee)
     today = clock.ledger_today()
-    dtstart = form.dtstart or today
-    rrule = schedules_service._cadence_rule(
-        form.rrule,
-        once=form.once,
-        ends_on=form.ends_on,
-        ends_on_set=form.ends_on is not None,
-        dtstart=dtstart,
-    )
-    if rrule is None:
-        raise LedgerError("send rrule, or once=true for a one-time schedule")
-    schedules_service._validate_rule(rrule, dtstart)
-    other = schedules_service._resolve_counterparty(session, account, form.counterparty_account)
-    estimate, option = _expected(session, form, account, other, rrule, dtstart)
+    estimate, option = _expected(session, form, at)
     wanted = _criteria(form, option, other)
     expected = estimate.amount if estimate is not None else None
 
     since = today - timedelta(days=PREVIEW_DAYS)
-    margin = timedelta(days=schedules_service.MATCH_DAYS_MAX)
+    margin = timedelta(
+        days=schedule_timing.MAX_DAYS if form.timing_varies else schedules_service.MATCH_DAYS_MAX
+    )
     slots = core_forecasting.pattern_dates(
         rrule, dtstart=dtstart, start=since - margin, end=today + margin
     )
+    timing_window = None
+    windows: dict[date_type, schedule_timing.Window] = {}
+    if form.timing_varies:
+        history_since = since - margin * 3
+        timeline = (
+            schedule_timing.load(
+                session,
+                [Schedule(id=saved.id, rrule=rrule, dtstart=dtstart)],
+                history_since=history_since,
+            )[saved.id]
+            if saved is not None
+            else schedule_timing.Timeline(rrule, dtstart, {}, {})
+        )
+        effective = timeline.dates(history_since, today + margin * 3)
+        # Keep the historical comparison for a draft beginning after the bank rows.
+        effective.update({slot: slot for slot in slots if slot < dtstart})
+        slots = sorted(set(effective.values()))
+        windows = {due: schedule_timing.window(rrule, due, slots) for due in slots}
+        next_due = (
+            saved.next_due
+            if saved is not None and saved.rrule == rrule and saved.dtstart == dtstart
+            else timeline.next_free(today)
+        )
+        if next_due is not None:
+            timing_window = timeline.for_date(next_due)
     rows, sent = _recent(session, account, since)
     texts = bank_words(session, rows, sent)
     judged: list[tuple[dict[str, Any], core_matching.Agreement]] = []
@@ -381,7 +487,14 @@ def preview(session: Session, form: Form) -> dict[str, Any]:
         linked = None
         if other is not None and len(legs := matching._real_legs(row)) > 1:
             linked = other.id in {p.account_id for p in legs}
-        due = min(slots, key=lambda slot: (abs((slot - row.date).days), slot), default=None)
+        due = min(
+            slots,
+            key=lambda slot: (
+                abs((slot - row.date).days),
+                slot.toordinal() if not windows else -slot.toordinal(),
+            ),
+            default=None,
+        )
         verdicts = [
             (
                 words,
@@ -389,6 +502,7 @@ def preview(session: Session, form: Form) -> dict[str, Any]:
                     wanted,
                     expected_amount=expected,
                     due=due,
+                    date_agrees=windows[due].includes(row.date) if due in windows else None,
                     row=core_criteria.BankRow(
                         words.payee, words.description, Decimal(leg.amount), row.date, linked
                     ),
@@ -421,6 +535,7 @@ def preview(session: Session, form: Form) -> dict[str, Any]:
     )
     span = core_criteria.amount_range(wanted.amount, expected) if expected is not None else None
     return {
+        "timing_window": asdict(timing_window) if timing_window is not None else None,
         "rows": [judged[i][0] for i in sorted(order[:PREVIEW_ROWS])],
         "scanned": len(judged),
         "matched": sum(agreement.matches for _, agreement in judged),

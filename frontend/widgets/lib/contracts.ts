@@ -3,18 +3,9 @@
  * against those TypedDicts, so these stay honest by construction).
  * Amounts are decimal strings end-to-end. */
 
-/** An estimated amount's band (#247): low/high in the account's sign. */
-export interface ForecastRange {
-  low: string;
-  high: string;
-}
-
 export interface ForecastLow {
   date: string;
   balance: string;
-  /** Present when an estimated event has a band (decision 85): the
-   * pessimistic low (on low_date) and the optimistic low. */
-  range?: ForecastRange & { low_date: string };
 }
 
 /** A schedule event's certainty (#512): flags present only when true. */
@@ -38,8 +29,6 @@ export interface ForecastEvent {
   overdue?: boolean;
   /** Only for an amount someone supplied (decision 80). */
   basis?: "statement" | "override";
-  /** An estimated amount's band (decision 85). */
-  range?: ForecastRange;
 }
 
 /** What the line is made of (#235): zero active schedules = flat by construction. */
@@ -84,10 +73,6 @@ export interface ForecastResult {
 export interface ForecastDailyDay {
   date: string;
   balance: string;
-  /** The pessimistic / optimistic balances — present only when the forecast
-   * has a band (decision 85). */
-  low?: string;
-  high?: string;
   events: {
     name: string;
     amount: string;
@@ -95,7 +80,6 @@ export interface ForecastDailyDay {
     projected?: boolean;
     overdue?: boolean;
     basis?: string | null;
-    range?: ForecastRange | null;
   }[];
 }
 
@@ -200,8 +184,10 @@ interface SpendingAccountFilters {
 
 export interface SpendingClassicResult {
   group_by: string;
-  filter: SpendingAccountFilters & { start: string | null; end: string | null; category: string | null };
+  filter: SpendingAccountFilters & { start: string | null; end: string | null; category: string | null; tag?: string };
   grand_total: string | null;
+  /** What no tag covers; grouped by tag only (#1728). */
+  no_tag?: { total: string; share_pct: number | null };
   truncated: boolean;
   rows: { key: string; total: string | null; share_pct: number | null; transactions: number }[];
 }

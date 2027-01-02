@@ -81,7 +81,7 @@ export default function Tokens() {
   const network = useQuery({ ...networkQuery, enabled: isAdmin });
   const mcpUrl = network.data?.mcp_url;
   const [name, setName] = useState("");
-  // The recommended default for agents (DESIGN §9): read + write.
+  // Read + write unless the person changes it (DESIGN §9.1).
   const [scopes, setScopes] = useState<string[]>(["read", "write"]);
   const [expiry, setExpiry] = useState<string>("never");
   const [showExpired, setShowExpired] = useState(false);
@@ -160,12 +160,14 @@ export default function Tokens() {
         <Card>
           <CardTitle>Create an API token</CardTitle>
           <p className="mb-4 text-sm text-muted-foreground">
-            For agents, the recommended scopes are <b>read + write</b>: your agent
-            acts for you. Every write it makes is attributed to its token in the
-            audit log and can be reversed, and when it acts on its own idea it
-            proposes instead, so you decide. A token with the admin scope can create
-            other tokens, so give admin only to something you trust with
-            everything.
+            A <b>read</b> token lets your agent see your finances and answer
+            requests from the Purser app. A <b>read + write</b> token, which Purser
+            creates unless you change it, also lets it make changes: every one is
+            attributed to its token in the audit log and can be reversed, and when
+            your agent acts on its own idea it proposes instead, so you decide. A
+            token with the admin scope can create other tokens, so give admin only
+            to something you trust with everything. Which scopes you give is your
+            choice.
           </p>
           <p className="mb-4 text-sm text-muted-foreground">
             Documentation:{" "}

@@ -151,6 +151,7 @@ class Entry:
     # Settled the old way (decision 118: bank rows voided into the split), with
     # a kept merge beside it or none: settled, never waiting or matchable.
     legacy: bool = False
+    backing_ids: tuple[uuid.UUID, ...] = ()
 
     @property
     def date(self) -> date:
@@ -326,6 +327,10 @@ class PageReads:
             found = self._coverage[account.id] = coverage(self.session, account)
         return found
 
+    def prefetch_coverages(self, accounts: Collection[Account]) -> None:
+        unread = [account for account in accounts if account.id not in self._coverage]
+        self._coverage.update(coverages(self.session, unread))
+
 
 def split_entries(session: Session, head: Transaction) -> list[Entry]:
     """The ``[Account]`` lines of split ``head`` as entries, in line order."""
@@ -343,23 +348,36 @@ def split_entries_many(session: Session, heads: list[Transaction]) -> dict[uuid.
         return out
     roots = bank_lineage.correction_roots(session, [head.id for head in split_heads])
     lines_of = splits.describe_lines_many(session, split_heads)
+    account_ids = {
+        line["account_id"]
+        for lines in lines_of.values()
+        for line in lines
+        if line["kind"] == "account"
+    }
+    accounts = (
+        {
+            account.id: account
+            for account in session.scalars(select(Account).where(id_in(Account.id, account_ids)))
+        }
+        if account_ids
+        else {}
+    )
     for head in split_heads:
         for index, line in enumerate(lines_of[head.id]):
             if line["kind"] != "account":
                 continue
-            account = session.get(Account, uuid.UUID(str(line["account_id"])))
-            assert account is not None
             out[head.id].append(
                 Entry(
                     head=head,
                     root=roots[head.id],
                     index=index,
-                    account=account,
+                    account=accounts[line["account_id"]],
                     amount=core.quantize(line["amount"]),
                     memo=line["memo"],
                     merge_id=line.get("merge_id"),
                     merge_kind=line.get("merge_kind"),
                     legacy=bool(line.get("legacy_backing_ids")),
+                    backing_ids=tuple(line["backing_ids"]),
                 )
             )
     return out
@@ -416,6 +434,7 @@ def open_entries(
     *,
     account_ids: list[uuid.UUID] | None = None,
     since: date | None = None,
+    through: date | None = None,
     user_only: bool = False,
 ) -> list[Entry]:
     """Every split entry still on its account (not settled), kept or not,
@@ -438,6 +457,8 @@ def open_entries(
         query = query.where(Posting.account_id.in_(account_ids))
     if since is not None:
         query = query.where(func.coalesce(Transaction.split_line_date, Transaction.date) >= since)
+    if through is not None:
+        query = query.where(func.coalesce(Transaction.split_line_date, Transaction.date) <= through)
     if user_only:
         query = query.where(_written_split_clause(Transaction))
     heads = _load(session, session.execute(query).scalars())
@@ -809,12 +830,18 @@ def record_rows_many(
     correction chains), in position order; a row a purge removed is absent. A
     pending record the bank dropped is the void pending until the carry
     decides."""
-    if len(merges) > 1:  # one read of their rows, not one per merge
-        ids = [m.id for m in merges]
-        session.scalars(
-            select(Merge).options(selectinload(Merge.rows)).where(Merge.id.in_(ids))
-        ).all()
-    roots = {m.id: [r.row_root for r in m.rows if r.row_root is not None] for m in merges}
+    roots: dict[uuid.UUID, list[uuid.UUID]] = {merge.id: [] for merge in merges}
+    if not roots:
+        return {}
+    # Read the roots directly so the page's query count is the same for one
+    # match or several, regardless of whether another reader loaded Merge.rows.
+    for merge_id, root in session.execute(
+        select(MergeRow.merge_id, MergeRow.row_root)
+        .where(id_in(MergeRow.merge_id, roots), MergeRow.row_root.is_not(None))
+        .order_by(MergeRow.position)
+    ):
+        assert root is not None
+        roots[merge_id].append(root)
     current = correction_heads(session, [root for found in roots.values() for root in found])
     rows = {t.id: t for t in _load(session, set(current.values()))}
     return {
@@ -963,6 +990,20 @@ def row_refusal(session: Session, row: Transaction, account: Account) -> str | N
         return "was corrected; name its replacement"
     if voids.voided_refusal(session, row) is not None:
         return "is voided"
+    refusal = _bank_row_shape_refusal(row, account)
+    if refusal is not None:
+        return refusal
+    if not matching.bank_line_ids(session, [row]):
+        return (
+            "is not a bank transaction: a match takes transactions the bank (or an import) "
+            "delivered"
+        )
+    if matching.rows_holding_a_match(session, [row]):
+        return "has a match with a scheduled transaction; unmatch it first"
+    return None
+
+
+def _bank_row_shape_refusal(row: Transaction, account: Account) -> str | None:
     if row.split_account_id is not None:
         return "is a split; a match takes single bank transactions"
     real = [p for p in row.postings if not p.account.is_virtual]
@@ -977,13 +1018,6 @@ def row_refusal(session: Session, row: Transaction, account: Account) -> str | N
         return "moves with a securities trade or an asset's value"
     if core.quantize(Decimal(real[0].amount)) == 0:
         return "is zero"
-    if not matching.bank_line_ids(session, [row]):
-        return (
-            "is not a bank transaction: a match takes transactions the bank (or an import) "
-            "delivered"
-        )
-    if matching.rows_holding_a_match(session, [row]):
-        return "has a match with a scheduled transaction; unmatch it first"
     return None
 
 
@@ -1029,6 +1063,7 @@ def _repoint_split(
                 amount=core.quantize(Decimal(found.amount)),
                 currency=found.currency.strip(),
                 memo=found.memo,
+                tags=tuple(link.tag_id for link in found.tag_links),
             )
         )
     for p in postings:
@@ -1041,6 +1076,7 @@ def _repoint_split(
                 currency=p.currency.strip(),
                 memo=p.memo,
                 takes_difference=p.takes_difference,
+                tags=tuple(link.tag_id for link in p.tag_links),
             )
         )
     if head.status == core.Status.POSTED.value:
@@ -2041,31 +2077,54 @@ def unconfirmed_rows(session: Session, account: Account, since: date) -> list[Tr
     """The account's bank rows that could still settle a split entry: live
     single bank rows dated on or after ``since`` that no merge, match,
     transfer or void holds (``row_refusal``)."""
+    return unconfirmed_rows_many(session, [(account, since, date.max)]).get(account.id, [])
+
+
+def unconfirmed_rows_many(
+    session: Session, windows: list[tuple[Account, date, date]]
+) -> dict[uuid.UUID, list[Transaction]]:
+    if not windows:
+        return {}
+    accounts = {account.id: account for account, _, _ in windows}
     candidates = _load(
         session,
         session.execute(
             select(Transaction.id)
             .join(Posting, Posting.transaction_id == Transaction.id)
             .where(
-                Posting.account_id == account.id,
+                or_(
+                    *[
+                        and_(
+                            Posting.account_id == account.id, Transaction.date.between(first, last)
+                        )
+                        for account, first, last in windows
+                    ]
+                ),
                 Transaction.status.in_(matching.MATCHABLE_STATUSES),
                 Transaction.superseded_by.is_(None),
                 Transaction.split_account_id.is_(None),
-                Transaction.date >= since,
                 bank_lineage.chain_head_clause(),
                 ~voids.voided_clause(),
             )
             .distinct()
         ).scalars(),
     )
-    from purser import transfers
-
-    out = []
+    eligible = []
     for row in candidates:
-        if transfers.is_transfer(row):
-            continue
-        if row_refusal(session, row, account) is None:
-            out.append(row)
+        real = next((p for p in row.postings if not p.account.is_virtual), None)
+        if (
+            real is not None
+            and real.account_id in accounts
+            and _bank_row_shape_refusal(row, accounts[real.account_id]) is None
+        ):
+            eligible.append((real.account_id, row))
+    possible = [row for _, row in eligible]
+    bank = matching.bank_line_ids(session, possible)
+    matched = matching.rows_holding_a_match(session, possible)
+    out: dict[uuid.UUID, list[Transaction]] = defaultdict(list)
+    for account_id, row in eligible:
+        if row.id in bank and row.id not in matched:
+            out[account_id].append(row)
     return out
 
 

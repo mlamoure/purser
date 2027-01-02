@@ -2,7 +2,7 @@ import { screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { meQuery } from "../../lib/me";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
-import { networkOut } from "../../test/fixtures";
+import { sessionOut, networkOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import Tokens from "./Tokens";
 
@@ -43,9 +43,9 @@ function renderTokens(admin = true) {
   // An admin's API tab names the address agents connect to (#874).
   if (admin) mockApi({ "GET /config/network": ok(networkOut()) });
   const view = renderWithProviders(<Tokens />);
-  const session: Record<string, unknown> = {
+  const session = sessionOut({
     scopes: admin ? ["read", "write", "admin"] : ["read", "write"],
-  };
+  });
   view.queryClient.setQueryData(meQuery.queryKey, session);
   return view;
 }
@@ -53,14 +53,18 @@ function renderTokens(admin = true) {
 afterEach(() => vi.restoreAllMocks());
 
 describe("Tokens: create", () => {
-  it("says an admin token can create other tokens", async () => {
+  it("says what each scope allows and leaves the choice to the person", async () => {
     mockApi({ "GET /tokens": ok([]) });
     const { container } = renderTokens();
     await screen.findByText("No API tokens yet.");
     const text = container.textContent?.replace(/\s+/g, " ");
     expect(text).toContain(
-      "A token with the admin scope can create other tokens, so give admin only to something you trust with everything.",
+      "A read token lets your agent see your finances and answer requests from the Purser app. A read + write token, which Purser creates unless you change it, also lets it make changes:",
     );
+    expect(text).toContain(
+      "A token with the admin scope can create other tokens, so give admin only to something you trust with everything. Which scopes you give is your choice.",
+    );
+    expect(text).not.toMatch(/recommend/i);
     expect(text).not.toMatch(/can never create|only the purser ui/i);
   });
 

@@ -852,6 +852,7 @@ def _force_cash_calls() -> list[tuple[str, dict[str, Any]]]:
 def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
     period = today().strftime("%Y-%m")
     return [
+        ("find_payees", {"q": PAYEES[0]}),
         ("describe", {}),
         ("list_accounts", {}),
         ("loan_payoff", {"account": "liabilities.example_loan", "extra": "23.45"}),
@@ -859,6 +860,8 @@ def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         ("search_transactions", {"account": "assets.checking"}),
         ("get_transaction", {"transaction_id": seeded["tx_ids"][0]}),
         ("list_schedules", {}),
+        ("get_schedule_history", {"schedule_id": seeded["schedules"][0]}),
+        ("preview_schedule_payments", {"schedule_id": seeded["schedules"][0]}),
         ("get_schedule_occurrence", {"transaction_id": seeded["instance"]}),
         ("list_unmatched", {}),
         # The bank rows that could settle the late bill (#1188): their
@@ -867,6 +870,7 @@ def _read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
         ("list_unmatched", {"direction": "posted"}),
         ("spending_summary", {}),
         ("spending_summary", {"group_by": "payee"}),
+        ("spending_summary", {"group_by": "tag", "period": "this-year", "baseline": "last_year"}),
         ("spending_summary", {"group_by": "payee", "period": period, "baseline": "avg_3mo"}),
         ("net_worth", {}),
         ("net_worth", {"period": "90d"}),
@@ -933,7 +937,22 @@ def _write_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
                 },
             },
         ),
-        ("override_instance", {"transaction_id": seeded["instance"], "amount": "-19.37"}),
+        (
+            "override_instance",
+            {
+                "transaction_id": seeded["instance"],
+                "amount": "-19.37",
+                "note": f"{DESCRIPTIONS[0]} {PAYEES[0]} {SCHEDULE_AMOUNTS[0]}",
+            },
+        ),
+        (
+            "reschedule_expected",
+            {
+                "transaction_id": seeded["instance"],
+                "date": (today() + timedelta(days=45)).isoformat(),
+                "note": f"{DESCRIPTIONS[1]} {PAYEES[0]} {SCHEDULE_AMOUNTS[0]}",
+            },
+        ),
         ("reset_instance", {"transaction_id": seeded["instance"]}),
         # The instance's history (#981): an amount edit and its reset.
         ("get_transaction_history", {"transaction_id": seeded["instance"]}),
@@ -1199,6 +1218,14 @@ def assert_history_withheld(history: dict[str, Any], fields: list[str]) -> None:
         assert HISTORY_TEXTS[2] in details and HISTORY_TEXTS[1] in details, details
 
 
+CORRECTED_PAYEE = "Zephyrine Bakehouse"
+
+
+def payee_display_edit(client: TestClient) -> dict[str, str]:
+    [payee] = client.get("/payees/manage", params={"q": PAYEES[0]}).json()
+    return {"payee_id": payee["id"], "expected": PAYEES[0], "payee": CORRECTED_PAYEE}
+
+
 class TestCanary:
     def test_no_tool_discloses_a_withheld_field(
         self,
@@ -1231,6 +1258,7 @@ class TestCanary:
                 ("list_agent_requests", {}),
                 ("claim_agent_request", {"id": request_id}),
                 ("agent_request_changes", {"id": request_id}),
+                ("correct_payee_display_name", payee_display_edit(admin_client)),
             ]
         )
         emitting = {name for name, emits in EMITS.items() if emits.fields()}
@@ -1242,10 +1270,15 @@ class TestCanary:
         assert not failed, "\n".join(f"{tool}: {text}" for tool, text in failed)
         _assert_clean(
             answers,
-            extra_texts=(*PLAID_TEXTS, *PLAID_IDS),
+            extra_texts=(*PLAID_TEXTS, *PLAID_IDS, CORRECTED_PAYEE),
             extra_amounts=tuple(PLAID_AMOUNTS),
         )
         _assert_plaid_reached(answers, plaid_history)
+        marked = next(a["structured"] for a in answers if a["tool"] == "mark_cleared")
+        marked_sides = marked["transfer_clearing"]["sides"]
+        assert any(side["cleared_by"] == "marked" for side in marked_sides), marked
+        assert all(side.get("amount") is None for side in marked_sides), marked
+        assert "amount" in marked["withheld"], marked
         # Control: without withhold the same Plaid reads carry the rows' text
         # and amounts, so the clean answers above withheld them.
         full = "\n".join(
@@ -2620,6 +2653,7 @@ def _merge_calls(c: TestClient, engine: Any) -> list[tuple[str, dict[str, Any]]]
             {"entries": [{"transaction_id": entries[0]}], "row_ids": [rows[0]], "dry_run": True},
         ),
         ("keep_split_entries", {"entries": [{"transaction_id": entries[0]}], "dry_run": True}),
+        ("mark_cleared", {"transaction_id": entries[0], "account": "liabilities.card"}),
         ("unmerge", {"merge_id": merge_id, "dry_run": True}),
         ("get_transaction", {"transaction_id": record["transaction_id"]}),
         # A link's rule (decision 241): its sentence names the payee.

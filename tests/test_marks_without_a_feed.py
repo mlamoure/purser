@@ -508,7 +508,7 @@ def _snapshot_status(client: TestClient, account_id: uuid.UUID) -> str:
     return str(_ok(client.get(f"/accounts/{account_id}"))["bank_snapshot"]["status"])
 
 
-@pytest.mark.parametrize("how", ["remove", "remap"])
+@pytest.mark.parametrize("how", ["remove", "disconnect"])
 def test_an_account_that_loses_its_feed_keeps_what_was_cleared(
     connected: Connected, admin_client: TestClient, monkeypatch: pytest.MonkeyPatch, how: str
 ) -> None:
@@ -535,15 +535,8 @@ def test_an_account_that_loses_its_feed_keeps_what_was_cleared(
                 facts={},
             )
     else:
-        other = _account(admin_client, "assets.other")
         with db.get_sessionmaker().begin() as session:
-            feed_service.map_account(
-                session,
-                connection_id=connection_id,
-                external_id="BANK-PRIVATE-123456789",
-                account_id=other,
-                actor_token_id=None,
-            )
+            feed_service.disconnect_account(session, account_id, actor_token_id=None)
     assert _snapshot_status(admin_client, account_id) == "not_connected"
     (unmapped,) = _actions("account.unmap")
     assert unmapped.before_after["after"]["marked_cleared"] == [before_feed]

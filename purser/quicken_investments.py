@@ -3369,6 +3369,16 @@ def merge_new_transactions(result: dict[str, Any], half: dict[str, Any] | None) 
     result["new_transactions"] = result.get("new_transactions", 0) + added
 
 
+def merge_warnings(result: dict[str, Any], half: dict[str, Any] | None) -> None:
+    """In a one-request answer, a ``category_map`` name no register row has can
+    be one of the investment cash rows': the register half's
+    ``category_map_unmatched`` says nothing then."""
+    if half is not None:
+        result["warnings"] = [
+            warning for warning in result["warnings"] if warning["code"] != "category_map_unmatched"
+        ]
+
+
 def merge_override_report(result: dict[str, Any], half: dict[str, Any] | None) -> None:
     """In a one-request answer, an override that decided an investment cash
     row is not one that matched nothing (#894): take it off the register

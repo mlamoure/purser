@@ -45,7 +45,7 @@ Bank sync, a register you can reconcile, bills and paychecks, budgets, cash-flow
 
 ### Connects to your own AI
 
-Purser provides easy connectors to wire it up to your personal AI agent: a command or a few lines of configuration for Claude Code, Codex, Gemini CLI or OpenClaw. Ask about your finances, or have your agent keep them up to date.
+Connect Claude Code, Codex, Gemini CLI or OpenClaw with a command or a few lines of configuration. Use [Purser’s built-in skills](#agent-skills) to review the week, match purchases to receipts or plan for upcoming bills.
 
 </Block>
 
@@ -75,7 +75,7 @@ Purser sits between your banks and your agent, on hardware you own. The agent ta
 
 <Block kind="diagram">
 
-<Shot src="architecture.svg" ratio="960 / 408" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call that reads or changes your finances is logged. The Purser apps reach it with your sign-in: the web app in any browser, Purser for Linux and Purser for Mac, which is in beta, with apps for Windows, iPhone and iPad coming soon. Your AI agent, such as OpenClaw, Claude, OpenAI Codex or Meta Muse, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon." />
+<Shot src="architecture.svg" ratio="960 / 408" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call that reads or changes your finances is logged. The Purser apps reach it with your sign-in: the web app in any browser, Purser for Linux and Purser for Mac, with apps for Windows, iPhone and iPad coming soon. Your AI agent, such as OpenClaw, Claude, OpenAI Codex or Meta Muse, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon." />
 
 </Block>
 
@@ -123,41 +123,181 @@ Every agent call that reads or changes your finances is recorded, with what the 
 
 </Section>
 
-<Section kind="agent" band="night">
-
-<Block kind="split">
-
-<Block kind="split-text">
+<Section kind="agent" band="night" id="agent-skills">
 
 <Block kind="eyebrow">
 
-Ask in plain language
+AI agent skills
 
 </Block>
 
-## Questions you used to need a spreadsheet for.
+## What your agent can do with Purser.
 
-Connect the agent you already use: Claude Code, Claude Desktop, Codex, Gemini CLI, OpenClaw, [Meta Muse](./how-to/connect-muse/) or any client that speaks MCP or REST. Ask from your agent, or from inside Purser about whatever is on screen.
+Purser’s built-in skills guide your agent through everyday tasks. See how a conversation can unfold with sample data.
 
-<Block kind="asks">
+<Tour label="Agent skills">
 
-- “How much did we spend on groceries last month, against the month before?”
-- “Which bills haven't come in yet?”
-- “Am I on budget this month, counting the bills still to come?”
-- “Here's my card statement email. Set the payment to the statement balance.”
-- “Build me a monthly budget from last year's spending.”
+<Conversation id="orders-and-receipts" label="Amazon">
+
+<Block kind="tour-text">
+
+### Categorize your Amazon purchases
+
+Your bank says “Amazon” for everything from dog food to a desk lamp. Your agent can read the orders in a browser after you sign in and sort the charges by what you bought. Purser never gets your password.
+
+[See how to categorize Amazon purchases](./how-to/amazon-orders/)
+
+</Block>
+
+<Block kind="chat-thread">
+
+**You** Can you categorize all my Amazon purchases from last year? I’ve signed in. Check both cards.
+
+**Your agent** I matched 110 of 120 posted transactions. One order shipped in two parts, so I matched each charge separately. Could another Amazon login explain the rest?
+
+**You** Yes. I’ve switched accounts. Check this one too, and count redeemed points as income.
+
+**Your agent** That explains eight more. I’d split one $50 charge into $40 for pet food and $20 for household supplies, with $10 in rewards income. I left gift balance payments off the cards and traced the refunds back to their categories. Apply the **118 matches**?
+
+**You** Yes. Leave the other two alone.
+
+**Your agent** I verified all 118. Both card balances are unchanged. I still need receipts for a **$20 charge and a $30 charge**.
+
+</Block>
+
+</Conversation>
+
+<Conversation id="budgets" label="Budgets">
+
+<Block kind="tour-text">
+
+### Build a budget from your spending
+
+Start with the last few months of spending. Choose where to cut back and where to leave room before you save a budget.
+
+[Explore the budgets skill](./skills/budgets/)
+
+</Block>
+
+<Block kind="chat-thread">
+
+**You** Help me create a monthly budget. What have I been spending over the last six months?
+
+**Your agent** Over six full months you averaged **$500 on groceries, $200 on dining out and $100 on fuel** each month. I’d start with those amounts. Where would you like to spend less?
+
+**You** Cut dining out to $100 and give groceries another $50.
+
+**Your agent** That leaves $550 for groceries, $100 for dining out and $100 for fuel. That’s **$50 less per month** overall. Start tracking these targets next month?
+
+**You** Yes, make that my active budget.
+
+**Your agent** I saved it. Starting next month, you can track spending against **$750 a month** across those categories.
+
+</Block>
+
+</Conversation>
+
+<Conversation id="weekly-review" label="Weekly review">
+
+<Block kind="tour-text">
+
+### Catch up on the week
+
+See what changed since your last review and work through the decisions one at a time.
+
+[Explore the weekly review skill](./skills/weekly-review/)
+
+</Block>
+
+<Block kind="chat-thread">
+
+**You** What needs my attention this week?
+
+**Your agent** Your paycheck came in. The **$60 water bill** still looks overdue, but I found an $80 payment to the utility on Tuesday. Was that the same bill?
+
+**You** Yes, we used more water this month. What happens if you match it?
+
+**Your agent** The bill will show as paid at $80. Next month’s estimate stays at $60. Should I match it?
+
+**You** Yes, just this one.
+
+**Your agent** Matched. You have **no overdue bills** left. There’s also a new recurring charge we can look at when you’re ready.
+
+</Block>
+
+</Conversation>
+
+<Conversation id="bills-and-card-statements" label="Bills">
+
+<Block kind="tour-text">
+
+### Plan for the statement balance
+
+Use a statement email to update one payment in your forecast while keeping the recurring schedule intact.
+
+[Explore the bills and card statements skill](./skills/bills-and-card-statements/)
+
+</Block>
+
+<Block kind="chat-thread">
+
+**You** Here’s my card statement. Have I planned enough for Friday?
+
+**Your agent** Your forecast allows $200. The statement balance is **$250** and the minimum is $40. Which amount do you plan to pay?
+
+**You** The full balance. Will checking stay above $500?
+
+**Your agent** With the extra $50, your lowest projected balance this month is **$650**. Update Friday’s planned payment to $250?
+
+**You** Yes. Keep next month’s estimate as it is.
+
+**Your agent** Friday now shows $250 in your forecast. Next month still shows $200. No payment was sent.
+
+</Block>
+
+</Conversation>
+
+<Conversation id="brokerage-holdings" label="Investing">
+
+<Block kind="tour-text">
+
+### See what your investments earned
+
+Separate the money you put in from the gains or losses across your brokerage accounts.
+
+[Explore the brokerage holdings skill](./skills/brokerage-holdings/)
+
+</Block>
+
+<Block kind="chat-thread">
+
+**You** My portfolio grew by $1,000 last month. Was that all investment gain?
+
+**Your agent** Should I include your retirement account as well as your brokerage account?
+
+**You** Yes. I moved some money between them, too.
+
+**Your agent** I excluded that transfer because both accounts are in the total. You deposited **$800** from checking. That leaves **$200 in investment gains**.
+
+**You** How did each account do?
+
+**Your agent** The brokerage account gained $250 and the retirement account lost $50. Together they account for the **$200 gain**.
+
+</Block>
+
+</Conversation>
+
+</Tour>
+
+<Block kind="more">
+
+[Browse the built-in skills](./how-to/agent-skills/) · [Connect an agent](./how-to/connect-an-agent/)
 
 </Block>
 
 <Block kind="fine">
 
-Purser is not an AI and needs no AI subscription. Everything works from the web app without an agent. [Connect an agent](./how-to/connect-an-agent/)
-
-</Block>
-
-</Block>
-
-<Conversation />
+Purser runs no AI during these tasks and needs no AI subscription. Everything works without an agent. If you connect Claude Code, Claude Desktop, Codex, Gemini CLI, [OpenClaw](./how-to/connect-openclaw/), [Meta Muse](./how-to/connect-muse/) or another MCP or REST client, you can ask from your agent or [inside Purser](./how-to/agent-ui/).
 
 </Block>
 
@@ -188,7 +328,7 @@ Use it in the browser like any money app. Every screen below is also something y
 
 </TourPanel>
 
-<TourPanel id="accounts" label="Accounts" src="screenshots/account.png" alt="A synced checking account showing the Purser and online balances and a register with clearing marks">
+<TourPanel id="accounts" label="Accounts" src="screenshots/account.png" alt="A checking account with its balance chart and a Today line separating projected balances from recorded activity in the register">
 
 ### Accounts that agree with the bank
 
@@ -199,7 +339,7 @@ Use it in the browser like any money app. Every screen below is also something y
 
 </TourPanel>
 
-<TourPanel id="bills" label="Bills and cash flow" src="screenshots/needs-attention.png" alt="The Needs attention page with a late bill, a payment that differs from its schedule and a detected recurring charge">
+<TourPanel id="bills" label="Bills and cash flow" src="screenshots/needs-attention.png" alt="Needs attention shows a late bill, an unmatched entry, a reconciliation adjustment and a payment that differs from its schedule">
 
 ### Bills, paychecks and a forecast you can act on
 
@@ -364,9 +504,9 @@ A chart tested on every release alongside Docker Compose.
 
 <Block kind="app" logo="apple">
 
-**[Purser for Mac](./how-to/clients/#install-the-purser-for-mac-beta)**
+**[Purser for Mac](./how-to/clients/#install-purser-for-mac)**
 
-In beta · [Download](https://github.com/mlamoure/purser-desktop-mac/releases)
+[Download](https://github.com/mlamoure/purser-desktop-mac/releases)
 
 </Block>
 
@@ -418,7 +558,7 @@ Set up sync with SimpleFIN Bridge, or import QIF and CSV files.
 
 ### [Connect your agent](./how-to/connect-an-agent/)
 
-Create a token, add Purser to your client and give it Purser's skills.
+Create a token, add Purser to your client and [pick a skill to try](./how-to/agent-skills/).
 
 </Block>
 
@@ -454,6 +594,6 @@ MCP tools, REST API, configuration, command line and events.
 
 Purser is free for personal use under the PolyForm Noncommercial License 1.0.0.
 
-[Source on GitHub](https://github.com/mlamoure/purser) · [Discord](https://discord.gg/4YnFWRaSvq) · [Bugs and ideas](https://github.com/mlamoure/purser/issues) · [Security](https://github.com/mlamoure/purser/security)
+[Source on GitHub](https://github.com/mlamoure/purser) · [Discord](https://discord.gg/4YnFWRaSvq) · [Bugs and ideas](https://github.com/mlamoure/purser/issues) · [Security](https://github.com/mlamoure/purser/security) · [Support Purser](https://github.com/sponsors/mlamoure)
 
 </Section>

@@ -35,8 +35,9 @@ To record a payment yourself, enter it as a transfer or a split on the
 account that pays it, or with **Add transaction** on the loan. On a loan with
 a bank connection the payment counts at once and stays pending: some lenders
 send a transaction of their own for it, which then takes its place, and some send only
-the balance. Each
-sync brings the loan to the balance your lender reports, so a payment the
+the balance. This also applies when you or your agent ask to create a posted
+transaction on a connected loan or property. A future entry stays expected
+until its date. Each sync brings the loan to the balance your lender reports, so a payment the
 lender has booked is counted once.
 
 If a sync still brings the old balance, because the lender has not booked the

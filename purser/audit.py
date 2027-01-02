@@ -19,11 +19,12 @@ import binascii
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import Select, func, select, text
+from sqlalchemy import Select, func, insert, select, text
 from sqlalchemy.exc import TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
@@ -97,6 +98,7 @@ _ENTITY_SEGMENTS = {
     "positions": "position",
     "prices": "price",
     "schedules": "schedule",
+    "tags": "tag",
     "tokens": "api_token",
     "rules": "rule",
     "transactions": "transaction",
@@ -130,6 +132,61 @@ def record(
     after: dict[str, Any] | None = None,
 ) -> None:
     """Append a change row in the caller's transaction (atomic with the change)."""
+    from purser.agent_ui.live_changes import collect
+
+    with session.no_autoflush:
+        by = _actor_values(session, actor_token_id)
+        values = _change_values(session, by, action, entity_type, entity_id, before, after)
+    session.add(AuditLog(**values))
+    collect(session, values["id"])
+
+
+def record_many(
+    session: Session,
+    *,
+    actor_token_id: uuid.UUID | None,
+    action: str,
+    entity_type: str,
+    changes: Sequence[tuple[uuid.UUID, dict[str, Any], dict[str, Any]]],
+) -> None:
+    """``record`` for one action on many things, each ``(entity_id, before,
+    after)``: the same rows in the same order, written in one batch (#1728)."""
+    from purser.agent_ui.live_changes import collect
+
+    if not changes:
+        return
+    with session.no_autoflush:
+        by = _actor_values(session, actor_token_id)
+        rows = [_change_values(session, by, action, entity_type, *change) for change in changes]
+    session.execute(insert(AuditLog), rows)
+    for row in rows:
+        collect(session, row["id"])
+
+
+def _actor_values(session: Session, actor_token_id: uuid.UUID | None) -> dict[str, Any]:
+    """What a change row says of who made it."""
+    from purser.sharing import identity
+
+    actor = session.get(ApiToken, actor_token_id) if actor_token_id else None
+    who = identity(session, actor) if actor else {"kind": "system", "name": "System"}
+    return {
+        "actor_token_id": actor_token_id,
+        "detail": {"identity": who},
+        "actor_kind": who["kind"],
+        "integration_id": actor.integration_id if actor else None,
+        "channel": "system" if actor is None else None,
+    }
+
+
+def _change_values(
+    session: Session,
+    by: dict[str, Any],
+    action: str,
+    entity_type: str,
+    entity_id: uuid.UUID | None,
+    before: dict[str, Any] | None,
+    after: dict[str, Any] | None,
+) -> dict[str, Any]:
     # before_after is encrypted (#137); lift the replacement transaction id into
     # its own plaintext column so provenance-badge lookups filter without
     # decrypting every audit row. Every writer that records a reversal pair puts
@@ -141,38 +198,26 @@ def record(
             replacement_id = uuid.UUID(raw)
         elif isinstance(raw, uuid.UUID):
             replacement_id = raw
-    from purser.agent_ui.live_changes import collect
-    from purser.sharing import account_ids, identity, summarize
+    from purser.sharing import account_ids, summarize
 
-    with session.no_autoflush:
-        actor = session.get(ApiToken, actor_token_id) if actor_token_id else None
-        who = identity(session, actor) if actor else {"kind": "system", "name": "System"}
-        change_summary = summarize({"before": before, "after": after})
-        accounts = account_ids(session, change_summary)
-        if entity_type == "account" and entity_id and entity_id not in accounts:
-            accounts.append(entity_id)
-    audit_id = uuid.uuid4()
-    session.add(
-        AuditLog(
-            id=audit_id,
-            actor_token_id=actor_token_id,
-            action=action,
-            entity_type=entity_type,
-            entity_id=entity_id,
-            before_after={"before": before, "after": after},
-            replacement_id=replacement_id,
-            kind=KIND_CHANGE,
-            request_id=current_request_id.get(),
-            detail={"identity": who},
-            actor_kind=who["kind"],
-            integration_id=actor.integration_id if actor else None,
-            channel="system" if actor is None else None,
-            outcome="changed",
-            account_ids=accounts,
-            data_types=change_summary["data_types"],
-        )
-    )
-    collect(session, audit_id)
+    change_summary = summarize({"before": before, "after": after})
+    accounts = account_ids(session, change_summary)
+    if entity_type == "account" and entity_id and entity_id not in accounts:
+        accounts.append(entity_id)
+    return {
+        **by,
+        "id": uuid.uuid4(),
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "before_after": {"before": before, "after": after},
+        "replacement_id": replacement_id,
+        "kind": KIND_CHANGE,
+        "request_id": current_request_id.get(),
+        "outcome": "changed",
+        "account_ids": accounts,
+        "data_types": change_summary["data_types"],
+    }
 
 
 def clip_values(mapping: dict[str, Any]) -> dict[str, Any] | None:

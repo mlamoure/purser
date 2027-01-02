@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { meQuery } from "../../lib/me";
 import { apiMock, mockApi, ok } from "../../test/api";
 import { renderWithProviders } from "../../test/render";
-import { connectLinkOut } from "../../test/fixtures";
+import { sessionOut, connectLinkOut } from "../../test/fixtures";
 import SignedInDevices, { DevicesCard, afterSignOut } from "./SignedInDevices";
 
 const device = (over: Record<string, unknown> = {}) => ({
@@ -28,9 +28,9 @@ const browser = device({
 
 function render(admin = false) {
   const view = renderWithProviders(<DevicesCard />);
-  view.queryClient.setQueryData(meQuery.queryKey, {
+  view.queryClient.setQueryData(meQuery.queryKey, sessionOut({
     scopes: admin ? ["read", "write", "admin"] : ["read", "write"],
-  });
+  }));
   return view;
 }
 

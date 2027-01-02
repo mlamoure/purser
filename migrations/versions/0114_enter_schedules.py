@@ -85,7 +85,9 @@ def upgrade() -> None:
             )
         }
         for entry in session.scalars(
-            sa.select(Transaction).where(
+            sa.select(Transaction)
+            .options(load_only(Transaction.schedule_id))
+            .where(
                 Transaction.schedule_id.is_not(None),
                 Transaction.status == "pending",
                 Transaction.superseded_by.is_(None),
@@ -96,7 +98,9 @@ def upgrade() -> None:
                 owners[entry.schedule_id], bank_texts[entry.schedule_id]
             )
         for suggestion in session.scalars(
-            sa.select(Suggestion).where(Suggestion.kind == "schedule", Suggestion.status == "open")
+            sa.select(Suggestion)
+            .options(load_only(Suggestion.draft))
+            .where(Suggestion.kind == "schedule", Suggestion.status == "open")
         ):
             if "autopost_policy" in suggestion.draft:
                 suggestion.draft = {**suggestion.draft, "autopost_policy": "auto_post"}

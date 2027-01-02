@@ -126,9 +126,9 @@ FORECAST_SERIES_EMITS = Emits(
     ),
     amount=(
         "days[].events[].amount",
-        "days[].events[].range",
         "days[].events[].certainty.amount.value",
         "days[].events[].certainty.amount.evidence_value",
+        "days[].events[].certainty.amount_source",
         "days[].events[].certainty.original.amount",
         "days[].events[].certainty.actual.amount",
         "days[].events[].certainty.actual.variance.amount",
@@ -146,9 +146,7 @@ FORECAST_SERIES_EMITS = Emits(
         "horizon with its projected balance and expected events, plus the end "
         "balance and the low. The compact forecast_balance tool response "
         "references this via daily_uri; horizon is like '30d' or '90d' (1..365 "
-        "days, the horizons the tool accepts). Each event carries its basis and "
-        "range (null unless estimated with a band); when any has a band, each "
-        "day carries low and high, the pessimistic and optimistic balances."
+        "days, the horizons the tool accepts). Each event carries its basis."
     ),
     mime_type="application/json",
 )
@@ -165,9 +163,6 @@ async def forecast_daily(account: str, horizon: str) -> str:
         result = service.forecast_account(session, account_ref=account, horizon_days=days)
         fc = result["forecast"]
         low = min(fc.days, key=lambda d: d.balance)
-        # The estimate range band (#247): per-day low/high only when the
-        # forecast has one; per-event range always (null when unranged).
-        banded = fc.pessimistic_low is not None
         out: dict[str, Any] = {
             "account": result["account_path"],
             "horizon_days": days,
@@ -181,7 +176,6 @@ async def forecast_daily(account: str, horizon: str) -> str:
                 {
                     "date": d.date.isoformat(),
                     "balance": str(d.balance),
-                    **({"low": str(d.low), "high": str(d.high)} if banded else {}),
                     "events": [
                         {
                             "name": e.label,
@@ -191,11 +185,6 @@ async def forecast_daily(account: str, horizon: str) -> str:
                             "overdue": e.overdue,
                             "basis": e.basis,
                             "certainty": e.certainty,
-                            "range": (
-                                {"low": str(e.range[0]), "high": str(e.range[1])}
-                                if e.range is not None
-                                else None
-                            ),
                         }
                         for e in d.events
                     ],

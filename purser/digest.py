@@ -146,7 +146,7 @@ def _tx_lines(session: Session, event_rows: list[Event], materiality: Decimal) -
         if abs(amount) > materiality:
             notable.append(
                 {
-                    "payee": tx.payee.name if tx.payee else None,
+                    "payee": tx.payee.label if tx.payee else None,
                     # A payee-less row is labelled by its description, in its
                     # own key so a call that withholds descriptions can drop it (#437).
                     **({"description": tx.description} if not tx.payee else {}),
@@ -214,7 +214,7 @@ def _vanished_lines(
                 (
                     abs(amount),
                     {
-                        "payee": tx.payee.name if tx.payee else None,
+                        "payee": tx.payee.label if tx.payee else None,
                         # A payee-less row is labelled by its description, in its
                         # own key so a call that withholds descriptions can drop it (#437).
                         **({"description": tx.description} if not tx.payee else {}),

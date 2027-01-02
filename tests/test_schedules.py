@@ -1090,8 +1090,9 @@ def _pay_the_card(client: TestClient, card: str = "liabilities.card") -> str:
             "account": "assets.checking",
             "counterparty_account": card,
             "rrule": f"FREQ=MONTHLY;BYMONTHDAY={_near_term_bymonthday()}",
-            "amount_type": "estimated",
-            "estimate_basis": "counterparty_balance",
+            "amount_from": "current_balance",
+            # What the payments after the next take until there are past ones.
+            "amount": "400.00",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -1335,10 +1336,11 @@ _OVERRIDES = st.lists(
 
 
 class TestTransferOverrideInvariants:
-    """Guardrail 3 for #350: an override of a counterparty_balance transfer
+    """Guardrail 3 for #350: an override of a current-balance transfer
     instance from either side keeps the instance zero-sum, takes the amount
-    on the side it names, pins it, and leaves every other instance on the
-    card's balance — and a direction flip changes nothing."""
+    on the side it names, pins it, and leaves every other instance on its own
+    figure (the card's balance on the next one, the estimate on the later
+    ones) — and a direction flip changes nothing."""
 
     @settings(
         max_examples=10, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
@@ -1354,6 +1356,7 @@ class TestTransferOverrideInvariants:
         _card_purchase(client, "-340.00", card)
         owed = Decimal("340.00")
         sid = _pay_the_card(client, card)
+        following = client.get(f"/schedules/{sid}").json()["instances"][0]["transaction_id"]
         overrides: dict[str, Decimal] = {}  # instance -> its checking leg
 
         def check() -> None:
@@ -1364,7 +1367,8 @@ class TestTransferOverrideInvariants:
                 legs = _legs(client, tid)
                 assert sum(legs.values()) == 0
                 assert set(legs) == {"assets.checking", card}
-                expected = overrides.get(tid, -owed)
+                planned = -owed if tid == following else Decimal("-400")
+                expected = overrides.get(tid, planned)
                 assert legs["assets.checking"] == expected
                 assert legs[card] == -expected
                 assert instance["pinned"] is (tid in overrides)

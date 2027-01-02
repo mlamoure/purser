@@ -170,7 +170,9 @@ class TestCrud:
             "net": "2000.00",
         }
         travel = next(line for line in created["lines"] if line["category"] == "expenses.travel")
-        assert travel["effective_from"] == date(today().year, 1, 1).isoformat()
+        # January 1 of the year the budget starts in: last year's in January
+        # and February, when a start two months back falls there.
+        assert travel["effective_from"] == date(_start().year, 1, 1).isoformat()
         assert travel["kind"] == "expense" and travel["period"] == "yearly"
 
         listed = world.get("/budgets").json()

@@ -181,3 +181,36 @@ describe("Settings, General: no split lines card (#1042)", () => {
     expect(screen.queryByLabelText("When a split line's row arrives")).not.toBeInTheDocument();
   });
 });
+
+describe("Settings, General: server updates", () => {
+  it("saves the switch immediately and follows the saved setting", async () => {
+    let enabled = true;
+    mockApi({
+      "GET /config": () => ok(configOut({ update_checks_enabled: enabled })),
+      "GET /config/network": ok(networkOut()),
+      "PUT /config": ({ body }) => {
+        enabled = (body as { update_checks_enabled: boolean }).update_checks_enabled;
+        return ok(configOut({ update_checks_enabled: enabled }));
+      },
+    });
+    const { user } = renderWithProviders(<General />);
+    const toggle = await screen.findByRole("switch", { name: "Check GitHub for new versions" });
+    expect(toggle).toBeChecked();
+    await user.click(toggle);
+    expect(apiMock.PUT).toHaveBeenCalledWith("/config", { body: { update_checks_enabled: false } });
+    await waitFor(() => expect(toggle).not.toBeChecked());
+  });
+
+  it("shows a save error and keeps the current setting", async () => {
+    mockApi({
+      "GET /config": ok(CONFIG),
+      "GET /config/network": ok(networkOut()),
+      "PUT /config": fail(503, "Database unavailable"),
+    });
+    const { user } = renderWithProviders(<General />);
+    const toggle = await screen.findByRole("switch", { name: "Check GitHub for new versions" });
+    await user.click(toggle);
+    expect(await screen.findByText("Database unavailable")).toBeVisible();
+    expect(toggle).toBeChecked();
+  });
+});

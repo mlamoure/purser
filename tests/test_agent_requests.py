@@ -1,7 +1,7 @@
 """Queue, thread, claim and privacy behavior against synthetic Postgres data."""
 
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -10,13 +10,24 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
-from purser import audit, crypto, event_catalog
+from purser import audit, crypto, event_catalog, transaction_identity
 from purser.agent_ui import requests, settings
-from purser.models import AgentRequest, AgentRequestClaim, ApiToken, AuditLog, Event
+from purser.api.app import create_app
+from purser.models import (
+    AgentRequest,
+    AgentRequestClaim,
+    AgentRequestEntry,
+    ApiToken,
+    AuditLog,
+    Event,
+)
 from tests import bank_text
 from tests.conftest import now, today
 from tests.people import add_person
-from tests.test_mcp import live_server  # noqa: F401 (fixture)
+from tests.test_mcp import (
+    _mcp_call,
+    live_server,  # noqa: F401 (fixture)
+)
 from tests.test_transaction_history import _without_ids
 
 QUEUE = "/agent-requests"
@@ -118,7 +129,10 @@ def test_answer_requeues_pending_reply_and_resend_copies_it(admin_client: TestCl
     reader, _ = token(admin_client, "read")
     request = create_request(admin_client, text="First question")
     path = f"{QUEUE}/{request['id']}"
+    question_id = request["entries"][0]["id"]
+    assert request["working_on"] is None
     held = claim(admin_client, request["id"], reader)
+    assert held["working_on"] == question_id
     reply = admin_client.post(
         f"{path}/reply",
         json={
@@ -130,6 +144,9 @@ def test_answer_requeues_pending_reply_and_resend_copies_it(admin_client: TestCl
     assert reply.json()["status"] == "claimed"
     assert reply.json()["prompt"] == held["prompt"]
     assert reply.json()["entries"][-1]["mode"] == "change"
+    reply_id = reply.json()["entries"][-1]["id"]
+    assert reply.json()["working_on"] == question_id
+    assert admin_client.get(path).json()["working_on"] == question_id
     answer = admin_client.post(
         f"{path}/answer",
         headers=reader,
@@ -144,6 +161,13 @@ def test_answer_requeues_pending_reply_and_resend_copies_it(admin_client: TestCl
     assert queued["mode"] == "change" and "Mode: CHANGE" in queued["prompt"]
     assert queued["entries"][-1]["kind"] == "answer"
     assert queued["entries"][-1]["mode"] == "question"
+    assert queued["entries"][-1]["in_reply_to"] == question_id
+    assert queued["working_on"] is None
+    follow_up_claim = claim(admin_client, request["id"], reader)
+    assert follow_up_claim["working_on"] == reply_id
+    assert admin_client.post(
+        f"{path}/release", headers=reader, json={"claim_id": follow_up_claim["claim_id"]}
+    ).is_success
     assert admin_client.post(f"{QUEUE}/clear").json() == {"cleared": 1}
     resent = admin_client.post(f"{path}/resend")
     assert resent.status_code == 201, resent.text
@@ -263,7 +287,9 @@ def _account(client: TestClient, name: str, type_: str, category: bool = False) 
     return response.json()
 
 
-def _transaction(client: TestClient, *, account: str, category: str) -> dict:
+def _transaction(
+    client: TestClient, *, account: str, category: str, payee: str = "Example Studio"
+) -> dict:
     response = bank_text.post(
         client,
         "/transactions",
@@ -272,7 +298,7 @@ def _transaction(client: TestClient, *, account: str, category: str) -> dict:
             "category": category,
             "date": today().isoformat(),
             "amount": "-742.67",
-            "payee": "Example Studio",
+            "payee": payee,
             "description": "Consulting materials",
         },
     )
@@ -356,49 +382,486 @@ def test_panel_list_projects_pin_anchors_and_seen_for_sessions_only(
     assert recent["id"] in {item["id"] for item in after_open}
 
 
-def test_session_record_counts_follow_the_answered_claim(admin_client: TestClient) -> None:
+@pytest.mark.parametrize("attempt_end", ["release", "lapse"])
+def test_session_record_counts_follow_the_answered_claim(
+    admin_client: TestClient, db_session: Session, attempt_end: str
+) -> None:
     cash = _account(admin_client, "Example cash", "checking")
     initial = _account(admin_client, "Materials", "category_expense", category=True)
     updated = _account(admin_client, "Equipment", "category_expense", category=True)
     transaction = _transaction(admin_client, account=cash["path"], category=initial["path"])
-    agent, _ = token(admin_client, "read", "write")
+    second_tx = _transaction(admin_client, account=cash["path"], category=initial["path"])
+    third_tx = _transaction(admin_client, account=cash["path"], category=initial["path"])
+    agent, agent_id = token(admin_client, "read", "write")
+    next_agent, _ = token(admin_client, "read", "write")
     request = create_request(admin_client, mode="change")
     path = f"{QUEUE}/{request['id']}"
 
     held = claim(admin_client, request["id"], agent)
+    other_request = create_request(admin_client)
+    other_claim = claim(admin_client, other_request["id"], agent)
     patch = admin_client.patch(
         f"/transactions/{transaction['id']}",
         headers=agent,
         json={"category": updated["path"]},
     )
     assert patch.is_success, patch.text
+    assert admin_client.put(
+        f"/transactions/{transaction['id']}/memo",
+        headers=agent,
+        json={"memo": "Checked the equipment receipt."},
+    ).is_success
     pending = admin_client.get(f"{path}/changes").json()
     first_count = len(pending["record"])
-    assert first_count and pending["active_record_count"] == first_count
+    assert first_count == pending["active_record_count"] == 2
+    assert pending["active_changed"] == 1 and pending["answer_changed"] == {}
+    assert pending["overlap"] is True and pending["overlap_answers"] == []
+    assert {(item["answer_id"], item["label"]) for item in pending["record"]} == {
+        (None, "Example Studio"),
+    }
     first = admin_client.post(
         f"{path}/answer",
         headers=agent,
         json={"claim_id": held["claim_id"], "text": "Categorized.", "changes": []},
     )
     assert first.is_success, first.text
-    first_id = admin_client.get(path).json()["entries"][-1]["id"]
-
+    first_entry = admin_client.get(path).json()["entries"][-1]
+    first_id = first_entry["id"]
+    assert first_entry["worked_seconds"] == int(
+        (
+            datetime.fromisoformat(first_entry["at"]) - datetime.fromisoformat(held["claimed_at"])
+        ).total_seconds()
+    )
     assert admin_client.post(
-        f"{path}/reply", json={"text": "What changed?", "mode": "question"}
+        f"{QUEUE}/{other_request['id']}/release",
+        headers=agent,
+        json={"claim_id": other_claim["claim_id"]},
     ).is_success
+
+    reply = admin_client.post(f"{path}/reply", json={"text": "What changed?", "mode": "question"})
+    assert reply.is_success
     held = claim(admin_client, request["id"], agent)
+    assert held["working_on"] == reply.json()["entries"][-1]["id"]
+    assert admin_client.patch(
+        f"/transactions/{second_tx['id']}", headers=agent, json={"category": updated["path"]}
+    ).is_success
+    audit.record(
+        db_session, actor_token_id=agent_id, action="account.update", entity_type="account"
+    )
+    db_session.commit()
+    if attempt_end == "release":
+        assert admin_client.post(
+            f"{path}/release", headers=agent, json={"claim_id": held["claim_id"]}
+        ).is_success
+    else:
+        deadline = requests._instant(db_session)
+        db_session.execute(
+            update(AgentRequest)
+            .where(AgentRequest.id == UUID(request["id"]))
+            .values(lease_until=deadline)
+        )
+        db_session.commit()
+        requests.sweep(db_session)
+        db_session.commit()
+    pending = admin_client.get(f"{path}/changes").json()
+    assert pending["active_record_count"] == 0 and pending["active_changed"] == 2
+    assert [(r["entity_id"], r["answer_id"]) for r in pending["record"]] == [
+        (transaction["id"], first_id),
+        (transaction["id"], first_id),
+        (second_tx["id"], None),
+        (None, None),
+    ]
+
+    held = claim(admin_client, request["id"], next_agent)
+    resumed = admin_client.get(f"{path}/changes").json()
+    assert resumed["active_record_count"] == 0 and resumed["active_changed"] == 2
+    assert admin_client.patch(
+        f"/transactions/{third_tx['id']}", headers=next_agent, json={"category": updated["path"]}
+    ).is_success
     follow_up = admin_client.post(
         f"{path}/answer",
-        headers=agent,
+        headers=next_agent,
         json={"claim_id": held["claim_id"], "text": "I checked the category."},
     )
     assert follow_up.is_success, follow_up.text
     second_id = admin_client.get(path).json()["entries"][-1]["id"]
     changes = admin_client.get(f"{path}/changes").json()
-    assert changes["answer_record_counts"] == {first_id: first_count, second_id: 0}
-    assert len(changes["record"]) == first_count
+    assert changes["answer_record_counts"] == {first_id: first_count, second_id: 1}
+    assert changes["answer_changed"] == {first_id: 1, second_id: 3}
+    assert changes["active_record_count"] == changes["active_changed"] == 0
+    assert changes["overlap"] is True and changes["overlap_answers"] == [first_id]
+    assert [(r["entity_id"], r["answer_id"]) for r in changes["record"]] == [
+        (transaction["id"], first_id),
+        (transaction["id"], first_id),
+        (second_tx["id"], second_id),
+        (None, second_id),
+        (third_tx["id"], second_id),
+    ]
     token_record = admin_client.get(f"{path}/changes", headers=agent).json()
     assert set(token_record) == {"reported", "record", "unreported", "overlap"}
+    assert token_record["record"] == changes["record"]
+
+
+def test_record_claim_boundaries_and_overlap_during_a_released_attempt(
+    admin_client: TestClient,
+    db_session: Session,
+) -> None:
+    agent, actor_id = token(admin_client, "read", "write")
+    request_id = create_request(admin_client)["id"]
+    other_id = create_request(admin_client)["id"]
+    path = f"{QUEUE}/{request_id}"
+    first = claim(admin_client, request_id, agent)
+    other = claim(admin_client, other_id, agent)
+    for url, held in ((path, first), (f"{QUEUE}/{other_id}", other)):
+        assert admin_client.post(
+            f"{url}/release", headers=agent, json={"claim_id": held["claim_id"]}
+        ).is_success
+    closed = db_session.get(AgentRequestClaim, UUID(first["claim_id"]))
+    assert closed is not None and closed.ended_at is not None
+    end = closed.ended_at
+    start = closed.claimed_at
+    db_session.commit()
+    second = claim(admin_client, request_id, agent)
+    resumed = datetime.fromisoformat(second["claimed_at"])
+    assert start < end < resumed
+    accounts = [_account(admin_client, f"Example cash {n}", "checking") for n in range(3)]
+    for account, at in zip(accounts, (start, end, resumed), strict=True):
+        db_session.add(
+            AuditLog(
+                at=at,
+                actor_token_id=actor_id,
+                action="account.update",
+                entity_type="account",
+                entity_id=UUID(account["id"]),
+                kind=audit.KIND_CHANGE,
+            )
+        )
+    db_session.commit()
+
+    pending = admin_client.get(f"{path}/changes").json()
+    assert [item["entity_id"] for item in pending["record"]] == [
+        accounts[0]["id"],
+        accounts[2]["id"],
+    ]
+    assert pending["active_changed"] == 2 and pending["active_record_count"] == 1
+    assert admin_client.post(
+        f"{path}/answer",
+        headers=agent,
+        json={"claim_id": second["claim_id"], "text": "Reviewed."},
+    ).is_success
+    answer_id = admin_client.get(path).json()["entries"][-1]["id"]
+    completed = admin_client.get(f"{path}/changes").json()
+    assert [(item["entity_id"], item["answer_id"]) for item in completed["record"]] == [
+        (accounts[0]["id"], answer_id),
+        (accounts[2]["id"], answer_id),
+    ]
+    assert completed["answer_changed"] == {answer_id: 2}
+    assert completed["answer_record_counts"] == {answer_id: 1}
+    assert completed["overlap"] is True and completed["overlap_answers"] == []
+
+
+def test_record_projects_only_the_boolean_cleared_mark(
+    admin_client: TestClient,
+    db_session: Session,
+) -> None:
+    account = _account(admin_client, "Example checking", "checking")
+    agent, actor_id = token(admin_client, "read", "write")
+    request_id = create_request(admin_client)["id"]
+    claim(admin_client, request_id, agent)
+    audit.record(
+        db_session,
+        actor_token_id=actor_id,
+        action="account.reconcile",
+        entity_type="account",
+        entity_id=UUID(account["id"]),
+        after={"cleared": [str(uuid4()), str(uuid4())], "balance": "17.00"},
+    )
+    db_session.commit()
+    (row,) = admin_client.get(f"{QUEUE}/{request_id}/changes").json()["record"]
+    assert row["after"] == {"balance": "17.00"}
+
+
+def test_record_exposes_clearing_and_payment_modes_under_read_disclosure(
+    admin_client: TestClient,
+) -> None:
+    cash = _account(admin_client, "Example checking", "checking")
+    card = _account(admin_client, "Example card", "credit_card")
+    category = _account(admin_client, "Materials", "category_expense", category=True)
+    tx = _transaction(admin_client, account=cash["path"], category=category["path"])
+    assert admin_client.patch(
+        f"/accounts/{card['id']}", json={"statement_close_day": 10}
+    ).is_success
+    created = admin_client.post(
+        "/schedules",
+        json={
+            "account": cash["path"],
+            "counterparty_account": card["path"],
+            "memo": "Example payment note",
+            "amount": "-120.00",
+            "amount_type": "estimated",
+            "estimate_basis": "last",
+            "payment_amount": "current_balance",
+            "later_estimate": "last_statement",
+            "rrule": "FREQ=MONTHLY",
+            "dtstart": today().isoformat(),
+        },
+    )
+    assert created.is_success, created.text
+    schedule_path = f"/schedules/{created.json()['id']}"
+    agent, _ = token(admin_client, "read", "write")
+    request_id = create_request(admin_client, mode="change")["id"]
+    claim(admin_client, request_id, agent)
+    marked = admin_client.put(
+        f"/transactions/{tx['id']}/cleared", headers=agent, json={"cleared": True}
+    )
+    assert marked.is_success, marked.text
+    changed = admin_client.patch(
+        schedule_path,
+        headers=agent,
+        json={
+            "estimate_basis": "rolling_avg_3",
+            "payment_amount": "statement_balance",
+            "later_estimate": "statement_average",
+            "later_window": 3,
+        },
+    )
+    assert changed.is_success, changed.text
+
+    changes_path = f"{QUEUE}/{request_id}/changes"
+    for withheld in (None, "amount,description,payee"):
+        options = {"headers": agent, "params": {"withhold": withheld} if withheld else {}}
+        schedule = admin_client.get(schedule_path, **options).json()
+        transaction = admin_client.get(f"/transactions/{tx['id']}", **options).json()
+        response = admin_client.get(changes_path, **options)
+        assert response.is_success, response.text
+        record = response.json()["record"]
+        (mark,) = [row for row in record if row["action"] == "transaction.mark_cleared"]
+        (payment,) = [row for row in record if row["action"] == "schedule.update"]
+        assert mark["before"]["cleared"] is False
+        assert mark["after"]["cleared"] is transaction["clearing_marked"] is True
+        assert payment["before"]["estimate_basis"] == "last"
+        assert payment["before"]["payment_amount"] == "current_balance"
+        assert payment["after"]["estimate_basis"] == schedule["estimate_basis"] == "rolling_avg_3"
+        assert (
+            payment["after"]["payment_amount"] == schedule["payment_amount"] == "statement_balance"
+        )
+        if withheld:
+            assert "Example payment note" not in response.text
+            assert "amount" not in payment["before"] and "amount" not in payment["after"]
+        else:
+            assert payment["before"]["amount"] == "-120.0000"
+
+
+def test_record_says_which_tags_changed_and_how_to_undo_it(admin_client: TestClient) -> None:
+    """Tags by name whatever the token withholds, as category names are (#1728)."""
+    cash = _account(admin_client, "Example checking", "checking")
+    category = _account(admin_client, "Materials", "category_expense", category=True)
+    tx = _transaction(admin_client, account=cash["path"], category=category["path"])
+    agent, _ = token(admin_client, "read", "write")
+    request_id = create_request(admin_client, mode="change")["id"]
+    claim(admin_client, request_id, agent)
+    made = admin_client.post("/tags", headers=agent, json={"name": "Maine trip"}).json()
+    put = admin_client.put(
+        f"/transactions/{tx['id']}/tags", headers=agent, json={"tags": ["Maine trip"]}
+    )
+    assert put.is_success, put.text
+    for withheld in ({}, {"withhold": "amount,description,payee"}):
+        answer = admin_client.get(
+            f"{QUEUE}/{request_id}/changes", headers=agent, params=withheld
+        ).json()
+        created, tagged = sorted(answer["record"], key=lambda row: row["action"])
+        assert (created["action"], created["entity_type"]) == ("tag.create", "tag")
+        assert created["after"]["name"] == "Maine trip"
+        assert (tagged["before"], tagged["after"]) == ({"tags": []}, {"tags": ["Maine trip"]})
+        assert tagged["undo"] == {
+            "tool": "set_tags",
+            "arguments": {"transaction_ids": [tx["id"]], "remove": [made["id"]]},
+        }
+
+
+def test_list_previews_and_ownership_follow_the_conversation(
+    admin_client: TestClient,
+    db_session: Session,
+) -> None:
+    cash = _account(admin_client, "Example checking", "checking")
+    category = _account(admin_client, "Materials", "category_expense", category=True)
+    tx = _transaction(admin_client, account=cash["path"], category=category["path"])
+    credentials = {"email": "reader@example.com", "password": "example-reader-passphrase"}
+    add_person(**credentials)
+    agent, _ = token(admin_client, "read")
+    created = create_request(
+        admin_client,
+        anchors=[{"kind": "transaction", "transaction_id": tx["id"]}, PAGE],
+    )
+    request_id = created["id"]
+    path = f"{QUEUE}/{request_id}"
+    assert created["entries"][0]["own"] is True
+
+    with TestClient(create_app()) as member:
+        assert member.post("/auth/login", json=credentials).is_success
+        (first,) = member.get(QUEUE).json()
+        assert first["subject"] == created["anchors"][0]["label"]
+        assert first["subject_more"] == 1 and not first["last_own"]
+        reply = member.post(f"{path}/reply", json={"text": "Please check the register."})
+        assert reply.is_success, reply.text
+        held = claim(admin_client, request_id, agent)
+        assert admin_client.post(
+            f"{path}/activity",
+            headers=agent,
+            json={"claim_id": held["claim_id"], "text": "Checking the register."},
+        ).is_success
+        for reader, own in ((admin_client, False), (member, True)):
+            (listed,) = reader.get(QUEUE).json()
+            thread = reader.get(path).json()
+            assert [e["own"] for e in thread["entries"]] == [not own, own, None]
+            assert listed["last_from"] == "person" and listed["last_own"] is own
+            assert (listed["last_text"], listed["last_at"]) == (
+                thread["entries"][1]["text"],
+                thread["entries"][1]["at"],
+            )
+
+    answer_text = "The total was 742.67. " + "Example amount. " * 10
+    assert admin_client.post(
+        f"{path}/answer",
+        headers=agent,
+        json={"claim_id": held["claim_id"], "text": answer_text},
+    ).is_success
+    (listed,) = admin_client.get(QUEUE).json()
+    assert listed["last_from"] == "agent" and listed["last_own"] is False
+    assert listed["last_text"] == answer_text[:120]
+    assert listed["text_preview"] == "Please check the register."
+    (agent_view,) = admin_client.get(QUEUE, headers=agent, params={"status": "answered"}).json()
+    assert agent_view["last_own"] is True
+    for withhold in ("amount", "description", "payee,amount,description"):
+        options = {"headers": agent, "params": {"status": "answered", "withhold": withhold}}
+        (safe_item,) = admin_client.get(QUEUE, **options).json()
+        safe_thread = admin_client.get(path, headers=agent, params={"withhold": withhold}).json()
+        assert safe_item["last_text"] == safe_thread["entries"][-1]["text"][:120]
+        assert safe_item["subject"] == safe_thread["anchors"][0]["label"]
+        assert "742.67" not in safe_item["last_text"]
+
+    db_session.execute(
+        update(AgentRequestEntry)
+        .where(AgentRequestEntry.request_id == UUID(request_id), AgentRequestEntry.kind == "answer")
+        .values(body_enc=b"invalid")
+    )
+    db_session.commit()
+    (unreadable,) = admin_client.get(QUEUE).json()
+    assert unreadable["last_text"] is None
+    assert unreadable["last_at"] == listed["last_at"]
+
+
+def test_list_preview_flattens_answer_markup_before_truncating(
+    admin_client: TestClient,
+) -> None:
+    question = "Keep the **reference** as typed."
+    row = create_request(admin_client, text=question)
+    request_id = row["id"]
+    agent, _ = token(admin_client, "read")
+    held = claim(admin_client, request_id, agent)
+    rest = " ".join(["Example details."] * 10)
+    answer = (
+        "**Updated the register.**\n\n"
+        "- Matched the _example_ payment (**742**.67).\n"
+        "- Saved `PAY_01`.\n\n"
+        "## Details\n\n"
+        "```text\nSaved\n```\n\n"
+        f"1. {rest}"
+    )
+    plain = (
+        "Updated the register. Matched the example payment (742.67). "
+        f"Saved PAY_01. Details Saved {rest}"
+    )
+    path = f"{QUEUE}/{request_id}"
+    posted = admin_client.post(
+        f"{path}/answer",
+        headers=agent,
+        json={"claim_id": held["claim_id"], "text": answer},
+    )
+    assert posted.is_success, posted.text
+
+    (listed,) = admin_client.get(QUEUE).json()
+    assert listed["last_text"] == plain[:120]
+    assert listed["text_preview"] == question
+    assert admin_client.get(path).json()["entries"][-1]["text"] == answer
+    (safe_item,) = admin_client.get(
+        QUEUE, headers=agent, params={"status": "answered", "withhold": "amount"}
+    ).json()
+    assert safe_item["last_text"] == plain.replace("742.67", "[withheld]")[:120]
+
+
+@pytest.mark.parametrize("surface", ["rest", "mcp"])
+def test_answer_reports_both_payee_aliases_from_a_history_rename(
+    admin_client: TestClient, surface: str, request: pytest.FixtureRequest
+) -> None:
+    cash = _account(admin_client, "Example cash", "checking")
+    category = _account(admin_client, "Materials", "category_expense", category=True)
+    for payee in ("Example Supplies East", "Example Supplies West"):
+        _transaction(admin_client, account=cash["path"], category=category["path"], payee=payee)
+    rule = admin_client.post(
+        "/rules",
+        json={
+            "type": "rename",
+            "match_field": "payee",
+            "match_mode": "contains",
+            "match_text": "Example Supplies",
+            "payee_name": "Example Supplies",
+            "activate": True,
+        },
+    )
+    assert rule.status_code == 201, rule.text
+    agent, _ = token(admin_client, "read", "write")
+    other, _ = token(admin_client, "read")
+    request_id = create_request(admin_client, mode="change", text="Apply the rename.")["id"]
+    path = f"{QUEUE}/{request_id}"
+    held = claim(admin_client, request_id, agent)
+    applied = admin_client.post(
+        f"/rules/{rule.json()['id']}/apply-history",
+        headers=agent,
+        json={"dry_run": False},
+    )
+    assert applied.is_success, applied.text
+    assert applied.json()["payees_aliased"] == 2
+    receipt = admin_client.get(f"{path}/changes", headers=agent).json()
+    pending = receipt["unreported"]
+    aliases = {item["id"] for item in pending if item["kind"] == "payee"}
+    assert len(aliases) == 2
+    answer = {
+        "claim_id": held["claim_id"],
+        "text": "Applied the rename rule.",
+        "changes": [{**item, "note": "Applied the rename."} for item in pending],
+    }
+    for invalid in (
+        {"changes": [{"kind": "unknown", "id": next(iter(aliases)), "note": "Invalid kind."}]},
+        {"refs": [{"kind": "payee", "id": next(iter(aliases))}]},
+    ):
+        result = admin_client.post(f"{path}/answer", headers=agent, json={**answer, **invalid})
+        assert result.status_code == 422, result.text
+    assert admin_client.post(f"{path}/answer", headers=other, json=answer).status_code == 409
+    if surface == "mcp":
+        server = request.getfixturevalue("live_server")
+        (result,) = _mcp_call(
+            server.url,
+            agent["Authorization"].removeprefix("Bearer "),
+            [("answer_agent_request", {"id": request_id, **answer})],
+        )
+        assert result["status"] == "answered", result
+    else:
+        response = admin_client.post(f"{path}/answer", headers=agent, json=answer)
+        assert response.is_success, response.text
+
+    answer_id = admin_client.get(path).json()["entries"][-1]["id"]
+    assert all(row["answer_id"] is None for row in receipt["record"])
+    for headers in (agent, other):
+        response = admin_client.get(f"{path}/changes?withhold=payee", headers=headers)
+        assert response.is_success, response.text
+        finished = response.json()
+        assert finished["unreported"] == []
+        assert finished["record"] == [{**row, "answer_id": answer_id} for row in receipt["record"]]
+        payees = [item for item in finished["reported"] if item["kind"] == "payee"]
+        assert {item["id"] for item in payees} == aliases
+        assert all(item["label"] is None and not item["not_found"] for item in payees)
+        assert "Example Supplies" not in response.text
 
 
 def test_change_record_only_covers_claims_and_projects_visible_fields(
@@ -723,8 +1186,6 @@ def test_mcp_claim_answer_and_change_record(
     db_session: Session,
     live_server,  # noqa: F811 (fixture)
 ) -> None:
-    from tests.test_mcp import _mcp_call
-
     cash = _account(admin_client, "Example cash", "checking")
     category = _account(admin_client, "Supplies", "category_expense", category=True)
     tx = _transaction(admin_client, account=cash["path"], category=category["path"])
@@ -742,7 +1203,7 @@ def test_mcp_claim_answer_and_change_record(
             },
         ],
     )["id"]
-    reader, actor_id = token(admin_client, "read")
+    reader, actor_id = token(admin_client, "read", "write")
     raw = reader["Authorization"].removeprefix("Bearer ")
     (claimed,) = _mcp_call(
         live_server.url,
@@ -756,6 +1217,11 @@ def test_mcp_claim_answer_and_change_record(
     assert "739561" not in _without_ids(claimed)
     assert 'memo:"Check amount:"' in claimed["anchors"][1]["filters"]["q"]
     claim_id = claimed["claim_id"]
+    assert admin_client.put(
+        f"/transactions/{tx['id']}/memo",
+        headers=reader,
+        json={"memo": "Example note"},
+    ).is_success
     quoted = "I looked up py_8k2mq4x7ra."
     status = _mcp_call(
         live_server.url,
@@ -771,9 +1237,12 @@ def test_mcp_claim_answer_and_change_record(
     )
     assert status[0]["status"] == "claimed"
     assert status[1]["status"] == "answered"
-    assert status[2]["reported"] == [] and status[2]["record"] == []
+    assert status[2]["reported"] == []
     entry = admin_client.get(f"{QUEUE}/{request_id}").json()["entries"][-1]
     assert entry["text"] == quoted
+    (record,) = status[2]["record"]
+    assert record["answer_id"] == entry["id"] and record["label"] == "Example Studio"
+    assert status[2] == admin_client.get(f"{QUEUE}/{request_id}/changes", headers=reader).json()
     audit_row = db_session.scalar(
         select(AuditLog).where(
             AuditLog.actor_token_id == actor_id,
@@ -782,6 +1251,214 @@ def test_mcp_claim_answer_and_change_record(
     )
     assert audit_row is not None and audit_row.detail is not None
     assert quoted not in str(audit_row.detail)
+
+
+@pytest.mark.parametrize("corrected", [False, True])
+def test_same_named_links_and_reported_changes_get_their_accounts(
+    admin_client: TestClient, corrected: bool
+) -> None:
+    checking = _account(admin_client, "Example checking", "checking")
+    savings = _account(admin_client, "Example savings", "savings")
+    category = _account(admin_client, "Materials", "category_expense", category=True)
+    links = []
+    changes = []
+    for account in (checking, savings):
+        tx = _transaction(admin_client, account=account["path"], category=category["path"])
+        links.append({"kind": "transaction", "id": tx["id"]})
+        changed = _transaction(admin_client, account=account["path"], category=category["path"])
+        changes.append({"kind": "transaction", "id": changed["id"], "note": "Reviewed."})
+    headers, _ = token(admin_client, "read", "write")
+    request_id = create_request(admin_client, mode="change")["id"]
+    path = f"{QUEUE}/{request_id}"
+    claim_id = claim(admin_client, request_id, headers)["claim_id"]
+    for change in changes:
+        assert admin_client.put(
+            f"/transactions/{change['id']}/memo",
+            headers=headers,
+            json={"memo": "Reviewed."},
+        ).is_success
+    posted = admin_client.post(
+        f"{path}/answer",
+        headers=headers,
+        json={
+            "claim_id": claim_id,
+            "text": "Reviewed both accounts.",
+            "refs": links + [{"kind": c["kind"], "id": c["id"]} for c in changes],
+            "changes": changes,
+        },
+    )
+    assert posted.is_success, posted.text
+    name = "Example Studio"
+    if corrected:
+        (payee,) = admin_client.get("/payees/manage", params={"q": name}).json()
+        name = "Example Art Studio"
+        correction = admin_client.patch(
+            f"/payees/{payee['id']}/display-name",
+            json={"expected": payee["payee"], "payee": name},
+        )
+        assert correction.is_success, correction.text
+    refs = admin_client.get(path).json()["entries"][-1]["refs"]
+    receipt = admin_client.get(f"{path}/changes").json()
+    reported = receipt["reported"]
+    labels = [f"{name} · Example checking", f"{name} · Example savings"]
+    assert [ref["label"] for ref in refs] == [change["label"] for change in reported] == labels
+    assert [ref["id"] for ref in refs] == [link["id"] for link in links]
+    assert [row["label"] for row in receipt["record"]] == [name, name]
+    token_refs = admin_client.get(path, headers=headers).json()["entries"][-1]["refs"]
+    assert [ref["label"] for ref in token_refs] == [name] * 4
+
+
+@pytest.mark.parametrize("amount,quoted", [("-742.67", "742.67"), ("-742.00", "742")])
+def test_amounts_in_labels_follow_the_transaction_read(
+    admin_client: TestClient,
+    amount: str,
+    quoted: str,
+) -> None:
+    cash = _account(admin_client, "Example checking", "checking")
+    category = _account(admin_client, "Supplies", "category_expense", category=True)
+    description = f"CHECK {quoted} STORE"
+    tx = bank_text.post(
+        admin_client,
+        "/transactions",
+        json={
+            "account": cash["path"],
+            "category": category["path"],
+            "amount": amount,
+            "description": description,
+            "status": "posted",
+            "date": today().isoformat(),
+        },
+    )
+    assert tx.is_success, tx.text
+    tx_id = tx.json()["id"]
+    ref = {"kind": "transaction", "id": tx_id}
+    agent, _ = token(admin_client, "read", "write")
+    data = create_request(
+        admin_client,
+        mode="change",
+        anchors=[{"kind": "transaction", "transaction_id": tx_id}],
+    )
+    request_id = data["id"]
+    path = f"{QUEUE}/{request_id}"
+    held = claim(admin_client, request_id, agent)
+    assert admin_client.put(
+        f"/transactions/{tx_id}/memo", headers=agent, json={"memo": "Reviewed."}
+    ).is_success
+    assert admin_client.post(
+        f"{path}/answer",
+        headers=agent,
+        json={
+            "claim_id": held["claim_id"],
+            "text": "Reviewed.",
+            "refs": [ref],
+            "changes": [{**ref, "note": "Reviewed."}],
+        },
+    ).is_success
+    options = {"headers": agent, "params": {"withhold": "amount"}}
+    ledger = admin_client.get(f"/transactions/{tx_id}", **options).json()
+    name = ledger["description"]
+    assert name == "CHECK [withheld] STORE"
+    thread = admin_client.get(path, **options).json()
+    (listed,) = admin_client.get(
+        QUEUE, headers=agent, params={"status": "answered", "withhold": "amount"}
+    ).json()
+    changes = admin_client.get(f"{path}/changes", **options).json()
+    assert thread["anchors"][0]["label"] == listed["subject"] == f"{name} · {today()}"
+    assert description not in thread["prompt"]
+    assert thread["entries"][-1]["refs"][0]["label"] == name
+    assert changes["reported"][0]["label"] == changes["record"][0]["label"] == name
+
+
+def test_thread_reuses_link_labels_and_skips_unrelated_reports(
+    admin_client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accounts = [_account(admin_client, f"Example cash {n}", "checking") for n in range(3)]
+    ref = {"kind": "account", "id": accounts[0]["id"]}
+    extra = {"kind": "account", "id": accounts[1]["id"]}
+    other = {"kind": "account", "id": accounts[2]["id"], "note": "Reviewed."}
+    agent, _ = token(admin_client, "read")
+    request_id = create_request(admin_client, mode="change")["id"]
+    path = f"{QUEUE}/{request_id}"
+    for changes in ([other], [other, {**extra, "note": "Reviewed."}]):
+        held = claim(admin_client, request_id, agent)
+        assert admin_client.post(
+            f"{path}/answer",
+            headers=agent,
+            json={
+                "claim_id": held["claim_id"],
+                "text": "Reviewed.",
+                "refs": [ref, extra],
+                "changes": changes,
+            },
+        ).is_success
+        if changes == [other]:
+            assert admin_client.post(f"{path}/reply", json={"text": "Review again."}).is_success
+
+    looked_up = []
+    ref_label = requests.kinds.ref_label
+
+    def counted(session: Session, requested: requests.Ref, *, withheld: set[str] | None = None):
+        looked_up.append(str(requested.id))
+        return ref_label(session, requested, withheld=withheld)
+
+    monkeypatch.setattr(requests.kinds, "ref_label", counted)
+    response = admin_client.get(path)
+    assert response.is_success, response.text
+    answers = [entry for entry in response.json()["entries"] if entry["kind"] == "answer"]
+    assert [[item["id"] for item in answer["refs"]] for answer in answers] == [
+        [ref["id"], extra["id"]],
+        [ref["id"]],
+    ]
+    assert looked_up == [ref["id"], extra["id"]]
+
+
+def test_thread_omits_a_link_reported_by_its_transaction_revision(
+    admin_client: TestClient,
+    db_session: Session,
+) -> None:
+    cash = _account(admin_client, "Example checking", "checking")
+    category = _account(admin_client, "Supplies", "category_expense", category=True)
+    tx = bank_text.post(
+        admin_client,
+        "/transactions",
+        json={
+            "account": cash["path"],
+            "category": category["path"],
+            "amount": "-42.00",
+            "status": "posted",
+            "date": today().isoformat(),
+        },
+    )
+    assert tx.is_success, tx.text
+    stable_id = tx.json()["id"]
+    changed = admin_client.patch(f"/transactions/{stable_id}", json={"amount": "-52.00"})
+    assert changed.is_success, changed.text
+    revision = transaction_identity.resolve(db_session, UUID(stable_id))
+    assert str(revision) != stable_id
+    db_session.rollback()
+
+    agent, _ = token(admin_client, "read")
+    request_id = create_request(admin_client, mode="change")["id"]
+    path = f"{QUEUE}/{request_id}"
+    held = claim(admin_client, request_id, agent)
+    assert admin_client.post(
+        f"{path}/answer",
+        headers=agent,
+        json={
+            "claim_id": held["claim_id"],
+            "text": "Reviewed.",
+            "refs": [
+                {"kind": "transaction", "id": stable_id},
+                {"kind": "account", "id": cash["id"]},
+            ],
+            "changes": [{"kind": "transaction", "id": str(revision), "note": "Reviewed."}],
+        },
+    ).is_success
+    assert admin_client.get(path).json()["entries"][-1]["refs"] == [
+        {"kind": "account", "id": cash["id"], "label": "Example checking"},
+    ]
+    assert admin_client.get(path, headers=agent).json()["entries"][-1]["refs"][0]["id"] == stable_id
 
 
 def test_description_only_reference_respects_withhold(admin_client: TestClient) -> None:
@@ -802,10 +1479,16 @@ def test_description_only_reference_respects_withhold(admin_client: TestClient) 
     )
     assert tx.status_code == 201, tx.text
     transaction_id = tx.json()["id"]
-    reader, _ = token(admin_client, "read")
+    reader, _ = token(admin_client, "read", "write")
     request_id = create_request(admin_client, mode="change")["id"]
     path = f"{QUEUE}/{request_id}"
     held = claim(admin_client, request_id, reader)
+    memo = admin_client.put(
+        f"/transactions/{transaction_id}/memo",
+        headers=reader,
+        json={"memo": "Example private memo"},
+    )
+    assert memo.is_success, memo.text
     posted = admin_client.post(
         f"{path}/answer",
         headers=reader,
@@ -820,12 +1503,59 @@ def test_description_only_reference_respects_withhold(admin_client: TestClient) 
     paths = (
         (path, lambda result: result["entries"][-1]["refs"][0]["label"]),
         (f"{path}/changes", lambda result: result["reported"][0]["label"]),
+        (f"{path}/changes", lambda result: result["record"][0]["label"]),
     )
     for url, label in paths:
         assert label(admin_client.get(url, headers=reader).json()) == description
         result = admin_client.get(url, headers=reader, params={"withhold": "description"})
         assert result.status_code == 200, result.text
         assert label(result.json()) == "Transaction"
+
+
+def test_schedule_subject_and_reference_use_the_corrected_payee(admin_client: TestClient) -> None:
+    cash = _account(admin_client, "Example checking", "checking")
+    category = _account(admin_client, "Materials", "category_expense", category=True)
+    scheduled = admin_client.post(
+        "/schedules",
+        json={
+            "account": cash["path"],
+            "category": category["path"],
+            "payee": "Example Studio",
+            "rrule": "FREQ=WEEKLY",
+            "amount": "-10.00",
+            "dtstart": today().isoformat(),
+        },
+    )
+    assert scheduled.is_success, scheduled.text
+    schedule_id = scheduled.json()["id"]
+    (payee,) = admin_client.get("/payees/manage", params={"q": "Example Studio"}).json()
+    name = "Example Art Studio"
+    assert admin_client.patch(
+        f"/payees/{payee['id']}/display-name",
+        json={"expected": payee["payee"], "payee": name},
+    ).is_success
+    row = create_request(
+        admin_client, anchors=[{"kind": "schedule_item", "schedule_id": schedule_id}]
+    )
+    (listed,) = admin_client.get(QUEUE).json()
+    assert listed["subject"] == row["anchors"][0]["label"] == name
+    headers, _ = token(admin_client, "read")
+    path = f"{QUEUE}/{row['id']}"
+    held = claim(admin_client, row["id"], headers)
+    assert admin_client.post(
+        f"{path}/answer",
+        headers=headers,
+        json={
+            "claim_id": held["claim_id"],
+            "text": "See this schedule.",
+            "refs": [{"kind": "schedule", "id": schedule_id}],
+        },
+    ).is_success
+    assert admin_client.get(path).json()["entries"][-1]["refs"][0]["label"] == name
+    withheld = admin_client.get(path, headers=headers, params={"withhold": "payee"}).json()
+    assert (
+        withheld["entries"][-1]["refs"][0]["label"] == withheld["anchors"][0]["label"] == "Schedule"
+    )
 
 
 def test_complete_flat_edit_undo_and_no_void_hint_for_corrections(admin_client: TestClient) -> None:

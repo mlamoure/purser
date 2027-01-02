@@ -72,7 +72,7 @@ def _field_key(key: str) -> str:
 # ``_NO_PAYEE`` is the group of rows without one (``ledger.reporting``).
 _NO_PAYEE = "(none)"
 _GROUP_LISTS = ("groups", "rows")
-_GROUP_UNITS = {"payee": "payees", "category": "categories", "month": "months"}
+_GROUP_UNITS = {"payee": "payees", "category": "categories", "month": "months", "tag": "tags"}
 _PAYEE_GROUP_PATHS = {f"{name}[].{key}" for name in _GROUP_LISTS for key in ("key", "name")}
 
 

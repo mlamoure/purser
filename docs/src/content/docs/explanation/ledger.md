@@ -25,7 +25,7 @@ on request.
 
 Categories are themselves accounts — hierarchical virtual accounts with
 ltree paths like `expenses.dining.coffee` — which is what makes
-categorization a first-class ledger operation instead of a tag. A transfer
+categorization a first-class ledger operation instead of a label on a row. A transfer
 is one transaction with two real-account postings; in the flat view its
 "category" appears as the other account in Quicken-style brackets, like
 `[assets.savings]`. A split loan payment keeps both bank legs exact and adds

@@ -121,10 +121,15 @@ class TestStatementCycleSizing:
     def test_closed_statement_then_projection_then_average(
         self, card_history: dict[str, Any], client: TestClient
     ) -> None:
-        sid = _payment_schedule(client, payment_amount="statement_balance")
-        # No closing day yet: the schedule still pays the card's balance.
+        sid = _payment_schedule(
+            client,
+            payment_amount="statement_balance",
+            estimate_basis="rolling_avg_3",
+            amount="-400.00",
+        )
+        # No closing day yet: the schedule still runs on its estimate.
         before = _upcoming(client, sid)
-        assert {i["basis"] for i in before} == {"counterparty_balance"}
+        assert {i["basis"] for i in before} == {"rolling_avg_3"}
 
         card = _set_close_day(client, _close_day())
         assert card["statement_close_day"] == _close_day()
@@ -156,7 +161,6 @@ class TestStatementCycleSizing:
         ]
         # (700 + 500 + 300) / 3 statements on record.
         assert averages[0]["amount"] == "-500.0000"
-        assert averages[0]["range"] == {"low": "-700.0000", "high": "-300.0000"}
 
     def test_a_new_estimated_card_payment_defaults_to_the_cycle(
         self, card_history: dict[str, Any], client: TestClient
@@ -170,7 +174,7 @@ class TestStatementCycleSizing:
         )
         assert _upcoming(client, sid)[0]["basis"] == "statement_close"
 
-    def test_a_fixed_payment_and_turning_it_off(
+    def test_the_older_fixed_payment_is_a_fixed_amount(
         self, card_history: dict[str, Any], client: TestClient
     ) -> None:
         _set_close_day(client, _close_day())
@@ -186,8 +190,8 @@ class TestStatementCycleSizing:
             json={"payment_amount": None, "later_estimate": None, "later_window": None},
         )
         assert resp.status_code == 200, resp.text
-        assert resp.json()["payment_amount"] is None
-        assert {i["basis"] for i in _upcoming(client, sid)} == {"counterparty_balance"}
+        assert (resp.json()["payment_amount"], resp.json()["amount_type"]) == (None, "fixed")
+        assert {i["basis"] for i in _upcoming(client, sid)} == {"fixed"}
 
     def test_settings_are_refused_off_a_card(
         self, card_history: dict[str, Any], client: TestClient
@@ -217,6 +221,23 @@ class TestStatementCycleSizing:
 
 
 class TestStatementRecording:
+    @pytest.mark.parametrize(
+        ("statement", "planned"), [("300.00", "-250.0000"), ("180.00", "-180.0000")]
+    )
+    def test_a_fixed_amount_takes_at_most_itself_from_a_statement(
+        self, card_history: dict[str, Any], client: TestClient, statement: str, planned: str
+    ) -> None:
+        sid = _payment_schedule(client, amount_type="fixed", estimate_basis=None, amount="-250.00")
+        first, second = _upcoming(client, sid)[:2]
+        resp = client.post(
+            "/schedules/statement-balance",
+            json={"transaction_id": first["transaction_id"], "statement_balance": statement},
+        )
+        assert resp.status_code == 200, resp.text
+        after = {i["transaction_id"]: i["amount"] for i in _upcoming(client, sid)}
+        assert after[first["transaction_id"]] == planned
+        assert after[second["transaction_id"]] == "-250.0000"
+
     def test_minimum_due_and_the_close_day_hint(
         self, card_history: dict[str, Any], client: TestClient
     ) -> None:
@@ -323,3 +344,15 @@ def test_the_migration_checks_hold(card_history: dict[str, Any], migrated_engine
         conn.execute(
             text("UPDATE accounts SET statement_close_day = 5 WHERE path = 'assets.checking'")
         )
+
+
+def test_varying_card_payment_still_uses_its_statement(
+    card_history: dict[str, Any], client: TestClient
+) -> None:
+    _set_close_day(client, _close_day())
+    schedule_id = _payment_schedule(client, timing_varies=True)
+    row = _upcoming(client, schedule_id)[0]
+    assert Decimal(row["amount"]) == Decimal("-280.00")
+    assert row["basis"] == "statement_close"
+    status = client.get(f"/transactions/{row['transaction_id']}").json()["status"]
+    assert status == "expected"

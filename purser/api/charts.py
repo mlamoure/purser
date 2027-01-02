@@ -21,8 +21,15 @@ from purser.api.accounts import ChartRange
 from purser.api.budgets import Kind, Period, State, _read_ref
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.posting_accounts import PostingAccountsQuery
-from purser.api.schedules import ForecastEventOut, forecast_event_out
-from purser.api.spending import BalanceAdjustmentsOut
+from purser.api.schedules import (
+    RETIRED_RANGE,
+    SCHEDULES_ENDING_DESCRIPTION,
+    ForecastEventOut,
+    ScheduleEndingOut,
+    forecast_event_out,
+)
+from purser.api.spending import BalanceAdjustmentsOut, SpendingTagQuery, spending_tag
+from purser.api.tags import TagBrief
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
 from purser.feed.sync_window import ForecastUpdating, start_forecast_snapshot
@@ -58,10 +65,8 @@ class BalanceChartPointOut(BaseModel):
         default=None,
         description="Where `put_in` is given: the value less it, the gain that day",
     )
-    low: PlainDecimal | None = Field(
-        default=None, description="Forecast days: the estimate band's low; null without a band"
-    )
-    high: PlainDecimal | None = Field(default=None, description="The band's high")
+    low: PlainDecimal | None = Field(default=None, description=RETIRED_RANGE)
+    high: PlainDecimal | None = Field(default=None, description=RETIRED_RANGE)
     scheduled: int | None = Field(
         default=None, description="Forecast days: how many scheduled transactions land that day"
     )
@@ -149,15 +154,16 @@ class BalanceChartTilesOut(BaseModel):
 class BalanceChartFootnoteOut(BaseModel):
     scheduled_count: int = Field(description="Active schedules on the account")
     flat: bool = Field(description="No schedules and no events: the forecast is flat")
-    banded: bool = Field(description="An estimate band is drawn")
+    banded: bool = Field(
+        default=False,
+        description=(
+            "Retired, always false: the forecast has no estimate range. "
+            "Kept for apps up to 2027.1.0"
+        ),
+    )
     suggestions_open: int
     matches_pending: int
-    could_dip: ChartDateValue | None = Field(
-        description=(
-            "A cash account whose estimates at the edge of their range would take it under its "
-            "minimum (or zero) though the point forecast stays above: the pessimistic low"
-        )
-    )
+    could_dip: ChartDateValue | None = Field(default=None, description=RETIRED_RANGE)
 
 
 class BalanceChartOut(BaseModel):
@@ -183,6 +189,9 @@ class BalanceChartOut(BaseModel):
     alerts: list[BalanceChartAlertOut]
     tiles: BalanceChartTilesOut
     footnote: BalanceChartFootnoteOut | None = Field(description="With a forecast only")
+    schedules_ending: list[ScheduleEndingOut] = Field(
+        default=[], description=SCHEDULES_ENDING_DESCRIPTION
+    )
 
 
 _BALANCE_EMITS = Emits(
@@ -192,6 +201,7 @@ _BALANCE_EMITS = Emits(
         "points[].events[].label",
         "points[].events[].certainty.amount.note",
         "points[].events[].certainty.date.note",
+        "schedules_ending[].name",
     ),
     amount=(
         # The card's limit, as every account read withholds it, and the
@@ -199,10 +209,9 @@ _BALANCE_EMITS = Emits(
         "credit_limit",
         "tiles.lowest.over_limit",
         "points[].events[].amount",
-        # The band's edges are the schedule's past amounts (#1446).
-        "points[].events[].range",
         "points[].events[].certainty.amount.value",
         "points[].events[].certainty.amount.evidence_value",
+        "points[].events[].certainty.amount_source",
         "points[].events[].certainty.original.amount",
         "points[].events[].certainty.actual.amount",
         "points[].events[].certainty.actual.variance.amount",
@@ -266,6 +275,7 @@ def balance_chart(
     for point in out["points"]:
         if "events" in point:
             point["events"] = [forecast_event_out(e) for e in point["events"]]
+    out["schedules_ending"] = [ScheduleEndingOut.model_validate(e) for e in out["schedules_ending"]]
     disclosure = getattr(request.state, "disclosure", None)
     if disclosure is not None and "amount" in disclosure.requested:
         # An over-limit alert belongs to the withheld limit: its day and the
@@ -365,6 +375,7 @@ class SpendingChartTilesOut(BaseModel):
 class SpendingChartOut(BaseModel):
     """Everything the spending-by-category chart shows (#1333)."""
 
+    tag: TagBrief | None = Field(description="The tag every figure is limited to, when one is")
     start: date_type
     end: date_type
     previous_start: date_type | None
@@ -392,11 +403,12 @@ def spending_chart(
         date_type | None, Query(description="With previous_end: the period each change is from.")
     ] = None,
     previous_end: Annotated[date_type | None, Query()] = None,
+    tag: SpendingTagQuery = None,
 ) -> SpendingChartOut:
     """Spending by top-level category for a period in one read: the
     largest categories as bars with their shares, everything else as one
     bar, income and what is left over, and each change from the previous
-    period when one is given."""
+    period when one is given. With `tag` all of it is that tag's report."""
     if end < start:
         raise HTTPException(422, "end must be >= start")
     if (previous_start is None) != (previous_end is None):
@@ -409,7 +421,9 @@ def spending_chart(
     if previous is not None and previous[1] < previous[0]:
         raise HTTPException(422, "previous_end must be >= previous_start")
     consistent_read(session)
+    wanted = spending_tag(session, tag)
     return SpendingChartOut(
+        tag=TagBrief.of_one(wanted),
         **charts.spending_chart(
             session,
             start=start,
@@ -417,7 +431,8 @@ def spending_chart(
             limit=limit,
             previous=previous,
             account_filters=account_filters,
-        )
+            tag_id=wanted.id if wanted is not None else None,
+        ),
     )
 
 

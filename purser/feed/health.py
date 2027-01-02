@@ -23,15 +23,16 @@ syncs count. A stale episode is keyed by its frozen ``balance-date`` with
 """
 
 import uuid
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, load_only
 
 from purser import clock, events
-from purser.feed import drift, envelope
+from purser.feed import drift, envelope, links
 from purser.logging import get_logger
 from purser.models import Account, AuditLog, Connection, RawFetch
 
@@ -320,7 +321,7 @@ def repairs_due(prev: Observation, now: Observation, window_start: date | None) 
     return due
 
 
-def _latest(session: Session) -> list[Any]:
+def _latest(session: Session, connection_ids: Collection[uuid.UUID] | None = None) -> list[Any]:
     """Per live connection, in connection order: its provider, its latest
     completed sync's audit ``after`` and, when its newest ``sync.failed``
     came after that sync, the failure's payload. One query; the failure is
@@ -328,6 +329,7 @@ def _latest(session: Session) -> list[Any]:
     only (a LATERAL ``LIMIT 1``), never by sorting every failure written."""
     from sqlalchemy import true
 
+    from purser.db import id_in
     from purser.models import Event
 
     latest = (
@@ -339,6 +341,7 @@ def _latest(session: Session) -> list[Any]:
         .where(
             AuditLog.action == "connection.sync",
             AuditLog.entity_type == "connection",
+            *([id_in(AuditLog.entity_id, connection_ids)] if connection_ids is not None else []),
         )
         .distinct(AuditLog.entity_id)
         .order_by(AuditLog.entity_id, AuditLog.at.desc(), AuditLog.id.desc())
@@ -358,12 +361,18 @@ def _latest(session: Session) -> list[Any]:
     )
     return list(
         session.execute(
-            select(Connection.id, Connection.provider, latest.c.before_after, failed.c.payload)
+            select(
+                Connection.id,
+                Connection.provider,
+                Connection.status,
+                latest.c.before_after,
+                failed.c.payload,
+            )
             .outerjoin(latest, latest.c.connection_id == Connection.id)
             .outerjoin(failed, true())
             .where(
                 Connection.status != "disabled",
-                (latest.c.connection_id.is_not(None)) | (failed.c.payload.is_not(None)),
+                *([id_in(Connection.id, connection_ids)] if connection_ids is not None else []),
             )
             .order_by(Connection.created_at, Connection.id)
         ).all()
@@ -377,14 +386,64 @@ def login_problems(session: Session) -> list[dict[str, Any]]:
     SimpleFIN logins (sign in again at the Bridge) and Plaid links (Repair
     in Purser). ``action`` is ``inventory.login_action``'s. A connection whose
     service refused Purser's own access since then is one item too
-    (``access_refused``, #1098). One query, however many connections there
-    are (Needs attention's counts back every page)."""
+    (``access_refused``, #1098). The reads batch connections and mapped accounts
+    because Needs attention's counts back every page."""
     from purser.feed.inventory import login_action
 
     out: list[dict[str, Any]] = []
-    for connection_id, provider, before_after, failure in _latest(session):
+    mapped: dict[uuid.UUID | None, list[Account]] = {}
+    for account in session.scalars(
+        select(Account)
+        .options(
+            load_only(Account.id, Account.connection_id, Account.name, Account.bank_link_evidence)
+        )
+        .where(
+            Account.connection_id.is_not(None),
+            Account.closed_at.is_(None),
+            Account.bank_link_evidence.is_not(None),
+        )
+    ):
+        mapped.setdefault(account.connection_id, []).append(account)
+
+    for connection_id, provider, status, before_after, failure in _latest(session):
         after = (before_after or {}).get("after") or {}
         seen = Observation.from_block(after.get(BLOCK_KEY))
+        refused = (failure or {}).get("access_refused")
+        accounts = mapped.get(connection_id, [])
+        unscoped_problem = any(
+            not issue.get("conn_id")
+            and not issue.get("account_id")
+            and str(issue.get("code")).startswith("gen.")
+            and issue.get("code") not in links.NON_BLOCKING_ISSUES
+            for issue in after.get("issues", [])
+        )
+        # A v1 range warning can arrive with every account intact. It
+        # reduces the certainty of omissions without making the provider fail.
+        global_problem = status == "error" or (
+            unscoped_problem
+            and (
+                after.get("protocol_version") == 2
+                or any(
+                    (a.bank_link_evidence or {}).get("cause") == "provider_failure"
+                    for a in accounts
+                )
+            )
+        )
+        if refused or global_problem:
+            out.append(
+                {
+                    "connection_id": connection_id,
+                    "conn_id": ACCESS_CODE,
+                    "provider": provider,
+                    "institution": links.PROVIDER_NAMES.get(provider, provider),
+                    "code": ACCESS_CODE if refused else "provider_failure",
+                    "message": str(refused)
+                    if refused
+                    else links.describe(provider, "provider_failure"),
+                    "action": login_action(provider, ACCESS_CODE) if refused else "retry",
+                }
+            )
+            continue
         for conn_id, login in seen.logins.items():
             out.append(
                 {
@@ -397,17 +456,22 @@ def login_problems(session: Session) -> list[dict[str, Any]]:
                     "action": login_action(provider, login.get("code")),
                 }
             )
-        refused = (failure or {}).get("access_refused")
-        if refused:
+        for account in accounts:
+            current = account.bank_link_evidence or {}
+            if current.get("cause") != "account_missing":
+                continue
+            if current.get("login") in seen.logins or (provider == "plaid" and seen.logins):
+                continue
             out.append(
                 {
                     "connection_id": connection_id,
-                    "conn_id": ACCESS_CODE,
+                    "conn_id": str(account.id),
+                    "account_id": account.id,
                     "provider": provider,
-                    "institution": None,
-                    "code": ACCESS_CODE,
-                    "message": str(refused),
-                    "action": login_action(provider, ACCESS_CODE),
+                    "institution": account.name,
+                    "code": "account_missing",
+                    "message": links.describe(provider, "account_missing"),
+                    "action": "relink",
                 }
             )
     return out
@@ -422,7 +486,7 @@ def access_refused(session: Session) -> dict[uuid.UUID, str]:
     with the provider's words for it. It clears at the next completed sync."""
     return {
         connection_id: str(failure["access_refused"])
-        for connection_id, _provider, _after, failure in _latest(session)
+        for connection_id, _provider, _status, _after, failure in _latest(session)
         if (failure or {}).get("access_refused")
     }
 

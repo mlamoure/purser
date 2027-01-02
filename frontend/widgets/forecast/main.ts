@@ -2,10 +2,7 @@
  * vertical move is an expected event; dashed account-floor line; shaded
  * below-zero region; shortfall banner naming the causal event. Horizon
  * pills re-call forecast_balance via the host; event dots drill into
- * get_transaction; selections land in the model context. When estimates
- * carry a range (#247), the daily series' low/high draw a shaded band
- * behind the line, and the banner warns when only the band crosses the
- * floor. */
+ * get_transaction; selections land in the model context. */
 
 import type { ForecastDailySeries, ForecastEvent, ForecastResult, TransactionDetail } from "../lib/contracts";
 import { initWidget, type WidgetHost } from "../lib/host";
@@ -29,7 +26,6 @@ import {
   s,
   shortDate,
   stepPath,
-  sumMoney,
 } from "../lib/kit";
 import "../lib/theme.css";
 
@@ -69,25 +65,6 @@ function seriesPoints(data: ForecastResult): [number, number][] {
   return points;
 }
 
-/** The band from the full daily series (decision 85), [day, low, high] —
- * null when the forecast has none. */
-function bandOf(daily: ForecastDailySeries, asOf: string): [number, number, number][] | null {
-  const rows = daily.days.filter((d) => d.low !== undefined && d.high !== undefined);
-  if (rows.length < 2) return null;
-  return rows.map((d) => [dayDiff(asOf, d.date), num(d.low!), num(d.high!)]);
-}
-
-/** The listed ranged event on or before the pessimistic low whose band
- * costs the most against its point: an outflow coming in high, an inflow low. */
-function bandDriver(data: ForecastResult): ForecastEvent | undefined {
-  const until = data.low.range?.low_date;
-  if (!until) return undefined;
-  const cost = (e: ForecastEvent) => sumMoney([e.amount, negateMoney(e.range!.low)]);
-  return data.events
-    .filter((e) => e.range && e.date <= until)
-    .sort((a, b) => compareMoney(cost(b), cost(a)))[0];
-}
-
 /** An event's amount, signed; an estimated one reads "≈ −$1,190" (#556). */
 function eventAmount(event: ForecastEvent): string {
   return event.certainty?.amount_estimated ? estimate(event.amount, { sign: true }) : money(event.amount, { sign: true });
@@ -96,10 +73,7 @@ function eventAmount(event: ForecastEvent): string {
 function eventTitle(event: ForecastEvent): string {
   const flag = event.overdue ? " · overdue" : event.projected ? " · projected" : "";
   const basis = event.basis === "statement" ? " · statement balance" : event.basis === "override" ? " · your amount" : "";
-  const range = event.range
-    ? ` · could be ${money(event.range.low, { sign: true })} to ${money(event.range.high, { sign: true })}`
-    : "";
-  return `${event.name} ${eventAmount(event)} · ${shortDate(event.date)}${flag}${basis}${range}`;
+  return `${event.name} ${eventAmount(event)} · ${shortDate(event.date)}${flag}${basis}`;
 }
 
 function causalStory(data: ForecastResult): string {
@@ -168,22 +142,15 @@ function render(data: ForecastResult, host: WidgetHost): void {
   const xTicks: number[] = [];
   for (let day = 0; day <= data.horizon_days; day += xTickEvery) xTicks.push(day);
 
-  /* Drawn again, with the band, once the daily series arrives: the band can
-   * reach past the point line, so the scales must include it. */
-  const drawChart = (band?: [number, number, number][]): { svg: SVGElement; scales: ChartScales } => {
-    const chart = balanceChart({
-      points,
-      xDomain: [0, data.horizon_days],
-      xTicks,
-      xLabel: (day) => shortDate(addDays(data.as_of, day)),
-      reference: data.is_credit_card ? undefined : { value: floor, label: `min balance ${money(floorAmount)}`, color: CHART.floor },
-      step: true,
-      band,
-      ariaLabel: `Balance forecast for ${pathLabel(data.account)}`,
-    });
-    drawEvents(chart.svg, chart.scales);
-    return chart;
-  };
+  const chart = balanceChart({
+    points,
+    xDomain: [0, data.horizon_days],
+    xTicks,
+    xLabel: (day) => shortDate(addDays(data.as_of, day)),
+    reference: data.is_credit_card ? undefined : { value: floor, label: `min balance ${money(floorAmount)}`, color: CHART.floor },
+    step: true,
+    ariaLabel: `Balance forecast for ${pathLabel(data.account)}`,
+  });
 
   /* event dots + the three story labels (low, biggest out, biggest in) */
   const biggestOut = [...data.events].filter((e) => moneySign(e.amount) < 0).sort((a, b) => compareMoney(a.amount, b.amount))[0];
@@ -225,7 +192,7 @@ function render(data: ForecastResult, host: WidgetHost): void {
       }
     }
   };
-  let chart = drawChart();
+  drawEvents(chart.svg, chart.scales);
 
   /* banner ---------------------------------------------------------------- */
   const coverage = data.coverage;
@@ -256,13 +223,6 @@ function render(data: ForecastResult, host: WidgetHost): void {
         { class: "banner banner-danger" },
         icon("alert", "currentColor", 18),
         h("span", {}, causalStory(data)),
-      )
-    : data.low.range && compareMoney(data.low.range.low, floorAmount) < 0
-    ? h(
-        "div",
-        { class: "banner banner-warning" },
-        icon("alert", "currentColor", 16),
-        h("span", {}, bandStory(data, floorAmount)),
       )
     : h(
         "div",
@@ -312,12 +272,6 @@ function render(data: ForecastResult, host: WidgetHost): void {
     if (!text) return;
     try {
       const daily = JSON.parse(text) as ForecastDailySeries;
-      const band = bandOf(daily, data.as_of);
-      if (band) {
-        const banded = drawChart(band);
-        chart.svg.replaceWith(banded.svg);
-        chart = banded;
-      }
       const { svg } = chart;
       const xScale = chart.scales.x;
       const yScale = chart.scales.y;
@@ -348,16 +302,6 @@ function render(data: ForecastResult, host: WidgetHost): void {
       /* enhancement only */
     }
   });
-}
-
-function bandStory(data: ForecastResult, floor: string): string {
-  const range = data.low.range!;
-  const driver = bandDriver(data);
-  const cause = driver ? ` if ${driver.name.toLowerCase()} comes in ${moneySign(driver.amount) < 0 ? "high" : "low"}` : "";
-  return (
-    `Lowest point ${money(data.low.balance)} on ${shortDate(data.low.date)} stays above the ${money(floor)} floor, ` +
-    `but could dip to ${money(range.low)} on ${shortDate(range.low_date)}${cause}.`
-  );
 }
 
 async function showEvent(event: ForecastEvent, x: number, host: WidgetHost): Promise<void> {

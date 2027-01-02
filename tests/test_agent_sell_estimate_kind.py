@@ -14,12 +14,15 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
-from purser import db
+from purser import db, ledger
 from purser.agent_ui import kinds, prompts
+from purser.holdings.service import AllocationRequest
 from purser.models import Account, Position
 from tests.conftest import today
 from tests.test_agent_requests import QUEUE, token
+from tests.test_agent_tax_kinds import _rows
 from tests.test_sell_estimate import _ids, _two_lots, _unallocated_buy
+from tests.test_tax_sales import _sell
 from tests.test_tax_unsold import _priced
 
 
@@ -165,6 +168,54 @@ class TestResolver:
 
 
 class TestWithholding:
+    def test_sale_and_estimate_labels_keep_fractional_shares(
+        self, admin_client: TestClient, session: Session
+    ) -> None:
+        account, symbol, position = _world(session)
+        ledger.update_account(
+            session, account_id=account.id, name="Index Brokerage $970.41", actor_token_id=None
+        )
+        sold_on = today()
+        _sell(
+            session,
+            account,
+            symbol,
+            sold_on,
+            "5.25",
+            "30",
+            allocation=AllocationRequest(method="fifo"),
+        )
+        session.commit()
+        (sale,) = _rows(admin_client, account, sold_on.year)
+        request = _ask(
+            admin_client,
+            {"kind": "sale", "disposition_id": sale["disposition_id"]},
+            _estimate(position, method="fifo", quantity="12.25"),
+        )
+        assert request["anchors"][0]["label"] == (
+            f"5.25 {symbol} sold {sold_on} · 105.00 · {account.path}"
+        )
+        assert request["anchors"][1]["label"].endswith("Index Brokerage $970.41")
+
+        reader, _ = token(admin_client, "read")
+        options = {"headers": reader, "params": {"withhold": "amount"}}
+        response = admin_client.get(f"{QUEUE}/{request['id']}", **options)
+        assert response.is_success, response.text
+        thread = response.json()
+        sale_anchor, estimate_anchor = thread["anchors"]
+        assert (sale_anchor["label"], estimate_anchor["label"]) == (
+            f"5.25 {symbol} sold {sold_on} · {account.path}",
+            f"What if I sell 12.25 {symbol} · First bought · Index Brokerage [withheld]",
+        )
+        sold, estimate = _contexts(thread["prompt"])
+        assert (sold["shares"], estimate["shares"]) == ("5.25", "12.25")
+        amounts = {"cost_basis", "proceeds", "gain"}
+        assert not amounts & sold.keys()
+        assert estimate["lots"] and all(not amounts & lot.keys() for lot in estimate["lots"])
+        assert "970.41" not in thread["prompt"]
+        (listed,) = admin_client.get(QUEUE, **options).json()
+        assert listed["subject"] == sale_anchor["label"]
+
     def test_a_lots_amounts_and_plan_are_withheld_and_totals_stay(
         self, admin_client: TestClient, session: Session
     ) -> None:

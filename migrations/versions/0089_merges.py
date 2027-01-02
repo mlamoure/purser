@@ -135,13 +135,15 @@ def downgrade() -> None:
             "them first (DELETE /merges/<id>, or the unmerge tool), then run the downgrade "
             "again; their split entries and rows are then unbacked lines and bank rows there."
         )
-    from sqlalchemy.orm import Session
+    from sqlalchemy.orm import Session, load_only
 
     from purser.models import Suggestion
 
     session = Session(bind=conn)
     for card in session.execute(
-        sa.select(Suggestion).where(Suggestion.kind == "split_backing")
+        sa.select(Suggestion)
+        .options(load_only(Suggestion.draft))
+        .where(Suggestion.kind == "split_backing")
     ).scalars():
         try:
             draft = dict(card.draft or {})

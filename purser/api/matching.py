@@ -4,11 +4,11 @@
 import uuid
 from datetime import date as date_type
 from datetime import datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
@@ -17,6 +17,7 @@ from purser import (
     match_criteria,
     matching,
     replacement,
+    schedule_lines,
     splits,
     transaction_identity,
 )
@@ -50,6 +51,42 @@ class RecordedLineOut(MatchLineOut):
         default=None,
         description="on the line that takes the difference: its amount before it; null when the "
         "line was added for the difference",
+    )
+
+
+class DifferencePlacementOut(BaseModel):
+    """Where the difference goes if the match is confirmed now (decision 493),
+    so no app works it out."""
+
+    amount: PlainDecimal = Field(description="the difference, in the bank transaction's sign")
+    more: bool = Field(description="true: more money than expected; false: less")
+    against: Literal["scheduled", "lines"] = Field(
+        description="what it is a difference from: the scheduled amount, or the total of the "
+        "schedule's lines where that is another figure"
+    )
+    goes: Literal["line", "added", "ask", "left", "category"] = Field(
+        description="line = onto the line target; added = onto a line added for it, to target; "
+        "ask = nothing is split until a person says so, and the split card proposes target; "
+        "left = no line takes it, so that amount is left to place; category = the whole "
+        "transaction is in target, which includes it"
+    )
+    target: str | None = Field(
+        description="category path, or [account path]; null for left. income.uncategorized and "
+        "expenses.uncategorized are lines that ask for a category"
+    )
+    scheduled_amount: PlainDecimal | None = Field(
+        default=None, description="that line's amount before the difference; null when added"
+    )
+    new_amount: PlainDecimal | None = Field(
+        default=None,
+        description="that line's amount with it. Zero: the line is not written, so "
+        "recorded_lines leaves it out",
+    )
+    can_change: bool = Field(
+        description="confirming takes difference_category to put it somewhere else"
+    )
+    can_keep: bool = Field(
+        description="confirming also takes keep_for_schedule, to keep that choice for the schedule"
     )
 
 
@@ -122,6 +159,11 @@ class MatchOut(BaseModel):
         description="true: confirming does not split the row. It is recorded in "
         "recorded_category, and recorded_lines are what its split card then proposes",
     )
+    difference_placement: DifferencePlacementOut | None = Field(
+        default=None,
+        description="proposed only: where the difference between the amounts goes; null when "
+        "there is none, and when the match changes no category (a transfer, a row already split)",
+    )
     bank_text: MatchBankTextOut | None = Field(
         default=None,
         description="on the answer to a match a person just made or confirmed; null when no "
@@ -140,6 +182,7 @@ class MatchOut(BaseModel):
         row_amount: Decimal | None = None,
         category: Account | None = None,
         placement: Placement | None = None,
+        difference: DifferencePlacementOut | None = None,
     ) -> "MatchOut":
         expected_date: date_type | None = None
         expected_payee: str | None = None
@@ -202,6 +245,7 @@ class MatchOut(BaseModel):
             recorded_category=str(category.path) if category is not None else None,
             recorded_lines=_recorded_lines(placement) if placement is not None else [],
             asks_first=placement is not None and placement.ask,
+            difference_placement=difference,
         )
 
 
@@ -222,6 +266,52 @@ def _recorded_lines(placement: Placement) -> list[RecordedLineOut]:
     return out
 
 
+def _difference_placement(
+    *,
+    category: Account | None,
+    placement: Placement | None,
+    variance: Decimal | None,
+    amount: Decimal | None,
+    schedule: Schedule | None,
+) -> DifferencePlacementOut | None:
+    """``variance``: the bank amount less the scheduled one; ``amount``: the
+    bank amount, both on the bank transaction's account."""
+    if amount is None:
+        return None
+    if placement is None:
+        if category is None or not variance:
+            return None
+        return DifferencePlacementOut(
+            amount=variance,
+            more=(variance > 0) == (amount > 0),
+            against="scheduled",
+            goes="category",
+            target=str(category.path),
+            can_change=False,
+            can_keep=False,
+        )
+    difference = placement.difference
+    if difference == 0:
+        return None
+    goes: Literal["line", "added", "ask", "left"] = "added" if placement.added else "line"
+    if placement.taker is None:
+        goes = "left"
+    elif placement.ask:
+        goes = "ask"
+    can_change = matching.can_choose_difference(placement)
+    return DifferencePlacementOut(
+        amount=difference,
+        more=(difference > 0) == (amount > 0),
+        against="scheduled" if difference == variance else "lines",
+        goes=goes,
+        target=placement.taker,
+        scheduled_amount=placement.before,
+        new_amount=(placement.before or Decimal(0)) + difference if placement.taker else None,
+        can_change=can_change,
+        can_keep=can_change and schedule_lines.can_keep(schedule),
+    )
+
+
 def _amount_on(expected: Transaction, posted: Transaction) -> Decimal | None:
     """The expected amount on the bank transaction's account: a split's or a
     transfer's leg there, not its other account's."""
@@ -239,6 +329,7 @@ class UnmatchedOut(BaseModel):
     schedule_status: str | None = None
     pending: bool = False
     amount_estimated: bool | None = None
+    amount_source: str | None = None
     date_estimated: bool | None = None
     date: date_type
     amount: PlainDecimal | None
@@ -361,7 +452,31 @@ class RejectTransferCandidateOut(BaseModel):
     )
 
 
-class ManualMatchRequest(BaseModel):
+DIFFERENCE_CATEGORY_DOC = (
+    "where this match's difference goes, a category id or path, whatever the schedule's rule: on "
+    "the split line that already has the category, else on one added line. Only where the "
+    "proposal's difference_placement says can_change; refused otherwise"
+)
+KEEP_FOR_SCHEDULE_DOC = (
+    "with difference_category: also make it where the schedule's difference goes from now on "
+    "(can_keep). Occurrences already entered keep the rule they were entered with"
+)
+
+
+class ConfirmMatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    difference_category: str | None = Field(default=None, description=DIFFERENCE_CATEGORY_DOC)
+    keep_for_schedule: bool | None = Field(default=None, description=KEEP_FOR_SCHEDULE_DOC)
+
+    def difference(self) -> matching.DifferenceChoice | None:
+        return matching.difference_choice(self.difference_category, bool(self.keep_for_schedule))
+
+
+class ManualMatchRequest(ConfirmMatchRequest):
+    # As before it took the difference: a field it does not know is ignored.
+    model_config = ConfigDict(extra="ignore")
+
     expected_id: uuid.UUID
     posted_id: uuid.UUID
 
@@ -504,6 +619,33 @@ class LinkPreviewOut(BaseModel):
     )
 
 
+class AttentionDifferenceOut(BaseModel):
+    direction: Literal["same", "more", "less"]
+    amount: PlainDecimal
+    percent: int | None
+    days: int
+
+
+def attention_difference(
+    *,
+    expected_amount: Decimal,
+    posted_amount: Decimal,
+    expected_date: date_type,
+    posted_date: date_type,
+) -> AttentionDifferenceOut:
+    difference = abs(posted_amount) - abs(expected_amount)
+    return AttentionDifferenceOut(
+        direction="less" if difference < 0 else "more" if difference > 0 else "same",
+        amount=abs(difference),
+        percent=(
+            int((abs(difference / expected_amount) * 100).to_integral_value(rounding=ROUND_HALF_UP))
+            if expected_amount
+            else None
+        ),
+        days=(posted_date - expected_date).days,
+    )
+
+
 class RuleConfirmedOut(BaseModel):
     """A scheduled transaction matched on its own at another amount than the
     scheduled one (#705, decisions 142 and 456), from the schedule account's
@@ -522,6 +664,7 @@ class RuleConfirmedOut(BaseModel):
     variance: PlainDecimal = Field(description="posted - expected")
     rule: Literal["exact", "within", "any"]
     decided_at: datetime
+    attention_difference: AttentionDifferenceOut | None = None
 
 
 class ReturnedToReviewOut(BaseModel):
@@ -567,6 +710,9 @@ def run_matching(token: WriteToken, session: DbSession) -> dict[str, int]:
                     "[].recorded_lines[].amount",
                     "[].recorded_lines[].difference",
                     "[].recorded_lines[].scheduled_amount",
+                    "[].difference_placement.amount",
+                    "[].difference_placement.scheduled_amount",
+                    "[].difference_placement.new_amount",
                 ),
             )
         )
@@ -588,6 +734,14 @@ def list_proposed(token: ReadToken, session: DbSession) -> list[MatchOut]:
             if not eligible
         }
         rows = [row for row in rows if row.id not in stale]
+    return _proposed_out(session, rows)
+
+
+def _proposed_out(
+    session: DbSession, rows: list[Match], *, difference: Account | None = None
+) -> list[MatchOut]:
+    """Open proposals with what confirming each makes of its bank row, the
+    difference in ``difference`` when one is named."""
     by_id = (
         {
             t.id: t
@@ -612,7 +766,10 @@ def list_proposed(token: ReadToken, session: DbSession) -> list[MatchOut]:
             s.id: s
             for s in session.scalars(
                 select(Schedule)
-                .options(selectinload(Schedule.lines).selectinload(ScheduleLine.account))
+                .options(
+                    selectinload(Schedule.lines).selectinload(ScheduleLine.account),
+                    selectinload(Schedule.lines).selectinload(ScheduleLine.tags),
+                )
                 .where(Schedule.id.in_(schedule_ids))
             )
         }
@@ -623,21 +780,83 @@ def list_proposed(token: ReadToken, session: DbSession) -> list[MatchOut]:
     described = splits.describe_lines_many(
         session, [expected for expected, _ in pairs if expected.split_account_id is not None]
     )
-    previews = replacement.preview(session, pairs, described=described)
+    previews = replacement.preview(session, pairs, described=described, difference=difference)
     out = []
     for m, (expected, posted), (category, placement) in zip(rows, pairs, previews, strict=True):
         schedule = schedules.get(expected.schedule_id) if expected.schedule_id else None
+        row_amount, amount = _amount_on(expected, posted), _amount_on(posted, expected)
+        variance = Decimal(m.variance) if m.variance is not None else None
+        if row_amount is not None and amount is not None:
+            variance = amount - row_amount
         out.append(
             MatchOut.from_model(
                 m,
                 expected=expected,
                 schedule=schedule,
                 split_lines=described.get(expected.id),
-                row_amount=_amount_on(expected, posted),
+                row_amount=row_amount,
                 category=category,
                 placement=placement,
+                difference=_difference_placement(
+                    category=category,
+                    placement=placement,
+                    variance=variance,
+                    amount=amount,
+                    schedule=schedule,
+                ),
             )
         )
+    return out
+
+
+@router.get(
+    "/{match_id}/preview",
+    dependencies=[
+        disclose(
+            Emits(
+                payee=True,
+                narrative=True,
+                description=("expected_description",),
+                amount=(
+                    "expected_amount",
+                    "variance",
+                    "expected_lines[].amount",
+                    "expected_row_amount",
+                    "recorded_lines[].amount",
+                    "recorded_lines[].difference",
+                    "recorded_lines[].scheduled_amount",
+                    "difference_placement.amount",
+                    "difference_placement.scheduled_amount",
+                    "difference_placement.new_amount",
+                ),
+            )
+        )
+    ],
+)
+@live(LEDGER, SCHEDULES)
+def preview_match(
+    match_id: uuid.UUID,
+    token: ReadToken,
+    session: DbSession,
+    difference_category: Annotated[
+        str | None, Query(description=DIFFERENCE_CATEGORY_DOC + ". Omit for the proposal as it is")
+    ] = None,
+) -> MatchOut:
+    """What confirming an open proposal makes of its bank transaction, with the difference in
+    another category when one is named. A pure read: confirm with the same difference_category
+    to record it."""
+    try:
+        match = matching.get_match(session, match_id)
+        if match.state != "proposed":
+            raise LedgerError(f"match is {match.state}, not proposed")
+        category = (
+            matching.previewed_difference(session, match, difference_category)
+            if difference_category is not None
+            else None
+        )
+        (out,) = _proposed_out(session, [match], difference=category)
+    except LedgerError as exc:
+        raise _handle(exc) from exc
     return out
 
 
@@ -646,7 +865,10 @@ def list_proposed(token: ReadToken, session: DbSession) -> list[MatchOut]:
     dependencies=[
         disclose(
             Emits(
-                payee=True, narrative=True, description=("[].description",), amount=("[].amount",)
+                payee=True,
+                narrative=True,
+                description=("[].description",),
+                amount=("[].amount", "[].amount_source"),
             )
         )
     ],
@@ -871,7 +1093,12 @@ class ConfirmProposalsRequest(UndoProposalsRequest):
                     "draft.note",
                     "draft.account_name",
                 ),
-                amount=("draft.expected_amount", "draft.posted_amount", "draft.variance"),
+                amount=(
+                    "draft.expected_amount",
+                    "draft.posted_amount",
+                    "draft.variance",
+                    "draft.amount_source",
+                ),
             )
         )
     ],
@@ -939,14 +1166,24 @@ def undo_proposals(body: UndoProposalsRequest, token: WriteToken, session: DbSes
 
 
 @router.post("/{match_id}/confirm")
-def confirm_match(match_id: uuid.UUID, token: WriteToken, session: DbSession) -> MatchOut:
+def confirm_match(
+    match_id: uuid.UUID,
+    token: WriteToken,
+    session: DbSession,
+    body: ConfirmMatchRequest | None = None,
+) -> MatchOut:
     try:
         outcome = (
             match_criteria.proposal_text_outcome(session, match_id)
             if security.can_read(token.scopes)
             else None
         )
-        match = matching.confirm_match(session, match_id=match_id, token=token)
+        match = matching.confirm_match(
+            session,
+            match_id=match_id,
+            token=token,
+            difference=body.difference() if body is not None else None,
+        )
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
@@ -978,7 +1215,11 @@ def manual_match(body: ManualMatchRequest, token: WriteToken, session: DbSession
             else None
         )
         match = matching.manual_match(
-            session, expected_id=expected_id, posted_id=posted_id, token=token
+            session,
+            expected_id=expected_id,
+            posted_id=posted_id,
+            token=token,
+            difference=body.difference(),
         )
     except LedgerError as exc:
         raise _handle(exc) from exc
@@ -993,7 +1234,12 @@ def manual_match(body: ManualMatchRequest, token: WriteToken, session: DbSession
             Emits(
                 payee=True,
                 description=("[].posted_description", "[].label"),
-                amount=("[].expected_amount", "[].posted_amount", "[].variance"),
+                amount=(
+                    "[].expected_amount",
+                    "[].posted_amount",
+                    "[].variance",
+                    "[].attention_difference",
+                ),
             )
         )
     ],
@@ -1021,7 +1267,18 @@ def list_auto_confirmed(
         rows = matching.list_rule_confirmed(session, days=days, account_id=account_id)
     except LedgerError as exc:
         raise _handle(exc) from exc
-    return [RuleConfirmedOut(**r) for r in rows]
+    return [
+        RuleConfirmedOut(
+            **r,
+            attention_difference=attention_difference(
+                expected_amount=r["expected_amount"],
+                posted_amount=r["posted_amount"],
+                expected_date=r["expected_date"],
+                posted_date=r["posted_date"],
+            ),
+        )
+        for r in rows
+    ]
 
 
 @router.post("/{match_id}/review")

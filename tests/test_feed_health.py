@@ -43,7 +43,9 @@ def _connected(harness: FeedHarness, payload: dict[str, Any]) -> str:
     harness.use_payload(payload)
     connection_id = harness.connect()
     harness.sync(connection_id)
+    harness.use_payload({**payload, "errlist": []})
     harness.map_new(connection_id, ACCOUNT, "assets.checking")
+    harness.use_payload(payload)
     return connection_id
 
 

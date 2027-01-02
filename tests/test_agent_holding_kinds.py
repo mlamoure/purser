@@ -519,9 +519,14 @@ def test_answers_cite_holdings_and_lots(admin_client: TestClient, session: Sessi
     )
     assert answered.is_success, answered.text
     assert answered.json()["dropped_refs"] == []
-    thread = admin_client.get(f"{QUEUE}/{request['id']}").json()
-    refs = thread["entries"][-1]["refs"]
-    assert [ref["label"] for ref in refs] == [f"QHOLD lot of {_ago(100)}", "QHOLD"]
+    path = f"{QUEUE}/{request['id']}"
+    thread = admin_client.get(path).json()
+    assert [ref["label"] for ref in thread["entries"][-1]["refs"]] == ["QHOLD"]
+    agent_thread = admin_client.get(path, headers=writer).json()
+    assert [ref["label"] for ref in agent_thread["entries"][-1]["refs"]] == [
+        f"QHOLD lot of {_ago(100)}",
+        "QHOLD",
+    ]
     changes = admin_client.get(f"{QUEUE}/{request['id']}/changes").json()
     assert changes["reported"][0]["label"] == f"QHOLD lot of {_ago(100)}"
     # The rename is in Purser's record and in the agent's own list.

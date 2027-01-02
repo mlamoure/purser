@@ -20,6 +20,7 @@ from datetime import timedelta
 from decimal import Decimal
 from difflib import SequenceMatcher
 from enum import StrEnum
+from typing import Literal
 from uuid import UUID
 
 from purser.core import ledger, rules
@@ -65,6 +66,9 @@ class Tier(StrEnum):
     NONE = "none"
 
 
+Criterion = Literal["bank_text", "amount", "date"]
+
+
 @dataclass(frozen=True)
 class Agreement:
     """Which of a schedule's three criteria a bank row meets."""
@@ -76,6 +80,16 @@ class Agreement:
     @property
     def matches(self) -> bool:
         return self.bank_text and self.amount and self.date
+
+    @property
+    def failed(self) -> list[Criterion]:
+        """Those it does not meet, in the order a card names them."""
+        met: dict[Criterion, bool] = {
+            "bank_text": self.bank_text,
+            "amount": self.amount,
+            "date": self.date,
+        }
+        return [name for name, ok in met.items() if not ok]
 
 
 @dataclass(frozen=True)
@@ -182,30 +196,12 @@ def compatible(expected: MatchInput, candidate: MatchInput) -> bool:
 
 
 def search_rank(
-    expected: MatchInput, candidate: MatchInput, *, window_days: int
-) -> tuple[int, float, int]:
-    """The order a person's search lists compatible bank rows in (#1188,
-    decision 231), smallest first: a row of exactly the expected amount
-    before any other; then by how well payee, amount and date agree, with
-    the score's weights and the date term stretched over the searched
-    window (so a row outside the automatic window still ranks by its
-    distance); then the nearer date. It only orders a list a person picks
-    from: it settles and proposes nothing."""
-    gap = abs((candidate.date - expected.date).days)
-    if candidate.payee_agreed or (
-        expected.counterparty_account_id is not None
-        and expected.counterparty_account_id == candidate.counterparty_account_id
-    ):
-        payee = 1.0
-    else:
-        payee = payee_similarity(expected.normalized_payee, candidate.normalized_payee)
-    closeness = max(0.0, 1.0 - gap / (window_days + 1))
-    agreement = float(
-        WEIGHT_PAYEE * Decimal(str(payee))
-        + WEIGHT_DATE * Decimal(str(closeness))
-        + WEIGHT_AMOUNT * Decimal(str(amount_score(expected.amount, candidate.amount)))
-    )
-    return (0 if candidate.amount == expected.amount else 1, -agreement, gap)
+    expected: MatchInput, candidate: MatchInput, *, payee_agreed: bool
+) -> tuple[bool, bool, Decimal, int]:
+    """Order Find transaction by an exact amount, then payee agreement,
+    then the smallest amount difference and nearest date."""
+    difference = abs(candidate.amount - expected.amount)
+    return difference != 0, not payee_agreed, difference, abs((candidate.date - expected.date).days)
 
 
 def score(expected: MatchInput, candidate: MatchInput) -> Scored:

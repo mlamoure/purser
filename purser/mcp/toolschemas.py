@@ -20,26 +20,9 @@ from pydantic import ConfigDict
 # --------------------------------------------------------------------------
 
 
-class ForecastLowRange(TypedDict):
-    """The low under the estimate range band (#247, decision 85): the
-    pessimistic pass's minimum (low, on low_date) and the optimistic pass's
-    minimum (high)."""
-
-    low: str
-    high: str
-    low_date: str
-
-
 class ForecastLow(TypedDict):
     date: str
     balance: str
-    # Present only when an estimated event in the horizon has a band.
-    range: NotRequired[ForecastLowRange]
-
-
-class ForecastRange(TypedDict):
-    low: str
-    high: str
 
 
 class ForecastEventOut(TypedDict):
@@ -58,9 +41,6 @@ class ForecastEventOut(TypedDict):
     # 'statement' (a recorded card statement balance) or 'override' (a
     # pinned instance). Absent = the rule's fixed amount or estimate.
     basis: NotRequired[str]
-    # An estimate's band (#247): min/max of the newest settled amounts and
-    # this one. Present only for a ranged estimated event.
-    range: NotRequired[ForecastRange]
 
 
 class ForecastCoverage(TypedDict):
@@ -86,6 +66,15 @@ class ForecastOmitted(TypedDict):
     net: str
 
 
+class ForecastScheduleEnding(TypedDict):
+    """A schedule whose last occurrence is inside the projection (#1903), or
+    those that share its name (#1924)."""
+
+    schedule_id: str
+    name: NotRequired[str]
+    last_date: str
+
+
 class ForecastResult(TypedDict):
     account: str
     as_of: str
@@ -99,6 +88,8 @@ class ForecastResult(TypedDict):
     opening_shortfall: NotRequired[bool]
     low: ForecastLow
     coverage: ForecastCoverage
+    # By last_date, then name. Present only when there are any.
+    schedules_ending: NotRequired[list[ForecastScheduleEnding]]
     # Fitted to the character budget, the low's event always included, in
     # date order (#354, decision 77).
     events: list[ForecastEventOut]

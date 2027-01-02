@@ -61,7 +61,7 @@ from tests.test_oauth_grants import (
     _refresh,
     _signed_in,
 )
-from tests.test_oidc import _callback, _oidc_env
+from tests.test_oidc import _callback, _oidc_env, _start
 from tests.test_password_reset import (  # noqa: F401 (fixtures)
     MEMBER,
     NEW_PASSWORD,
@@ -530,7 +530,7 @@ REVIEWED_TOKEN_LOADS: dict[tuple[str, str], tuple[int, str]] = {
     ("purser/event_subscriptions.py", "list_for_admin"): (1, "a name"),
     # Who did something: attribution, never authority.
     ("purser/agent_ui/live_changes.py", "browser_messages"): (1, "who wrote"),
-    ("purser/audit.py", "record"): (1, "who wrote"),
+    ("purser/audit.py", "_actor_values"): (1, "who wrote"),
     ("purser/audit.py", "add_call"): (1, "who called"),
     ("purser/audit.py", "list_sessions"): (1, "who called"),
     ("purser/hand_entries.py", "_author"): (1, "who wrote"),
@@ -1300,3 +1300,19 @@ class TestHostCommand:
             "API tokens keep working."
         )
         assert not _audit(db_session, "user.enable")
+
+
+def test_browser_refusal_disabled(clean_db: None, migrated_engine: Any) -> None:
+    op = mock_oidc.MockOP()
+    op.start()
+    try:
+        with _oidc_env(op, auto_provision=True), TestClient(create_app()) as browser:
+            _set_flag(add_person(mock_oidc.EMAIL, "sso-horse-battery"))
+            refused = browser.get(
+                _start(browser), headers={"Accept": "text/html"}, follow_redirects=False
+            )
+            assert refused.status_code == 303
+            assert refused.headers["location"] == "/?sso=disabled"
+            assert SESSION_COOKIE not in browser.cookies
+    finally:
+        op.stop()

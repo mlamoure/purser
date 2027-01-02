@@ -1,8 +1,9 @@
 import { usePickable } from "../../agent-ui/Pickable";
 import { useId } from "react";
 import { QueryState } from "../../components/QueryState";
+import { Hint } from "../../components/Tooltip";
 import { Card } from "../../components/ui";
-import { compareMoney, formatMoney, moneySign, percentOf } from "../../lib/money";
+import { absMoney, compareMoney, formatNonzeroMoney, moneySign, percentOf, sumMoney } from "../../lib/money";
 import { cn } from "../../lib/utils";
 import { chartMonths, longMonth, monthLabel, monthOf, monthRange, type DayRange } from "./periods";
 import { EXPENSES, useFilteredSpendingSummary } from "./summary";
@@ -15,10 +16,13 @@ import { EXPENSES, useFilteredSpendingSummary } from "./summary";
 export function MonthChart({
   period,
   category,
+  tagName,
   onCategory,
   onMonth,
 }: {
   period: DayRange;
+  /** The tag the page is the report of, if it is one's. */
+  tagName: string | undefined;
   /** The top-level category path the bars show, or "" for all spending. */
   category: string;
   onCategory: (path: string) => void;
@@ -50,7 +54,7 @@ export function MonthChart({
 
   const chart = usePickable<HTMLDivElement>(
     { kind: "chart", chart: "spending", ...(category ? { category } : {}), range: span, series: [what] },
-    `Chart · ${what} by month · ${longMonth(months[0])} to ${longMonth(months[months.length - 1])}`,
+    `Chart · ${tagName ? `${tagName} · ` : ""}${what} by month · ${longMonth(months[0])} to ${longMonth(months[months.length - 1])}`,
   );
   return (
     <Card {...chart.props} className="space-y-4">
@@ -84,52 +88,65 @@ export function MonthChart({
             const byMonth = new Map(data.groups.map((g) => [g.key, g.total]));
             const totals = months.map((month) => ({ month, total: byMonth.get(month) ?? "0" }));
             const max = totals.reduce((m, t) => (compareMoney(t.total, m) > 0 ? t.total : m), "0");
-            if (moneySign(max) <= 0) {
+            const min = totals.reduce((m, t) => (compareMoney(t.total, m) < 0 ? t.total : m), "0");
+            const extent = sumMoney([max, absMoney(min)]);
+            if (moneySign(extent) === 0) {
               return (
                 <p className="text-sm text-muted-foreground">
                   {chosenName ? `No ${chosenName} spending in these months.` : "No spending in these months."}
                 </p>
               );
             }
+            const zero = `${percentOf(max, extent)}%`;
+            // Leave room for a visible mark on both sides even if one rounds to 0% of the plot.
+            const baseline = moneySign(min) < 0 && moneySign(max) > 0
+              ? `clamp(2px, ${zero}, calc(100% - 2px))`
+              : zero;
             const dense = months.length > 24;
             return (
               <>
                 <div
                   role="group"
                   aria-label={`${what} by month, ${longMonth(months[0])} to ${longMonth(months[months.length - 1])}`}
-                  className="flex h-40 items-end gap-1 border-b border-border sm:gap-2"
+                  className="relative flex h-40 gap-1 sm:gap-2"
                 >
+                  <span
+                    aria-hidden="true"
+                    data-testid="spending-zero-line"
+                    style={{ top: baseline }}
+                    className="pointer-events-none absolute inset-x-0 z-10 border-t border-border"
+                  />
                   {totals.map(({ month, total }) => {
-                    const height = moneySign(total) > 0 ? Math.min(100, percentOf(total, max) ?? 0) : 0;
+                    const sign = moneySign(total);
+                    const height = percentOf(total, extent) ?? 0;
                     const chosen = month >= first && month <= last;
-                    const amount = formatMoney(total);
+                    const amount = formatNonzeroMoney(total, "USD");
                     return (
-                      <button
-                        key={month}
-                        type="button"
-                        onClick={() => onMonth(month)}
-                        aria-label={`${longMonth(month)}: ${amount}`}
-                        aria-current={chosen ? "true" : undefined}
-                        className="group relative flex h-full min-w-0 flex-1 items-end rounded-t-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-1 hidden -translate-x-1/2 whitespace-nowrap rounded-md border border-border bg-card px-2 py-1 text-xs font-medium text-foreground shadow-sm group-hover:block group-focus-visible:block"
+                      <Hint key={month} text={`${monthLabel(month, true)} · ${amount} · Click to open`} announced>
+                        <button
+                          type="button"
+                          onClick={() => onMonth(month)}
+                          aria-label={`${longMonth(month)}: ${amount}`}
+                          aria-current={chosen ? "true" : undefined}
+                          className="group relative h-full min-w-0 flex-1 rounded-md focus-visible:z-20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                         >
-                          {monthLabel(month, true)} · {amount}
-                          <span className="block font-normal text-muted-foreground">Click to open</span>
-                        </span>
-                        <span
-                          aria-hidden="true"
-                          data-testid={`bar-${month}`}
-                          style={{ height: `${height}%` }}
-                          className={cn(
-                            "block w-full rounded-t-md transition-colors",
-                            height > 0 && "min-h-0.5",
-                            chosen ? "bg-primary" : "bg-primary/35 group-hover:bg-primary/60",
-                          )}
-                        />
-                      </button>
+                          <span
+                            aria-hidden="true"
+                            data-testid={`bar-${month}`}
+                            style={{
+                              top: baseline,
+                              height: `${height}%`,
+                              maxHeight: sign < 0 ? `calc(100% - ${baseline})` : baseline,
+                            }}
+                            className={cn(
+                              "absolute inset-x-0 transition-colors",
+                              sign < 0 ? "rounded-b-md" : "-translate-y-full rounded-t-md",
+                              sign !== 0 && "min-h-0.5",
+                              chosen ? "bg-primary" : "bg-primary/35 group-hover:bg-primary/60",
+                            )}
+                          />
+                        </button>
+                      </Hint>
                     );
                   })}
                 </div>
@@ -164,7 +181,7 @@ export function MonthChart({
                     {totals.map(({ month, total }) => (
                       <tr key={month}>
                         <th scope="row">{longMonth(month)}</th>
-                        <td>{formatMoney(total)}</td>
+                        <td>{formatNonzeroMoney(total, "USD")}</td>
                       </tr>
                     ))}
                   </tbody>

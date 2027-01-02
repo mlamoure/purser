@@ -30,6 +30,14 @@ class EstimateBasis(StrEnum):
     # yields a number (issue #231/#232). A card's statement balance is
     # recorded per instance instead (#351, decision 80).
     COUNTERPARTY_BALANCE = "counterparty_balance"
+    # The average of the last ``schedules.estimate_window`` payments.
+    ROLLING_AVG = "rolling_avg"
+    # Each payment on its own: the one made a year earlier.
+    SAME_TIME_LAST_YEAR = "same_time_last_year"
+    # The schedule's own amount, known to be only an estimate.
+    TYPED = "typed"
+    # A card payment that plans nothing beyond what the card says.
+    NONE = "none"
 
 
 # Where an expected amount came from (#351, decision 80): a fixed amount, one
@@ -46,6 +54,9 @@ BASIS_CYCLE_TO_DATE = "cycle_to_date"
 BASIS_CYCLE_PROJECTION = "cycle_projection"
 BASIS_STATEMENT_AVERAGE = "statement_average"
 BASIS_SAME_CYCLE_LAST_YEAR = "same_cycle_last_year"
+BASIS_LAST_STATEMENT = "last_statement"
+# A minimum payment nobody typed: 40.00, or 1 percent of the statement.
+BASIS_MINIMUM_DUE = "minimum_due"
 AMOUNT_BASES: tuple[str, ...] = (
     BASIS_FIXED,
     *(b.value for b in EstimateBasis),
@@ -56,6 +67,8 @@ AMOUNT_BASES: tuple[str, ...] = (
     BASIS_CYCLE_PROJECTION,
     BASIS_STATEMENT_AVERAGE,
     BASIS_SAME_CYCLE_LAST_YEAR,
+    BASIS_LAST_STATEMENT,
+    BASIS_MINIMUM_DUE,
 )
 
 
@@ -75,12 +88,14 @@ def validate_rrule(rrule: str) -> None:
         raise ValueError(f"FREQ must be one of {allowed}; got {freq or 'none'}")
 
 
-def _rule(rrule: str, dtstart: date_type) -> Any:
+def _rule(rrule: str, dtstart: date_type, *, cache: bool = False) -> Any:
     """The parsed rule (an rrule, or an rruleset when it carries EXDATE/RDATE
     lines), anchored on ``dtstart`` at midnight: every occurrence is a day."""
     rule_text = rrule if rrule.upper().startswith("RRULE:") else f"RRULE:{rrule}"
     rule_text = _UNTIL_UTC.sub(r"\1", rule_text)
-    return rrulestr(rule_text, dtstart=datetime(dtstart.year, dtstart.month, dtstart.day))
+    return rrulestr(
+        rule_text, dtstart=datetime(dtstart.year, dtstart.month, dtstart.day), cache=cache
+    )
 
 
 def expand_rrule(
@@ -171,6 +186,11 @@ def _rule_lines(rrule: str) -> tuple[list[str], int]:
 
 def is_once(rrule: str) -> bool:
     return _rrule_params(rrule).get("COUNT") == "1"
+
+
+def rule_ends(rrule: str) -> bool:
+    """Whether a repeating rule stops on its own: by a date or a count."""
+    return not is_once(rrule) and not {"UNTIL", "COUNT"}.isdisjoint(_rrule_params(rrule))
 
 
 def rule_until(rrule: str) -> date_type | None:
@@ -272,7 +292,48 @@ def cadence_label(rrule: str) -> str:
     return f"{label} until {until.isoformat()}" if until is not None else label
 
 
-def estimate_amount(basis: EstimateBasis, actuals: list[Decimal], fallback: Decimal) -> Decimal:
+DEFAULT_ESTIMATE_WINDOW = 3
+
+
+def payments_read(basis: EstimateBasis, window: int | None = None) -> int:
+    """How many past payments the basis reads, newest first. A payment with
+    none a year earlier reads as the average of the last three."""
+    if basis is EstimateBasis.ROLLING_AVG and window is not None:
+        return window
+    return {EstimateBasis.LAST: 1, EstimateBasis.ROLLING_AVG_12: 12}.get(
+        basis, DEFAULT_ESTIMATE_WINDOW
+    )
+
+
+def year_before(day: date_type) -> date_type:
+    """The same date a year earlier (Feb 28 for Feb 29)."""
+    return day + relativedelta(years=-1)
+
+
+def payment_last_year(
+    slot: date_type, *, interval: int, actuals: Sequence[tuple[Decimal, date_type]]
+) -> tuple[Decimal, date_type] | None:
+    """The payment nearest the day a year before ``slot``, within half the
+    schedule's ``interval`` in days of it: the one that answered the same
+    bill. The earlier of two equally near. ``actuals`` are (amount, date)."""
+    wanted = year_before(slot)
+    near = [
+        (abs((day - wanted).days), day, amount)
+        for amount, day in actuals
+        if abs((day - wanted).days) * 2 <= interval
+    ]
+    if not near:
+        return None
+    _, day, amount = min(near)
+    return amount, day
+
+
+def estimate_amount(
+    basis: EstimateBasis,
+    actuals: list[Decimal],
+    fallback: Decimal,
+    window: int | None = None,
+) -> Decimal:
     """Estimate the next instance amount from matched actuals (newest first).
 
     Variance feeding back into estimates is the point of recording it
@@ -282,32 +343,8 @@ def estimate_amount(basis: EstimateBasis, actuals: list[Decimal], fallback: Deci
         return fallback
     if basis is EstimateBasis.LAST:
         return actuals[0]
-    n = 12 if basis is EstimateBasis.ROLLING_AVG_12 else 3
-    window = actuals[:n]
-    return (sum(window, Decimal(0)) / len(window)).quantize(Decimal("0.0001"))
-
-
-# The estimate range band (#247, decision 85): min/max of history, never a
-# model (§13). The newest ESTIMATE_RANGE_WINDOW settled amounts plus the
-# event's own amount, from at least ESTIMATE_RANGE_MIN_ACTUALS of them.
-ESTIMATE_RANGE_WINDOW = 6
-ESTIMATE_RANGE_MIN_ACTUALS = 2
-
-
-def estimate_range(actuals: Sequence[Decimal], amount: Decimal) -> tuple[Decimal, Decimal] | None:
-    """(low, high) of an estimated amount: the min and max of the newest
-    ``ESTIMATE_RANGE_WINDOW`` actuals (newest first) together with ``amount``
-    itself, so the point always sits inside the band. None with fewer than
-    ``ESTIMATE_RANGE_MIN_ACTUALS`` actuals or when every value is equal — no
-    spread, no band."""
-    window = list(actuals[:ESTIMATE_RANGE_WINDOW])
-    if len(window) < ESTIMATE_RANGE_MIN_ACTUALS:
-        return None
-    values = [*window, amount]
-    low, high = min(values), max(values)
-    if low == high:
-        return None
-    return low, high
+    read = actuals[: payments_read(basis, window)]
+    return (sum(read, Decimal(0)) / len(read)).quantize(Decimal("0.0001"))
 
 
 # ---------------------------------------------------------------------------
@@ -327,9 +364,6 @@ class ExpectedItem:
     projected: bool = False
     # One of AMOUNT_BASES (#351); None when the caller states no provenance.
     basis: str | None = None
-    # (low, high) in this account's sign (#247): an estimate's band, None for
-    # a fixed, overridden or stated amount.
-    range: tuple[Decimal, Decimal] | None = None
     # The schedule the occurrence belongs to (an instance's or a projected
     # slot's), None for a one-off expected row; budgets read it (#706).
     schedule_id: UUID | None = None
@@ -339,6 +373,7 @@ class ExpectedItem:
     occurrence_date: date_type | None = None
     # The payee's name, None when there is none (a transfer) (#1442).
     payee: str | None = None
+    late_after: date_type | None = None
 
 
 @dataclass(frozen=True)
@@ -352,7 +387,6 @@ class ForecastEvent:
     # because it is still due, and the flag says so (#235).
     overdue: bool = False
     basis: str | None = None
-    range: tuple[Decimal, Decimal] | None = None
     # Which occurrence it is, as Bills and Needs attention name it (#1442,
     # decision 379): transaction_id for an instance, schedule_id and
     # occurrence_date for a schedule's slot; and the payee's name.
@@ -366,16 +400,6 @@ class ForecastDay:
     date: date_type
     balance: Decimal
     events: tuple[ForecastEvent, ...]
-    # The pessimistic and optimistic running balances (#247): every ranged
-    # event at its low / at its high. None when the forecast has no band.
-    low: Decimal | None = None
-    high: Decimal | None = None
-
-
-@dataclass(frozen=True)
-class ForecastPoint:
-    date: date_type
-    balance: Decimal
 
 
 @dataclass(frozen=True)
@@ -384,10 +408,6 @@ class Forecast:
     days: tuple[ForecastDay, ...]
     min_balance: Decimal | None
     first_shortfall: date_type | None
-    # The minimum of the pessimistic / optimistic series (#247), None when
-    # no event in the horizon is ranged. Shortfall stays on the point series.
-    pessimistic_low: ForecastPoint | None = None
-    optimistic_low: ForecastPoint | None = None
     # Today's opening balance (start_balance) is already below the floor
     # (#1333): first_shortfall reads day 0 onward, after what is due today,
     # so an account overdrawn now with a deposit due today has none.
@@ -399,13 +419,6 @@ def opening_below(start_balance: Decimal, threshold: Decimal) -> bool:
     due today) is already below ``threshold``: the floor for
     ``opening_shortfall``, and every line the chart read alerts on."""
     return start_balance < threshold
-
-
-def _band(item: ExpectedItem) -> tuple[Decimal, Decimal]:
-    """An item's (pessimistic, optimistic) amount; the point is kept inside."""
-    if item.range is None:
-        return item.amount, item.amount
-    return min(item.range[0], item.amount), max(item.range[1], item.amount)
 
 
 def first_below(days: Sequence[ForecastDay], threshold: Decimal) -> date_type | None:
@@ -425,12 +438,7 @@ def forecast_balance(
     check_floor: bool = True,
 ) -> Forecast:
     """current balance + expanded expected instances -> daily series where
-    every dip is explained by its event annotations.
-
-    When any item in the horizon is ranged (#247), two more passes run beside
-    the point series: pessimistic (every ranged item at its low — its signed
-    min) and optimistic (at its high); unranged items take their amount in
-    both. So low <= balance <= high on every day."""
+    every dip is explained by its event annotations."""
     floor = min_balance if min_balance is not None else Decimal(0)
     end = start + timedelta(days=horizon_days)
     by_day: dict[date_type, list[ExpectedItem]] = {}
@@ -439,17 +447,13 @@ def forecast_balance(
             continue
         effective = max(item.date, start)  # overdue expecteds land today
         by_day.setdefault(effective, []).append(item)
-    banded = any(i.range is not None for todays in by_day.values() for i in todays)
 
-    balance = low = high = start_balance
+    balance = start_balance
     days: list[ForecastDay] = []
     for offset in range(horizon_days + 1):
         day = start + timedelta(days=offset)
         todays = by_day.get(day, [])
         balance += sum((i.amount for i in todays), Decimal(0))
-        bands = [_band(i) for i in todays]
-        low += sum((b[0] for b in bands), Decimal(0))
-        high += sum((b[1] for b in bands), Decimal(0))
         days.append(
             ForecastDay(
                 date=day,
@@ -460,35 +464,23 @@ def forecast_balance(
                         amount=i.amount,
                         transaction_id=i.transaction_id,
                         projected=i.projected,
-                        overdue=i.date < start,
+                        overdue=(i.late_after or i.date) < start,
                         certainty=i.certainty,
                         basis=i.basis,
-                        range=i.range,
                         schedule_id=i.schedule_id,
                         occurrence_date=i.occurrence_date,
                         payee=i.payee,
                     )
                     for i in todays
                 ),
-                low=low if banded else None,
-                high=high if banded else None,
             )
         )
     first_shortfall = first_below(days, floor) if check_floor else None
     opening_shortfall = check_floor and opening_below(start_balance, floor)
-    pessimistic_low = optimistic_low = None
-    if banded:
-        worst = min(days, key=lambda d: d.low if d.low is not None else d.balance)
-        best = min(days, key=lambda d: d.high if d.high is not None else d.balance)
-        assert worst.low is not None and best.high is not None
-        pessimistic_low = ForecastPoint(date=worst.date, balance=worst.low)
-        optimistic_low = ForecastPoint(date=best.date, balance=best.high)
     return Forecast(
         start_balance=start_balance,
         days=tuple(days),
         min_balance=min_balance,
         first_shortfall=first_shortfall,
-        pessimistic_low=pessimistic_low,
-        optimistic_low=optimistic_low,
         opening_shortfall=opening_shortfall,
     )

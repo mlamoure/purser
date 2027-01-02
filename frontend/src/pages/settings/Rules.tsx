@@ -6,10 +6,12 @@ import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
 import { formatMoney } from "../../lib/money";
 import { Badge, Button, Card, CardTitle, ErrorText, Input, Label, Table, Td, Th } from "../../components/ui";
+import { TagName } from "../../components/TagLabels";
 import { RowMenu } from "../../components/RowMenu";
 import { QueryState } from "../../components/QueryState";
 import { capitalize } from "../../lib/labels";
 import { accountNamesQuery, usePathNames } from "../../lib/names";
+import type { TagBrief } from "../../lib/tags";
 import { SettingsTabs } from "./Layout";
 import { actionWords, predicateWords } from "./ruleSentence";
 
@@ -28,6 +30,9 @@ export type Rule = {
   window_days: number | null;
   /** categorize only: the target account is closed, so the rule files nothing (decision 201). */
   target_closed: boolean;
+  /** rename only (decision 518): the name it shows, the tags it adds, or both. */
+  payee_name?: string | null;
+  tags?: TagBrief[];
   /** transfer_link only (decision 241): the rule as a sentence, and its fields. */
   sentence?: string | null;
   last_applied_at?: string | null;
@@ -68,8 +73,8 @@ export const rulesQuery = {
   },
 };
 
-/** A kind of rule and its card, one per tab (#1488): Categorize, Rename,
- * Transfers, each at its own path under /settings/rules. */
+/** A kind of rule and its card, one per tab (#1488): Categorize,
+ * Rename & tag, Transfers, each at its own path under /settings/rules. */
 const GROUPS: { type: RuleKind; path: string; title: string; help: string }[] = [
   {
     type: "transfer_link",
@@ -86,8 +91,8 @@ const GROUPS: { type: RuleKind; path: string; title: string; help: string }[] = 
   {
     type: "rename",
     path: "rename",
-    title: "Rename",
-    help: "Payees a rule renames as transactions arrive.",
+    title: "Rename & tag",
+    help: "Payees a rule renames, and tags a rule adds, as transactions arrive. The first rule that matches names the payee; every rule that matches adds its tags.",
   },
 ];
 
@@ -99,7 +104,7 @@ const tabPath = (kind: string) => {
   return `/settings/rules${path ? `/${path}` : ""}`;
 };
 
-/** Settings -> Rules' tabs (#1488, D6): Categorize, Rename and Transfers, each
+/** Settings -> Rules' tabs (#1488, D6): Categorize, Rename & tag and Transfers, each
  * label with that kind's live rules (every state but deleted). */
 export function RulesTabs() {
   const rules = useQuery(rulesQuery);
@@ -121,7 +126,7 @@ const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one :
 
 /**
  * Settings -> Rules (decision 241): one kind of rule per tab (#1488),
- * Categorize, Rename or Transfers, each today's card for that kind. A
+ * Categorize, Rename & tag or Transfers, each today's card for that kind. A
  * draft never executes; a paused rule neither. Activating or editing a
  * transfer rule so it would link pairs now asks to confirm that count, and
  * the confirmed links are made at once. `?rule=<id>` opens that rule's editor
@@ -526,6 +531,23 @@ export function TransferRuleEditor({ rule, onDone }: { rule: Rule; onDone: () =>
   );
 }
 
+/** What a rename rule does: the name it gives, the tags it adds, or both. */
+function RenameAndTag({ name, tags }: { name?: string | null; tags: TagBrief[] }) {
+  return (
+    <>
+      {name && <p>Rename the payee to "{name}"</p>}
+      {tags.length > 0 && (
+        <p className="flex flex-wrap gap-x-2">
+          Add the {tags.length === 1 ? "tag" : "tags"}
+          {tags.map((tag) => (
+            <TagName key={tag.id} tag={tag} />
+          ))}
+        </p>
+      )}
+    </>
+  );
+}
+
 function RuleTable({
   rules,
   onActivate,
@@ -556,7 +578,11 @@ function RuleTable({
                 away for matching a rule against an audit row. */}
             <Td>{predicateWords(rule.predicate, name)}</Td>
             <Td>
-              {capitalize(actionWords(rule.action, name))}
+              {rule.payee_name || rule.tags?.length ? (
+                <RenameAndTag name={rule.payee_name} tags={rule.tags ?? []} />
+              ) : (
+                capitalize(actionWords(rule.action, name))
+              )}
               <details className="mt-1 text-xs text-muted-foreground">
                 <summary className="cursor-pointer">As stored</summary>
                 <code className="block break-all font-mono">

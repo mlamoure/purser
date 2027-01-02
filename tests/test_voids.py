@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from purser import categorize, crypto, db, ledger, matching, review, schedules, voids
@@ -622,6 +622,9 @@ class TestGuards:
 
 class TestPools:
     def test_the_zero_row_is_in_no_pool(self, db_session: Session, token: ApiToken) -> None:
+        # Connections survive reset_db: one an earlier test left needing a new
+        # sign-in would be an item here.
+        db_session.execute(text("UPDATE connections SET status = 'disabled'"))
         book = _Book(db_session)
         # An uncategorized bank row: it needs review until it is voided.
         row = book.bank("-12.99", uncategorized=True)

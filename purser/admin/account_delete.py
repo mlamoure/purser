@@ -14,6 +14,8 @@ account with child accounts.
 """
 
 import uuid
+from collections.abc import Collection
+from datetime import date
 from typing import Any
 
 import typer
@@ -30,13 +32,16 @@ from purser.models import (
     AwardVest,
     HoldingsCapture,
     HoldingsSnapshot,
+    InstanceCertainty,
     Lot,
     LotDisposition,
     Match,
     Position,
     PositionEvent,
     Posting,
+    Rule,
     Schedule,
+    ScheduleLine,
     ShareMovement,
     Suggestion,
     Transaction,
@@ -118,10 +123,185 @@ def _live_linked_transfers_touching(session: Session, account_id: uuid.UUID) -> 
     ]
 
 
+# The rows a delete would leave behind on other accounts with nothing standing
+# for them. A correction is ``original <- reversal <- replacement``; when the
+# replacement goes with the account (a bank row changed into a transfer there),
+# its reversal is left cancelling the original, and being the newest of its
+# line it reads as a transaction that never cleared (#1635). Walked back from
+# every line whose current row goes, to the rows that stay: the newest of them
+# is that reversal, and without it the original counts again. A line that must
+# not count again goes whole: one a person voided, and one whose transfer a bank
+# row took over (``replaced``), because unlinking gives that row back. A split is
+# not read here: it is removed first, and the preview runs before that.
+_LEFTOVERS = text(
+    """
+WITH RECURSIVE line AS (
+    SELECT t.id, t.reverses_id, t.date, FALSE AS stays, 0 AS kept,
+           t.status <> 'posted'
+           OR t.id = ANY(CAST(:replaced AS uuid[]))
+           OR EXISTS (SELECT 1 FROM transaction_voids v
+                      WHERE v.head_id = t.id AND v.restored_at IS NULL) AS whole
+    FROM transactions t
+    WHERE t.id = ANY(CAST(:doomed AS uuid[]))
+      AND t.split_account_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM transactions later WHERE later.reverses_id = t.id)
+    UNION ALL
+    SELECT t.id, t.reverses_id, t.date, here.stays,
+           line.kept + here.stays::int, line.whole
+    FROM line
+    JOIN transactions t ON t.id = line.reverses_id
+    CROSS JOIN LATERAL (SELECT t.id <> ALL(CAST(:doomed AS uuid[])) AS stays) here
+)
+SELECT id, date, whole FROM line WHERE stays AND (kept = 1 OR whole)
+"""
+)
+
+# The surviving row each surviving replacement now corrects, where the rows
+# between the two go: removing a split corrects twice (the split, then the flat
+# row again), and the two rows that touch the deleted account are the middle of
+# that line.
+_RELINKS = text(
+    """
+WITH RECURSIVE line AS (
+    SELECT t.id AS survivor, t.reverses_id AS at
+    FROM transactions t
+    WHERE t.reverses_id = ANY(CAST(:doomed AS uuid[]))
+      AND t.id <> ALL(CAST(:doomed AS uuid[]))
+    UNION ALL
+    SELECT line.survivor, gone.reverses_id
+    FROM line
+    JOIN transactions gone ON gone.id = line.at
+    WHERE gone.id = ANY(CAST(:doomed AS uuid[]))
+)
+SELECT survivor, at FROM line WHERE at <> ALL(CAST(:doomed AS uuid[]))
+"""
+)
+
+
+def _replaced_elsewhere(
+    session: Session, account_id: uuid.UUID, linked: list[Transaction]
+) -> list[uuid.UUID]:
+    """Those of the ``linked`` transfers whose side on another account is a
+    bank row's that unlinking gives back there."""
+    return list(
+        session.scalars(
+            select(Transaction.superseded_by)
+            .join(Posting, Posting.transaction_id == Transaction.id)
+            .join(Account, Account.id == Posting.account_id)
+            .where(
+                id_in(Transaction.superseded_by, [t.id for t in linked]),
+                Transaction.status == "void",
+                transfers.linked_original_clause(),
+                Account.is_virtual.is_(False),
+                Account.id != account_id,
+            )
+            .distinct()
+        )
+    )
+
+
+def _leftovers(
+    session: Session, doomed: list[uuid.UUID], replaced: list[uuid.UUID]
+) -> tuple[list[uuid.UUID], int, date | None]:
+    """The rows on other accounts that go too, how many transactions count
+    again once they have (as they were before they were changed into a
+    transfer with the account), and the earliest date among them."""
+    rows = session.execute(_LEFTOVERS, {"doomed": doomed, "replaced": replaced}).all()
+    return (
+        [row.id for row in rows],
+        sum(not row.whole for row in rows),
+        min((row.date for row in rows), default=None),
+    )
+
+
+def _schedules_of(account_id: uuid.UUID) -> ColumnElement[bool]:
+    """The schedules that pay from the account or into it: neither kind can
+    stand without it (#1768). One that only has a split line to it stays, and
+    the line loses its target (``schedule_lines``, ON DELETE SET NULL)."""
+    return or_(Schedule.account_id == account_id, Schedule.counterparty_account_id == account_id)
+
+
+def _schedules_going(session: Session, account: Account) -> list[str]:
+    """Each schedule the delete removes, and which way it pays."""
+    lines = []
+    for schedule in session.scalars(select(Schedule).where(_schedules_of(account.id))):
+        if schedule.account_id == account.id:
+            lines.append(f"{schedule.name}: pays from this account")
+        else:
+            payer = session.get_one(Account, schedule.account_id)
+            lines.append(f"{schedule.name}: pays into this account from {payer.path}")
+    return sorted(lines)
+
+
+def _schedules_losing_a_line(session: Session, account: Account) -> list[str]:
+    """The schedules that stay, with a split line that loses its account."""
+    return sorted(
+        schedule.name
+        for schedule in session.scalars(
+            select(Schedule).where(
+                Schedule.id.in_(
+                    select(ScheduleLine.schedule_id).where(ScheduleLine.account_id == account.id)
+                ),
+                Schedule.id.not_in(select(Schedule.id).where(_schedules_of(account.id))),
+            )
+        )
+    )
+
+
+def _planned_elsewhere(
+    session: Session, account_id: uuid.UUID, doomed: list[uuid.UUID]
+) -> tuple[list[uuid.UUID], int]:
+    """The planned payments of the schedules that go, where a person gave one a
+    category and it left the account: the ids of those that go with their
+    schedule, as they do when it ends, and how many are the person's own and
+    stay."""
+    from purser import schedules as schedules_service
+
+    there = set(doomed)
+    going: list[uuid.UUID] = []
+    staying = 0
+    for schedule in session.scalars(select(Schedule).where(_schedules_of(account_id))).all():
+        planned, own = schedules_service.planned_payments(session, schedule)
+        going += [tx.id for tx in planned if tx.id not in there]
+        staying += sum(tx.id not in there for tx in own)
+    return going, staying
+
+
+def _rules_naming(account_id: uuid.UUID) -> ColumnElement[bool]:
+    """The rules that cannot stand without the account, in any state: a
+    transfer rule with it on either side, a category rule that files to it. One
+    that only filters on it (``account_ids``) stays and matches nothing."""
+    return or_(
+        Rule.category_id == account_id,
+        Rule.pair_account_a == account_id,
+        Rule.pair_account_b == account_id,
+    )
+
+
+def _rules_going(session: Session, account: Account) -> list[str]:
+    """Each rule the delete removes, in words, and its state."""
+    from purser import rules as rules_service
+
+    states = {
+        rule_id: state
+        for rule_id, state in session.execute(
+            select(Rule.id, Rule.state).where(_rules_naming(account.id))
+        )
+    }
+    names = rules_service.rule_names(session, states)
+    return sorted(f"{names[rule_id][1]} ({state})" for rule_id, state in states.items())
+
+
 def preflight(session: Session, account: Account) -> dict[str, Any]:
     """Read-only plan: what the execute step WOULD touch. The doomed set here
     is pre-unlink; unlinking resurrects a clone on the account that joins it."""
     doomed = _doomed_tx_ids(session, account.id)
+    linked = _live_linked_transfers_touching(session, account.id)
+    replaced = _replaced_elsewhere(session, account.id, linked)
+    leftovers, returned, _ = _leftovers(session, doomed, replaced)
+    doomed += leftovers
+    planned, planned_staying = _planned_elsewhere(session, account.id, doomed)
+    doomed += planned
     status_counts: dict[str, int] = {}
     matches = lineage = 0
     if doomed:
@@ -141,12 +321,14 @@ def preflight(session: Session, account: Account) -> dict[str, Any]:
         "path": account.path,
         "doomed_count": len(doomed),
         "status_counts": status_counts,
-        "merge_transfers": len(_live_linked_transfers_touching(session, account.id)),
+        "merge_transfers": len(linked),
         "matches": matches,
         "lineage_pointers": lineage,
-        "schedules": session.execute(
-            select(func.count()).select_from(Schedule).where(Schedule.account_id == account.id)
-        ).scalar_one(),
+        "transactions_returned": returned,
+        "schedules": _schedules_going(session, account),
+        "planned_staying": planned_staying,
+        "schedule_lines": _schedules_losing_a_line(session, account),
+        "rules": _rules_going(session, account),
         "holdings": session.execute(
             select(func.count())
             .select_from(HoldingsSnapshot)
@@ -247,7 +429,9 @@ _COUNT_KEYS = (
 )
 
 
-def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
+def guarded_delete(
+    session: Session, doomed: list[uuid.UUID], *, schedules: Collection[uuid.UUID] = ()
+) -> dict[str, int]:
     """Hard-delete the ``doomed`` transactions and everything that points at
     them, inside the caller's transaction (the caller marks the balance
     watermark, audits and commits). The one guarded delete every admin
@@ -262,19 +446,27 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
     2. with the posted-immutable guards disabled: lineage pointers
        (``superseded_by`` / ``reverses_id``) on SURVIVING transactions NULLed
        (the 0010-migration precedent), then postings, then the transactions.
+       A surviving replacement whose line has an earlier surviving row is
+       linked to that one instead, so its history and its bank evidence stay
+       one line (#1635).
        A position event naming a doomed row as its trade's cash (decision 103)
        has that pointer NULLed too, with the append-only guard on position
        events disabled the same way; the purge only reaches a row whose trade
        was reversed, so the events it unlinks no longer count.
+
+    ``schedules`` are about to be deleted by the caller: surviving rows that
+    were occurrences of one (the payments from before it paid into the
+    account) let go of it here, where the guards are off (#1768).
 
     Running balances follow the transactions by FK cascade. Every id list is
     bound as one array parameter, so any number of rows goes in one
     statement each (issue #924).
     """
     counts = {key: 0 for key in _COUNT_KEYS}
-    if not doomed:
+    if not doomed and not schedules:
         return counts
     targets = _targets(doomed)
+    relinks = session.execute(_RELINKS, {"doomed": doomed}).all()
     # Memos (decision 413) and category choices are kept by identity: read
     # before the rows go.
     identities = list(
@@ -317,14 +509,26 @@ def guarded_delete(session: Session, doomed: list[uuid.UUID]) -> dict[str, int]:
         counts["transactions_deleted"] = _rowcount(
             session.execute(delete(Transaction).where(targets["transactions_deleted"][1]))
         )
+        # Only now: one row at most may correct another.
+        for survivor, corrected in relinks:
+            session.execute(
+                update(Transaction).where(Transaction.id == survivor).values(reverses_id=corrected)
+            )
+        if schedules:
+            session.execute(
+                update(Transaction)
+                .where(id_in(Transaction.schedule_id, schedules))
+                .values(schedule_id=None, occurrence_date=None, schedule_pinned_at=None)
+            )
     finally:
         _set_triggers(session, enabled=True)
         session.execute(text("SET CONSTRAINTS ALL DEFERRED"))
-    from purser import hand_entries, memos
+    from purser import hand_entries, memos, tags
 
-    # A memo or a category choice no surviving row carries goes with the rows
-    # (a replay makes new identities, so a purge and replay loses both).
+    # A memo, a tag or a category choice no surviving row carries goes with the
+    # rows (a replay makes new identities, so a purge and replay loses them).
     memos.forget(session, identities)
+    tags.forget(session, identities)
     hand_entries.forget_choices(session, identities)
     return counts
 
@@ -383,12 +587,19 @@ def execute_delete(
     session.flush()
 
     transfers_unlinked = 0
-    for t in _live_linked_transfers_touching(session, account.id):
+    linked = _live_linked_transfers_touching(session, account.id)
+    replaced = _replaced_elsewhere(session, account.id, linked)
+    for t in linked:
         transfers.unlink_transfer(session, transfer_id=t.id, token=None)
         transfers_unlinked += 1
     session.flush()
 
     doomed = _doomed_tx_ids(session, account.id)  # re-query after unlinking
+    leftovers, returned, earliest = _leftovers(session, doomed, replaced)
+    doomed += leftovers
+    if earliest is not None:
+        balances.mark_dirty(session, earliest)
+    doomed += _planned_elsewhere(session, account.id, doomed)[0]
 
     # Reconciliations reference their adjustment transaction (one of the
     # doomed rows) by FK, so they go before the account's transactions do.
@@ -435,7 +646,8 @@ def execute_delete(
 
     # 2-4. Matches, lineage pointers on survivors, postings and
     # the transactions themselves — the shared guarded delete.
-    deleted = guarded_delete(session, doomed)
+    schedule_ids = list(session.scalars(select(Schedule.id).where(_schedules_of(account.id))))
+    deleted = guarded_delete(session, doomed, schedules=schedule_ids)
     if deleted["lineage_nulled"]:
         audit.record(
             session,
@@ -455,10 +667,15 @@ def execute_delete(
 
     voids.delete_for_account(session, account.id)
 
-    # 5. Schedules targeting the account.
-    schedules_deleted = _rowcount(
-        session.execute(delete(Schedule).where(Schedule.account_id == account.id))
+    # 5. Schedules that pay from the account or into it, with what was noted
+    # about occurrences of theirs that stay.
+    session.execute(
+        delete(InstanceCertainty).where(id_in(InstanceCertainty.schedule_id, schedule_ids))
     )
+    schedules_deleted = _rowcount(
+        session.execute(delete(Schedule).where(id_in(Schedule.id, schedule_ids)))
+    )
+    rules_deleted = _rowcount(session.execute(delete(Rule).where(_rules_naming(account.id))))
     # A loan this asset secured keeps its own history; only the link goes
     # (#567). asset_details and asset_value_changes cascade with their rows.
     loans_unsecured = _rowcount(
@@ -480,7 +697,9 @@ def execute_delete(
         "transfers_unlinked": transfers_unlinked,
         "splits_removed": splits_removed,
         **deleted,
+        "transactions_returned": returned,
         "schedules_deleted": schedules_deleted,
+        "rules_deleted": rules_deleted,
         "loans_unsecured": loans_unsecured,
         "holdings_deleted": holdings_deleted,
         "reconciliations_deleted": reconciliations_deleted,
@@ -529,8 +748,29 @@ def _print_report(plan: dict[str, Any], *, execute: bool) -> None:
         typer.echo(f"    by status: {by_status}")
     typer.echo(f"  linked transfers to unlink first: {plan['merge_transfers']}")
     typer.echo(f"  matches to delete: {plan['matches']}")
-    typer.echo(f"  lineage pointers to NULL on survivors: {plan['lineage_pointers']}")
-    typer.echo(f"  schedules to delete: {plan['schedules']}")
+    typer.echo(f"  lineage pointers to NULL or relink on survivors: {plan['lineage_pointers']}")
+    typer.echo(
+        "  transactions on other accounts that go back to what they were before they became "
+        f"transfers with this account: {plan['transactions_returned']}"
+    )
+    typer.echo(f"  schedules to delete: {len(plan['schedules'])}")
+    for line in plan["schedules"]:
+        typer.echo(f"    {line}")
+    if plan["planned_staying"]:
+        typer.echo(
+            "  planned payments you changed yourself that stay on other accounts: "
+            f"{plan['planned_staying']}"
+        )
+    if plan["schedule_lines"]:
+        typer.echo(
+            "  schedules that stay, with a split line that loses its account: "
+            f"{len(plan['schedule_lines'])}"
+        )
+        for name in plan["schedule_lines"]:
+            typer.echo(f"    {name}")
+    typer.echo(f"  rules to delete: {len(plan['rules'])}")
+    for line in plan["rules"]:
+        typer.echo(f"    {line}")
     typer.echo(f"  holdings snapshots to delete: {plan['holdings']}")
     typer.echo(f"  reconciliations to delete: {plan['reconciliations']}")
     typer.echo(
@@ -577,6 +817,6 @@ def run_delete(ref: str, *, execute: bool) -> None:
         typer.echo(
             f"Deleted {summary['path']}: {summary['transactions_deleted']} transactions, "
             f"{summary['postings_deleted']} postings, {summary['matches_deleted']} matches, "
-            f"{summary['schedules_deleted']} schedules "
+            f"{summary['schedules_deleted']} schedules, {summary['rules_deleted']} rules "
             f"({summary['transfers_unlinked']} transfers unlinked first)."
         )

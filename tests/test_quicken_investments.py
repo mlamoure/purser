@@ -2306,6 +2306,9 @@ class TestTheWholeFileInOneRequest:
     ) -> None:
         preview = _post(admin_client, "/import/quicken/preview", history.path, self._request())
         assert preview.status_code == 200, preview.text
+        # No register row is a fee: the investment half's are (#1728).
+        unmatched = "category_map_unmatched"
+        assert unmatched not in {w["code"] for w in preview.json()["warnings"]}
         half = preview.json()["investments"]
         assert half["requires_admin"] is True
         plans = {a["file_account"]: a["plan"] for a in half["accounts"]}
@@ -2322,6 +2325,7 @@ class TestTheWholeFileInOneRequest:
         resp = _post(admin_client, "/import/quicken", history.path, self._request())
         assert resp.status_code == 200, resp.text
         result = resp.json()
+        assert unmatched not in {w["code"] for w in result["warnings"]}
         half = result["investments"]
         assert result["transfers_created"] == 4  # each with both its sides
         assert half["accounts_created"] == []  # the register half created them

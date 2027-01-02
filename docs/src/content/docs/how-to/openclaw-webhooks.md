@@ -8,8 +8,9 @@ agent polling for it: "tell me when the refund lands", "tell me when a bill is
 late". Purser posts each event you choose, filtered, to one place. This page
 sets one up for an [OpenClaw](https://docs.openclaw.ai/) gateway: Purser
 starts an agent turn there with the event's facts and your instruction, and
-the agent tells you on the channel you choose. If you run your own receiver,
-see [your own receiver](#your-own-receiver) at the end.
+the agent tells you on the channel you choose. To give that agent Purser's
+tools, see [Connect OpenClaw](../connect-openclaw/). If you run your
+own receiver, see [your own receiver](#your-own-receiver) at the end.
 
 Checked against OpenClaw's hook documentation
 ([Hook configuration reference](https://docs.openclaw.ai/gateway/config-hooks))

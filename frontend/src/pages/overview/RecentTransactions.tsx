@@ -13,6 +13,7 @@ import { splitCard, splitSummary, type SplitCardData } from "../../lib/splits";
 import { acrossAccountsRow, transferSecondLine } from "../../lib/transfers";
 import { cn } from "../../lib/utils";
 import { Badge, Card, Table, Td, Th } from "../../components/ui";
+import { EstimatedAmount } from "../../components/EstimatedAmount";
 import { QueryState } from "../../components/QueryState";
 import { SplitCardBody } from "../../components/SplitCard";
 import { DetailCard } from "../../components/Tooltip";
@@ -93,6 +94,7 @@ export function RecentTransactions() {
                 // Read without an account: a transfer shows from its outgoing side.
                 const view = acrossAccountsRow(t, names);
                 const amount = view.amount;
+                const amountOptions = { signDisplay: moneySign(amount) > 0 ? "always" : "auto" } as const;
                 // A split keeps its payee, as in the register.
                 const transferName = t.split_lines ? null : view.transfer;
                 const payee = transferName ?? (t.payee || t.description || "—");
@@ -148,7 +150,9 @@ export function RecentTransactions() {
                         moneySign(amount) > 0 && "text-success",
                       )}
                     >
-                      {formatMoney(amount, { signDisplay: moneySign(amount) > 0 ? "always" : "auto" })}
+                      {t.amount_estimated
+                        ? <EstimatedAmount value={amount} source={t.amount_source} {...amountOptions} />
+                        : formatMoney(amount, amountOptions)}
                       {t.status === "pending" && <Badge className="ml-2">Pending</Badge>}
                     </Td>
                   </tr>

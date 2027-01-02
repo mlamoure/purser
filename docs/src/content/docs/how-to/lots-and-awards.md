@@ -149,14 +149,15 @@ lots and closed lots (rows with a sale date) can be in one file.
 
 In the web app, open the account's **Holdings** tab and choose **Import
 lots**, then pick the file (a holding with no lots yet has the same button
-on its Lots card). The preview shows, per holding, the lots it would
-add, close and update, and what it refuses, with the reason. Choose
+on its Lots card). The preview shows the lots it would add, close and update
+for each holding. The reasons for a refusal appear directly under that holding. Choose
 **Import**, or **Import the rest** to leave the refused holdings out.
 
 - When some columns are not recognized, choose which column holds each of
   them; the columns Purser found are already chosen. The browser remembers
   your choices for the account. A download of one holding with no symbol
-  column asks for the symbol.
+  column asks for the symbol. If you opened **Import lots** from a holding in
+  **What if I sell…**, its symbol is already filled in.
 - The date order is read from the file. When the file does not show
   whether the day or the month comes first, Purser asks: pick `MM/DD/YYYY`
   or `DD/MM/YYYY` under **Dates**.

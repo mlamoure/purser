@@ -36,6 +36,7 @@ from purser.mcp import (
     tools_rules,
     tools_skills,
     tools_suggestions,
+    tools_tags,
     tools_write,
 )
 from purser.mcp._registry import (
@@ -83,5 +84,6 @@ __all__ = [
     "tools_rules",
     "tools_skills",
     "tools_suggestions",
+    "tools_tags",
     "tools_write",
 ]

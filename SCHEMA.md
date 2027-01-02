@@ -161,6 +161,8 @@ account_starting_balances_basis_check CHECK (basis = ANY (ARRAY['posted_only'::t
 | `tax_treatment` | `text` | yes |  |
 | `lot_method` | `text` | no | `'fifo'::text` |
 | `favorite_at` | `timestamp with time zone` | yes |  |
+| `transfer_alert_days` | `smallint` | yes |  |
+| `bank_link_evidence_enc` | `bytea` | yes |  |
 
 Constraints:
 
@@ -171,6 +173,8 @@ accounts_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES accounts(id)
 accounts_secured_by_id_fkey FOREIGN KEY (secured_by_id) REFERENCES accounts(id)
 accounts_balance_true_up_feed_brokerage CHECK (NOT balance_true_up OR type = 'brokerage'::text AND
     holdings_source = 'feed'::text)
+accounts_check CHECK (transfer_alert_days IS NULL OR NOT is_virtual AND (transfer_alert_days = ANY
+    (ARRAY[0, 3, 7, 14, 30])))
 accounts_drift_basis_override_values CHECK (drift_basis_override = ANY (ARRAY['posted_only'::text,
     'pending_inclusive'::text]))
 accounts_equity_virtual CHECK (type <> 'equity'::text OR is_virtual)
@@ -1469,12 +1473,15 @@ CREATE TRIGGER lots_guard BEFORE DELETE OR UPDATE ON lots FOR EACH ROW EXECUTE F
 | `decided_at` | `timestamp with time zone` | yes |  |
 | `review_reason` | `text` | yes |  |
 | `restore_expected_status` | `text` | yes |  |
+| `difference_account_id` | `uuid` | yes |  |
 
 Constraints:
 
 ```sql
 matches_pkey PRIMARY KEY (id)
 matches_decided_by_fkey FOREIGN KEY (decided_by) REFERENCES api_tokens(id)
+matches_difference_account_id_fkey FOREIGN KEY (difference_account_id) REFERENCES accounts(id) ON
+    DELETE SET NULL
 matches_expected_id_fkey FOREIGN KEY (expected_id) REFERENCES transactions(id)
 matches_posted_id_fkey FOREIGN KEY (posted_id) REFERENCES transactions(id)
 matches_auto_rule_check CHECK (auto_rule IS NULL OR (auto_rule = ANY (ARRAY['exact'::text,
@@ -1680,18 +1687,23 @@ password_resets_issued_via_check CHECK (issued_via = ANY (ARRAY['admin'::text, '
 | `name_enc` | `bytea` | no |  |
 | `name_bidx` | `text` | no |  |
 | `merged_into_id` | `uuid` | yes |  |
+| `display_name_enc` | `bytea` | yes |  |
+| `display_name_bidx` | `text` | yes |  |
 
 Constraints:
 
 ```sql
 payees_pkey PRIMARY KEY (id)
 payees_merged_into_id_fkey FOREIGN KEY (merged_into_id) REFERENCES payees(id)
+payees_display_name_pair CHECK ((display_name_enc IS NULL) = (display_name_bidx IS NULL))
 payees_merged_into_not_self CHECK (merged_into_id IS NULL OR merged_into_id <> id)
 ```
 
 Indexes:
 
 ```sql
+CREATE INDEX ix_payees_display_name_bidx ON payees USING btree (display_name_bidx) WHERE
+    display_name_bidx IS NOT NULL
 CREATE INDEX payees_merged_into_id ON payees USING btree (merged_into_id) WHERE merged_into_id IS
     NOT NULL
 CREATE INDEX payees_name_bidx ON payees USING btree (name_bidx)
@@ -1899,6 +1911,27 @@ CREATE UNIQUE INDEX positions_open_symbol_uniq ON positions USING btree (account
 CREATE INDEX positions_symbol ON positions USING btree (symbol)
 ```
 
+#### posting_tags
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `posting_id` | `uuid` | no |  |
+| `tag_id` | `uuid` | no |  |
+
+Constraints:
+
+```sql
+posting_tags_pkey PRIMARY KEY (posting_id, tag_id)
+posting_tags_posting_id_fkey FOREIGN KEY (posting_id) REFERENCES postings(id) ON DELETE CASCADE
+posting_tags_tag_id_fkey FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+```
+
+Indexes:
+
+```sql
+CREATE INDEX posting_tags_tag ON posting_tags USING btree (tag_id)
+```
+
 #### postings
 
 | Column | Type | Null | Default |
@@ -1971,6 +2004,7 @@ price_answered_symbol_format CHECK (symbol ~ '^[A-Z0-9][A-Z0-9.-]{0,14}$'::text)
 | `content_hash` | `text` | no |  |
 | `payload_enc` | `bytea` | no |  |
 | `source` | `text` | no | `'simplefin'::text` |
+| `bank_link_check` | `boolean` | no | `false` |
 
 Constraints:
 
@@ -1996,6 +2030,27 @@ CREATE TRIGGER raw_fetches_no_truncate BEFORE TRUNCATE ON raw_fetches FOR EACH S
     FUNCTION raw_fetches_append_only()
 CREATE TRIGGER raw_fetches_no_update_delete BEFORE DELETE OR UPDATE ON raw_fetches FOR EACH ROW
     EXECUTE FUNCTION raw_fetches_append_only()
+```
+
+#### rule_tags
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `rule_id` | `uuid` | no |  |
+| `tag_id` | `uuid` | no |  |
+
+Constraints:
+
+```sql
+rule_tags_pkey PRIMARY KEY (rule_id, tag_id)
+rule_tags_rule_id_fkey FOREIGN KEY (rule_id) REFERENCES rules(id) ON DELETE CASCADE
+rule_tags_tag_id_fkey FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+```
+
+Indexes:
+
+```sql
+CREATE INDEX rule_tags_tag ON rule_tags USING btree (tag_id)
 ```
 
 #### rules
@@ -2039,11 +2094,11 @@ rules_pair_account_b_fkey FOREIGN KEY (pair_account_b) REFERENCES accounts(id)
 rules_payee_scope_id_fkey FOREIGN KEY (payee_scope_id) REFERENCES payees(id)
 rules_action_shape CHECK (type = 'categorize'::text AND (category_id IS NOT NULL OR state =
     'archived'::text) AND payee_name_enc IS NULL AND pair_account_a IS NULL OR type = 'rename'::text
-    AND payee_name_enc IS NOT NULL AND category_id IS NULL AND pair_account_a IS NULL OR type =
-    'transfer_link'::text AND pair_account_a IS NOT NULL AND pair_account_b IS NOT NULL AND
-    pair_account_a <> pair_account_b AND category_id IS NULL AND payee_name_enc IS NULL AND
-    (match_field IS NULL OR match_field = 'payee'::text AND match_mode = 'prefix'::text) AND
-    account_ids IS NULL AND direction IS NULL AND amount_min IS NULL AND amount_max IS NULL)
+    AND category_id IS NULL AND pair_account_a IS NULL OR type = 'transfer_link'::text AND
+    pair_account_a IS NOT NULL AND pair_account_b IS NOT NULL AND pair_account_a <> pair_account_b
+    AND category_id IS NULL AND payee_name_enc IS NULL AND (match_field IS NULL OR match_field =
+    'payee'::text AND match_mode = 'prefix'::text) AND account_ids IS NULL AND direction IS NULL AND
+    amount_min IS NULL AND amount_max IS NULL)
 rules_amount_shape CHECK (amount_exact IS NULL OR amount_min IS NULL AND amount_max IS NULL)
 rules_direction_check CHECK (direction = ANY (ARRAY['debit'::text, 'credit'::text]))
 rules_match_field_check CHECK (match_field = ANY (ARRAY['payee'::text, 'description'::text,
@@ -2068,6 +2123,28 @@ Indexes:
 CREATE INDEX rules_eval_order ON rules USING btree (state, type, priority, created_at, id)
 ```
 
+#### schedule_line_tags
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `line_id` | `uuid` | no |  |
+| `tag_id` | `uuid` | no |  |
+
+Constraints:
+
+```sql
+schedule_line_tags_pkey PRIMARY KEY (line_id, tag_id)
+schedule_line_tags_line_id_fkey FOREIGN KEY (line_id) REFERENCES schedule_lines(id) ON DELETE
+    CASCADE
+schedule_line_tags_tag_id_fkey FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+```
+
+Indexes:
+
+```sql
+CREATE INDEX schedule_line_tags_tag ON schedule_line_tags USING btree (tag_id)
+```
+
 #### schedule_lines
 
 | Column | Type | Null | Default |
@@ -2090,6 +2167,27 @@ schedule_lines_account_id_fkey FOREIGN KEY (account_id) REFERENCES accounts(id) 
 schedule_lines_schedule_id_fkey FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
 schedule_lines_amount_check CHECK (amount <> 0::numeric)
 schedule_lines_position_check CHECK ("position" >= 0)
+```
+
+#### schedule_tags
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `schedule_id` | `uuid` | no |  |
+| `tag_id` | `uuid` | no |  |
+
+Constraints:
+
+```sql
+schedule_tags_pkey PRIMARY KEY (schedule_id, tag_id)
+schedule_tags_schedule_id_fkey FOREIGN KEY (schedule_id) REFERENCES schedules(id) ON DELETE CASCADE
+schedule_tags_tag_id_fkey FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+```
+
+Indexes:
+
+```sql
+CREATE INDEX schedule_tags_tag ON schedule_tags USING btree (tag_id)
 ```
 
 #### schedules
@@ -2127,6 +2225,8 @@ schedule_lines_position_check CHECK ("position" >= 0)
 | `difference_account_id` | `uuid` | yes |  |
 | `payee_match` | `text` | no | `'automatic'::text` |
 | `payee_match_texts_enc` | `bytea` | yes |  |
+| `timing_varies` | `boolean` | no | `false` |
+| `estimate_window` | `smallint` | yes |  |
 
 Constraints:
 
@@ -2147,14 +2247,18 @@ schedules_cycle_needs_counterparty CHECK (payment_amount IS NULL OR counterparty
     NULL)
 schedules_date_type_check CHECK (date_type = ANY (ARRAY['fixed'::text, 'estimated'::text]))
 schedules_estimate_basis_check CHECK (estimate_basis = ANY (ARRAY['last'::text,
-    'rolling_avg_3'::text, 'rolling_avg_12'::text, 'counterparty_balance'::text]))
+    'rolling_avg_3'::text, 'rolling_avg_12'::text, 'counterparty_balance'::text,
+    'rolling_avg'::text, 'same_time_last_year'::text, 'typed'::text, 'none'::text]))
+schedules_estimate_window_check CHECK (estimate_window >= 1 AND estimate_window <= 24)
+schedules_estimate_window_needs_average CHECK ((estimate_window IS NOT NULL) = (NOT estimate_basis
+    IS DISTINCT FROM 'rolling_avg'::text))
 schedules_flat_or_transfer CHECK (counterparty_account_id IS NULL OR category_path IS NULL)
 schedules_later_estimate_check CHECK (later_estimate = ANY (ARRAY['statement_average'::text,
-    'same_cycle_last_year'::text, 'fixed'::text, 'none'::text]))
+    'same_cycle_last_year'::text, 'fixed'::text, 'none'::text, 'last_statement'::text]))
 schedules_later_window_check CHECK (later_window >= 1 AND later_window <= 24)
 schedules_match_days_check CHECK (match_days >= 0 AND match_days <= 5)
 schedules_on_difference_check CHECK (on_difference = ANY (ARRAY['line'::text, 'category'::text,
-    'ask'::text]))
+    'uncategorized'::text, 'ask'::text]))
 schedules_payee_match_check CHECK (payee_match = ANY (ARRAY['automatic'::text, 'equals'::text,
     'contains'::text]))
 schedules_payee_match_texts_check CHECK ((payee_match = 'automatic'::text) = (payee_match_texts_enc
@@ -2414,6 +2518,7 @@ CREATE TRIGGER slot_certainty_original_immutable BEFORE UPDATE ON slot_certainty
 | `result_entity_id` | `uuid` | yes |  |
 | `created_at` | `timestamp with time zone` | no | `now()` |
 | `updated_at` | `timestamp with time zone` | no | `now()` |
+| `subject_schedule_id` | `uuid` | yes |  |
 
 Constraints:
 
@@ -2425,9 +2530,11 @@ suggestions_counterparty_account_id_fkey FOREIGN KEY (counterparty_account_id) R
 suggestions_decided_by_fkey FOREIGN KEY (decided_by) REFERENCES api_tokens(id)
 suggestions_subject_account_id_fkey FOREIGN KEY (subject_account_id) REFERENCES accounts(id)
 suggestions_subject_payee_id_fkey FOREIGN KEY (subject_payee_id) REFERENCES payees(id)
+suggestions_subject_schedule_id_fkey FOREIGN KEY (subject_schedule_id) REFERENCES schedules(id) ON
+    DELETE CASCADE
 suggestions_kind_check CHECK (kind = ANY (ARRAY['schedule'::text, 'transfer_link'::text,
-    'match'::text, 'transfer_pair'::text, 'split'::text, 'trade_rule'::text, 'sign_change'::text,
-    'split_backing'::text]))
+    'match'::text, 'transfer_pair'::text, 'split'::text, 'trade_rule'::text, 'price_change'::text,
+    'sign_change'::text, 'split_backing'::text, 'schedule_update'::text]))
 suggestions_reject_scope_check CHECK (reject_scope = ANY (ARRAY['exact'::text,
     'counterparty'::text]))
 suggestions_source_check CHECK (source = ANY (ARRAY['detected'::text, 'agent'::text,
@@ -2441,8 +2548,37 @@ Indexes:
 ```sql
 CREATE INDEX suggestions_open ON suggestions USING btree (kind, created_at) WHERE status =
     'open'::text
+CREATE UNIQUE INDEX suggestions_open_schedule_update ON suggestions USING btree
+    (subject_schedule_id) WHERE kind = 'schedule_update'::text AND status = 'open'::text
 CREATE INDEX suggestions_subject ON suggestions USING btree (subject_account_id) WHERE
     subject_account_id IS NOT NULL
+CREATE INDEX suggestions_subject_schedule ON suggestions USING btree (subject_schedule_id) WHERE
+    subject_schedule_id IS NOT NULL
+```
+
+#### tags
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `id` | `uuid` | no | `gen_random_uuid()` |
+| `name` | `text` | no |  |
+| `color` | `text` | no |  |
+| `description` | `text` | yes |  |
+| `created_at` | `timestamp with time zone` | no | `now()` |
+
+Constraints:
+
+```sql
+tags_pkey PRIMARY KEY (id)
+tags_color_check CHECK (color = ANY (ARRAY['grey'::text, 'blue'::text, 'teal'::text, 'green'::text,
+    'olive'::text, 'amber'::text, 'rust'::text, 'pink'::text]))
+tags_name_check CHECK (name <> ''::text)
+```
+
+Indexes:
+
+```sql
+CREATE UNIQUE INDEX tags_name_key ON tags USING btree (lower(name))
 ```
 
 #### target_mixes
@@ -2501,6 +2637,51 @@ Constraints:
 
 ```sql
 transaction_memos_pkey PRIMARY KEY (stable_id)
+```
+
+#### transaction_tags
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `stable_id` | `uuid` | no |  |
+| `tag_id` | `uuid` | no |  |
+| `carried` | `uuid[]` | no | `'{}'::uuid[]` |
+| `created_at` | `timestamp with time zone` | no | `now()` |
+
+Constraints:
+
+```sql
+transaction_tags_pkey PRIMARY KEY (stable_id, tag_id)
+transaction_tags_tag_id_fkey FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+```
+
+Indexes:
+
+```sql
+CREATE INDEX transaction_tags_tag ON transaction_tags USING btree (tag_id)
+```
+
+#### transaction_tags_off
+
+| Column | Type | Null | Default |
+| --- | --- | --- | --- |
+| `stable_id` | `uuid` | no |  |
+| `tag_id` | `uuid` | no |  |
+| `from_line` | `boolean` | no | `false` |
+| `carried` | `uuid[]` | no | `'{}'::uuid[]` |
+| `created_at` | `timestamp with time zone` | no | `now()` |
+
+Constraints:
+
+```sql
+transaction_tags_off_pkey PRIMARY KEY (stable_id, tag_id)
+transaction_tags_off_tag_id_fkey FOREIGN KEY (tag_id) REFERENCES tags(id) ON DELETE CASCADE
+```
+
+Indexes:
+
+```sql
+CREATE INDEX transaction_tags_off_tag ON transaction_tags_off USING btree (tag_id)
 ```
 
 #### transaction_voids
@@ -2583,6 +2764,7 @@ CREATE INDEX transaction_voids_live_head ON transaction_voids USING btree (head_
 | `reopened_from_id` | `uuid` | yes |  |
 | `split_line_date` | `date` | yes |  |
 | `entry_terms_enc` | `bytea` | yes |  |
+| `change_note_enc` | `bytea` | yes |  |
 
 Constraints:
 

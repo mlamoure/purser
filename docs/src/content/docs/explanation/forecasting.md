@@ -111,12 +111,20 @@ the opening balance. The forecast leaves out the future instance while the
 proposal stands. Once an instance is entered, its pending row contributes to
 the opening balance. Confirming its match leaves one contribution.
 
+If your card reports a scheduled payment first and Purser matches it before
+entry, checking still shows the money going out in the forecast. The forecast
+uses the amount the card received. It stops counting that debit when checking
+shows the same amount going out, even as pending, or when the transfer window
+ends. The register's later planned balances include the payment without
+asking you to enter it again.
+
 ## Where each amount comes from
 
 Every event carries a `basis`: what produced its amount. A schedule's own
-amount is `fixed`, or the estimate it follows — `last`, `rolling_avg_3`,
-`rolling_avg_12`, or `counterparty_balance`, which for a card payment is the
-card's current balance. An amount someone supplied is `override` (you pinned
+amount is `fixed`, or the estimate it follows: `last`, `rolling_avg` (of the
+number of payments chosen; `rolling_avg_3` and `rolling_avg_12` are the same for
+3 and 12), `same_time_last_year`, `typed`, or `counterparty_balance`,
+everything the card or the loan owes now. An amount someone supplied is `override` (you pinned
 the instance with a different amount or date) or `statement` (a recorded
 [card statement balance](../../how-to/schedules-and-bills/#card-statement-balances)).
 A card payment sized from its
@@ -130,35 +138,13 @@ The REST forecast and the full daily series carry `basis` on every event;
 `statement_close`, `cycle_to_date` and `cycle_projection`, the amounts an agent should be
 able to explain, and leaves it off the rest to stay inside its budget.
 
-## Estimate range
+## Estimated amounts
 
-An estimated amount is a point taken from history, and history varies. So an
-event whose amount a schedule estimates — a rolling average, the last
-amount, or a card payment's current balance — also carries a `range`: the
-lowest and highest of the schedule's six newest matched amounts together
-with the event's own amount, so the point always sits inside. A card
-payment's range is its past payments together with the card's current
-balance (not the balance's swing from zero to its peak over a cycle). A
-later month of a card payment sized from its statement cycle ranges over the
-past statements it averages. It
-needs at least two matched amounts that differ; a fixed amount, an amount
-you overrode, and a recorded card statement have no range, because nothing
-about them is uncertain.
-
-When any event has a range, the forecast also walks the horizon twice more:
-once with every ranged event at its worst (outflows at their high, inflows
-at their low) and once at its best. Each day then carries `low` and `high`
-beside its balance, and the forecast reports the lowest point of each pass.
-`forecast_balance` puts that under `low.range` — `low` and `low_date` for
-the pessimistic pass, `high` for the optimistic one — and when only the
-pessimistic pass dips below the floor, the headline says which event would
-cause it: "It could dip to -125.00 on 2026-10-26 if Example Card payment
-comes in high." The `forecast.shortfall` event stays on the expected amounts,
-so a wide range never raises an alert on its own. The forecast widget and the
-account page's Balance card shade the band behind the forecast. The widget's
-event tooltip names its basis and range; on the page, the card under a hovered
-day says the range of that day's balance ("Could be ... to ...") and, under
-each estimated event, where its amount comes from.
+An estimated amount counts in the forecast at its own figure (an average, the
+last amount, or what a card owes), so the forecast is one line. Pick what the
+estimate is made from on the schedule. On the account page, the card under a
+hovered day puts **≈** before an estimated amount and says below it where the
+amount comes from. The `forecast.shortfall` event reads the same line.
 
 ## What the event list shows
 
@@ -209,7 +195,7 @@ a dashed line that steps on the days money moves. Today's point is the
 starting balance the account header shows, so the line is continuous; the
 events due today or overdue are the step at Today.
 
-Each day with scheduled transactions has a mark in a row under the dates. A
+Each day with scheduled transactions has a tick directly under the line. A
 vertical guide line follows the pointer, and the pointer snaps to a
 scheduled day when it comes within about 12 px of one, so you need not land
 on the exact day. The day's card lists its scheduled transactions by payee,
@@ -217,65 +203,101 @@ with the description under the payee when it says something else, the amount
 signed as the register shows it, and the balance after them. Click a day
 that has a card (or press Enter on it) to keep the card open while you move
 away; Esc or a click anywhere else closes it. On a touch screen the card
-stays after you lift your finger, and dragging moves it along the line. With
-the chart focused, the arrow keys move a day at a time and `[` and `]` jump
-to the previous or next scheduled day; a screen reader hears the card's
-text.
+stays after you lift your finger, and dragging sideways moves it along the
+line. With the chart focused, the arrow keys move a day at a time, Page Up and
+Page Down a week, and `[` and `]` jump to the previous or next scheduled day;
+a screen reader hears the card's text.
+
+Days you choose on the chart are the register's dates:
+
+- Click a day, tap it or press Enter on it to see just that day.
+- Drag across the chart to see a range, or hold Shift and press the arrow
+  keys. The register changes when you let go. On a touch screen, dragging
+  scrolls the page, so set a range with the dates above the register.
+- The chosen days are shaded on the chart and shown in the dates above the
+  register. Change them in either place.
+- To clear them, click the chosen day again, press Esc, or use the button
+  beside the dates.
+
+**History** and **Forecast** set what the chart shows. They do not filter the
+register by date.
 
 A legend under the chart names what it draws, and each key explains itself
 when you hover or focus it: **Balance** (or **Amount owed**), **Forecast**
 with how many scheduled transactions it follows (**No scheduled
-transactions** when there are none and the line is flat), and **Estimate
-range** when estimated amounts shade a band. When estimates at the edge of
-their range could take the balance under its minimum (or zero), a warning
-line says **Could dip to ... on ...**.
+transactions** when there are none and the line is flat).
+
+When a scheduled transaction has its last occurrence inside the period shown,
+a line under the legend names it: **Ends in this period: Example Payroll,
+Mar 14, 2027**. Up to three are named, then how many more. Several that share a name are one
+entry, with the latest date: **Example Corp (3 schedules)**. A forecast that
+falls because income stops then says which income. One-time transactions are
+not listed. The balance chart read and `GET /forecast` give the whole list as
+`schedules_ending`, each with its `schedule_id`, `name` and `last_date`; an entry for several
+schedules carries the `schedule_id` of the one that ends last. An
+agent's `forecast_balance` answer has it too, when at least one ends.
 
 Two ranges are chosen separately: **History** (1M, 3M, 6M, YTD, 1Y, 5Y,
 10Y, All; only the windows the account's history covers) is how far back to
-look and **Forecast** (Off, 30d, 90d, 1Y) how far ahead. Checking, savings, cash and credit-card accounts open at 3M and 30d;
-every other account opens at 1Y with the forecast off, and a closed account
-has no forecast. A forecast range you pick is remembered in this browser, Off
+look and **Forecast** (Off, 30d, 90d, 1Y) sets how far ahead the chart and All
+activity look. Every open account starts at 30d. Checking, savings, cash and
+credit-card accounts start at 3M of history and other accounts at 1Y. A closed
+account has no forecast. A forecast range you pick is remembered on this device, Off
 included: one choice for checking, savings, cash and credit-card accounts, one
 for all others. Both ranges are in the page's address (`?history=6m&forecast=90`),
 so a link can open an account with its forecast on: **View forecast** beside
 each account on the **Bills & income** page opens it at 30 days.
 
+In All activity, the Balance column starts at the balance on the
+**Today** line and steps through the rows ahead. The final forecast step of a
+day matches that day's chart point on the register's signed cash basis.
+The brokerage chart also includes holdings. Plans are shaded and their balances
+are labelled **Projected**. Beyond the rows the schedule has made, the
+register shows how many more scheduled transactions the forecast includes.
+Off hides the planned rows from All activity. The Upcoming tab continues to
+list plans at any range. During matching, the register shows the rows ahead
+with the forecast marked as updating.
+
 The figures above the chart show the change over the history, the lowest
 balance or most owed across the whole chart, and the ending balance when the
 forecast changes. They stack on a phone. Hover or focus the change for the
-opening and current balances behind it. Selecting a day opens
-its transactions or expected rows in the register. While Purser matches new
+opening and current balances behind it. While Purser matches new
 bank transactions after a sync or refetch, the chart retains the last completed
 forecast and requests an update. REST signals this interval with 503 and
-`detail.code` set to `forecast_updating`. Under the chart,
-**Upcoming and estimate details** lists each upcoming occurrence with how
-its amount is calculated and its certainty.
+`detail.code` set to `forecast_updating`.
 
 The tool contract is in the
 [MCP tool catalog](../../reference/mcp-tools/) under `forecast_balance`.
 
 
-## Independent amount and date uncertainty
+## Which amounts and dates are estimates
 
-Forecast events carry the same per-occurrence certainty the **Bills & income**
-page shows for a schedule's occurrences, including rule-only projected events. The Estimate badge explains whether amount,
-date or both remain estimated. Confirmed upcoming events remain scheduled until
-matched; confirmation itself does not post money. A confirmed amount has no
-historical amount range even if its date is still uncertain.
+The schedule says whether a payment's amount is an estimate, until the
+payment has an amount of its own: one you or your agent set, one a bill, a
+paystub or a card statement confirms, or one the bank has reported. A fixed
+amount is known. An estimate has one mark, `≈` before the amount, in the
+register, on **Coming up**, on **Bills & income**, in the chart's day card and
+in **Needs attention**. A payment entered in the register keeps the mark while
+it waits for the bank.
+
+A date is an estimate only when the schedule's
+[timing varies](../../how-to/schedules-and-bills/) and nobody set or confirmed
+that payment's date. **Bills & income** and **Needs attention** then say
+"around Jan 20, 2027".
+
+A mark never changes a figure: the forecast is the same with and without it.
 
 The full REST forecast and daily MCP resource include the evidence and original
-snapshot. Compact `forecast_balance` events keep the uncertainty status and
+snapshot. Compact `forecast_balance` events keep the status and
 true-only `amount_estimated` / `date_estimated` flags (omitted means false). Supplied amounts also name their statement or override
 basis; `get_schedule_occurrence` reads detailed provenance for a materialized
 transaction id. All structured amounts and variances use the forecast account's
 perspective, including a transfer's opposite leg. Proposed matches remain
 pending review while retaining the existing forecast suppression rules above.
 
-
-A fixed calculated value can still be an estimate. Projected events expose
-`certainty.slot` (schedule and recurrence date), so evidence does not require a
-materialized transaction. Annotating that slot changes certainty only; the event
-amount, date, calculation basis and daily balances stay the same. Evidence and
-the first retained projection follow the occurrence when it materializes. See
-[projected-slot evidence](../../how-to/schedules-and-bills/#evidence-on-projected-slots)
-for the metadata-only migration path.
+Projected events expose `certainty.slot` (schedule and recurrence date), so a
+bill can be recorded for a payment that has no transaction yet. That changes
+the mark only; the event amount, date, calculation basis and daily balances stay
+the same. Evidence and the first retained projection follow the occurrence when
+it materializes. See
+[projected-slot evidence](../../how-to/schedules-and-bills/#evidence-on-projected-slots).

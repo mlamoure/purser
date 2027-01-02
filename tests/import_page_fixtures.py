@@ -53,7 +53,7 @@ LGroceries
 D03/09/2026
 T-18.40
 PSynthetic Cafe
-LDining
+LDining/Beach trip
 C*
 ^
 D04/01/2026
@@ -65,7 +65,7 @@ C*
 D11/10/2026
 T-25.00
 PSynthetic Check 102
-LGifts
+LGifts/Beach trip:Birthday
 ^
 !Account
 NRainy Day Savings

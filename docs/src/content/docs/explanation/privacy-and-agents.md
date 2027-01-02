@@ -62,6 +62,9 @@ token with fewer [scopes](../security/).
 | `description` | Bank descriptions, posting memos, bill (schedule) names and rule text. | Accounts and categories: you name them, and they carry most of the meaning. |
 | `amount` | Individual amounts: a row's amount, posting amounts, running balances (they give each row's amount away by subtraction), individual bill or forecast amounts, and a credit card's statement balances and minimum due. | Totals and account balances. |
 
+Tag names and descriptions are read as category names are, and no field
+withholds them.
+
 Totals are always exact: spending totals, account balances, net worth,
 balance history and the forecast's balances. When the question is about a
 total, the total is the answer, and asking for it is the disclosure choice.

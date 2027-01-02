@@ -64,8 +64,9 @@ async def list_agent_requests(
 @audited_tool(kind="write", entity=_ENTITY, scope="read", emits=_CONTENT, opaque_inputs=True)
 async def claim_agent_request(id: UUID) -> dict[str, Any]:
     """Claim a request for 15 minutes and read its prompt and thread. Pass the
-    returned claim_id to progress, answer or release calls. Only one token can
-    hold this request. Your token can hold several requests."""
+    returned claim_id to progress, answer or release calls. working_on is the
+    current message's ID. Earlier answers identify their message in in_reply_to.
+    One token holds each request, and your token can hold several requests."""
 
     def run(session: Any) -> dict[str, Any]:
         token = _agent(session)
@@ -108,6 +109,8 @@ async def answer_agent_request(
 ) -> dict[str, Any]:
     """Answer a request and complete your claim. On a change request pass
     changes as a list of kind, id and note (empty when nothing changed).
+    For an audited payee change, report kind "payee" with the ID from
+    agent_request_changes. Payees are supported in changes only.
     On a question you can suggest a change. Any reply added during your
     claim goes back in the queue as a follow-up."""
 
@@ -156,8 +159,12 @@ async def release_agent_request(
 @audited_tool(kind="read", entity=_ENTITY, scope="read", emits=_CONTENT, opaque_inputs=True)
 async def agent_request_changes(id: UUID) -> dict[str, Any]:
     """Read the reported changes, the token's ledger audit record during its
-    claim windows, and any individual undo tool calls. Overlap means another
-    request was being held at the same time."""
+    claim windows, and any individual undo tool calls. Each record row has an
+    answer_id and a reference label when one resolves. A released or expired
+    attempt's writes go with the next answer, and answer_id is null while a
+    write is waiting for an answer. Before and after values can show clearing
+    marks and schedule estimate and payment modes. Overlap means the same
+    token held another request at the same time."""
 
     def run(session: Any) -> dict[str, Any]:
         consistent_read(session)

@@ -100,7 +100,12 @@ def amount_range(option: AmountMatch, expected: Decimal) -> tuple[Decimal, Decim
 
 
 def check(
-    criteria: Criteria, *, expected_amount: Decimal | None, due: date_type | None, row: BankRow
+    criteria: Criteria,
+    *,
+    expected_amount: Decimal | None,
+    due: date_type | None,
+    row: BankRow,
+    date_agrees: bool | None = None,
 ) -> Agreement:
     """Whether the bank transaction agrees with the occurrence of
     ``expected_amount`` due on ``due``, criterion by criterion. With no
@@ -122,7 +127,11 @@ def check(
         ),
         amount=expected_amount is None
         or amount_agrees(criteria.amount, expected_amount, row.amount),
-        date=due is not None and dates_agree(criteria.amount, (row.date - due).days),
+        date=(
+            date_agrees
+            if date_agrees is not None
+            else due is not None and dates_agree(criteria.amount, (row.date - due).days)
+        ),
     )
 
 

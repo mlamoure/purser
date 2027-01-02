@@ -81,6 +81,8 @@ READ_POSTS = {
     "/transactions/selection/totals",
     # What a schedule's criteria would match (#1622): the form is the body.
     "/schedules/match-preview",
+    # The payments a schedule form would plan (#1900): the form is the body.
+    "/schedules/next-payments",
     # What if I sell (#1347): a read with a body, the lots named.
     "/positions/{position_id}/sell-estimate",
 }
@@ -938,6 +940,8 @@ def _urls(
         "/suggestions/attached-automatically": "/suggestions/attached-automatically",
         "/schedules": "/schedules",
         "/schedules/match-preview": "/schedules/match-preview",
+        "/schedules/next-payments": "/schedules/next-payments",
+        "/schedules/amount-form": f"/schedules/amount-form?schedule_id={schedule}",
         "/schedules/{schedule_id}": f"/schedules/{schedule}",
         "/schedules/instances/{transaction_id}/certainty": (
             f"/schedules/instances/{seeded['instance']}/certainty"
@@ -946,6 +950,8 @@ def _urls(
             f"/schedules/{schedule}/occurrences/{instance['date']}/certainty"
         ),
         "/forecast": "/forecast?account=assets.checking&days=30",
+        "/accounts/{account_id}/bank-feed": f"/accounts/{checking}/bank-feed",
+        "/attention/late-transfers": "/attention/late-transfers",
         # The account's chart read (#1333): the forecast's events.
         "/accounts/{account_id}/charts/balance": (
             f"/accounts/{checking}/charts/balance?history=3m&forecast=30"
@@ -980,6 +986,7 @@ def _urls(
         "/spending/summary": "/spending/summary?group_by=payee",
         # Every seeded payee with a use, to complete one (#1591).
         "/payees": "/payees?limit=50",
+        "/payees/manage": f"/payees/manage?q={PAYEES[0]}",
         # The year's sales across the taxable accounts (#1346): the closed
         # lots' drawn and own sales and the cash-in-lieu sale, and the same
         # year as a CSV, which refuses withholding (NON_JSON below).
@@ -1011,11 +1018,19 @@ POST_BODIES: dict[str, dict[str, str]] = {
         "payee": "canary",
         "amount": "-1.00",
     },
+    # What a payment of everything the seeded card owes would plan (#1900).
+    "/schedules/next-payments": {
+        "account": "assets.checking",
+        "rrule": "FREQ=WEEKLY",
+        "counterparty_account": "liabilities.card",
+        "amount_from": "current_balance",
+    },
 }
 # What each answers with, so an empty one never passes for a scrubbed one.
 POST_ROWS = {
     "/positions/{position_id}/sell-estimate": "lots",
     "/schedules/match-preview": "rows",
+    "/schedules/next-payments": "payments",
 }
 
 
@@ -1115,6 +1130,9 @@ class TestCanary:
             .startswith(MATCH_BANK_TEXT)
         )
         urls["/matching/competing-proposal/{suggestion_id}"] = competitor
+        source_match_id = admin_client.get(competitor).json()["source_match_id"]
+        urls["/matching/{match_id}/preview"] = f"/matching/{source_match_id}/preview"
+        urls["/suggestions"] = "/suggestions?attention=true"
         assert withholdable <= set(urls), withholdable - set(urls)
         extra = {
             "extra_texts": (

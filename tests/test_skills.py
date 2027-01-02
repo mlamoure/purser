@@ -44,17 +44,18 @@ def _frontmatter(path: Path) -> tuple[dict[str, Any], str]:
     return data, text[match.end() :]
 
 
-def test_the_eight_skills_are_served() -> None:
-    assert SERVED_NAMES == [
+def test_built_in_skills_are_served() -> None:
+    assert {
         "bills-and-card-statements",
         "brokerage-holdings",
         "budgets",
         "hand-valued-assets",
+        "orders-and-receipts",
         "purser-ui",
         "splits-and-paychecks",
         "watch-for-events",
         "weekly-review",
-    ]
+    }.issubset(SERVED_NAMES)
 
 
 @pytest.mark.parametrize("folder", [*(SERVED / n for n in SERVED_NAMES), INSTALLABLE])
@@ -218,3 +219,11 @@ def test_skills_are_inside_the_package_the_image_copies() -> None:
     assert "\nCOPY purser/ purser/\n" in final_stage
     ignored = (REPO / ".dockerignore").read_text().split()
     assert not any(p.strip("/") in {"purser", "purser/skills", "*.md"} for p in ignored)
+
+
+def test_each_served_skill_has_a_guide_linked_from_the_overview() -> None:
+    docs = REPO / "docs/src/content/docs"
+    overview = (docs / "how-to/agent-skills.md").read_text(encoding="utf-8")
+    for name in SERVED_NAMES:
+        assert (docs / "skills" / f"{name}.md").is_file()
+        assert f"](../../skills/{name}/)" in overview

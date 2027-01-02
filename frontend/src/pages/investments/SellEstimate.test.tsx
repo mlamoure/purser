@@ -200,6 +200,29 @@ describe("What if I sell (#1347)", () => {
     expect(posts()).toEqual([]);
   });
 
+  it("fills in the symbol of the holding whose Import lots button was clicked", async () => {
+    mockApi({
+      "GET /investments/tax/unsold": ok(taxUnsoldOut({
+        holdings: [
+          taxHoldingOut({ symbol: "FUNDA", position_id: null, lot_count: 0, not_in_lot: "20" }),
+          taxHoldingOut({ symbol: "FUNDB", position_id: null, lot_count: 0, not_in_lot: "20" }),
+        ],
+      })),
+      "POST /accounts/{account_id}/lot-imports": fail(422, {
+        code: "columns_not_found", missing: ["symbol"],
+        columns: ["Acquired", "Shares", "Total cost"],
+      }),
+    });
+    const { user } = renderWithProviders(<SellEstimateDialog scope={{}} onClose={() => {}} />);
+    const dialog = await screen.findByRole("dialog", { name: "What if I sell" });
+    await user.click((await within(dialog).findAllByRole("button", { name: "Import lots" }))[1]);
+    const importing = await screen.findByRole("dialog", { name: "Import lots" });
+    await user.upload(within(importing).getByLabelText("File"), new File(
+      ["Acquired,Shares,Total cost\n2025-01-02,10,100.00\n"], "lots.csv", { type: "text/csv" },
+    ));
+    expect(await within(importing).findByLabelText("Symbol")).toHaveValue("FUNDB");
+  });
+
   it("reads every page of holdings", async () => {
     mockApi({
       "GET /investments/tax/unsold": (init: CallInit) => ok(init.params?.query?.cursor === "200"

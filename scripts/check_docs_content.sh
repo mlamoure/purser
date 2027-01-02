@@ -16,9 +16,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 fail=0
 
-# 1) Retired terms. Add --exclude=<page> here if a page ever legitimately
-#    discusses a retired feature's history.
-if hits=$(grep -rniIE -f <(grep -vE '^\s*(#|$)' scripts/retired-terms.txt) \
+# 1) The changelog names retired fields so readers can migrate from them.
+if hits=$(grep -rniIE --exclude=changelog.md -f <(grep -vE '^\s*(#|$)' scripts/retired-terms.txt) \
     docs/src/content/docs README.md purser/skills scripts/purser-skill.template.md \
     skills); then
   echo "Retired terms in docs, the README or agent skills — rewrite the text (or exclude it here):"

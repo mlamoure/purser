@@ -35,6 +35,15 @@ Data's: ``Z`` + the attribute name, ``Z_ENT`` the row's entity):
   their own dates, often a few days apart. A
   ``ZTRANSFER`` that holds anything else (an account name left by an old
   import or a reminder) links nothing: the other account has no such row.
+* **Tags** (decision 520) are ``ZTAG`` rows of entity ``UserTag``, with a name
+  and a description (``ZUSERDESCRIPTION``). Which lines have them is in a table
+  Core Data makes for the two entities and names by their numbers:
+  ``Z_<entry>USERTAGS``, with a column for each. The reader builds those names
+  from ``Z_PRIMARYKEY`` and, when the file has no such table, reads no tags and
+  notes that (``tags_not_found``). A file has a table of the same shape for
+  Quicken's own rules (``QuickFillRuleSplitEntry``), which is not read. Built
+  from the structure of a real file and synthetic rows: no file with tagged
+  transactions has been read yet.
 * **Opening balances** are ordinary rows whose payee has the internal name
   ``Opening Balance`` or ``Live Opening Balance`` (and ``ZDATASOURCE``
   ``OPENING``), with one line and no transfer; their category, Quicken's
@@ -71,7 +80,7 @@ import shutil
 import sqlite3
 import tempfile
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -162,10 +171,12 @@ _OPTIONAL: dict[str, tuple[str, ...]] = {
     "ZACCOUNT": ("ZCURRENCY",),
     "ZTRANSACTION": ("ZPOSTEDDATE", "ZTARGETACCOUNT", "ZDATASOURCE", "ZDELETIONCOUNT"),
     "ZCASHFLOWTRANSACTIONENTRY": ("ZDELETIONCOUNT",),
-    "ZTAG": ("ZINTERNALNAME", "ZTYPE"),
+    "ZTAG": ("ZINTERNALNAME", "ZTYPE", "ZUSERDESCRIPTION"),
     "ZUSERPAYEE": ("ZINTERNALNAME",),
 }
 _ENTITIES = ("CashFlowTransaction", "CategoryTag")
+# A line and a user's tag: the two entities the table of tagged lines joins.
+_LINE_ENTITY, _TAG_ENTITY = "CashFlowTransactionEntry", "UserTag"
 
 # Everything the reader's own statements read, table -> columns, and nothing
 # else: the connection's authorizer (``_authorizer``) refuses any other read.
@@ -291,6 +302,7 @@ class QuickenLine:
     transfer_account: str | None
     peer_date: date_type | None
     memo: str | None
+    tags: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -312,19 +324,22 @@ class QuickenFile:
 
     ``transactions`` is keyed by account name, rows in date order; an account
     with no rows has no key. ``category_kinds`` gives each category path its
-    Quicken kind (``expense`` / ``income``) where the file states one.
+    Quicken kind (``expense`` / ``income``) where the file states one, and
+    ``tag_descriptions`` a tag's description where it has one.
     ``stats`` counts what the reader met, including what it left out.
     """
 
     accounts: list[QuickenAccount] = field(default_factory=list)
     transactions: dict[str, list[QuickenTransaction]] = field(default_factory=dict)
     category_kinds: dict[str, str] = field(default_factory=dict)
+    tag_descriptions: dict[str, str] = field(default_factory=dict)
     model_version: str | None = None
     stats: dict[str, int] = field(default_factory=dict)
     # How the file was opened, when that matters to the reader of the result:
     # ``wal_standalone`` (a write-ahead-log database that arrived without its
     # log: recent changes may be missing), ``wal_copied`` (read through a
-    # private copy that included its log).
+    # private copy that included its log). And ``tags_not_found``: the file
+    # does not say where its tags are, so none was read.
     notes: set[str] = field(default_factory=set)
     # ``account``'s index by name (#930): built on first lookup, rebuilt when
     # ``accounts`` is replaced or changes length.
@@ -645,9 +660,10 @@ def _sqlite_error(path: Path, exc: sqlite3.Error) -> QuickenFileError:
 class _ReaderConnection(sqlite3.Connection):
     """A connection that knows which of a reader's names the catalog check
     found to be plain tables (folded): the only tables it may ask about or
-    read."""
+    read, and the columns of them it may read (``reads``)."""
 
     plain_tables: set[str]
+    reads: Mapping[str, Collection[str]]
 
 
 def _authorizer(
@@ -732,6 +748,7 @@ def _harden(
     plain: set[str] = set()
     if isinstance(connection, _ReaderConnection):
         connection.plain_tables = plain
+        connection.reads = reads
     connection.set_authorizer(_authorizer(reads, plain))
 
 
@@ -1076,7 +1093,7 @@ def _entity_kinds(
             names[ent] = str(name)
             parents[ent] = parent if isinstance(parent, int) else 0
     known = {"SmartCashFlowTransaction", "InvestmentTransaction", "CashFlowTransaction"}
-    known |= {"CategoryTag"}
+    known |= {"CategoryTag", _TAG_ENTITY}
     kinds: dict[int, str] = {}
     for ent in names:
         seen: set[int] = set()
@@ -1102,6 +1119,30 @@ def _entity_kinds(
 # ---------------------------------------------------------------------------
 # Reading
 # ---------------------------------------------------------------------------
+
+
+def _tagged_lines(path: Path, connection: sqlite3.Connection) -> Iterable[tuple[Any, Any]] | None:
+    """``(line, tag)`` keys of each tag on a line, or None when the file has no
+    table of them by the name Core Data gives it. The table's name is the
+    file's, so it is checked as the reader's own names are, and only then may
+    its two columns be read."""
+    numbers = {
+        name: ent
+        for ent, name in connection.execute("SELECT Z_ENT, Z_NAME FROM Z_PRIMARYKEY")
+        if isinstance(ent, int) and ent > 0
+    }
+    line, tag = numbers.get(_LINE_ENTITY), numbers.get(_TAG_ENTITY)
+    if line is None or tag is None or not isinstance(connection, _ReaderConnection):
+        return None
+    table = f"Z_{line}USERTAGS"
+    columns = (f"Z_{line}CASHFLOWTRANSACTIONENTRIES", f"Z_{tag}USERTAGS")
+    _refuse_what_is_not_a_table(path, connection, {table})
+    if not set(columns) <= table_columns(connection, {table}).get(table, set()):
+        return None
+    connection.set_authorizer(
+        _authorizer({**connection.reads, table: columns}, connection.plain_tables)
+    )
+    return connection.execute(f'SELECT "{columns[0]}", "{columns[1]}" FROM "{table}"')
 
 
 @dataclass
@@ -1147,7 +1188,7 @@ def read(path: Path, *, standalone: bool = False) -> QuickenFile:
         except (ValueError, TypeError, ArithmeticError) as exc:
             raise _wrong_kind(path) from exc
     result.model_version = version
-    result.notes = notes
+    result.notes |= notes
     return result
 
 
@@ -1240,7 +1281,27 @@ def _read(
 
     # Categories: pk -> (label, parent pk, internal name, type).
     tags: dict[_Key, tuple[str | None, int | None, str | None, Any]] = {}
-    for pk, ent, name, parent, internal, tag_type in connection.execute(_select("ZTAG", columns)):
+    # The user's tags, a hidden one too, as a hidden category is: pk -> name.
+    user_tags: dict[_Key, str] = {}
+    tag_descriptions: dict[str, str] = {}
+    for pk, ent, name, parent, internal, tag_type, about in connection.execute(
+        _select("ZTAG", columns)
+    ):
+        if kinds.get(ent) == _TAG_ENTITY:
+            label = " ".join((shared_name(path, name) or "").split())
+            if len(label) > core_qif.MAX_TAG_NAME:
+                raise _unreadable(
+                    path,
+                    f"a tag's name is longer than {core_qif.MAX_TAG_NAME:,} characters "
+                    f"({_shown(label, 40)})",
+                )
+            if label:
+                if len(user_tags) == _CATEGORY_LIMIT:
+                    raise _unreadable(path, f"it names more than {_CATEGORY_LIMIT:,} tags")
+                user_tags[_pk(pk)] = label
+                if description := _text(about):
+                    tag_descriptions.setdefault(label, description)
+            continue
         if kinds.get(ent) != "CategoryTag":
             continue
         too_many_categories(path, len(tags) + 1)
@@ -1378,6 +1439,15 @@ def _read(
         if entry.quicken_id is not None:
             by_quicken_id[entry.quicken_id] = entry
 
+    # Of the lines read: the table may name any number of others.
+    line_tags: dict[int, set[str]] = {}
+    tagged = _tagged_lines(path, connection)
+    unknown = tagged is None and (user_tags or _TAG_ENTITY not in kinds.values())
+    read = {entry.pk for row in rows.values() for entry in row.entries}
+    for line_pk, tag_pk in tagged or ():
+        if line_pk in read and isinstance(tag_pk, int) and tag_pk in user_tags:
+            line_tags.setdefault(line_pk, set()).add(user_tags[tag_pk])
+
     def linked_peer(row: _Row, entry: _Entry) -> _Row | None:
         """The other account's row when ``entry`` is one side of an exact
         transfer link: the peer line exists, points back, sits in another
@@ -1398,6 +1468,7 @@ def _read(
 
     def line_of(row: _Row, entry: _Entry) -> QuickenLine:
         own = accounts[row.account] if row.account is not None else None
+        on_line = tuple(sorted(line_tags.get(entry.pk, ())))
         peer = linked_peer(row, entry)
         if peer is not None and peer.account is not None:
             stats["linked_transfers"] += 1
@@ -1407,6 +1478,7 @@ def _read(
                 transfer_account=accounts[peer.account].name,
                 peer_date=peer.date,
                 memo=entry.memo,
+                tags=on_line,
             )
         if entry.transfer is not None:
             if own is not None and entry.transfer == own.name:
@@ -1418,6 +1490,7 @@ def _read(
                     transfer_account=own.name,
                     peer_date=None,
                     memo=entry.memo,
+                    tags=on_line,
                 )
             # Names an account (or a line) that holds no matching row: the
             # money moved in this register only.
@@ -1431,6 +1504,7 @@ def _read(
             transfer_account=None,
             peer_date=None,
             memo=entry.memo,
+            tags=on_line,
         )
 
     transactions: dict[str, list[QuickenTransaction]] = {}
@@ -1473,7 +1547,9 @@ def _read(
         accounts=list(accounts.values()),
         transactions=transactions,
         category_kinds=category_kinds,
+        tag_descriptions=tag_descriptions,
         stats=stats,
+        notes={"tags_not_found"} if unknown else set(),
     )
 
 
@@ -1495,12 +1571,15 @@ def to_qif_file(source: QuickenFile) -> core_qif.QifFile:
     * a reminder is flagged ``scheduled`` and an investment row
       ``investment``, which the planner skips and counts;
     * a linked transfer line carries the other side's date (``peer_date``),
-      so the two sides join one transfer even when their dates differ.
+      so the two sides join one transfer even when their dates differ;
+    * the tags of a row with one line are the row's, those of a split its
+      lines'.
     """
     result = core_qif.QifFile()
     result.accounts = [(a.name, a.suggested_type or UNKNOWN_TYPE) for a in source.accounts]
     result.investment_accounts = {a.name for a in source.accounts if a.investment}
     result.category_kinds = dict(source.category_kinds)
+    result.tag_descriptions = dict(source.tag_descriptions)
     for name, rows in source.transactions.items():
         out: list[core_qif.QifTransaction] = []
         for row in rows:
@@ -1523,13 +1602,16 @@ def to_qif_file(source: QuickenFile) -> core_qif.QifFile:
             transfer: str | None = None
             peer_date: date_type | None = None
             splits: tuple[core_qif.QifSplit, ...] = ()
+            tags: tuple[str, ...] = ()
             if row.kind == "opening":
-                pass  # flagged below; an opening balance has no category
+                # Flagged below; an opening balance has no category.
+                tags = row.lines[0].tags if row.lines else ()
             elif len(row.lines) == 1 and not (
                 row.lines[0].transfer_account is not None and row.lines[0].amount != row.amount
             ):
                 line = row.lines[0]
                 category, transfer, peer_date = line.category, line.transfer_account, line.peer_date
+                tags = line.tags
             elif row.lines:
                 # Several lines: a split. Also one transfer line whose amount
                 # is not the row's (a damaged row): the transfer is the
@@ -1543,6 +1625,7 @@ def to_qif_file(source: QuickenFile) -> core_qif.QifFile:
                         amount=line.amount,
                         memo=line.memo,
                         peer_date=line.peer_date,
+                        tags=line.tags,
                     )
                     for line in row.lines
                 )
@@ -1558,6 +1641,7 @@ def to_qif_file(source: QuickenFile) -> core_qif.QifFile:
                     splits=splits,
                     peer_date=peer_date,
                     opening=row.kind == "opening",
+                    tags=tags,
                 )
             )
         result.transactions[name] = out
@@ -1583,6 +1667,7 @@ def dump(source: QuickenFile) -> str:
             "transfer_account": item.transfer_account,
             "peer_date": item.peer_date.isoformat() if item.peer_date else None,
             "memo": item.memo,
+            **({"tags": item.tags} if item.tags else {}),
         }
 
     def row(item: QuickenTransaction) -> dict[str, Any]:
@@ -1613,6 +1698,7 @@ def dump(source: QuickenFile) -> str:
             for a in source.accounts
         ],
         "category_kinds": source.category_kinds,
+        **({"tag_descriptions": source.tag_descriptions} if source.tag_descriptions else {}),
         "transactions": {
             name: [row(item) for item in rows] for name, rows in source.transactions.items()
         },

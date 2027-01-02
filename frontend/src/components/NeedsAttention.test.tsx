@@ -428,12 +428,13 @@ describe("Needs attention card: panels (#770)", () => {
     expect(within(card()).queryByRole("link", { name: /^See/ })).not.toBeInTheDocument();
   });
 
-  it("tags an estimated late bill Estimate, and a paused one", async () => {
+  it("marks an estimated late bill ≈ with no label, and gives a paused one a badge", async () => {
     routeAttention({
       bills: [lateBill(2, { account_name: "Checking", amount: "-20", amount_estimated: true, schedule_status: "paused" })],
     });
     renderWithProviders(<NeedsAttention />);
-    expect(await screen.findByText("Estimate")).toBeInTheDocument();
+    expect(await screen.findByText("Scheduled transaction paused")).toBeInTheDocument();
+    expect(screen.queryByText("Estimate")).toBeNull();
     expect(screen.queryByText(/verify details/)).not.toBeInTheDocument();
     // The estimated amount reads "≈ −$20.00", heard as "estimated" (#556).
     const line = screen.getByText(/^expected /).parentElement!;
@@ -488,7 +489,7 @@ describe("Needs attention card: panels (#770)", () => {
     // A single type: no strip.
     const section = await within(card()).findByRole("region", { name: /Uncategorized transactions/ });
     expect(section).toHaveTextContent("26 in the last 90 days · 26 in all");
-    expect(within(section).getByText(/Only recent ones count toward the total/)).toBeInTheDocument();
+    expect(within(section).getByText("Bank transactions with no category. Find older ones in Transactions.")).toBeInTheDocument();
     await within(section).findByText("Example Card");
     const names = within(section).getAllByRole("listitem").map((li) => li.querySelector("p")?.textContent);
     expect(names).toEqual(["Example Card", "Rewards Card", "Checking"]);
@@ -708,7 +709,7 @@ describe("Dashboard links issued before #750", () => {
     await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/needs-attention"));
     for (const name of ["Uncategorized transactions", "Reconciliation adjustments"])
       expect(await screen.findByRole("region", { name })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "All 2" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("tab", { name: "Needs attention 2" })).toHaveAttribute("aria-selected", "true");
   });
 
   it("attentionRedirect forwards review links to the register and the rest to the page", () => {

@@ -3,7 +3,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
-import { accountOut } from "../test/fixtures";
+import { accountOut, brief, tagOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import Transactions from "./Transactions";
 
@@ -102,6 +102,7 @@ describe("Transactions across every account (#825)", () => {
     ]);
     expect(listQueries()[0]).toEqual({
       status: ["pending", "posted", "unmatched"],
+      register_view: "annotated",
       limit: 50,
       offset: 0,
     });
@@ -140,6 +141,7 @@ describe("Transactions across every account (#825)", () => {
         account: "a-2",
         category: "expenses.dining",
         status: ["unmatched"],
+        register_view: "annotated",
         start: "2026-11-01",
         end: "2026-11-30",
         needs_review: true,
@@ -361,5 +363,55 @@ describe("Transactions across every account (#825)", () => {
     await user.click(screen.getByRole("button", { name: "search rent" }));
     expect(await screen.findByText("ROW FOR RENT")).toBeInTheDocument();
     expect(screen.getByLabelText("Search transactions")).toHaveValue("rent");
+  });
+});
+
+describe("the tag filter (#1728)", () => {
+  const MAINE = tagOut("Maine 2026", { count: 24 });
+  const asked = () =>
+    apiMock.GET.mock.calls.filter(([path]) => path === "/transactions").map(([, init]) => (init as CallInit).params?.query?.tag);
+  const select = () => screen.getByRole("combobox", { name: "Tag" });
+
+  it("lists the transactions of the tag chosen, and of one clicked on a row", async () => {
+    lists(() => page([row({ tags: [brief(MAINE)] })]));
+    mockApi({ "GET /tags": ok([MAINE, tagOut("Gift")]) });
+    const { user } = renderWithProviders(<Transactions />, { route: "/transactions" });
+    await within(select()).findByRole("option", { name: "Gift" });
+    expect(select()).toHaveDisplayValue("All tags");
+    await user.click(await screen.findByRole("link", { name: "Maine 2026" }));
+    expect(select()).toHaveDisplayValue("Maine 2026");
+    await waitFor(() => expect(asked().at(-1)).toBe(MAINE.id));
+    await user.selectOptions(select(), "Gift");
+    await waitFor(() => expect(asked().at(-1)).toBe("id-gift"));
+    await user.selectOptions(select(), "All tags");
+    await waitFor(() => expect(asked().at(-1)).toBeUndefined());
+  });
+
+  it("lists what no tag covers, chosen here or from Spending's No tag", async () => {
+    lists();
+    mockApi({ "GET /tags": ok([MAINE]) });
+    const { user } = renderWithProviders(<Transactions />, { route: "/transactions?untagged=true&category=expenses" });
+    const last = () =>
+      apiMock.GET.mock.calls
+        .filter(([path]) => path === "/transactions")
+        .map(([, init]) => (init as CallInit).params?.query)
+        .filter((query) => query?.register_view)
+        .at(-1);
+    await within(select()).findByRole("option", { name: "Maine 2026" });
+    expect(select()).toHaveDisplayValue("No tag");
+    await waitFor(() => expect(last()).toMatchObject({ untagged: true, category: "expenses" }));
+    await user.selectOptions(select(), "Maine 2026");
+    await waitFor(() => expect(last()).toMatchObject({ tag: MAINE.id }));
+    expect(last()).not.toHaveProperty("untagged");
+    await user.selectOptions(select(), "No tag");
+    await waitFor(() => expect(last()).toMatchObject({ untagged: true }));
+    expect(last()).not.toHaveProperty("tag");
+  });
+
+  it("takes a tag's name from a link, whatever its case", async () => {
+    lists();
+    mockApi({ "GET /tags": ok([MAINE]) });
+    renderWithProviders(<Transactions />, { route: "/transactions?tag=maine+2026" });
+    await waitFor(() => expect(select()).toHaveDisplayValue("Maine 2026"));
   });
 });

@@ -42,6 +42,7 @@ export const isLive = (c: HealthOut): boolean => c.status !== "disabled";
  * its categories show at the next read. */
 const SYNC_CHANGES = [
   "connections",
+  "bank-feed",
   "discovered",
   "inventory",
   "accounts",

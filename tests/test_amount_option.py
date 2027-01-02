@@ -339,7 +339,7 @@ class TestDefaultsAndSwitch:
         from purser import schedules
 
         assert schedules.default_amount_match("fixed", "statement_balance") == "any"
-        assert schedules.default_amount_match("fixed", "fixed") == "exact"
+        assert schedules.default_amount_match("fixed", None) == "exact"
         assert schedules.default_amount_match("estimated", None) == "any"
 
     @pytest.mark.parametrize(
@@ -381,7 +381,7 @@ class TestDefaultsAndSwitch:
         (updated,) = _mcp_call(
             live_server.url,
             operator.json()["token"],
-            [("update_schedule", {"schedule_id": schedule["id"], "amount_type": "fixed"})],
+            [("update_schedule", {"schedule_id": schedule["id"], "amount_from": "fixed"})],
         )
         assert updated["amount_match"] == "exact", updated
 
@@ -407,8 +407,8 @@ class TestDefaultsAndSwitch:
                         **base,
                         "name": "Power",
                         "payee": "Example Power",
-                        "amount_type": "estimated",
-                        "estimate_basis": "last",
+                        "amount_from": "estimate",
+                        "estimate_from": "last",
                         "propose": True,
                     },
                 ),

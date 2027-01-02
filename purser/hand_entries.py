@@ -20,9 +20,9 @@ recorded ahead) is late from the day after its date, as every other expected
 row is. One on an account no bank feeds, or on a loan or property, is never
 late, whichever way it was entered: no bank row has to come, so the entry is
 the record (decisions 461 and 469).
-``is_late`` and ``late_clause`` are that one rule, in Python and in
-SQL; the late-bills count, the Needs attention list and the ``bill.late``
-event all read it. A late row is one of two things in Needs attention
+A varying occurrence uses the last day of its matching window.
+``is_late`` handles that window when supplied. ``late_clause`` is the SQL rule
+for rows without a varying window. A late row is one of two things in Needs attention
 (#1188, decision 232, ``purser.expected``): an entry entered after the fact
 (``waits_for_the_bank``) is an Unmatched entry, every other late row a Late
 bill.
@@ -59,6 +59,7 @@ from purser.models import Account, ApiToken, AuditLog, CategoryChoice, Posting, 
 
 if TYPE_CHECKING:
     from purser.models import Match
+    from purser.schedule_timing import Window
 
 HAND_ENTRY_ORIGINS = ("human", "agent")
 
@@ -178,11 +179,11 @@ def waits_for_the_bank(tx: Transaction) -> bool:
 
 
 def _no_bank_row_comes(tx: Transaction) -> bool:
-    """A transaction or transfer a person or an agent entered where no bank
+    """A manual entry or an entered occurrence where no bank
     feed sends a row for it (``sends_own_rows``): the entry is the record
     (decisions 461 and 469). A split is on the account it splits; a transfer
     is on both of its accounts."""
-    return entered_by_hand(tx) and not any(
+    return (entered_by_hand(tx) or tx.entry_terms is not None) and not any(
         sends_own_rows(p.account)
         for p in tx.postings
         if tx.split_account_id is None or p.account_id == tx.split_account_id
@@ -205,17 +206,21 @@ def _no_bank_row_comes_clause() -> ColumnElement[bool]:
         .correlate(Transaction)
         .exists()
     )
-    return and_(Transaction.schedule_id.is_(None), Transaction.origin.in_(HAND_ENTRY_ORIGINS), ~fed)
+    manual = and_(Transaction.schedule_id.is_(None), Transaction.origin.in_(HAND_ENTRY_ORIGINS))
+    return and_(or_(manual, Transaction.entry_terms.is_not(None)), ~fed)
 
 
-def is_late(tx: Transaction, today: date_type) -> bool:
+def is_late(tx: Transaction, today: date_type, *, window: "Window | None" = None) -> bool:
     """Whether an open expected row is late on ``today``: a manual transaction
     entered after the fact once its date is more than the grace further
     back, any other row from the day after its date. One no bank row can come
     for is never late (``_no_bank_row_comes``). Whether a proposal holds it
-    is the caller's question."""
+    is the caller's question. A varying occurrence uses the last day of its
+    matching window."""
     if _no_bank_row_comes(tx):
         return False
+    if window is not None:
+        return today > window.through
     grace = grace_days() if waits_for_the_bank(tx) else 0
     return (today - tx.date).days > grace
 

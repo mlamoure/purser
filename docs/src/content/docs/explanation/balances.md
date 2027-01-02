@@ -322,7 +322,7 @@ and your agent show the same figures:
 - `GET /charts/spending?start=2026-11-01&end=2026-11-30`: spending by
   top-level category with each category's share, the rest as one bar, income
   and what is left over; add `previous_start` and `previous_end` for the
-  change from an earlier period.
+  change from an earlier period, and `tag` for one tag's figures alone.
 - `GET /budgets/{id}/charts/actual?period=2026-11`: budget against actual, a
   bar per top-level budget line. Bars whose categories share a name carry their
   parents' names (`Auto › Insurance`).

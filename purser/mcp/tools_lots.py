@@ -579,42 +579,51 @@ async def tax_summary(
     section: Literal["sales", "unsold", "losses", "turning_long"] | None = None,
     offset: int = 0,
 ) -> CallToolResult:
-    """The tax picture of the taxable investment accounts, computed by
-    Purser (read scope): what was sold in a calendar year and what is not
-    sold yet, by term (short: held a year or less; long only after the
-    one-year anniversary). Purser reports gains and terms, not tax owed, and
-    detects no wash sale; the broker's 1099-B is the filing record.
+    """The tax picture of the taxable investment accounts, computed by Purser (read
+    scope): never add rows up yourself. Purser reports gains and terms, not tax
+    owed, and detects no wash sale; the broker's 1099-B is the filing record.
 
-    Scope: every taxable investment account (default), an account group
-    (group) or one account (UUID or path). Accounts that are not taxable
-    are named in left_out. year: the calendar year of the sales and the
-    dividends (default this year); years lists the choices.
+    year is the calendar year of the sales and the dividends (default this
+    year). Scope: every taxable investment account (default), an account group
+    (group) or one account (UUID or path). Accounts that are not taxable are
+    named in left_out.
 
-    Without section: the tiles. sold: the year's gain by term
-    (unknown_term_gain: sales at the running average cost, with no term),
-    sales, without_gain (lots sold with no proceeds or cost, never counted
-    as 0) and without_term. not_sold and losses: today's lots' gain by
-    term, all of them and those worth less than cost. income: dividends and
-    interest, and uncategorized_rows (money that came in with no category,
-    not added). excluded: what the lots' figures leave out (holdings with
-    shares not in a lot or with lots beyond the account's count, holdings
-    with no lots, lots with no cost or no price). turning_long: lots turning
-    long-term within 90 days, soonest first. The tiles list as many of
-    turning_long and left_out as fit and count the rest (*_omitted): page
-    every lot with section="turning_long", and read the accounts left out
-    past the first few with list_accounts. feed_accounts: each taxable
-    account whose holdings come from its bank feed, with lots_as_of, the day
-    its lots were last imported from the broker (null: never): its sales
-    count only once the broker's closed lots are imported.
+    Without section: the totals by term (short: held a year or less; long only
+    after the one-year anniversary): sold, not_sold, losses, income and
+    turning_long (lots turning long-term within 90 days). For the lots
+    themselves pass section: sales (one row per lot sold in the year), unsold
+    (by holding), losses (the lots worth less than cost) or turning_long;
+    *_next_offset is the offset of the next page.
 
-    section="sales": the year's sales, one row per lot sold (by sale date),
-    with totals by term. section="unsold": by holding (by value), each with
-    its lots' basis, value and gain by term, and lots_without_gain.
-    section="losses": the lots worth less than cost, by lot, largest loss
-    first. section="turning_long": every lot turning long-term within 90
-    days, soonest first. Each list gives whole rows up to the answer's bound: *_omitted
-    counts the rest and *_next_offset is the offset to pass for the next
-    page. Every figure is Purser's; never add rows up yourself."""
+    Before you call a figure complete, read what it leaves out: without_gain and
+    excluded (lots with no cost or price, shares not in a lot; never counted as
+    0), and feed_accounts: an account fed by its bank counts sales only once the
+    broker's closed lots are imported (lots_as_of null: never).
+
+    Details:
+
+    years lists the years to choose from. Without section, the tiles. sold: the
+    year's gain by term (unknown_term_gain: sales at the running average cost,
+    with no term), sales, without_gain (lots sold with no proceeds or cost,
+    never counted as 0) and without_term. not_sold and losses: today's lots'
+    gain by term, all of them and those worth less than cost. income: dividends
+    and interest, and uncategorized_rows (money that came in with no category,
+    not added). excluded: what the lots' figures leave out (holdings with shares
+    not in a lot or with lots beyond the account's count, holdings with no lots,
+    lots with no cost or no price). The tiles list as many of turning_long and
+    left_out as fit and count the rest (*_omitted): page every lot with
+    section="turning_long", and read the accounts left out past the first few
+    with list_accounts. feed_accounts: each taxable account whose holdings come
+    from its bank feed, with lots_as_of, the day its lots were last imported
+    from the broker (null: never).
+
+    section="sales": the year's sales, one row per lot sold (by sale date), with
+    totals by term. section="unsold": by holding (by value), each with its lots'
+    basis, value and gain by term, and lots_without_gain. section="losses": the
+    lots worth less than cost, by lot, largest loss first.
+    section="turning_long": every lot turning long-term within 90 days, soonest
+    first. Each list gives whole rows up to the answer's bound: *_omitted counts
+    the rest."""
 
     def op(session: Session) -> CallToolResult:
         from purser import ledger
@@ -797,36 +806,42 @@ async def sell_estimate(
     lots: list[LotAllocationInput] | None = None,
     offset: int = 0,
 ) -> CallToolResult:
-    """What selling quantity shares of symbol on account today would draw,
-    computed by Purser at the latest close (read scope). It records
-    nothing: to compare methods, call it again with another method, never
-    add rows up yourself. Purser estimates no tax; the broker's 1099-B is
-    the filing record.
+    """What selling quantity shares of symbol on account today would draw, computed
+    by Purser at the latest close (read scope). It records nothing and estimates
+    no tax; the broker's 1099-B is the filing record. To compare methods, call
+    it again with another method; never add rows up yourself.
 
     method: fifo (oldest lots first), lifo or hifo (highest basis per share
-    first); with neither method nor lots, the account's lot_method. A method
-    draws on lots only: when the holding has shares outside every lot
-    (not_in_lot, lots_only true) the estimate says so, and a sale recorded
-    in Purser names which shares it sells. When the lots hold fewer shares
-    than asked, the estimate covers them (beyond_lots is the rest). lots
-    [{lot, quantity}] names the pieces instead, adding up to quantity: lot
-    is a lot_id from list_lots, the broker's lot reference, or 'unallocated'
-    for shares outside every lot (they carry proceeds but no basis, gain or
-    term). On an account whose holdings come from the feed
-    (holdings_source "feed"), the broker's own lot method decides which
-    shares the real sale uses. from_tomorrow counts shares in lots captured
-    today, which a sale can draw on from tomorrow.
+    first). Or name the pieces: lots [{lot, quantity}], adding up to quantity,
+    where lot is a lot_id from list_lots, the broker's lot reference or
+    'unallocated' (shares outside every lot). With neither, the account's
+    lot_method.
 
-    The answer: proceeds (the whole estimate's, no fees) at price; terms
-    short and long (held a year or less; long only after the one-year
-    anniversary), each the lot pieces whose gain is known (null with no close
-    yet: an unknown gain is never 0); no_basis_lots;
-    and the lots drawn, in draw order, with each lot's long_from. Lots are
-    listed whole up to the answer's bound: lots_omitted counts the rest and
-    lots_next_offset is the offset for the next page. Refusals name their
-    code: no_lots, over_count (the lots hold more than the account),
-    more_than_held, allocation, coverage, overdrawn, before_lot,
-    hifo_unknown_basis."""
+    The answer: proceeds (no fees) at price, and terms short and long (held a
+    year or less; long only after the one-year anniversary), each the gain that
+    is known: an unknown gain is null, never 0, and no_basis_lots counts lots
+    with no basis. not_in_lot and beyond_lots are shares the estimate could not
+    draw from a lot: tell the person. On an account whose holdings come from the
+    feed (holdings_source "feed"), the broker's own lot method decides which
+    shares the real sale uses. lots_next_offset is the offset for the next page
+    of lots.
+
+    Details:
+
+    A method draws on lots only: when the holding has shares outside every lot
+    (not_in_lot, lots_only true) the estimate says so, and a sale recorded in
+    Purser names which shares it sells. When the lots hold fewer shares than
+    asked, the estimate covers them (beyond_lots is the rest). Shares named
+    'unallocated' carry proceeds but no basis, gain or term. from_tomorrow
+    counts shares in lots captured today, which a sale can draw on from
+    tomorrow.
+
+    proceeds is the whole estimate's; each term covers the lot pieces whose gain
+    is known (null with no close yet). The lots drawn come in draw order, with
+    each lot's long_from. Lots are listed whole up to the answer's bound:
+    lots_omitted counts the rest. Refusals name their code: no_lots, over_count
+    (the lots hold more than the account), more_than_held, allocation, coverage,
+    overdrawn, before_lot, hifo_unknown_basis."""
 
     def op(session: Session) -> CallToolResult:
         from purser import ledger
@@ -1056,60 +1071,66 @@ async def upsert_lots(
     expect_hash: str | None = None,
     skip_conflicts: bool = False,
 ) -> Annotated[CallToolResult, CaptureResult]:
-    """Bulk, idempotent input of a broker's tax lots as of a day (write
-    scope) on a brokerage account, whether its holdings are entered in
-    Purser or come from the feed. positions: [{symbol, lots:
-    [{acquired_on, quantity (shares REMAINING on as_of), external_ref (the
-    broker's lot reference, when shown: the lot's identity), plan,
-    ordinal (when lots of one date and plan have no reference: 1, 2, ...
-    in a stable order), basis_per_share and/or cost_basis (of the remaining
-    shares; omit when unknown — never 0), acquisition (buy, rsu_vest,
-    plan_purchase, espp_purchase, transfer_in, drip, gift, unknown)}]}].
-    Decimal strings; dates YYYY-MM-DD. completeness: complete (each listed
-    symbol's list is the broker's whole list) or partial (only these rows;
-    nothing is inferred from what is missing). captured_at: when you read
-    the page (ISO instant with zone; send the same value on the commit);
-    source_note: where (no personal data).
+    """Record a broker's tax lots as of a day on a brokerage account (write scope;
+    safe to repeat). dry_run=true is the default: it returns the plan and
+    plan_hash and writes nothing. Commit with the same arguments, dry_run=false
+    and expect_hash=plan_hash.
 
-    dry_run=true (the default) returns the plan and plan_hash, writing
-    nothing; commit with dry_run=false and expect_hash=plan_hash (refused
-    with preview_stale if anything changed). Re-sending the exact same
-    request is a no-op (retry); the same holdings read again later only
-    record freshness. closed (per symbol, optional): the broker's closed
-    lots from its realized gains report, [{acquired_on, sold_on, quantity,
-    proceeds (omit when the shares left with no sale), cost_basis or
-    basis_per_share, external_ref/plan/ordinal naming the lot, occurrence
-    (1, 2... for identical sales), term, wash_sale_adjustment}]. Each is
-    recorded as a sale of the lot Purser held then, or as a closed lot of its
-    own; never stale, never a share count or cash (the feed has those);
-    send partial when only closed rows are listed. A sale already recorded
-    is skipped; one recorded with other figures is closed_differs (void it
-    with void_closed_lot, capture again); closed_exceeds_lot and
-    basis_differs are conflicts, and so is ambiguous_identity (give the lot's
-    ordinal or external_ref). Closed rows are taken on accounts whose
-    holdings come from the feed; an account whose holdings are entered in
-    Purser takes sales as record_sale events. When the open lot list you
-    have is older than one already captured, send the closed rows on their
-    own (an older open list is a stale conflict). New lots are adopted; a complete capture recounts
-    the position up to the broker's total. On an account whose holdings
-    come from the feed, the feed stays the share count: the capture never
-    recounts, its lots must fit in the feed's count on as_of (else
-    insufficient_unallocated: capture as of a day the feed's set includes
-    them), and shares the feed holds beyond the lots are not in a lot. A
-    row that matches no lot meets a purchase recorded earlier halfway: the
-    one lot a buy opened on its
-    acquired_on with no reference and no plan, holding exactly its
-    quantity, takes the row's reference and plan instead of a second lot
-    being adopted. A buy recorded after the capture links the captured lot
-    (record_buy with lot). Never applied, always
-    conflicts: a lot with fewer remaining shares (record the sale or
-    transfer out naming that lot first), more shares, a lot missing from a
-    complete list, a differing basis (basis_policy='replace' takes the
-    broker's when nothing drew on the lot), an ambiguous identity, a
-    partial capture whose new lots exceed the unallocated shares or would
-    sit beside a lot a buy opened that day (possible_duplicate), or a
-    capture older than one applied. skip_conflicts=true applies the
-    symbols without any."""
+    positions: [{symbol, lots: [{acquired_on, quantity (shares REMAINING on
+    as_of), external_ref (the broker's lot reference, when shown),
+    basis_per_share and/or cost_basis (omit when unknown, never 0), acquisition
+    (buy, rsu_vest, plan_purchase, espp_purchase, transfer_in, drip, gift,
+    unknown), plan, ordinal}], closed?}]. Decimal strings; dates YYYY-MM-DD.
+    completeness: complete only when each symbol's list is the broker's whole
+    list, else partial (one page of several). captured_at: when you read the
+    page (ISO instant with zone), the same value on the commit.
+
+    A conflict is never applied. A lot with fewer shares than before needs its
+    sale or transfer out recorded first, naming that lot (record_sale,
+    record_transfer_out): never invent one; ask the person when the page does
+    not show it. Nor void the lot or pass skip_conflicts=true to get past it:
+    that applies only the symbols without conflicts.
+
+    Details:
+
+    The account's holdings may be entered in Purser or come from the feed.
+    external_ref is the lot's identity; ordinal (1, 2, ... in a stable order)
+    tells lots of one date and plan apart when they have no reference. A lot's
+    basis is that of its remaining shares. A partial capture infers nothing from
+    what is missing. source_note says where you read it (no personal data).
+
+    A commit is refused with preview_stale if anything changed since the plan.
+    Re-sending the exact same request is a no-op (retry); the same holdings read
+    again later only record freshness. closed (per symbol, optional): the
+    broker's closed lots from its realized gains report, [{acquired_on, sold_on,
+    quantity, proceeds (omit when the shares left with no sale), cost_basis or
+    basis_per_share, external_ref/plan/ordinal naming the lot, occurrence (1,
+    2... for identical sales), term, wash_sale_adjustment}]. Each is recorded as
+    a sale of the lot Purser held then, or as a closed lot of its own; never
+    stale, never a share count or cash (the feed has those); send partial when
+    only closed rows are listed. A sale already recorded is skipped; one
+    recorded with other figures is closed_differs (void it with void_closed_lot,
+    capture again); closed_exceeds_lot and basis_differs are conflicts, and so
+    is ambiguous_identity (give the lot's ordinal or external_ref). Closed rows
+    are taken on accounts whose holdings come from the feed; an account whose
+    holdings are entered in Purser takes sales as record_sale events. When the
+    open lot list you have is older than one already captured, send the closed
+    rows on their own (an older open list is a stale conflict). New lots are
+    adopted; a complete capture recounts the position up to the broker's total.
+    On an account whose holdings come from the feed, the feed stays the share
+    count: the capture never recounts, its lots must fit in the feed's count on
+    as_of (else insufficient_unallocated: capture as of a day the feed's set
+    includes them), and shares the feed holds beyond the lots are not in a lot.
+    A row that matches no lot meets a purchase recorded earlier halfway: the one
+    lot a buy opened on its acquired_on with no reference and no plan, holding
+    exactly its quantity, takes the row's reference and plan instead of a second
+    lot being adopted. A buy recorded after the capture links the captured lot
+    (record_buy with lot). Always conflicts: a lot with fewer remaining shares,
+    more shares, a lot missing from a complete list, a differing basis
+    (basis_policy='replace' takes the broker's when nothing drew on the lot), an
+    ambiguous identity, a partial capture whose new lots exceed the unallocated
+    shares or would sit beside a lot a buy opened that day (possible_duplicate),
+    or a capture older than one applied."""
 
     def op(session: Session) -> CallToolResult:
         from purser.holdings import captures
@@ -1356,27 +1377,33 @@ async def record_vest(
     note: str | None = None,
     dry_run: bool = False,
 ) -> Annotated[CallToolResult, RecordVestResult]:
-    """Record an award vest (write scope): award is the award_id or the
-    broker's grant reference; gross_quantity the units that vested,
-    withheld_quantity is REQUIRED: units withheld for tax, explicitly "0"
-    only when known (net = gross - withheld). Never infer it from sold/withdrawn
-    totals; leave the historical vest unrecorded until evidence is available. fmv
-    the fair market value per share at vest (withheld = gross records a
-    vest that delivered no shares: no event, no lot). By default a vest event adds
-    the net shares to the position and opens their lot (basis = fmv;
-    lot_ref = the broker's lot reference, if shown). If the broker's lot
-    list was already captured, the vest's lot is already there: pass lot
-    (its lot_id or reference) to LINK it instead — no shares are added;
-    the lot must be acquired on vest_date with the net shares (fewer if
-    some were sold before the capture) and fmv as its basis. Unlinked, a
-    vest the captured list already shows is refused (coverage) when a
-    complete capture dated later already counts its shares, and otherwise
-    adds them again. On an account whose holdings come from the feed, the
-    feed already holds the vest's shares: capture the lot list first and
-    pass lot; without it the vest (net shares above 0) is refused.
+    """Record an award vest (write scope): award is the award_id or the broker's
+    grant reference (list_awards), vest_date YYYY-MM-DD, gross_quantity the
+    units that vested. withheld_quantity is REQUIRED: units withheld for tax,
+    explicitly "0" only when known (net = gross - withheld). Never infer it from
+    sold/withdrawn totals; leave the historical vest unrecorded until evidence
+    is available. fmv is the fair market value per share at vest. withheld =
+    gross records a vest that delivered no shares. dry_run=true writes nothing.
+
+    When the broker's lot list was already captured (upsert_lots), the vest's
+    lot is already there: pass lot (its lot_id or reference) to LINK it, or its
+    shares count twice. On an account whose holdings come from the feed, capture
+    the lot list first and pass lot; without it the vest (net shares above 0) is
+    refused. Otherwise a vest event adds the net shares to the position and
+    opens their lot (basis = fmv; lot_ref = the broker's lot reference, if
+    shown).
+
     Recording the same vest again with the same figures is a no-op
-    (already_recorded); with other figures it is refused — reverse the vest
-    event (reverse_position_event) first. dry_run=true writes nothing."""
+    (already_recorded); with other figures it is refused: reverse the vest event
+    (reverse_position_event) first.
+
+    Details:
+
+    A linked vest adds no shares; the lot must be acquired on vest_date with the
+    net shares (fewer if some were sold before the capture) and fmv as its
+    basis. Unlinked, a vest the captured list already shows is refused
+    (coverage) when a complete capture dated later already counts its shares,
+    and otherwise adds them again."""
 
     def op(session: Session) -> CallToolResult:
         from purser.holdings import awards as award_service

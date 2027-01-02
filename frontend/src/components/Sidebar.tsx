@@ -28,6 +28,7 @@ import { meQuery } from "../lib/me";
 import { formatMoney, moneySign } from "../lib/money";
 import { useSidebarWidth } from "../lib/sidebarWidth";
 import { APPEARANCES, useAppearance } from "../lib/theme";
+import { updatesQuery } from "../lib/updates";
 import { cn } from "../lib/utils";
 import { FavoriteMark } from "./AccountIcon";
 import { groupAccounts, useAccounts, useCollapsedGroups } from "./AccountsTable";
@@ -263,7 +264,12 @@ function SessionBlock() {
   // App loaded the session before any page renders; read it, never refetch.
   const me = useQuery({ ...meQuery, enabled: false });
   const [appearance, setAppearance] = useAppearance();
-  const email = (me.data as { user?: { email?: string } } | null | undefined)?.user?.email;
+  const isAdmin = useIsAdmin();
+  const canReadUpdates = isAdmin && !me.data?.inert;
+  const updates = useQuery({ ...updatesQuery, enabled: canReadUpdates, retry: false });
+  const available = canReadUpdates && updates.isSuccess ? updates.data?.available : null;
+  const email = me.data?.user?.email;
+  const version = me.data?.purser_version;
   return (
     <div className="flex flex-col gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
       {email && (
@@ -290,6 +296,24 @@ function SessionBlock() {
           Log out
         </button>
       </div>
+      {version && (
+        <p className="flex flex-wrap items-baseline gap-x-1 text-[0.6875rem]">
+          <span className="whitespace-nowrap">Purser {version}</span>
+          {available && (
+            <span className="inline-flex items-baseline gap-1 whitespace-nowrap">
+              <span aria-hidden="true">•</span>
+              <a
+                href={available.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="rounded-sm underline underline-offset-2 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {available.version} available
+              </a>
+            </span>
+          )}
+        </p>
+      )}
     </div>
   );
 }

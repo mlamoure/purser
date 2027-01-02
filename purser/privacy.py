@@ -387,6 +387,14 @@ def _build_dictionary(session: Any) -> Dictionary:
             stem = core_rules.payee_stem(name)
             if stem:
                 out.payee_texts.add(stem)
+    for payee_id, display_name in session.execute(
+        select(Payee.id, Payee.display_name).where(
+            Payee.display_name.is_not(None), Payee.merged_into_id.is_(None)
+        )
+    ):
+        ref = crypto.payee_ref(payee_id)
+        out.payees[display_name] = ref
+        out.refs[ref] = display_name
     for name, memo, amount in session.execute(
         select(Schedule.name, Schedule.memo, Schedule.amount)
     ):
@@ -412,18 +420,28 @@ def _build_dictionary(session: Any) -> Dictionary:
         for row in draft.get("rows") or []:
             if isinstance(row, dict) and row.get("amount") is not None:
                 out.item_amounts.add(str(row["amount"]))
-    # A transfer-link card scoped to a payee's stem (decision 236) carries the
-    # stem in its draft (``payee_prefix``, and ``payee``) and its headline,
-    # and its ``suggestion.created`` event names it: every such card, open or
-    # decided, since a decided card is still read (``status=all``, the
-    # single read, the decide answer) and its event is still replayed.
-    for (draft,) in session.execute(
-        select(Suggestion.draft).where(Suggestion.kind == "transfer_link")
+    # Transfer links store payee stems. Schedule changes can quote a payee that
+    # has no payee row. Decided cards and their events are still readable.
+    for kind, draft in session.execute(
+        select(Suggestion.kind, Suggestion.draft).where(
+            Suggestion.kind.in_(("transfer_link", "schedule_update"))
+        )
     ):
-        if isinstance(draft, dict) and isinstance(draft.get("payee_prefix"), str):
-            out.payee_texts |= {
+        if not isinstance(draft, dict):
+            continue
+        if kind == "schedule_update":
+            for section, key in (
+                ("current", "payee"),
+                ("proposed", "payee"),
+                ("_edit", "payee_name"),
+            ):
+                part = draft.get(section)
+                if isinstance(part, dict) and isinstance(payee := part.get(key), str) and payee:
+                    out.payee_texts.add(payee)
+        elif isinstance(draft.get("payee_prefix"), str):
+            out.payee_texts.update(
                 t for t in (draft["payee_prefix"], draft.get("payee")) if isinstance(t, str) and t
-            }
+            )
     # Forecast events and bill labels name live expected and pending rows by
     # their description when they have one; that set is small (what is
     # still to come), unlike the whole ledger's descriptions, which only

@@ -95,6 +95,7 @@ class PostingSpec:
     currency: str
     memo: str | None = None
     takes_difference: bool = False
+    tags: tuple[UUID, ...] = ()  # a split line's tags (decision 510)
 
 
 def quantize(amount: Decimal) -> Decimal:
@@ -214,6 +215,7 @@ class SplitLine:
     memo: str | None = None
     is_account: bool = False
     takes_difference: bool = False
+    tags: tuple[UUID, ...] = ()
 
 
 def expand_split(
@@ -258,6 +260,7 @@ def expand_split(
                 currency=currency,
                 memo=line.memo,
                 takes_difference=line.takes_difference,
+                tags=line.tags,
             )
             for line, share in zip(lines, shares, strict=True)
         ),
@@ -312,6 +315,17 @@ def transfer_shape(legs: Sequence[Leg], *, split: bool = False) -> TransferShape
     if virtual[0].amount != -(outgoing.amount + incoming.amount):
         return None
     return TransferShape.SPLIT
+
+
+def is_unsized_transfer(legs: Sequence[Leg]) -> bool:
+    """Two real legs of zero on different accounts: what a planned transfer
+    is while its schedule has no amount for it (#1927). On any other row it is
+    what a void left, and no transfer."""
+    return (
+        len(legs) == 2
+        and not any(leg.is_virtual or leg.amount for leg in legs)
+        and legs[0].account_id != legs[1].account_id
+    )
 
 
 def split_line_count(legs: Sequence[Leg], split_account_id: UUID | None) -> int:

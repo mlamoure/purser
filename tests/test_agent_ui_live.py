@@ -39,7 +39,7 @@ from purser.models import AgentRequest, ApiToken, AppSetting, AuditLog, Security
 from tests import test_lots_api, test_mcp_feed, test_prices
 from tests.conftest import now, today
 from tests.people import add_person
-from tests.test_agent_requests import claim, create_request
+from tests.test_agent_requests import _account, _transaction, claim, create_request
 
 bridge = test_mcp_feed.bridge
 broker = test_lots_api.broker
@@ -80,7 +80,7 @@ def _await_close(socket: Any, code: int) -> None:
     assert closed.value.code == code
 
 
-def _subscribe(socket: Any, sub_id: str, path: str) -> dict[str, Any]:
+def _subscribe(socket: Any, sub_id: str, path: str) -> Any:
     """Subscribe on /live and return the snapshot body."""
     socket.send_json({"type": "subscribe", "id": sub_id, "path": path})
     for _ in range(40):
@@ -89,7 +89,7 @@ def _subscribe(socket: Any, sub_id: str, path: str) -> dict[str, Any]:
         if frame.get("id") == sub_id and frame["type"] in ("snapshot", "update"):
             break
     assert frame["id"] == sub_id and frame["status"] == 200, frame
-    return dict(frame["body"])
+    return frame["body"]
 
 
 def _next_update(socket: Any, sub_id: str) -> dict[str, Any]:
@@ -404,6 +404,10 @@ def test_listener_loss_keeps_the_socket_and_resumes(
         db_session.rollback()
         return pids
 
+    # A live socket waits for its serving app's listener. Establish the
+    # baseline before the second app starts its own connection.
+    with admin_client.websocket_connect("/live", headers=_browser(admin_client)) as baseline:
+        assert baseline.receive_json()["type"] == "ready"
     previous = listener_pids()
     with (
         TestClient(create_app()) as client,
@@ -819,7 +823,17 @@ def test_agent_queue_and_browser_updates_cross_processes(admin_client: TestClien
                 "queued": 1,
             }
             (rest_item,) = admin_client.get("/agent-requests", headers=_bearer(reader)).json()
-            assert agent.receive_json() == {"type": "request.queued", "request": rest_item}
+            socket_item = agent.receive_json()
+            assert socket_item["type"] == "request.queued"
+            assert set(rest_item) - set(socket_item["request"]) == {
+                "subject",
+                "subject_more",
+                "last_text",
+                "last_from",
+                "last_own",
+                "last_at",
+            }
+            assert socket_item["request"] == {key: rest_item[key] for key in socket_item["request"]}
 
             new = create_request(admin_client, text="Check another example")
             queued_notice = _next_type(agent, "request.queued")
@@ -850,6 +864,62 @@ def test_agent_queue_and_browser_updates_cross_processes(admin_client: TestClien
             assert again["id"] == new["id"] and again["text_preview"] == "Please check tomorrow too"
             assert again["follow_up"] is True
             assert rest_item["id"] == queued["id"]
+
+
+def test_live_conversation_reads_follow_the_answer(admin_client: TestClient) -> None:
+    queue = "/agent-requests"
+    cash = _account(admin_client, "Example checking", "checking")
+    before = _account(admin_client, "Materials", "category_expense", category=True)
+    after = _account(admin_client, "Equipment", "category_expense", category=True)
+    tx = _transaction(admin_client, account=cash["path"], category=before["path"])
+    agent = _token(admin_client, "Example Agent", ["read", "write"])
+    row = create_request(admin_client, mode="change", text="Move these materials to Equipment.")
+    path = f"{queue}/{row['id']}"
+    held = claim(admin_client, row["id"], _bearer(agent))
+    assert admin_client.patch(
+        f"/transactions/{tx['id']}",
+        headers=_bearer(agent),
+        json={"category": after["path"]},
+    ).is_success
+    with admin_client.websocket_connect("/live", headers=_browser(admin_client)) as browser:
+        (listed,) = _subscribe(browser, "list", queue)
+        assert listed["last_own"] is True
+        thread = _subscribe(browser, "thread", path)
+        assert thread["entries"][0]["own"] is True
+        assert thread["working_on"] == thread["entries"][0]["id"]
+        changes = _subscribe(browser, "changes", f"{path}/changes")
+        assert changes["active_changed"] == 1
+        (record,) = changes["record"]
+        assert record["answer_id"] is None and record["label"] == "Example Studio"
+        assert admin_client.post(
+            f"{path}/answer",
+            headers=_bearer(agent),
+            json={
+                "claim_id": held["claim_id"],
+                "text": "**Moved to Equipment.**\n\n- Updated the register.",
+                "changes": [],
+            },
+        ).is_success
+        updated = {}
+        for _ in range(40):
+            frame = browser.receive_json()
+            if frame["type"] == "update" and frame["id"] in {"list", "thread", "changes"}:
+                updated[frame["id"]] = frame["body"]
+                if len(updated) == 3:
+                    break
+        assert set(updated) == {"list", "thread", "changes"}
+        answer = updated["thread"]["entries"][-1]
+        assert answer["worked_seconds"] is not None
+        assert answer["in_reply_to"] == thread["working_on"]
+        assert updated["thread"]["working_on"] is None
+        assert answer["text"] == "**Moved to Equipment.**\n\n- Updated the register."
+        assert updated["list"][0]["last_text"] == "Moved to Equipment. Updated the register."
+        assert updated["changes"]["record"][0]["answer_id"] == answer["id"]
+        assert updated["changes"]["answer_changed"] == {answer["id"]: 1}
+        assert updated["changes"]["active_changed"] == 0
+        assert updated["changes"]["overlap_answers"] == []
+        for sub_id, url in (("list", queue), ("thread", path), ("changes", f"{path}/changes")):
+            assert updated[sub_id] == admin_client.get(url).json()
 
 
 def test_socket_presence_agrees_with_rest_and_pong_refreshes_contact(

@@ -10,6 +10,13 @@ async function walk(dir) {
   const entries = await readdir(dir, { withFileTypes: true });
   return (await Promise.all(entries.map(e => e.isDirectory() ? walk(join(dir, e.name)) : join(dir, e.name)))).flat();
 }
+// Release signatures cover exact bytes, including line endings.
+const updates = new URL('../public/updates/', import.meta.url).pathname;
+for (const original of await walk(updates)) {
+  const name = relative(updates, original);
+  const published = await readFile(join(root, 'updates', name));
+  if (!published.equals(await readFile(original))) failures.push(`Changed signed file: ${name}`);
+}
 const files = await walk(root);
 const ids = new Map();
 for (const file of files.filter(f => f.endsWith('.html'))) {

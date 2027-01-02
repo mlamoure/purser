@@ -175,6 +175,14 @@ def bank_report(session: Session, account: Account, today: date) -> BankSnapshot
     return _report(session, account, today)[0]
 
 
+def account_matches(payload: dict[str, Any], external_id: str | None) -> list[dict[str, Any]]:
+    return [
+        item
+        for item in payload.get("accounts") or []
+        if isinstance(item, dict) and external_id is not None and item.get("id") == external_id
+    ]
+
+
 def _report(session: Session, account: Account, today: date) -> tuple[BankSnapshot, list[Any]]:
     """``bank_report`` and the fetch's holdings for the account, as sent (the
     investment comparison values them, #1456)."""
@@ -200,11 +208,7 @@ def _report(session: Session, account: Account, today: date) -> tuple[BankSnapsh
         ), []
     result = BankSnapshot(status="ok", source=source, fetched_at=raw.fetched_at)
     payload = envelope.load(raw)
-    matches = [
-        item
-        for item in (payload.get("accounts") or [])
-        if isinstance(item, dict) and item.get("id") == account.external_id
-    ]
+    matches = account_matches(payload, account.external_id)
     if len(matches) != 1:
         state: Literal["account_missing", "ambiguous_account"] = (
             "account_missing" if not matches else "ambiguous_account"

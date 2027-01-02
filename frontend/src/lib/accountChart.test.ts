@@ -2,15 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import { balanceChartOut } from "../test/fixtures";
 import { chartDefaults, chartPoints, invalidateBalanceChart, readRanges, rememberForecast, writeRanges } from "./accountChart";
 
-const checking = { type: "checking", closed_at: null };
-const brokerage = { type: "brokerage", closed_at: null };
+const checking = { type: "checking", closed_at: null, default_forecast_days: 30 };
+const brokerage = { type: "brokerage", closed_at: null, default_forecast_days: 30 };
 
 describe("chartDefaults (#1144)", () => {
-  it("opens cash-flow accounts at 3M and 30d, every other type at 1Y with the forecast off", () => {
+  it("opens every account at the forecast range the server supplies", () => {
     for (const type of ["checking", "savings", "cash", "credit_card"])
-      expect(chartDefaults({ type })).toEqual({ history: "3m", forecast: "30" });
+      expect(chartDefaults({ type, default_forecast_days: 30 })).toEqual({ history: "3m", forecast: "30" });
     for (const type of ["brokerage", "loan", "property", "retirement"])
-      expect(chartDefaults({ type })).toEqual({ history: "1y", forecast: "off" });
+      expect(chartDefaults({ type, default_forecast_days: 30 })).toEqual({ history: "1y", forecast: "30" });
   });
 
   it("never forecasts a closed account", () => {
@@ -26,7 +26,7 @@ describe("the ranges in the query string (#1144)", () => {
     expect(readRanges(new URLSearchParams(""), checking)).toEqual({ history: "3m", forecast: "30" });
     expect(readRanges(new URLSearchParams("history=2w&forecast=7"), brokerage)).toEqual({
       history: "1y",
-      forecast: "off",
+      forecast: "30",
     });
   });
 
@@ -38,9 +38,9 @@ describe("the ranges in the query string (#1144)", () => {
 
     const back = writeRanges(written, { history: "3m", forecast: "30" }, checking);
     expect(back.toString()).toBe("status=expected&start=2026-12-10&end=2026-12-10");
-    // A non-cash account's forecast=30 is not its default, so it stays.
+    // The server supplies the default for brokerage accounts too.
     expect(writeRanges(new URLSearchParams(), { history: "1y", forecast: "30" }, brokerage).toString()).toBe(
-      "forecast=30",
+      "",
     );
   });
 
@@ -52,13 +52,13 @@ describe("the ranges in the query string (#1144)", () => {
 });
 
 describe("the remembered forecast (#1673)", () => {
-  const open = (query: string, account: { type: string; closed_at: string | null }) =>
+  const open = (query: string, account: Parameters<typeof readRanges>[1]) =>
     readRanges(new URLSearchParams(query), account).forecast;
 
   it("opens every cash-flow account at the last choice, Off included, and leaves the others", () => {
     rememberForecast(checking, "365");
     expect(open("", { type: "credit_card", closed_at: null })).toBe("365");
-    expect(open("", brokerage)).toBe("off");
+    expect(open("", brokerage)).toBe("30");
     rememberForecast(brokerage, "90");
     expect(open("", { type: "loan", closed_at: null })).toBe("90");
     rememberForecast(checking, "off");
@@ -97,7 +97,6 @@ describe("chartPoints (#1333)", () => {
       ["2026-11-04", "80.0000", true, 2],
       ["2026-11-05", "480.0000", true, 1],
     ]);
-    expect(points.every((p) => p.band === undefined)).toBe(true);
   });
 });
 

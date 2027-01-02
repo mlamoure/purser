@@ -258,10 +258,11 @@ it again to move it to the tailnet address.
 
 An agent on a device on your tailnet connects to
 `https://purser.example.ts.net/mcp` with a token; see
-[Connect an agent](../connect-an-agent/). An agent that runs in its maker's
-cloud can connect only if it can join your tailnet as a device.
-[Meta Muse](../connect-muse/) can, and its page shows how to limit that device
-to Purser.
+[Connect an agent](../connect-an-agent/). [OpenClaw](../connect-openclaw/)
+connects this way when its gateway's machine is on your tailnet. An agent that
+runs in its maker's cloud can connect only if it can join your tailnet as a
+device. [Meta Muse](../connect-muse/) can, and its page shows how to limit that
+device to Purser.
 
 ## If something fails
 

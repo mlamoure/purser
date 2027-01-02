@@ -268,6 +268,9 @@ network plugin enforces policies; most do, but check yours.
 
 ## Upgrade
 
+These are the server's steps in [Upgrade Purser](../upgrade/), the standard
+procedure for every release.
+
 Take a backup first; there is no downgrade.
 [Upgrade and roll back](../backup-restore/#upgrade-and-roll-back) has the full
 procedure, with a step to take first if you run a version older than
@@ -284,7 +287,8 @@ Before a release, the chart is installed from the candidate image on a real
 cluster ([kind](https://kind.sigs.k8s.io/), running a current Kubernetes
 version), in a namespace that enforces the `restricted` Pod Security Standard.
 The test is `tests/e2e/run_helm_drill.py` in the repository; you can run it
-yourself. It checks that:
+yourself, with Docker 28 or later, kind, kubectl and Helm on your PATH. It
+checks that:
 
 - with the chart's defaults and your own database (`existingSecret`), the pods
   are admitted and become ready;

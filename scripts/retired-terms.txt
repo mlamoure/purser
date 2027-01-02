@@ -133,8 +133,8 @@ securities trade rules
 # The Dashboard card's links and the level label (#770): the card has tabs
 # and "See all …" links, no "Open all" or "Show by account"; the level
 # `recommended` is titled Recommendations. Only the label's uses as a title
-# are retired: "Recommended" stays ordinary prose ("Recommended agent
-# scopes") and part of the type title "Recommended scheduled transactions".
+# are retired: "Recommended" stays ordinary prose and part of the type title
+# "Recommended scheduled transactions".
 \*\*open all\*\*
 \*\*show by account\*\*
 \*\*recommended\*\*
@@ -435,3 +435,30 @@ payee-match-preview
 split entries to merge
 \*\*(undo )?(un)?merged?(…|\.\.\.)?\*\*
 \b(un)?merg(e|es|ed|ing) (a |the |your |these |those )?(split )?entr(y|ies)\b
+
+# Agent panel uses per-answer Changed boxes and composes in the panel (#1844)
+request done
+recent threads
+show what changed
+
+# The old register badge is replaced by a count of overdue transfers (#1883).
+no bank transaction yet
+
+# The forecast is one line: no estimate range, and no list of estimates under
+# the chart (#1901, decision 503).
+estimate range
+could dip
+upcoming and estimate details
+
+# A schedule's amount is two fields, Amount and Estimate from (#1900, decision 506).
+spending so far
+later payments
+statements to average
+fallback amount
+pay the other account's balance
+the balance today
+last matched amount
+
+# An estimate has one mark, "≈" on its amount (#1901, decision 504).
+confirmed upcoming
+estimate badge

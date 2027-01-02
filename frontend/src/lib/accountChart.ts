@@ -65,25 +65,26 @@ export const FORECAST_OPTIONS: { value: ForecastRange; label: string }[] = [
 
 export type ChartRanges = { history: HistoryRange; forecast: ForecastRange };
 
-/** Where an account type's card opens: cash-flow accounts and credit cards
- * at 3 months back and 30 days ahead, any other at a year with the forecast
- * off; a closed account never forecasts. */
-export function chartDefaults(account: { type: string; closed_at?: string | null }): ChartRanges {
-  const cashFlow = FLOOR_TYPES.has(account.type) || account.type === "credit_card";
+type RangeAccount = { type: string; closed_at?: string | null; default_forecast_days?: number };
+const cashFlow = (type: string) => FLOOR_TYPES.has(type) || type === "credit_card";
+
+/** The server gives the account's forecast default. */
+export function chartDefaults(account: RangeAccount): ChartRanges {
+  const forecast = FORECAST_RANGES.find((range) => Number(range) === account.default_forecast_days);
   return {
-    history: cashFlow ? "3m" : "1y",
-    forecast: cashFlow && !account.closed_at ? "30" : "off",
+    history: cashFlow(account.type) ? "3m" : "1y",
+    forecast: account.closed_at ? "off" : (forecast ?? "off"),
   };
 }
+
+export const forecastDays = (range: ForecastRange) => range === "off" ? 0 : Number(range);
 
 export const isHistory = (v: string | null | undefined): v is HistoryRange => HISTORY_RANGES.includes(v as HistoryRange);
 const isForecast = (v: string | null): v is ForecastRange => FORECAST_RANGES.includes(v as ForecastRange);
 
-/** The forecast a person last chose, kept in this browser (#1673): one choice
- * for the accounts that open with a forecast, one for the rest, so Off on a
- * loan leaves checking's as it is. */
+/** Keep the two existing preferences so Off on a loan leaves checking's choice alone. */
 const forecastKey = (account: { type: string }) =>
-  `purser-account-forecast.${chartDefaults({ type: account.type }).forecast === "off" ? "other" : "cash"}`;
+  `purser-account-forecast.${cashFlow(account.type) ? "cash" : "other"}`;
 
 function rememberedForecast(account: { type: string }): ForecastRange | null {
   try {
@@ -107,7 +108,7 @@ export function rememberForecast(account: { type: string }, range: ForecastRange
  * forecast is off whatever the address says. */
 export function readRanges(
   params: URLSearchParams,
-  account: { type: string; closed_at?: string | null },
+  account: RangeAccount,
 ): ChartRanges {
   const defaults = chartDefaults(account);
   const history = params.get("history");
@@ -124,7 +125,7 @@ export function readRanges(
 export function writeRanges(
   params: URLSearchParams,
   ranges: ChartRanges,
-  account: { type: string; closed_at?: string | null },
+  account: RangeAccount,
 ): URLSearchParams {
   const next = new URLSearchParams(params);
   const defaults = chartDefaults(account);
@@ -137,13 +138,12 @@ export function writeRanges(
 }
 
 /** One point of the balance chart read (#1333): a day of history, Today, or
- * a forecast day with its estimate band, scheduled count and events, every
+ * a forecast day with its scheduled count and events, every
  * value already as the chart plots it (what is owed on a card or loan). */
 export type BalancePoint = ChartPoint & {
   ahead: boolean;
   scheduled: number;
   events: BalanceChartPointOut["events"];
-  band?: { low: string; high: string };
 };
 
 /** The read's points in the shape the drawing takes. No figure is worked
@@ -155,7 +155,6 @@ export function chartPoints(chart: BalanceChartOut): BalancePoint[] {
     ahead: p.forecast,
     scheduled: p.scheduled ?? 0,
     events: p.events,
-    band: p.low != null && p.high != null ? { low: p.low, high: p.high } : undefined,
   }));
 }
 

@@ -5,6 +5,7 @@ import { meQuery } from "../lib/me";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
 import { accountOut, counts, importResult, previewAccount, previewResponse } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
+import type { Preview } from "./import/model";
 import ImportPage from "./ImportPage";
 
 // The API's own answers for synthetic files of each type, recorded from the
@@ -77,11 +78,13 @@ describe("Import page, on the API's own answers", () => {
     expect(within(rail()).getByText("Review").closest("[aria-current]")).toHaveAttribute("aria-current", "step");
     expect(screen.getByText("New accounts: Rainy Day Savings.")).toBeInTheDocument();
     expect(screen.getByText("Into accounts you have: Everyday Checking.")).toBeInTheDocument();
+    expect(screen.getByText("New tags: Beach trip on 2 transactions, Birthday on 1.")).toBeInTheDocument();
     // The old uncleared rows: the API's own date, pre-ticked.
     expect(screen.getByLabelText("Post uncleared rows dated before")).toHaveValue("2026-08-19");
 
     await user.click(screen.getByRole("button", { name: "Import 5 transactions" }));
     expect(await screen.findByRole("heading", { name: "Imported 5 new transactions" })).toBeInTheDocument();
+    expect(screen.getByText(/^1 account, 6 categories and 2 tags were created\./)).toBeInTheDocument();
     const sent = bodyOf(apiMock.POST.mock.calls.at(-1)![1] as CallInit);
     expect(sent.account_map).toEqual(suggestedMap(QIF_ANSWERS, "preview_first"));
   });
@@ -418,6 +421,7 @@ describe("Import page, a target picked by hand (#1700)", () => {
     await screen.findByRole("button", { name: /^Import \d/ });
     const sent = () => bodyOf(apiMock.POST.mock.calls.at(-1)![1] as CallInit) as Sent;
     expect(sent()).toMatchObject({ account_map: { Checking: path }, account_options: { Checking: option } });
+    expect(screen.queryByText("Purser will flip the signs of amounts in Checking.") !== null).toBe(pick === "card");
 
     await user.click(screen.getByRole("button", { name: "Back" }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Into Purser account for Checking" }), CHECKING.path);
@@ -428,6 +432,46 @@ describe("Import page, a target picked by hand (#1700)", () => {
     expect(apiMock.POST.mock.calls.at(-1)![0]).toBe("/import/csv");
     expect(sent().account_map).toEqual({ Checking: CHECKING.path });
     expect(sent().account_options).toEqual({});
+  });
+
+  it.each([null, "2026-05-01"])("counts and commits a Quicken remap with the new cutoff %s", async (cutoff) => {
+    const uncleared = { action: "post", days: 90 };
+    const first = structuredClone(QUICKEN_ANSWERS.preview_first) as Preview;
+    const counted = structuredClone(QUICKEN_ANSWERS.preview_suggested) as Preview;
+    const name = CHECKING.name;
+    for (const preview of [first, counted]) {
+      preview.accounts = preview.accounts.filter((a) => a.name === name);
+      preview.investments = null;
+      preview.category_details = [];
+      preview.suggested_request = {
+        account_map: { [name]: CHECKING.path }, category_map: {},
+        account_options: { [name]: { cutoff: "2026-03-03", uncleared } },
+      };
+    }
+    mockApi({
+      "GET /accounts": ok([CHECKING, SECOND]),
+      "GET /categories": ok([]),
+      "POST /import/quicken/preview": (init) => {
+        const req = requestOf(init);
+        if (!req.account_map) return ok(first);
+        const row = counted.accounts[0];
+        if (req.account_map[name] !== SECOND.path) return ok(counted);
+        return ok({ ...counted, accounts: [{ ...row, mapped: SECOND, default_cutoff: cutoff }] });
+      },
+      "POST /import/quicken": ok(QUICKEN_ANSWERS.result),
+    });
+    const { user } = renderPage();
+    await upload(user, SQLITE, "data");
+    await user.click(await screen.findByRole("button", { name: "Back" }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Into Purser account for Everyday Checking" }), SECOND.path);
+    await user.click(screen.getByRole("button", { name: "Next: review" }));
+    const commit = await screen.findByRole("button", { name: /^Import \d/ });
+    const last = () => requestOf(apiMock.POST.mock.calls.at(-1)![1] as CallInit);
+    const expected = cutoff ? { cutoff, uncleared } : { uncleared };
+    expect(last().account_options[name]).toEqual(expected);
+    await user.click(commit);
+    expect(apiMock.POST.mock.calls.at(-1)![0]).toBe("/import/quicken");
+    expect(last().account_options[name]).toEqual(expected);
   });
 
   it("a flip the person turns off stays off, on a card the import creates too", async () => {
@@ -685,6 +729,34 @@ describe("Import page, single states", () => {
     await upload(user, "!Type:Bank\n", "checking-2026.qif");
     await user.click(await screen.findByRole("button", { name: "Post 2 rows" }));
     expect(await screen.findByRole("heading", { name: "Posted 2 transactions already in Purser" })).toBeInTheDocument();
+  });
+
+  it("names the tags a file brings, the person's own apart, and the first five of many", async () => {
+    const tag = (name: string, transactions: number, created = true) => ({ name, transactions, created });
+    mockApi({
+      "GET /accounts": ok([CHECKING]),
+      "GET /categories": ok([]),
+      "POST /import/qif/preview": ok({
+        ...previewResponse([
+          previewAccount({
+            name: "Everyday Checking",
+            mapped: { id: "a-1", path: "assets.everyday_checking", type: "checking" },
+            counts: counts({ in_file: 9, would_import: 9 }),
+          }),
+        ]),
+        new_transactions: 9,
+        warnings: [{ code: "tags_not_found", count: 1, message: "Tags were not found." }],
+        tags: [tag("A", 1), tag("B", 2), tag("C", 3), tag("D", 4), tag("E", 5), tag("F", 6), tag("Work", 1200, false), tag("Birthday", 1, false)],
+        suggested_request: { account_map: { "Everyday Checking": "assets.everyday_checking" }, category_map: {}, account_options: {} },
+      }),
+    });
+    const { user } = renderPage();
+    await upload(user, "!Type:Bank\n", "checking-2026.qif");
+    expect(
+      await screen.findByText("New tags: A on 1 transaction, B on 2, C on 3, D on 4, E on 5 and 1 more."),
+    ).toBeInTheDocument();
+    expect(screen.getByText("Tags you have: Work on 1,200 new transactions, Birthday on 1.")).toBeInTheDocument();
+    expect(screen.getByText("Tags were not found.")).toBeInTheDocument();
   });
 
   it("says when a file holds nothing new", async () => {

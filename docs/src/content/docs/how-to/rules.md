@@ -1,6 +1,6 @@
 ---
 title: Write deterministic rules
-description: Categorize, rename payees, and declare transfer pairs with rules that run automatically on new transactions — and never execute until you activate them.
+description: Categorize, rename payees, add tags, and declare transfer pairs with rules that run automatically on new transactions — and never execute until you activate them.
 ---
 
 Rules are deterministic instructions Purser runs where automation already
@@ -12,7 +12,7 @@ There are three kinds:
 
 - **categorize** — set a category, or name another real account to convert the
   row into a transfer, when a rule matches.
-- **rename** — map a raw bank descriptor to a friendly payee.
+- **rename** — map a raw bank descriptor to a friendly payee, add tags, or both.
 - **transfer_link** — declare that two accounts transfer to each other.
 
 Each kind takes its own action, and a rule that carries another kind's is
@@ -21,10 +21,11 @@ refused with a message that says where the field belongs (422 over REST):
 | kind | its action | what selects its rows |
 | --- | --- | --- |
 | `categorize` | `category_id`, or `securities_trade` | a predicate |
-| `rename` | `payee_name`, the friendly name to show | a predicate |
+| `rename` | `payee_name`, the friendly name to show, `tags`, the tags to add, or both | a predicate |
 | `transfer_link` | `pair_account_a` and `pair_account_b`, two different accounts | the pair itself: no text match, account, direction or amount range |
 
-`payee_name` is what a rename shows; it selects nothing. To act on one
+`payee_name` is what a rename shows; it selects nothing. `tags` takes the
+names of tags you have, and a name no tag has is refused with the nearest ones. To act on one
 payee's rows, match on the payee: `match_field: payee`, with `match_mode` and
 `match_text`. Those three fields always travel together.
 
@@ -101,6 +102,11 @@ afterwards.
 Priority is a number you set, not something Purser infers from how specific a
 rule looks. That is on purpose: a rule's effect should be explainable by
 pointing at one row.
+
+Tags are the exception, because a transaction can have several. The first
+matching rename rule with a name names the payee, and **every** matching
+rename rule adds its tags. A rule can match the bank's text or the name an
+earlier rename rule gave.
 
 ## Map a payee durably
 
@@ -373,7 +379,8 @@ by its payee test (on the split or the row), amount, start date and window
 its own when the rule covers it and it is the only fit both ways: no other
 row of exactly that amount inside the window, and no other waiting entry the
 row fits there, covered or not. The other checks of a split entry still
-apply (a posted row, no nearer paycheck from the split's payer, no transfer
+apply (a posted row whose category neither you nor your agent chose,
+no nearer paycheck from the split's payer, no transfer
 reading, nothing rejected). Otherwise the entry and the row wait as a card,
 as before, and an entry no rule covers is matched as it always was. See
 [Split a transaction](../../how-to/split-transactions/).
@@ -381,7 +388,7 @@ as before, and an entry no rule covers is matched as it always was. See
 ## The Rules page
 
 **Settings -> Rules** has a tab for each kind of rule: **Categorize** (where it
-opens), **Rename** and **Transfers**, each with the number of its rules that
+opens), **Rename & tag** and **Transfers**, each with the number of its rules that
 are not deleted. A link to one rule (`/settings/rules?rule=<id>`, as
 **Adjust...** and an agent's link make) opens the rule's own tab. A transfer
 rule reads as a sentence, says how many times it has
@@ -391,7 +398,8 @@ Unlink (or Undo match, for a split entry); `GET /rules/{id}/links` over REST.
 A draft rule keeps its **Activate** button beside the menu: that is the
 decision it waits for. Categorize and rename rules read as words with account and category names —
 for example *On Checking, payee contains "acme"*, then *Category Fitness*; a
-rule on the description reads *Bank text contains "CLEANING SVC"* —
+rule on the description reads *Bank text contains "CLEANING SVC"*, and a rename
+rule says the name it gives, the tags it adds, or both —
 and keep the stored one-line form, with paths, under **As stored** for
 matching a rule against an audit row.
 
@@ -429,6 +437,11 @@ opt-in. Posted rows are skipped unless you ask for
 `posted: "correct"`, which mints a proper reversal and replacement for each
 one.
 
+A rule with tags answers `tagged`: how many transactions get a tag they do not
+have. Adding a tag corrects nothing, so posted transactions get theirs whatever
+`posted` says. A tag you took off a transaction is left off. A split with the
+tag on only one of its lines gets it on the whole transaction.
+
 A categorize rule never touches a transfer, which has no category to set — not
 even with `include_user_categorized`. Transfers its predicate matches are left
 out of `matched` and reported as `skipped_transfers`. Rows in a different
@@ -461,10 +474,13 @@ order (every rule, drafts and disabled ones too, unless you pass
 or an active rule with `activate=true` when you asked the agent for it. There
 is no MCP tool to activate a draft later; that happens on the Rules page or
 over REST. `propose_rule(securities_trade=true, account=...)` writes a rule
-that marks rows as a securities trade. The tool's arguments follow the table
-at the top of this page under their own names (`category`, `payee_name`,
-`pair_accounts`), and an argument that belongs to another kind is refused the
-same way.
+that marks rows as a securities trade. `propose_rule(type="rename", tags=[...])`
+tags new transactions from then on, with or without a `payee_name`; its
+`past_transactions` is how many recorded ones the rule would tag if applied to
+history, or "at least" that many when more than 5,000 could match. The tool's
+arguments follow the table at the top of this page under their own names
+(`category`, `payee_name`, `tags`, `pair_accounts`), and an argument that belongs
+to another kind is refused the same way.
 
 For a pair, pass `pair_accounts` (two account paths) to `preview_rule` and
 `propose_rule`, with an optional `window_days`. The preview's `links` is the

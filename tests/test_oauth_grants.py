@@ -223,6 +223,13 @@ def test_sso_sign_in_resumes_the_pending_request(clean_db: None, migrated_engine
             )
             assert started.status_code == 303
             # Not signed in yet: the consent page needs a session.
+            cancelled = browser.get(
+                "/auth/oidc/callback?error=access_denied",
+                headers={"Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert cancelled.status_code == 303
+            assert cancelled.headers["location"] == "/authorize?sso=cancelled"
             assert browser.get("/oauth/authorize/request").status_code == 401
             login = browser.get("/auth/oidc/login", follow_redirects=False)
             back = browser.get(_through_op(login.headers["location"]), follow_redirects=False)

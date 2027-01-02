@@ -25,18 +25,20 @@ again.
 
 import itertools
 import uuid
-from collections import Counter
-from collections.abc import Sequence
+from collections import Counter, defaultdict
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_type
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from statistics import median
+from typing import Any, TypedDict, Unpack, cast
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import and_, exists, or_, select
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from purser import (
+    amount_choice,
     appsettings,
     audit,
     balances,
@@ -44,15 +46,19 @@ from purser import (
     crypto,
     due_entries,
     events,
+    hand_entries,
     memos,
     occurrences,
     schedule_lines,
+    schedule_timing,
+    tags,
     voids,
 )
 from purser import cycles as cycles_service
 from purser import ledger as ledger_service
 from purser import networth as networth_service
 from purser.admin import security
+from purser.core import amounts
 from purser.core import cycles as core_cycles
 from purser.core import forecasting as core_forecasting
 from purser.core import ledger as core
@@ -60,6 +66,7 @@ from purser.core import matching as core_matching
 from purser.core import recurrence as core_recurrence
 from purser.ledger import AccountClosedError, LedgerError, NotFoundError
 from purser.ledger.errors import refuse_out_of_range
+from purser.ledger.payees import displayed_names
 from purser.models import (
     Account,
     ApiToken,
@@ -71,6 +78,7 @@ from purser.models import (
     Schedule,
     ScheduleLine,
     Suggestion,
+    Tag,
     Transaction,
 )
 
@@ -156,6 +164,7 @@ def _validate_amount_fields(
     amount: Decimal | None,
     estimate_basis: str | None,
     has_counterparty: bool = False,
+    pays_card: bool = False,
 ) -> str | None:
     """Cross-field rules shared by create and update; returns the effective
     estimate basis."""
@@ -170,7 +179,44 @@ def _validate_amount_fields(
         raise LedgerError(f"estimate_basis must be one of {', '.join(ESTIMATE_BASES)}")
     if basis == core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE.value and not has_counterparty:
         raise LedgerError("estimate_basis=counterparty_balance requires a counterparty account")
+    if basis == core_forecasting.EstimateBasis.TYPED.value and amount is None:
+        raise LedgerError("an estimate you type needs an amount")
+    if basis == core_forecasting.EstimateBasis.NONE.value and not pays_card:
+        raise LedgerError("only a payment to a credit card can have no estimate")
     return basis
+
+
+def _window_for(basis: str | None, window: int | None) -> int | None:
+    """How many payments the basis averages, stored for ``rolling_avg`` only."""
+    if basis != core_forecasting.EstimateBasis.ROLLING_AVG.value:
+        return None
+    return window or core_forecasting.DEFAULT_ESTIMATE_WINDOW
+
+
+def _is_card(account: Account | None) -> bool:
+    return account is not None and account.type == "credit_card"
+
+
+def _set_close_day(
+    session: Session, card: Account | None, day: int | None, token: ApiToken | None
+) -> None:
+    """Save the closing day sent with a schedule on the card it pays: the
+    account's own setting, with its checks, its audit row and the resize of
+    every schedule that pays the card."""
+    if card is None or card.type != "credit_card":
+        raise LedgerError(
+            "statement_close_day is a credit card's: the schedule must be a transfer whose "
+            "counterparty is the card"
+        )
+    if card.statement_close_day == day:
+        return
+    ledger_service.update_account(
+        session,
+        account_id=card.id,
+        statement_close_day=day,
+        statement_close_day_set=True,
+        actor_token_id=token.id if token else None,
+    )
 
 
 @dataclass(frozen=True)
@@ -209,13 +255,17 @@ def _validate_cycle_fields(
         if payment == core_cycles.PAYMENT_CYCLE_TO_DATE
         else core_cycles.LATER_STATEMENT_AVERAGE
     )
-    if payment not in core_cycles.PAYMENT_AMOUNTS:
-        raise LedgerError(f"payment_amount must be one of {', '.join(core_cycles.PAYMENT_AMOUNTS)}")
+    if payment not in amount_choice.OLD_PAYMENT_AMOUNTS:
+        raise LedgerError(
+            f"payment_amount must be one of {', '.join(amount_choice.OLD_PAYMENT_AMOUNTS)}"
+        )
     if later not in core_cycles.LATER_ESTIMATES:
         raise LedgerError(f"later_estimate must be one of {', '.join(core_cycles.LATER_ESTIMATES)}")
     if later_window is not None and not 1 <= later_window <= core_cycles.MAX_LATER_WINDOW:
         raise LedgerError(f"later_window must be 1..{core_cycles.MAX_LATER_WINDOW} statements")
-    if core_cycles.PAYMENT_FIXED in (payment, later) and amount is None:
+    if amount is None and (
+        payment == amount_choice.OLD_PAYMENT_FIXED or later == core_cycles.LATER_FIXED
+    ):
         raise LedgerError("a fixed payment or a fixed later estimate pays the schedule's amount")
     return CycleFields(
         payment_amount=payment,
@@ -242,6 +292,71 @@ def _default_cycle_fields(counterparty: Account | None, amount_type: str) -> Cyc
             later_estimate=core_cycles.LATER_STATEMENT_AVERAGE,
         )
     return CycleFields()
+
+
+def settings_by_old_names(
+    *,
+    counterparty: Account | None,
+    close_day: int | None,
+    saved: amount_choice.Settings | None,
+    amount_type: str,
+    amount: Decimal | None,
+    estimate_basis: str | None,
+    payment_amount: str | None,
+    later_estimate: str | None,
+    later_window: int | None,
+) -> amount_choice.Settings:
+    """What a request that names the settings themselves saves; ``saved`` is
+    what the schedule has, None for a new one."""
+    cycle = _validate_cycle_fields(
+        counterparty=counterparty,
+        payment_amount=payment_amount,
+        later_estimate=later_estimate,
+        later_window=later_window,
+        amount=amount,
+    )
+    if cycle.payment_amount is None and saved is None:
+        cycle = _default_cycle_fields(counterparty, amount_type)
+    basis = _validate_amount_fields(
+        amount_type=amount_type,
+        amount=amount,
+        estimate_basis=estimate_basis,
+        has_counterparty=counterparty is not None,
+        pays_card=_is_card(counterparty),
+    )
+    asked = amount_choice.Settings(
+        amount_type,
+        amount,
+        basis,
+        _window_for(basis, saved.estimate_window if saved is not None else None),
+        cycle.payment_amount,
+        cycle.later_estimate,
+        cycle.later_window,
+    )
+    return amount_choice.from_old_names(
+        asked,
+        amount_choice.kind_of(counterparty),
+        close_day,
+        only_later=_asks_only_later(
+            asked, saved, alone=later_estimate is not None and estimate_basis is None
+        ),
+    )
+
+
+def _asks_only_later(
+    asked: amount_choice.Settings, saved: amount_choice.Settings | None, *, alone: bool
+) -> bool:
+    """Whether a request by the older names asks for the later estimate and not
+    the estimate basis (``from_old_names``): it is sent without a basis
+    (``alone``), or changes beside the basis the schedule has, as the 2027.1.0
+    apps send every setting. The preview and the save both read it here."""
+    if asked.amount_type != "estimated":
+        return False
+    if saved is None:
+        return alone
+    if (asked.later_estimate, asked.later_window) == (saved.later_estimate, saved.later_window):
+        return False
+    return alone if saved.later_estimate is None else asked.estimate_basis == saved.estimate_basis
 
 
 def _resolve_counterparty(
@@ -326,9 +441,8 @@ DEFAULT_AMOUNT_MATCH = {"fixed": "exact", "estimated": "any"}
 
 def amount_kind(amount_type: str, payment_amount: str | None) -> str:
     """``fixed`` or ``estimated`` for the amount option (decision 197): a card
-    payment sized from its statement is estimated, whatever its amount type;
-    a fixed payment mode pays the schedule's amount."""
-    if payment_amount is not None and payment_amount != core_cycles.PAYMENT_FIXED:
+    payment sized from its statement is estimated, whatever its amount type."""
+    if payment_amount is not None:
         return "estimated"
     return "fixed" if amount_type == "fixed" else "estimated"
 
@@ -472,6 +586,44 @@ def _edited_payee_match(
     return _validate_payee_match(mode, texts)
 
 
+def original_payee_input(current: Payee | None, entered: str | None) -> str | None:
+    """When an edit sends the current display spelling back, keep the matching input."""
+    if (
+        entered
+        and current is not None
+        and current.label != current.name
+        and core.normalize_payee(entered) == core.normalize_payee(current.label)
+    ):
+        return current.name
+    return entered
+
+
+def display_label(schedule: Schedule) -> str:
+    """A memo names the schedule, otherwise the payee supplies its label."""
+    if schedule.memo is None and schedule.payee is not None:
+        return schedule.payee.label
+    return schedule.name
+
+
+def listed_name(session: Session, schedule: Schedule) -> str:
+    """What Bills & income calls the schedule: a transfer by the account the
+    money goes to, anything else by its payee, else its category, else its
+    account. Never its memo."""
+    account = session.get_one(Account, schedule.account_id)
+    if schedule.counterparty_account_id is not None:
+        other = session.get_one(Account, schedule.counterparty_account_id)
+        into_own = schedule.amount is not None and schedule.amount > 0
+        return f"Transfer to {(account if into_own else other).name}"
+    if schedule.payee is not None:
+        return schedule.payee.label
+    category = (
+        session.scalar(select(Account).where(Account.path == schedule.category_path))
+        if schedule.category_path is not None
+        else None
+    )
+    return (category or account).name
+
+
 def schedule_payee(schedule: Schedule) -> str | None:
     """The payee a schedule's occurrences carry: its own, else, on a flat
     schedule with only a memo, its label. None for a transfer without one."""
@@ -511,13 +663,17 @@ def create_schedule(
     name: str | None = None,
     account_ref: str,
     rrule: str | None,
-    amount_type: str,
-    amount: Decimal | None,
+    amount_type: str = "fixed",
+    amount: Decimal | None = None,
+    choice: amount_choice.Request | None = None,
+    statement_close_day: int | None = None,
+    statement_close_day_set: bool = False,
     token: ApiToken | None,
     payee_name: str | None = None,
     category_path: str | None = None,
     estimate_basis: str | None = None,
     autopost_policy: str = "auto_post",
+    timing_varies: bool = False,
     source: str = "manual",
     dtstart: date_type | None = None,
     counterparty_account_ref: str | None = None,
@@ -540,6 +696,7 @@ def create_schedule(
     on_difference: str | None = None,
     difference_target: str | None = None,
     difference_sent: bool = False,
+    tag_list: list[Tag] | None = None,
 ) -> Schedule | Suggestion:
     """Create an ACTIVE schedule and materialize it. With ``propose`` the
     caller asks instead (#436): a **suggestion** carrying the validated draft
@@ -554,7 +711,12 @@ def create_schedule(
     create has no suggestion, so it keeps no note.
 
     ``once`` makes a one-time schedule on ``dtstart`` (no rrule then) and
-    ``ends_on`` ends the rule on that date, inclusive (decision 211)."""
+    ``ends_on`` ends the rule on that date, inclusive (decision 211).
+
+    ``choice`` is the amount as a person chooses it (``amount_choice``), in
+    place of ``amount_type``, ``amount``, ``estimate_basis`` and the card
+    settings. ``statement_close_day`` saves the closing day of the card the
+    schedule pays first, so the payments are sized with it."""
     from purser import suggestions as suggestions_service
 
     if date_mode not in ("fixed", "estimated"):
@@ -576,22 +738,27 @@ def create_schedule(
         memo=memo,
         counterparty_name=counterparty.name if counterparty is not None else None,
     )
-    estimate_basis = _validate_amount_fields(
-        amount_type=amount_type,
-        amount=amount,
-        estimate_basis=estimate_basis,
-        has_counterparty=counterparty is not None,
-    )
-    cycle = _validate_cycle_fields(
-        counterparty=counterparty,
-        payment_amount=payment_amount,
-        later_estimate=later_estimate,
-        later_window=later_window,
-        amount=amount,
-    )
-    if cycle.payment_amount is None:
-        cycle = _default_cycle_fields(counterparty, amount_type)
-    default_match = default_amount_match(amount_type, cycle.payment_amount)
+    if statement_close_day_set and propose:
+        raise LedgerError(
+            "statement_close_day is the card's own setting, so a proposal does not carry it: "
+            "set it on the card, or create the schedule directly"
+        )
+    if choice is not None:
+        settings = amount_choice.edited(None, choice, kind=amount_choice.kind_of(counterparty))
+    else:
+        close_day = counterparty.statement_close_day if counterparty is not None else None
+        settings = settings_by_old_names(
+            counterparty=counterparty,
+            close_day=statement_close_day if statement_close_day_set else close_day,
+            saved=None,
+            amount_type=amount_type,
+            amount=amount,
+            estimate_basis=estimate_basis,
+            payment_amount=payment_amount,
+            later_estimate=later_estimate,
+            later_window=later_window,
+        )
+    default_match = default_amount_match(settings.amount_type, settings.payment_amount)
     rule = _validate_amount_match(
         amount_match or default_match, within_amount, within_percent, match_days
     )
@@ -638,19 +805,19 @@ def create_schedule(
             rrule=rrule,
             dtstart=anchor,
             date_mode=date_mode,
-            amount_type=amount_type,
-            amount=amount,
-            estimate_basis=estimate_basis,
+            settings=settings,
             payee_name=payee_name,
             memo=memo,
             category_path=category_path,
             autopost_policy=autopost_policy,
+            timing_varies=timing_varies,
             counterparty_account_ref=counterparty_account_ref,
             amount_match=amount_match,
             within_amount=within_amount,
             within_percent=within_percent,
             payee_match=payee_rule[0] if payee_rule[1] is not None else None,
             payee_match_texts=payee_rule[1],
+            tags=tag_list or [],
         )
         key = suggestions_service.counterparty_key_for(
             counterparty_account_id=counterparty.id if counterparty else None,
@@ -675,6 +842,8 @@ def create_schedule(
         )
         return row
 
+    if statement_close_day_set:
+        _set_close_day(session, counterparty, statement_close_day, token)
     status = "active"
     schedule = Schedule(
         name=name,
@@ -686,15 +855,11 @@ def create_schedule(
         rrule=rrule,
         dtstart=anchor,
         date_type=date_mode,
-        amount_type=amount_type,
-        amount=amount,
-        estimate_basis=estimate_basis,
-        payment_amount=cycle.payment_amount,
-        later_estimate=cycle.later_estimate,
-        later_window=cycle.later_window,
+        **vars(settings),
         currency=account.currency.strip(),
         next_due=upcoming[0] if upcoming else None,
         autopost_policy=autopost_policy,
+        timing_varies=timing_varies,
         amount_match=rule.mode,
         within_amount=rule.amount,
         within_percent=rule.percent,
@@ -703,6 +868,7 @@ def create_schedule(
         payee_match_texts=payee_rule[1],
         source=source,
         status=status,
+        tags=tag_list or [],
     )
     session.add(schedule)
     session.flush()
@@ -717,14 +883,16 @@ def create_schedule(
             "payee": payee_name,
             "memo": memo,
             "rrule": rrule,
+            "timing_varies": timing_varies,
             "dtstart": anchor.isoformat(),
             "counterparty_account_id": str(counterparty.id) if counterparty else None,
-            "payment_amount": cycle.payment_amount,
-            "later_estimate": cycle.later_estimate,
-            "later_window": cycle.later_window,
+            "payment_amount": settings.payment_amount,
+            "later_estimate": settings.later_estimate,
+            "later_window": settings.later_window,
             **_amount_match_audit(schedule),
             "source": source,
             "status": status,
+            **({"tags": [tag.name for tag in tag_list]} if tag_list else {}),
         },
     )
     schedule_lines.store(
@@ -737,8 +905,19 @@ def create_schedule(
         token=token,
     )
     if status == "active":
-        materialize_schedule(session, schedule)
+        materialize_schedule(session, schedule, creating=True)
     return schedule
+
+
+def amount_fields(session: Session, schedule: Schedule) -> dict[str, Any]:
+    """The schedule's amount as the two choices a person makes, and the
+    closing day of the card it pays (``amount_choice.fields``)."""
+    other = (
+        session.get(Account, schedule.counterparty_account_id)
+        if schedule.counterparty_account_id is not None
+        else None
+    )
+    return amount_choice.fields(schedule, other)
 
 
 def _require_write(token: ApiToken, what: str) -> None:
@@ -772,6 +951,7 @@ def _schedule_audit_shape(schedule: Schedule) -> dict[str, Any]:
         "amount_type": schedule.amount_type,
         "amount": str(schedule.amount) if schedule.amount is not None else None,
         "estimate_basis": schedule.estimate_basis,
+        "estimate_window": schedule.estimate_window,
         "payment_amount": schedule.payment_amount,
         "later_estimate": schedule.later_estimate,
         "later_window": schedule.later_window,
@@ -781,7 +961,9 @@ def _schedule_audit_shape(schedule: Schedule) -> dict[str, Any]:
         ),
         "payee_id": str(schedule.payee_id) if schedule.payee_id else None,
         "autopost_policy": schedule.autopost_policy,
+        "timing_varies": schedule.timing_varies,
         "status": schedule.status,
+        "tags": [tag.name for tag in tags.ordered(schedule.tags)],
     }
 
 
@@ -862,11 +1044,53 @@ def _relabel_instances(
     return len(changed)
 
 
-def update_schedule(
+class ScheduleRuleEdit(TypedDict, total=False):
+    """The shared arguments of a direct edit and a proposal."""
+
+    name: str | None
+    rrule: str | None
+    dtstart: date_type | None
+    amount_type: str | None
+    amount: Decimal | None
+    estimate_basis: str | None
+    category_path: str | None
+    payee_name: str | None
+    autopost_policy: str | None
+    timing_varies: bool | None
+    counterparty_account_ref: str | None
+    date_mode: str | None
+    memo: str | None
+    payment_amount: str | None
+    later_estimate: str | None
+    later_window: int | None
+    cycle_set: bool
+    choice: amount_choice.Request | None
+    amount_match: str | None
+    within_amount: Decimal | None
+    within_percent: Decimal | None
+    match_days: int | None
+    payee_match: str | None
+    payee_match_texts: Sequence[core_matching.BankText] | None
+    add_payee_match_text: str | None
+    once: bool
+    ends_on: date_type | None
+    ends_on_set: bool
+    tag_list: list[Tag] | None
+
+
+class ScheduleEdit(ScheduleRuleEdit, total=False):
+    lines: list[schedule_lines.Line] | None
+    on_difference: str | None
+    difference_target: str | None
+    difference_sent: bool
+    statement_close_day: int | None
+    statement_close_day_set: bool
+
+
+def _configure_schedule(
     session: Session,
+    schedule: Schedule,
     *,
-    schedule_id: uuid.UUID,
-    token: ApiToken,
     name: str | None = None,
     rrule: str | None = None,
     dtstart: date_type | None = None,
@@ -876,6 +1100,7 @@ def update_schedule(
     category_path: str | None = None,
     payee_name: str | None = None,
     autopost_policy: str | None = None,
+    timing_varies: bool | None = None,
     counterparty_account_ref: str | None = None,
     date_mode: str | None = None,
     memo: str | None = None,
@@ -883,6 +1108,8 @@ def update_schedule(
     later_estimate: str | None = None,
     later_window: int | None = None,
     cycle_set: bool = False,
+    choice: amount_choice.Request | None = None,
+    close_day: cycles_service.CloseDay = "card",
     amount_match: str | None = None,
     within_amount: Decimal | None = None,
     within_percent: Decimal | None = None,
@@ -893,65 +1120,14 @@ def update_schedule(
     once: bool = False,
     ends_on: date_type | None = None,
     ends_on_set: bool = False,
-    lines: list[schedule_lines.Line] | None = None,
-    on_difference: str | None = None,
-    difference_target: str | None = None,
-    difference_sent: bool = False,
-) -> UpdatedSchedule:
-    """Edit the rule (write scope). Live, un-pinned instances are resynced:
-    slots the new rule no longer produces are voided-and-released, amounts
-    follow the new basis, missing slots materialize. Pinned instances keep
-    their amounts, dates and slots. Changing the shape (category <->
-    counterparty) releases every un-pinned instance — their legs are wrong.
-    A new name or payee relabels live instances, pinned ones included,
-    whose label still equals the old one (decision 79).
-
-    The statement-cycle settings (#674) change only when ``cycle_set``: the
-    sent ``payment_amount`` / ``later_estimate`` / ``later_window`` replace
-    the current ones (an unsent mode keeps its value), and all three None
-    turns statement-cycle sizing off. A schedule that stops being a transfer
-    to a card loses them.
-
-    The amount match (decisions 142, 186, 197) changes when ``amount_match``
-    is sent: the sent mode with the sent tolerance (``within`` needs one;
-    the others carry none) and days (default 3). Days alone adjust the
-    current rule. An edit that switches the amount kind (fixed or
-    estimated, statement sizing on or off) and sends no ``amount_match``
-    takes the new kind's default with no tolerance. A fixed amount changed
-    to a new price emits ``recurring.price_changed`` (``fixed``).
-
-    The bank-text rule (decision 224) changes when ``payee_match`` or
-    ``payee_match_texts`` is sent: ``automatic`` clears the texts, ``equals``
-    and ``contains`` take the sent ones, else keep the current ones.
-    ``add_payee_match_text`` adds one whole-word text to what the schedule
-    already takes (``_with_bank_text``).
-
-    A change of the payee, the amount match or the bank-text rule decides the
-    schedule's planned occurrences with a waiting proposal again at once
-    (``matching.apply_criteria``): one the criteria no longer support is
-    withdrawn, and one that now meets them is matched (``auto_confirmed``),
-    unless the household option is "Recommend".
-
-    ``once`` replaces the rule with the one-time rule on the sent
-    ``dtstart`` (required); ``ends_on`` (sent when
-    ``ends_on_set``) sets, moves or (None) removes the rule's end, on the
-    sent rrule or the current one (decision 211). The resync then drops the
-    live instances the rule no longer produces, those after the end."""
-    _require_write(token, "editing a schedule")
-    schedule = get_schedule(session, schedule_id, lock=True)
-    if schedule.status == "ended":
-        raise LedgerError("an ended schedule is terminal; create a new one")
+    tag_list: list[Tag] | None = None,
+) -> tuple[bool, bool, str | None]:
+    """Validate rule fields on either the live schedule or a transient draft."""
     refuse_out_of_range(dtstart, "dtstart")
-    before = _schedule_audit_shape(schedule)
     old_kind = amount_kind(schedule.amount_type, schedule.payment_amount)
-    old_fixed = fixed_amount(schedule)
-    old_name = schedule.name
-    old_labels = (schedule.payee_id, schedule.name)
-    old_memo = schedule.memo
-    old_payee_name = _rule_payee_name(session, schedule)
+    before = amount_choice.Settings.of(schedule)
     account = session.get(Account, schedule.account_id)
     assert account is not None
-
     shape_changed = False
     if counterparty_account_ref is not None and category_path is not None:
         raise LedgerError("a schedule is either a transfer (counterparty) or flat (category)")
@@ -975,6 +1151,17 @@ def update_schedule(
         if date_mode not in ("fixed", "estimated"):
             raise LedgerError("date_type must be fixed | estimated")
         schedule.date_type = date_mode
+    counterparty_now = (
+        session.get(Account, schedule.counterparty_account_id)
+        if schedule.counterparty_account_id is not None
+        else None
+    )
+    kind = amount_choice.kind_of(counterparty_now)
+    if choice is not None:
+        amount_choice.edited(before, choice, kind=kind).put(schedule)
+        # The choice says it all, the amount and its sign included: a payment
+        # to a card is typed by its size and stored as money out.
+        amount_type = amount = estimate_basis = None
     new_type = amount_type or schedule.amount_type
     new_amount = amount if amount is not None else schedule.amount
     new_basis = estimate_basis or (
@@ -985,14 +1172,11 @@ def update_schedule(
         amount=new_amount,
         estimate_basis=new_basis,
         has_counterparty=schedule.counterparty_account_id is not None,
+        pays_card=_is_card(counterparty_now),
     )
+    schedule.estimate_window = _window_for(schedule.estimate_basis, schedule.estimate_window)
     schedule.amount_type = new_type
     schedule.amount = new_amount
-    counterparty_now = (
-        session.get(Account, schedule.counterparty_account_id)
-        if schedule.counterparty_account_id is not None
-        else None
-    )
     if cycle_set:
         cleared = payment_amount is None and later_estimate is None and later_window is None
         cycle = (
@@ -1024,11 +1208,21 @@ def update_schedule(
     schedule.payment_amount = cycle.payment_amount
     schedule.later_estimate = cycle.later_estimate
     schedule.later_window = cycle.later_window
+    if choice is None:
+        if close_day == "card":
+            close_day = counterparty_now.statement_close_day if counterparty_now else None
+        asked = amount_choice.Settings.of(schedule)
+        alone = later_estimate is not None and estimate_basis is None
+        only_later = _asks_only_later(asked, before, alone=alone)
+        amount_choice.from_old_names(asked, kind, close_day, only_later=only_later).put(schedule)
     if autopost_policy is not None:
         if autopost_policy not in AUTOPOST_POLICIES:
             raise LedgerError("autopost_policy must be auto_post | wait_for_match")
         schedule.autopost_policy = autopost_policy
-    criteria_changed = False
+    timing_changed = timing_varies is not None and timing_varies != schedule.timing_varies
+    if timing_varies is not None:
+        schedule.timing_varies = timing_varies
+    criteria_changed = timing_changed
     if (
         amount_match is None
         and amount_kind(schedule.amount_type, schedule.payment_amount) != old_kind
@@ -1046,7 +1240,7 @@ def update_schedule(
             within_percent if amount_match is not None else schedule.within_percent,
             match_days if match_days is not None else schedule.match_days,
         )
-        criteria_changed = (
+        criteria_changed |= (
             rule.mode,
             rule.amount,
             rule.percent,
@@ -1073,26 +1267,21 @@ def update_schedule(
         criteria_changed = True
         schedule.payee_match, schedule.payee_match_texts = payee_rule
     name = _clean(name)
+    current_payee = schedule.payee
+    new_payee = current_payee.name if current_payee else None
     if name is not None or payee_name is not None or memo is not None or shape_changed:
         # Fields not sent keep their value; "" clears the payee or the memo.
-        current_payee = session.get(Payee, schedule.payee_id) if schedule.payee_id else None
         counterparty_row = (
             session.get(Account, schedule.counterparty_account_id)
             if schedule.counterparty_account_id
             else None
         )
+        payee_name = original_payee_input(current_payee, payee_name)
         label, new_payee, new_memo = resolve_labels(
             name=name,
-            payee_name=(
-                payee_name
-                if payee_name is not None
-                else (current_payee.name if current_payee is not None else None)
-            ),
+            payee_name=(payee_name if payee_name is not None else new_payee),
             memo=memo if memo is not None else (None if name is not None else schedule.memo),
             counterparty_name=counterparty_row.name if counterparty_row is not None else None,
-        )
-        schedule.payee_id = (
-            ledger_service.resolve_payee(session, new_payee).id if new_payee is not None else None
         )
         schedule.memo = new_memo
         schedule.name = label
@@ -1113,6 +1302,88 @@ def update_schedule(
         _validate_rule(new_rrule, new_anchor)
         schedule.rrule = new_rrule
         schedule.dtstart = new_anchor
+    if tag_list is not None:
+        schedule.tags = tag_list
+    return shape_changed, criteria_changed, new_payee
+
+
+def update_schedule(
+    session: Session,
+    *,
+    schedule_id: uuid.UUID,
+    token: ApiToken,
+    via_suggestion: uuid.UUID | None = None,
+    **edit: Unpack[ScheduleEdit],
+) -> UpdatedSchedule:
+    """Edit the rule (write scope). Live, un-pinned instances are resynced:
+    slots the new rule no longer produces are voided-and-released, amounts
+    follow the new basis, missing slots materialize. Pinned instances keep
+    their amounts, dates and slots. Changing the shape (category <->
+    counterparty) releases every un-pinned instance — their legs are wrong.
+    A new name or payee relabels live instances, pinned ones included,
+    whose label still equals the old one (decision 79).
+
+    The statement-cycle settings (#674) change only when ``cycle_set``: the
+    sent ``payment_amount`` / ``later_estimate`` / ``later_window`` replace
+    the current ones (an unsent mode keeps its value), and all three None
+    turns statement-cycle sizing off. A schedule that stops being a transfer
+    to a card loses them. ``choice`` sets the amount as a person chooses it
+    (``amount_choice``) instead of these and ``amount_type``, ``amount`` and
+    ``estimate_basis``; ``statement_close_day`` saves the card's closing day.
+
+    The amount match (decisions 142, 186, 197) changes when ``amount_match``
+    is sent: the sent mode with the sent tolerance (``within`` needs one;
+    the others carry none) and days (default 3). Days alone adjust the
+    current rule. An edit that switches the amount kind (fixed or
+    estimated, statement sizing on or off) and sends no ``amount_match``
+    takes the new kind's default with no tolerance. A fixed amount changed
+    to a new price emits ``recurring.price_changed`` (``fixed``).
+
+    The bank-text rule (decision 224) changes when ``payee_match`` or
+    ``payee_match_texts`` is sent: ``automatic`` clears the texts, ``equals``
+    and ``contains`` take the sent ones, else keep the current ones.
+    ``add_payee_match_text`` adds one whole-word text to what the schedule
+    already takes (``_with_bank_text``).
+
+    A change of the payee, the amount match or the bank-text rule decides the
+    schedule's planned occurrences with a waiting proposal again at once
+    (``matching.apply_criteria``): one the criteria no longer support is
+    withdrawn, and one that now meets them is matched (``auto_confirmed``),
+    unless the household option is "Recommend".
+
+    ``once`` replaces the rule with the one-time rule on the sent
+    ``dtstart`` (required); ``ends_on`` (sent when
+    ``ends_on_set``) sets, moves or (None) removes the rule's end, on the
+    sent rrule or the current one (decision 211). The resync then drops the
+    live instances the rule no longer produces, those after the end."""
+    from purser import schedule_changes
+
+    _require_write(token, "editing a schedule")
+    schedule = get_schedule(session, schedule_id, lock=True)
+    if schedule.status == "ended":
+        raise LedgerError("an ended schedule is terminal; create a new one")
+    before = _schedule_audit_shape(schedule)
+    old_fixed = fixed_amount(schedule)
+    old_name = schedule.name
+    old_labels = (schedule.payee_id, schedule.name)
+    old_memo = schedule.memo
+    old_tags = list(schedule.tags)
+    old_payee_name = _rule_payee_name(session, schedule)
+    old_timing_varies = schedule.timing_varies
+    lines = edit.pop("lines", None)
+    on_difference = edit.pop("on_difference", None)
+    difference_target = edit.pop("difference_target", None)
+    difference_sent = edit.pop("difference_sent", False)
+    new_close_day = edit.pop("statement_close_day", None)
+    close_day_sent = edit.pop("statement_close_day_set", False)
+    close_day: cycles_service.CloseDay = new_close_day if close_day_sent else "card"
+    shape_changed, criteria_changed, new_payee = _configure_schedule(
+        session, schedule, close_day=close_day, **cast(ScheduleRuleEdit, edit)
+    )
+    if new_payee != (schedule.payee.name if schedule.payee else None):
+        schedule.payee_id = (
+            ledger_service.resolve_payee(session, new_payee).id if new_payee else None
+        )
     session.flush()
     audit.record(
         session,
@@ -1121,7 +1392,10 @@ def update_schedule(
         entity_type="schedule",
         entity_id=schedule.id,
         before=before,
-        after=_schedule_audit_shape(schedule),
+        after={
+            **_schedule_audit_shape(schedule),
+            **({"suggestion_id": str(via_suggestion)} if via_suggestion else {}),
+        },
     )
     schedule_lines.store(
         session,
@@ -1132,11 +1406,29 @@ def update_schedule(
         difference_sent=difference_sent,
         token=token,
     )
+    # Before the resync: a payment it removes is compared with the schedule's
+    # tags, and one it makes starts with them (#1728).
+    tags.follow_schedule(
+        session, schedule, _live_instances(session, schedule, lock=False), was=old_tags
+    )
+    if (schedule.payee_id, schedule.name) != old_labels:
+        session.expire(schedule, ["payee"])
+    if via_suggestion is None:
+        schedule_changes.withdraw_changed(session, schedule, actor=token.id)
+    if close_day_sent:
+        card = (
+            session.get(Account, schedule.counterparty_account_id)
+            if schedule.counterparty_account_id is not None
+            else None
+        )
+        _set_close_day(session, card, new_close_day, token)
     if schedule.status == "active":
         if shape_changed:
             _release_live_instances(session, schedule, actor_token_id=token.id, reason="reshape")
         else:
             _resync_instances(session, schedule, actor_token_id=token.id)
+        if old_timing_varies and not schedule.timing_varies:
+            _move_planned_dates(session, schedule, None)
         materialize_schedule(session, schedule)
     else:
         refresh_next_due(session, schedule)
@@ -1282,6 +1574,9 @@ def end_schedule(session: Session, *, schedule_id: uuid.UUID, token: ApiToken) -
         return schedule
     _set_status(session, schedule, status="ended", token=token, action="schedule.ended")
     schedule.ended_at = datetime.now(UTC)
+    from purser import schedule_changes
+
+    schedule_changes.withdraw_changed(session, schedule, actor=token.id)
     _release_live_instances(session, schedule, actor_token_id=token.id, reason="end")
     schedule.next_due = None
     session.flush()
@@ -1320,9 +1615,7 @@ def list_recurring(session: Session) -> dict[str, Any]:
     payee_names: dict[uuid.UUID, str] = (
         {
             pid: name
-            for pid, name in session.execute(
-                select(Payee.id, Payee.name).where(Payee.id.in_(payee_ids))
-            )
+            for pid, name in session.execute(displayed_names().where(Payee.id.in_(payee_ids)))
         }
         if payee_ids
         else {}
@@ -1441,104 +1734,167 @@ def matched_actuals(session: Session, schedule: Schedule) -> list[tuple[Decimal,
     leg there, or for a transfer settled from the far side the negated
     counterparty leg. A merged transfer has two real legs, and reading both
     fed the estimate an opposite pair per payment."""
-    instance_ids = select(Transaction.id).where(Transaction.schedule_id == schedule.id)
-    matched = list(
-        session.execute(
-            select(Match.posted_id).where(
-                Match.state == "confirmed", Match.expected_id.in_(instance_ids)
-            )
-        ).scalars()
-    )
-    heads = set(chain_heads(session, matched).values())
-    if schedule.counterparty_account_id is not None:
-        from purser import lineage, transfers
+    return [(amount, day) for amount, day, _ in _settlements(session, schedule)]
 
-        entered = select(Transaction.stable_id).where(
-            Transaction.schedule_id == schedule.id, Transaction.entry_terms.is_not(None)
-        )
-        candidates = session.scalars(
-            select(Transaction)
-            .options(selectinload(Transaction.postings).selectinload(Posting.account))
+
+def _settlements(
+    session: Session, schedule: Schedule
+) -> list[tuple[Decimal, date_type, date_type | None]]:
+    """The actual amount and date of each posted settlement, with its retained slot."""
+    matched = session.execute(
+        select(Match.posted_id, Transaction.occurrence_date)
+        .join(Transaction, Transaction.id == Match.expected_id)
+        .where(Match.state == "confirmed", Transaction.schedule_id == schedule.id)
+        .order_by(
+            Transaction.occurrence_date.is_(None),
+            exists()
             .where(
-                Transaction.stable_id.in_(entered),
-                Transaction.status == "posted",
-                Transaction.superseded_by.is_(None),
-                lineage.chain_head_clause(),
+                Posting.transaction_id == Match.posted_id,
+                Posting.account_id == schedule.account_id,
             )
-        ).all()
-        heads.update(row.id for row in candidates if transfers.posted_backed_sides(session, row))
-    if not heads:
+            .desc(),
+            Transaction.occurrence_date,
+            Match.expected_id,
+        )
+    ).all()
+    heads = chain_heads(session, [row.posted_id for row in matched])
+    slots: dict[uuid.UUID, date_type | None] = {}
+    # First use a retained slot on the schedule account's side, then the
+    # earliest retained slot from the other side. Links without a slot come last.
+    for row in matched:
+        head = heads[row.posted_id]
+        if slots.get(head) is None:
+            slots[head] = row.occurrence_date
+    if schedule.counterparty_account_id is not None:
+        from purser import clearing, lineage, transfers
+
+        entered = dict(
+            session.execute(
+                select(Transaction.stable_id, Transaction.occurrence_date)
+                .where(Transaction.schedule_id == schedule.id, Transaction.entry_terms.is_not(None))
+                .order_by(Transaction.occurrence_date.desc().nulls_first())
+            ).all()
+        )
+        if entered:
+            candidates = list(
+                session.scalars(
+                    select(Transaction)
+                    .options(selectinload(Transaction.postings).selectinload(Posting.account))
+                    .where(
+                        Transaction.stable_id.in_(entered),
+                        Transaction.status == "posted",
+                        Transaction.superseded_by.is_(None),
+                        lineage.chain_head_clause(),
+                    )
+                )
+            )
+            candidates = [row for row in candidates if transfers.is_transfer_shaped(row)]
+            backed = {
+                tx_id
+                for (tx_id, _), mark in clearing.bank_marks(session, candidates).items()
+                if mark.status == "cleared"
+            }
+            for transfer in candidates:
+                if transfer.id in backed and slots.get(transfer.id) is None:
+                    slots[transfer.id] = entered[transfer.stable_id]
+    if not slots:
         return []
     rows = session.execute(
         select(Posting.transaction_id, Posting.account_id, Posting.amount, Transaction.date)
         .join(Transaction, Transaction.id == Posting.transaction_id)
         .join(Account, Account.id == Posting.account_id)
         .where(
-            Transaction.id.in_(heads),
+            Transaction.id.in_(slots),
             Transaction.status == core.Status.POSTED.value,
             Account.is_virtual.is_(False),
         )
         .order_by(Transaction.date.desc(), Transaction.created_at.desc(), Transaction.id)
     ).all()
     legs: dict[uuid.UUID, list[Any]] = {}
-    for row in rows:
-        legs.setdefault(row.transaction_id, []).append(row)
-    out: list[tuple[Decimal, date_type]] = []
-    for group in legs.values():
+    for posting in rows:
+        legs.setdefault(posting.transaction_id, []).append(posting)
+    out = []
+    for tx_id, group in legs.items():
         own = next((r for r in group if r.account_id == schedule.account_id), None)
-        far = next(
-            (r for r in group if r.account_id == schedule.counterparty_account_id),
-            None,
-        )
+        far = next((r for r in group if r.account_id == schedule.counterparty_account_id), None)
         if own is not None:
-            out.append((Decimal(own.amount), own.date))
+            out.append((Decimal(own.amount), own.date, slots[tx_id]))
         elif far is not None:
-            out.append((-Decimal(far.amount), far.date))
+            out.append((-Decimal(far.amount), far.date, slots[tx_id]))
         elif len(group) == 1:
-            out.append((Decimal(group[0].amount), group[0].date))
+            out.append((Decimal(group[0].amount), group[0].date, slots[tx_id]))
     return out
 
 
-def _matched_actuals(session: Session, schedule: Schedule) -> list[Decimal]:
-    return [amount for amount, _ in matched_actuals(session, schedule)]
+def _day_summary(days: list[int]) -> dict[str, int | float] | None:
+    if not days:
+        return None
+    return {"min": min(days), "median": median(days), "max": max(days)}
+
+
+def payment_history(session: Session, schedule: Schedule) -> dict[str, Any]:
+    """Figures over posted settlement history for one schedule (#1847)."""
+    actuals = _settlements(session, schedule)
+    gaps = [
+        (later - earlier).days for (_, later, _), (_, earlier, _) in itertools.pairwise(actuals)
+    ]
+    offsets = [(day - slot).days for _, day, slot in actuals if slot is not None]
+    # With fixed timing the retained slots are the plan. With varying timing
+    # those slots identify occurrences while their planned days follow payments.
+    timing_varies = schedule.timing_varies
+    amounts = [amount for amount, _, _ in actuals]
+    return {
+        "matched_count": len(actuals),
+        "gap_days": _day_summary(gaps),
+        "from_planned_days": None if timing_varies else _day_summary(offsets),
+        "planned_count": None if timing_varies else len(offsets),
+        "amount": {"min": min(amounts), "max": max(amounts), "currency": schedule.currency.strip()}
+        if amounts
+        else None,
+    }
 
 
 @dataclass(frozen=True)
 class ScheduleEstimate:
-    """What a schedule's rule says an occurrence is (#247): the ``amount``
-    the next instance materializes with (the schedule account's leg), its
-    ``basis`` (``fixed`` or the estimate basis), and the settled ``actuals``
-    behind it, newest first — empty for a fixed schedule, which needs none.
-    The estimate range band reads ``actuals``."""
+    """What a schedule's rule says an occurrence is: the ``amount`` the next
+    instance materializes with (the schedule account's leg), its ``basis``
+    (``fixed`` or the estimate basis), and ``source``: where the amount comes
+    from in words, and whether it is an estimate."""
 
     amount: Decimal
     basis: str
-    actuals: tuple[Decimal, ...] = ()
+    source: amounts.Source
 
 
-def schedule_estimate(session: Session, schedule: Schedule) -> ScheduleEstimate:
+def schedule_estimate(
+    session: Session, schedule: Schedule, close_day: cycles_service.CloseDay = "card"
+) -> ScheduleEstimate:
     """The schedule's estimate: what its next payment projects. A
     cycle-sized card payment (#674, decision 136) reports its next unpaid
-    slot's planned amount and basis, with past statement balances as the
-    band's actuals; every other schedule its ``legacy_estimate``."""
-    plan = cycles_service.plan_schedule(session, schedule)
+    slot's planned amount and basis; every other schedule its
+    ``legacy_estimate``."""
+    plan = cycles_service.plan_schedule(session, schedule, close_day=close_day)
     if plan is not None:
         today = clock.ledger_today()
         upcoming = sorted(s for s in plan.figures if s >= today) or sorted(plan.figures)
         for slot in upcoming:
-            amount = plan.amount(slot)
-            if amount:
-                basis = plan.basis(slot)
-                assert basis is not None
-                return ScheduleEstimate(amount=amount, basis=basis, actuals=plan.band_actuals())
+            figure = plan.figures[slot]
+            if figure.amount:
+                return ScheduleEstimate(
+                    amount=plan.sign * figure.amount,
+                    basis=figure.basis,
+                    source=figure.source,
+                )
         return ScheduleEstimate(
             amount=Decimal(0),
             basis=(
-                core_cycles.BASIS_CYCLE_TO_DATE
+                plan.figures[upcoming[0]].basis
+                if upcoming and not plan.statement_cycle
+                else core_cycles.BASIS_CYCLE_TO_DATE
                 if schedule.payment_amount == core_cycles.PAYMENT_CYCLE_TO_DATE
                 else core_cycles.BASIS_STATEMENT_CLOSE
             ),
-            actuals=plan.band_actuals(),
+            source=plan.figures[upcoming[0]].source if upcoming else amounts.NO_STATEMENT,
         )
     return legacy_estimate(session, schedule)
 
@@ -1567,14 +1923,21 @@ def slot_amount(
 def legacy_estimate(session: Session, schedule: Schedule) -> ScheduleEstimate:
     """The schedule's estimate basis at work: fixed, or estimated from
     confirmed-match history per its basis — for ``counterparty_balance`` the
-    counterparty's reported balance, with the past payments as its actuals
-    (#247). A cycle-sized schedule falls back to it when its card has no
-    usable history."""
+    counterparty's reported balance. A cycle-sized schedule falls back to it
+    when its card has no usable history."""
     fallback = Decimal(schedule.amount) if schedule.amount is not None else Decimal(0)
     if schedule.amount_type == "fixed":
-        return ScheduleEstimate(amount=fallback, basis=core_forecasting.BASIS_FIXED)
+        return ScheduleEstimate(
+            amount=fallback,
+            basis=core_forecasting.BASIS_FIXED,
+            # On a card payment it can be the minimum someone typed.
+            source=amounts.FIXED if schedule.payment_amount is None else amounts.MINIMUM_TYPED,
+        )
     basis = core_forecasting.EstimateBasis(schedule.estimate_basis or "rolling_avg_3")
-    actuals = tuple(_matched_actuals(session, schedule))
+    if basis is core_forecasting.EstimateBasis.TYPED:
+        return ScheduleEstimate(amount=fallback, basis=basis.value, source=amounts.TYPED)
+    if basis is core_forecasting.EstimateBasis.NONE:
+        return ScheduleEstimate(amount=Decimal(0), basis=basis.value, source=amounts.NO_ESTIMATE)
     if (
         basis is core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE
         and schedule.counterparty_account_id is not None
@@ -1587,12 +1950,65 @@ def legacy_estimate(session: Session, schedule: Schedule) -> ScheduleEstimate:
             schedule.counterparty_account_id
         ].balance
         amount = core.quantize(owed) if owed < 0 else Decimal(0)
-        return ScheduleEstimate(amount=amount, basis=basis.value, actuals=actuals)
+        return ScheduleEstimate(
+            amount=amount,
+            basis=basis.value,
+            source=amounts.balance(abs(amount)),
+        )
+    settled = matched_actuals(session, schedule)
+    used = settled[: core_forecasting.payments_read(basis, schedule.estimate_window)]
+    if not used:
+        source = amounts.NO_HISTORY if schedule.amount is None else amounts.UNTIL_HISTORY
+    elif len(used) == 1:
+        source = amounts.last_payment(used[0][1], clock.ledger_today())
+    else:
+        source = amounts.average(len(used), "payment")
     return ScheduleEstimate(
-        amount=core_forecasting.estimate_amount(basis, list(actuals), fallback),
+        amount=core_forecasting.estimate_amount(
+            basis, [amount for amount, _ in settled], fallback, schedule.estimate_window
+        ),
         basis=basis.value,
-        actuals=actuals,
+        source=source,
     )
+
+
+def flat_figures(
+    session: Session, schedule: Schedule, slots: Sequence[date_type]
+) -> dict[date_type, core_cycles.SlotFigure]:
+    """Each slot's figure by the estimate basis alone (the schedule account's
+    leg): the payment made a year earlier when the basis asks for it, else
+    the one ``legacy_estimate``."""
+    flat = legacy_estimate(session, schedule)
+    out = {slot: core_cycles.SlotFigure(flat.amount, flat.basis, flat.source) for slot in slots}
+    if not slots or not cycles_service.sized_per_payment(schedule):
+        return out
+    actuals = matched_actuals(session, schedule)
+    for slot in slots:
+        before = core_forecasting.previous_due(schedule.rrule, dtstart=schedule.dtstart, day=slot)
+        after = next(
+            core_forecasting.occurrences_after(schedule.rrule, dtstart=schedule.dtstart, day=slot),
+            None,
+        )
+        if before is None and after is None:
+            continue
+        interval = (slot - before).days if before is not None else (after - slot).days  # type: ignore[operator]
+        found = core_forecasting.payment_last_year(slot, interval=interval, actuals=actuals)
+        if found is not None:
+            amount, day = found
+            out[slot] = core_cycles.SlotFigure(amount, flat.basis, amounts.payment_last_year(day))
+    return out
+
+
+def _one_figure_plan(
+    session: Session, schedule: Schedule, slots: Sequence[date_type]
+) -> cycles_service.SchedulePlan | None:
+    """A card payment's plan while ``plan_schedule`` has none (its card has no
+    closing day): one figure for every slot, so that one with nothing to size
+    it from plans no payment (``_plan_nothing``, #1930)."""
+    if cycles_service.paid_card(session, schedule) is None:
+        return None
+    figures = flat_figures(session, schedule, slots)
+    return cycles_service.SchedulePlan(schedule.id, 1, figures, statement_cycle=False)
 
 
 def instance_amount(session: Session, schedule: Schedule) -> Decimal:
@@ -1651,13 +2067,24 @@ def _void_and_release(
         balances.mark_dirty(session, tx.date)
 
 
+def planned_payments(
+    session: Session, schedule: Schedule, *, lock: bool = False
+) -> tuple[list[Transaction], list[Transaction]]:
+    """The schedule's planned payments: those that go when it does, and those
+    a person set the amount or the date of, which are theirs and stay."""
+    going: list[Transaction] = []
+    staying: list[Transaction] = []
+    for tx in _live_instances(session, schedule, lock=lock):
+        own = tx.schedule_pinned_at is not None or occurrences.protected(session, tx)
+        (staying if own else going).append(tx)
+    return going, staying
+
+
 def _release_live_instances(
     session: Session, schedule: Schedule, *, actor_token_id: uuid.UUID | None, reason: str
 ) -> int:
     released = 0
-    for tx in _live_instances(session, schedule, lock=True):
-        if tx.schedule_pinned_at is not None or occurrences.protected(session, tx):
-            continue  # the user's row, not the rule's
+    for tx in planned_payments(session, schedule, lock=True)[0]:
         _void_and_release(session, tx, actor_token_id=actor_token_id, reason=reason)
         released += 1
     return released
@@ -1731,6 +2158,9 @@ def _refresh_estimates(
     A cycle-sized schedule (#674) refreshes each instance to its own slot's
     plan (``_refresh_cycle``)."""
     plan = cycles_service.plan_schedule(session, schedule)
+    if plan is None and amount == 0:
+        slots = [tx.occurrence_date for tx in _live_instances(session, schedule)]
+        plan = _one_figure_plan(session, schedule, [s for s in slots if s is not None])
     if plan is not None:
         return _refresh_cycle(session, schedule, plan, actor_token_id=actor_token_id)
     if schedule.amount_type != "estimated" or amount == 0:
@@ -1774,8 +2204,40 @@ def _untouched(session: Session, tx: Transaction) -> bool:
     )
 
 
+def written_on(session: Session, schedule: Schedule, tx: Transaction) -> bool:
+    """Whether anything on a planned instance came from a person, their agent
+    or the bank: an amount, date, account or category, a statement, evidence,
+    a proposed match, a label, memo or tag, a note or a reminder."""
+    return not (
+        _untouched(session, tx)
+        and _labels_from_rule(session, schedule, tx)
+        and tx.change_note is None
+        and tx.remind_on is None
+        and _has_rule_shape(tx, schedule)
+    )
+
+
+def _remove_planned(
+    session: Session,
+    schedule: Schedule,
+    tx: Transaction,
+    *,
+    actor_token_id: uuid.UUID | None,
+    reason: str,
+) -> bool:
+    """The one way Purser removes a planned payment on its own (refresh,
+    automatic entry, a shorter window), and its one rule: a payment that was
+    ``written_on`` is never removed (#1927). Otherwise its slot is released,
+    so it returns when the schedule plans it again. Returns whether it went."""
+    if written_on(session, schedule, tx):
+        return False
+    _void_and_release(session, tx, actor_token_id=actor_token_id, reason=reason)
+    return True
+
+
 def _labels_from_rule(session: Session, schedule: Schedule, tx: Transaction) -> bool:
-    """Whether the instance's description, payee and memo are the rule's."""
+    """Whether the instance's description, payee, memo and tags are the
+    rule's: a tag someone added or took off is theirs."""
     payee = _rule_payee_name(session, schedule)
     own = tx.payee.name if tx.payee is not None else None
     return (
@@ -1784,10 +2246,37 @@ def _labels_from_rule(session: Session, schedule: Schedule, tx: Transaction) -> 
         == (core.normalize_payee(payee) if payee else None)
         and memos.effective(session, tx)
         == ((schedule.memo or "").strip()[: memos.MAX_LENGTH] or None)
+        and tags.tags_for(session, [tx]).of(tx) == tags.ordered(schedule.tags)
     )
 
 
-def _drop_unowed(
+def _plans_nothing(
+    session: Session, schedule: Schedule, plan: cycles_service.SchedulePlan, tx: Transaction
+) -> bool:
+    """Whether the schedule plans no payment in this instance's slot: it has
+    nothing to size it from, or it plans only what is owed (``cycle_to_date``,
+    or no later estimate) and nothing is (#1675). A zero of any other kind
+    leaves the instance as it is, and so does a statement already paid once
+    the instance's date is within ``match_days``: the card's side of this
+    very payment may have posted before the paying account's side."""
+    slot = tx.occurrence_date
+    if slot is None or plan.amount(slot) != 0:
+        return False
+    if plan.figures[slot].source == amounts.NO_HISTORY:
+        return True
+    if (
+        schedule.payment_amount != core_cycles.PAYMENT_CYCLE_TO_DATE
+        and schedule.later_estimate != core_cycles.LATER_NONE
+    ):
+        return False
+    if not plan.paid(slot):
+        return True
+    window = schedule_timing.window_for(session, tx, schedule)
+    days = window.early_days if window is not None else schedule.match_days
+    return tx.date - timedelta(days=days) > clock.ledger_today()
+
+
+def _plan_nothing(
     session: Session,
     schedule: Schedule,
     plan: cycles_service.SchedulePlan,
@@ -1795,38 +2284,50 @@ def _drop_unowed(
     *,
     actor_token_id: uuid.UUID | None,
 ) -> bool:
-    """A schedule that plans only what is owed (``cycle_to_date``, or no
-    later estimate) keeps no payment of zero (#1675): its slot is released,
-    so it returns when something is owed. A label or memo does not keep it: it
-    would be entered as money nobody owes. A statement already paid keeps its
-    instance once its date is within ``match_days``: the card's side of this
-    very payment may have posted before the paying account's side."""
-    slot = tx.occurrence_date
+    """When the schedule ``_plans_nothing`` for this instance, remove it, or
+    when it was ``written_on`` keep it with no amount: its legs go to zero,
+    and its source says why, until the schedule has a figure or a person
+    types one. An amount a person set or a proposed match holds stays.
+    Returns whether no amount is left to pay."""
+    if not _plans_nothing(session, schedule, plan, tx):
+        return False
+    if _remove_planned(session, schedule, tx, actor_token_id=actor_token_id, reason="nothing_owed"):
+        return True
+    leg = next((p for p in tx.postings if p.account_id == schedule.account_id), None)
+    old = Decimal(leg.amount) if leg is not None else Decimal(0)
+    if not old:
+        return True
+    row = occurrences.ensure(session, tx)
     if (
-        slot is None
-        or plan.amount(slot) != 0
-        or (
-            schedule.payment_amount != core_cycles.PAYMENT_CYCLE_TO_DATE
-            and schedule.later_estimate != core_cycles.LATER_NONE
-        )
-        or (
-            plan.paid(slot)
-            and tx.date - timedelta(days=schedule.match_days) <= clock.ledger_today()
-        )
-        or not _untouched(session, tx)
+        tx.schedule_pinned_at is not None
+        or occurrences.held(row, "amount", old)
+        or due_entries.live_match(session, tx) is not None
     ):
         return False
-    _void_and_release(session, tx, actor_token_id=actor_token_id, reason="nothing_owed")
+    _set_instance_amount(session, tx, Decimal(0), schedule.account_id)
+    row.amount_overridden = False
+    session.flush()
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="schedule.refresh",
+        entity_type="schedule",
+        entity_id=schedule.id,
+        after={"instances": [{"transaction_id": str(tx.id), "from": str(old), "to": "0"}]},
+    )
     return True
 
 
-def drop_unowed_entry(session: Session, schedule: Schedule, tx: Transaction) -> bool:
-    """Before a due payment is entered on its own: drop it instead when
-    nothing is owed (``_drop_unowed``)."""
+def leave_unentered(session: Session, schedule: Schedule, tx: Transaction) -> bool:
+    """Before a due payment is entered on its own: whether there is nothing to
+    enter, so that it goes or stays planned (``_plan_nothing``)."""
     if schedule.payment_amount is None or tx.occurrence_date is None:
         return False
-    plan = cycles_service.plan_schedule(session, schedule, extra_slots=(tx.occurrence_date,))
-    return plan is not None and _drop_unowed(session, schedule, plan, tx, actor_token_id=None)
+    slots = (tx.occurrence_date,)
+    plan = cycles_service.plan_schedule(session, schedule, extra_slots=slots) or _one_figure_plan(
+        session, schedule, slots
+    )
+    return plan is not None and _plan_nothing(session, schedule, plan, tx, actor_token_id=None)
 
 
 def _refresh_cycle(
@@ -1843,23 +2344,20 @@ def _refresh_cycle(
     little with each charge does not write an audit row every night. An
     amount that is what is owed so far moves exactly. A slot the plan now
     sizes at zero keeps its instance (the user skips it), unless the schedule
-    plans only what is owed (``_drop_unowed``)."""
+    plans nothing for it (``_plan_nothing``)."""
     moved: list[dict[str, str]] = []
     for tx in _live_instances(session, schedule, lock=True):
         if tx.schedule_pinned_at is not None or tx.occurrence_date is None:
             continue
         new = plan.amount(tx.occurrence_date)
         if not new:
-            _drop_unowed(session, schedule, plan, tx, actor_token_id=actor_token_id)
+            _plan_nothing(session, schedule, plan, tx, actor_token_id=actor_token_id)
             continue
         leg = next((p for p in tx.postings if p.account_id == schedule.account_id), None)
         if leg is None:
             continue
         old = Decimal(leg.amount)
-        exact = plan.basis(tx.occurrence_date) in (
-            core_cycles.BASIS_STATEMENT_CLOSE,
-            core_cycles.BASIS_CYCLE_TO_DATE,
-        )
+        exact = plan.exact(tx.occurrence_date)
         if not cycles_service.should_refresh(old, new, closed=exact):
             continue
         row = occurrences.ensure(session, tx)
@@ -1883,7 +2381,7 @@ def _refresh_cycle(
             action="schedule.refresh",
             entity_type="schedule",
             entity_id=schedule.id,
-            after={"statement_cycle": True, "instances": moved},
+            after={"statement_cycle": plan.statement_cycle, "instances": moved},
         )
     return len(moved)
 
@@ -1900,6 +2398,21 @@ def refresh_next_due(session: Session, schedule: Schedule) -> date_type | None:
     live = _live_instances(session, schedule)
     if live:
         schedule.next_due = live[0].date
+    elif schedule.timing_varies:
+        calendar = schedule_timing.calendar_for(session, schedule)
+        today = clock.ledger_today()
+        # Skips still own their nominal slot, even outside the timeline's read range.
+        taken = set(
+            session.scalars(
+                select(Transaction.occurrence_date).where(
+                    Transaction.schedule_id == schedule.id,
+                    Transaction.occurrence_date >= calendar.first_possible_slot(today),
+                )
+            )
+        )
+        schedule.next_due = calendar.next_free(today, taken=taken)
+        if schedule.next_due is None:
+            _finish(session, schedule)
     else:
         today = clock.ledger_today()
         if not _has_occurrence_to_come(session, schedule, today):
@@ -1966,6 +2479,9 @@ def _finish(session: Session, schedule: Schedule) -> None:
     schedule.ended_at = datetime.now(UTC)
     schedule.next_due = None
     session.flush()
+    from purser import schedule_changes
+
+    schedule_changes.withdraw_changed(session, schedule, actor=None)
     audit.record(
         session,
         actor_token_id=None,
@@ -1977,17 +2493,85 @@ def _finish(session: Session, schedule: Schedule) -> None:
     )
 
 
-def touch_instance(session: Session, tx: Transaction, *, pin: bool) -> None:
+def _move_planned_dates(
+    session: Session, schedule: Schedule, calendar: schedule_timing.Timeline | None
+) -> None:
+    """Re-date only planned ledger rows while holding the schedule's write locks."""
+    moved: list[dict[str, str]] = []
+    today = clock.ledger_today()
+    for tx in _live_instances(session, schedule, lock=True):
+        slot = tx.occurrence_date
+        if slot is None or not due_entries.is_plan(tx):
+            continue
+        if calendar is None:
+            evidence = session.get(InstanceCertainty, tx.id)
+            date_pin = evidence is not None and (
+                schedule_timing.date_pin(
+                    due=tx.date,
+                    pinned=tx.schedule_pinned_at,
+                    value=evidence.date_value,
+                    set_at=evidence.date_set_at,
+                    note=evidence.date_note,
+                )
+                or (
+                    evidence.date_value == tx.date
+                    and (
+                        evidence.date_state == "confirmed"
+                        or schedule_timing.certainty_date_chosen(
+                            tx.date, evidence.date_set_at, evidence.history
+                        )
+                    )
+                )
+            )
+            due = tx.date if date_pin or slot < today <= tx.date else slot
+        else:
+            due = calendar.due(slot)
+        if due != tx.date:
+            occurrences.ensure(session, tx)
+            moved.append({"transaction_id": str(tx.id), "from": str(tx.date), "to": str(due)})
+            tx.date = due
+    if moved:
+        session.flush()
+        audit.record(
+            session,
+            actor_token_id=None,
+            action="schedule.timing_dates",
+            entity_type="schedule",
+            entity_id=schedule.id,
+            after={"instances": moved},
+        )
+
+
+def touch_instance(session: Session, tx: Transaction, *, pin: bool, payment: bool = False) -> None:
     """Hook for the ledger/matching write paths (#231): a token-bearing edit
     pins the instance; every instance change re-derives the schedule's
     ``next_due`` so the cache never drifts from the rows."""
-    if tx.schedule_id is None or tx.entry_terms is not None:
+    if tx.schedule_id is None:
         return
     if pin and due_entries.is_plan(tx):
         tx.schedule_pinned_at = datetime.now(UTC)
     schedule = session.get(Schedule, tx.schedule_id)
-    if schedule is not None:
+    if (
+        not reflow_timing(session, tx, payment=payment)
+        and schedule is not None
+        and tx.entry_terms is None
+    ):
         refresh_next_due(session, schedule)
+
+
+def reflow_timing(session: Session, tx: Transaction, *, payment: bool = False) -> bool:
+    """An occurrence or its receipt changed the future dates."""
+    schedule = session.get(Schedule, tx.schedule_id) if tx.schedule_id is not None else None
+    if schedule is None or not schedule.timing_varies or schedule.status != "active":
+        return False
+    schedule_timing.invalidate(session, schedule.id)
+    materialize_schedule(
+        session,
+        schedule,
+        enter_due=False,
+        payment_slot=tx.occurrence_date if payment else None,
+    )
+    return True
 
 
 def _has_rule_shape(tx: Transaction, schedule: Schedule) -> bool:
@@ -2014,6 +2598,7 @@ def _instance_audit_shape(tx: Transaction) -> dict[str, Any]:
         "description": tx.description,
         "payee": tx.payee.name if tx.payee else None,
         "pinned": tx.schedule_pinned_at is not None,
+        "change_note": tx.change_note,
         "postings": [
             {"account_id": str(p.account_id), "amount": str(p.amount)} for p in tx.postings
         ],
@@ -2056,6 +2641,7 @@ def reset_instance(session: Session, *, tx_id: uuid.UUID, token: ApiToken) -> Tr
     in_rule = tx.occurrence_date is not None and tx.occurrence_date in _rule_slots(schedule)
     reshaped = not _has_rule_shape(tx, schedule)
     tx.schedule_pinned_at = None
+    tx.change_note = None
     # A recorded statement is an override too (decision 80): handing the
     # instance back to the rule drops it, or the estimate would be reported
     # as a statement the amount no longer is.
@@ -2098,11 +2684,35 @@ def reset_instance(session: Session, *, tx_id: uuid.UUID, token: ApiToken) -> Tr
     return tx
 
 
+def _bank_rows(session: Session, matched: Collection[Transaction]) -> dict[uuid.UUID, Transaction]:
+    """The bank transaction, as it is now, of each of these matched payments."""
+    from purser import lineage
+
+    posted = {
+        expected: bank
+        for expected, bank in session.execute(
+            select(Match.expected_id, Match.posted_id).where(
+                Match.expected_id.in_([tx.id for tx in matched]), Match.state == "confirmed"
+            )
+        )
+    }
+    heads = lineage.current_rows(session, posted.values())
+    rows = {
+        row.id: row
+        for row in session.scalars(
+            select(Transaction).where(Transaction.id.in_(set(heads.values())))
+        )
+    }
+    return {expected: rows[heads[bank]] for expected, bank in posted.items()}
+
+
 def list_instances(
     session: Session, schedule: Schedule, *, matched: bool = False
 ) -> list[dict[str, Any]]:
     """Live instances for the detail surfaces, oldest first, each with the
     basis of its amount and any recorded card statement (decision 80)."""
+    from purser import schedule_amounts
+
     live = (
         list(
             session.scalars(
@@ -2117,17 +2727,21 @@ def list_instances(
         else _live_instances(session, schedule, include_entered=True)
     )
     statements = statements_for(session, live)
-    plan = None if matched else cycles_service.plan_schedule(session, schedule)
+    figures = schedule_amounts.figures(session, live, {schedule.id: schedule})
+    # A matched payment is its bank transaction, whose tags may have changed.
+    bank = _bank_rows(session, live) if matched else {}
+    tagged = tags.tags_for(session, [bank.get(tx.id, tx) for tx in live])
+    calendar = (
+        schedule_timing.load(session, [schedule])[schedule.id] if schedule.timing_varies else None
+    )
+    today = clock.ledger_today()
     out: list[dict[str, Any]] = []
     for tx in live:
+        window = schedule_timing.window_for(session, tx, schedule, timeline=calendar)
         leg = next((p for p in tx.postings if p.account_id == schedule.account_id), None)
         statement = statements.get(tx.id)
-        detail = occurrences.describe(session, tx)
-        plan_basis = (
-            plan.basis(tx.occurrence_date)
-            if plan is not None and tx.occurrence_date is not None
-            else None
-        )
+        figure = figures.get(tx.id)
+        detail = occurrences.describe(session, tx, figures=figures)
         out.append(
             {
                 "transaction_id": tx.id,
@@ -2137,9 +2751,15 @@ def list_instances(
                 "amount": Decimal(leg.amount) if leg is not None else None,
                 "certainty": detail,
                 "pinned": tx.schedule_pinned_at is not None,
-                "overdue": tx.date < clock.ledger_today(),
+                "change_note": tx.change_note,
+                "tags": tagged.of(bank.get(tx.id, tx)),
+                "overdue": hand_entries.is_late(tx, today, window=window),
                 "basis": instance_basis(
-                    schedule, tx, statement, detail=detail, plan_basis=plan_basis
+                    schedule,
+                    tx,
+                    statement,
+                    detail=detail,
+                    plan_basis=figure.basis if figure is not None else None,
                 ),
                 "statement_balance": (
                     Decimal(statement.statement_balance) if statement is not None else None
@@ -2165,7 +2785,7 @@ def statements_for(
     session: Session, rows: Sequence[Transaction]
 ) -> dict[uuid.UUID, InstanceStatement]:
     """The recorded statements of these occurrences, by transaction id."""
-    held_by = {tx.id: occurrences.evidence_id(session, tx) for tx in rows}
+    held_by = occurrences.evidence_ids(session, rows)
     if not held_by:
         return {}
     found = {
@@ -2230,8 +2850,8 @@ def instance_basis(
 def statement_payment(schedule: Schedule | None, statement: InstanceStatement) -> Decimal:
     """What a recorded statement makes the payment (owed, positive; #674):
     its minimum due when the schedule pays the minimum and the statement
-    says it, at most the schedule's amount when it pays a fixed sum, else
-    the statement balance (decision 80)."""
+    says it, at most the schedule's amount when that is fixed, else the
+    statement balance (decision 80)."""
     balance = Decimal(statement.statement_balance)
     payment = schedule.payment_amount if schedule is not None else None
     if (
@@ -2240,7 +2860,8 @@ def statement_payment(schedule: Schedule | None, statement: InstanceStatement) -
         and Decimal(statement.minimum_due) > 0
     ):
         return Decimal(statement.minimum_due)
-    if payment == core_cycles.PAYMENT_FIXED and schedule is not None and schedule.amount:
+    if schedule is not None and payment is None and schedule.amount_type == "fixed":
+        assert schedule.amount is not None
         return min(balance, abs(Decimal(schedule.amount)))
     return balance
 
@@ -2272,9 +2893,17 @@ class RecordedStatement:
 
 
 def _card_leg(tx: Transaction) -> Posting | None:
-    """The leg a card payment pays INTO: a credit card's, positive."""
+    """The leg a card payment pays INTO: a credit card's, positive, or zero
+    while the payment has no amount."""
+    from purser import transfers
+
     return next(
-        (p for p in tx.postings if p.account.type == "credit_card" and Decimal(p.amount) > 0),
+        (
+            p
+            for p in tx.postings
+            if p.account.type == "credit_card"
+            and (p.amount > 0 or (not p.amount and p is not transfers.outgoing_leg(tx)))
+        ),
         None,
     )
 
@@ -2301,7 +2930,7 @@ def _statement_figure(statement_balance: Decimal) -> Decimal:
 def _statement_instance(session: Session, *, card: Account, due_date: date_type) -> Transaction:
     """The live payment instance to ``card`` due nearest ``due_date``, within
     ``STATEMENT_DUE_WINDOW_DAYS``: an expected transfer of any schedule whose
-    card leg is positive. An equally near pair is refused, never guessed."""
+    card leg is positive, or has no amount yet. An equally near pair is refused, never guessed."""
     candidates = list(
         session.execute(
             select(Transaction)
@@ -2313,7 +2942,10 @@ def _statement_instance(session: Session, *, card: Account, due_date: date_type)
                 Transaction.superseded_by.is_(None),
                 Schedule.counterparty_account_id.is_not(None),
                 Posting.account_id == card.id,
-                Posting.amount > 0,
+                or_(
+                    Posting.amount > 0,
+                    and_(Posting.amount == 0, Schedule.counterparty_account_id == card.id),
+                ),
             )
             .order_by(Transaction.date, Transaction.id)
         )
@@ -2540,6 +3172,8 @@ def materialize_schedule(
     horizon_days: int | None = None,
     actor_token_id: uuid.UUID | None = None,
     enter_due: bool = True,
+    creating: bool = False,
+    payment_slot: date_type | None = None,
 ) -> int:
     """Create expected instances on the rolling horizon. Idempotent on
     (schedule, occurrence_date) across every status — a matched (voided)
@@ -2568,6 +3202,36 @@ def materialize_schedule(
         start=min(schedule.dtstart, today) if once else today,
         end=today + timedelta(days=horizon_days),
     )
+    calendar = schedule_timing.calendar_for(session, schedule) if schedule.timing_varies else None
+    if calendar is not None:
+        _move_planned_dates(session, schedule, calendar)
+        effective_start = today
+        if creating:
+            effective_start = max(
+                schedule.dtstart, today - timedelta(days=schedule_timing.MAX_DAYS)
+            )
+            if once:
+                effective_start = min(schedule.dtstart, today)
+        previous = None
+        if payment_slot is not None and payment_slot in (calendar.payments or {}):
+            anchors = dict(calendar.anchors)
+            anchors.pop(payment_slot, None)
+            previous = replace(calendar, anchors=anchors)
+            effective_start = today - timedelta(days=schedule_timing.MAX_DAYS)
+        dates = calendar.dates(effective_start, today + timedelta(days=horizon_days))
+        slots = [
+            (slot, due)
+            for slot, due in dates.items()
+            if due >= today
+            or (
+                creating
+                and slot == schedule.dtstart
+                and (once or calendar.for_date(due).through >= today)
+            )
+            or (previous is not None and previous.due(slot) >= today)
+        ]
+    else:
+        slots = [(due, due) for due in due_dates]
     payee_name = _rule_payee_name(session, schedule)
     plan = cycles_service.plan_schedule(session, schedule)
     flat_amount = _instance_amount(session, schedule) if plan is None else Decimal(0)
@@ -2577,15 +3241,15 @@ def materialize_schedule(
         for row in session.execute(
             select(Transaction.occurrence_date).where(
                 Transaction.schedule_id == schedule.id,
-                Transaction.occurrence_date.is_not(None),
+                Transaction.occurrence_date.in_([slot for slot, _ in slots]),
             )
         ).scalars()
     }
     created = 0
-    for due in due_dates:
-        if due in taken:
+    for slot, due in sorted(slots):
+        if slot in taken:
             continue
-        amount = slot_amount(session, schedule, due, plan) if plan is not None else flat_amount
+        amount = slot_amount(session, schedule, slot, plan) if plan is not None else flat_amount
         if amount == 0:
             continue  # estimated schedule with no history and no fallback yet
         if schedule.counterparty_account_id is not None:
@@ -2607,9 +3271,10 @@ def materialize_schedule(
                 origin=core.Origin.RULE,
                 token=None,
                 schedule_id=schedule.id,
-                occurrence_date=due,
+                occurrence_date=slot,
             )
             memos.from_schedule(session, created_tx, schedule.memo)
+            tags.from_schedule(session, created_tx, schedule)
             occurrences.ensure(session, created_tx)
             created += 1
             continue
@@ -2626,12 +3291,13 @@ def materialize_schedule(
             origin=core.Origin.RULE,
             token=None,
             schedule_id=schedule.id,
-            occurrence_date=due,
+            occurrence_date=slot,
         )
         memos.from_schedule(session, created_tx, schedule.memo)
+        tags.from_schedule(session, created_tx, schedule)
         occurrences.ensure(session, created_tx)
         created += 1
-    if enter_due and schedule.autopost_policy == "auto_post":
+    if enter_due and not schedule.timing_varies and schedule.autopost_policy == "auto_post":
         due_entries.promote_schedules(session, today=today, schedule_ids=[schedule.id])
     refresh_next_due(session, schedule)
     return created
@@ -2718,11 +3384,14 @@ def apply_window(session: Session, *, actor_token_id: uuid.UUID | None) -> dict[
             session, schedule, actor_token_id=actor_token_id, enter_due=False
         )
         for tx in _live_instances(session, schedule, lock=True):
-            if tx.occurrence_date is None or tx.occurrence_date <= end:
+            if (
+                tx.occurrence_date is None
+                or (tx.date if schedule.timing_varies else tx.occurrence_date) <= end
+            ):
                 continue
-            if _untouched(session, tx) and _labels_from_rule(session, schedule, tx):
-                _void_and_release(session, tx, actor_token_id=actor_token_id, reason="window")
-                released += 1
+            released += _remove_planned(
+                session, schedule, tx, actor_token_id=actor_token_id, reason="window"
+            )
     return {"instances_created": created, "instances_released": released}
 
 
@@ -2940,31 +3609,30 @@ def _draft_and_evidence(
     """The draft and evidence of one detected pattern, every figure read from
     the detector's per-day ``series`` (#1189). A fixed draft is the latest
     charge (the median of 120.00 and 126.00 was never charged); an estimated
-    one is what its basis gives on the day the schedule is created: with no
-    matched history yet, ``legacy_estimate`` falls back to the draft amount,
-    so a ``rolling_avg_3`` draft is the average of the last three
-    occurrences. A ``counterparty_balance`` draft keeps the median: the
-    card's reported balance, not the draft, sizes that schedule."""
+    one is the average of the last three occurrences, used until payments of
+    the schedule are matched. A payment to a credit card follows the card: its
+    statement when the card has a closing day, else its current balance, with
+    the typical payment until there are past ones."""
     from purser import suggestions as suggestions_service
 
     series = detected.series
-    amount_type = "fixed" if detected.price_changed else detected.amount_type
-    if amount_type == "estimated":
-        basis = (
-            core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE
-            if group.counterparty is not None and group.counterparty.type == "credit_card"
-            else core_forecasting.EstimateBasis.ROLLING_AVG_3
-        )
-        amount = (
-            detected.typical_amount
-            if basis is core_forecasting.EstimateBasis.COUNTERPARTY_BALANCE
-            else core_forecasting.estimate_amount(
-                basis, [o.amount for o in reversed(series)], detected.typical_amount
-            )
-        )
-        estimate_basis: str | None = basis.value
+    kind = amount_choice.kind_of(group.counterparty)
+    if detected.price_changed or detected.amount_type == "fixed":
+        choice, amount = amount_choice.Choice(amount_choice.FIXED), detected.latest_amount
+    elif group.counterparty is not None and kind == "card_payment":
+        choice = amount_choice.default(kind)
+        if group.counterparty.statement_close_day is None:
+            choice = replace(choice, amount_from=amount_choice.CURRENT_BALANCE)
+        amount = detected.typical_amount
     else:
-        amount, estimate_basis = detected.latest_amount, None
+        choice = amount_choice.Choice(
+            amount_choice.ESTIMATE, amount_choice.AVERAGE, core_forecasting.DEFAULT_ESTIMATE_WINDOW
+        )
+        amount = core_forecasting.estimate_amount(
+            core_forecasting.EstimateBasis.ROLLING_AVG_3,
+            [o.amount for o in reversed(series)],
+            detected.typical_amount,
+        )
     category = group.categories.most_common(1)[0][0] if group.categories else None
     draft = suggestions_service.ScheduleDraft(
         name=group.display_name,
@@ -2972,9 +3640,7 @@ def _draft_and_evidence(
         counterparty_account=group.counterparty.path if group.counterparty else None,
         rrule=detected.rrule,
         dtstart=detected.dtstart,
-        amount_type=amount_type,
-        amount=amount,
-        estimate_basis=estimate_basis,
+        **suggestions_service.draft_amount(choice, amount, kind),
         payee=group.payee.name if group.payee else None,
         category=category if group.counterparty is None else None,
     )
@@ -3151,48 +3817,6 @@ def detect_job() -> None:
 # ---------------------------------------------------------------------------
 
 
-# The bases whose amount the rule estimates from history (#247): only these
-# carry a range band. fixed, override and statement amounts are known.
-_ESTIMATED_BASES = frozenset(
-    [
-        *(b.value for b in core_forecasting.EstimateBasis),
-        core_cycles.BASIS_STATEMENT_AVERAGE,
-        core_cycles.BASIS_SAME_CYCLE_LAST_YEAR,
-    ]
-)
-
-
-def _cached_estimate(
-    session: Session, schedule: Schedule, cache: dict[uuid.UUID, ScheduleEstimate]
-) -> ScheduleEstimate:
-    if schedule.id not in cache:
-        cache[schedule.id] = schedule_estimate(session, schedule)
-    return cache[schedule.id]
-
-
-def _cached_plan(
-    session: Session,
-    schedule: Schedule,
-    cache: dict[uuid.UUID, "cycles_service.SchedulePlan | None"],
-) -> "cycles_service.SchedulePlan | None":
-    if schedule.id not in cache:
-        cache[schedule.id] = cycles_service.plan_schedule(session, schedule)
-    return cache[schedule.id]
-
-
-def _estimate_band(
-    estimate: ScheduleEstimate, amount: Decimal, *, counterparty_side: bool
-) -> tuple[Decimal, Decimal] | None:
-    """The band of an estimated occurrence (#247, decision 85): its settled
-    history plus ``amount`` (the schedule account's leg), seen from the
-    forecast account — the counterparty of a transfer receives the negation,
-    so its band is negated and its ends swapped."""
-    band = core_forecasting.estimate_range(estimate.actuals, amount)
-    if band is None or not counterparty_side:
-        return band
-    return -band[1], -band[0]
-
-
 def _line_schedules(account: Account) -> Any:
     """SQL: the schedules with a split line on ``account`` (decision 308)."""
     return select(ScheduleLine.schedule_id).where(ScheduleLine.account_id == account.id)
@@ -3208,6 +3832,7 @@ def _line_items(
     label: str | None = None,
     occurrence_date: date_type | None = None,
     payee: str | None = None,
+    late_after: date_type | None = None,
 ) -> list[core_forecasting.ExpectedItem]:
     """What a planned occurrence of ``schedule`` books on ``account``
     through its ``[Account]`` lines (decision 308): each line's amount
@@ -3217,13 +3842,14 @@ def _line_items(
         core_forecasting.ExpectedItem(
             date=on,
             amount=-core.quantize(line.amount),
-            label=label or schedule.name,
+            label=label or display_label(schedule),
             transaction_id=transaction_id,
             projected=projected,
             basis=core_forecasting.BASIS_FIXED,
             schedule_id=schedule.id,
             occurrence_date=occurrence_date,
             payee=payee,
+            late_after=late_after,
         )
         for line in schedule.lines
         if line.account_id == account.id and line.amount != 0
@@ -3236,16 +3862,15 @@ def _projected_items(
     *,
     start: date_type,
     end: date_type,
-    estimates: dict[uuid.UUID, ScheduleEstimate] | None = None,
-) -> tuple[list[core_forecasting.ExpectedItem], int]:
+) -> tuple[list[core_forecasting.ExpectedItem], int, dict[uuid.UUID, date_type]]:
     """Rule occurrences beyond what is materialized (#235): every active
     schedule touching the account (either side of a transfer), expanded on the
     fly for slots in [start, end] that hold no instance of ANY status — a
     matched or skipped slot stays silent, a released one comes back. Returns
-    the items and the count of active schedules touching the account. An
-    estimated schedule's occurrences carry its range band (#247);
-    ``estimates`` caches one estimate per schedule across the forecast."""
-    cache: dict[uuid.UUID, ScheduleEstimate] = {} if estimates is None else estimates
+    the items, the count of active schedules touching the account and the
+    last day each has such a slot, one without an amount included."""
+    from purser import schedule_amounts
+
     schedules = list(
         session.execute(
             select(Schedule).where(
@@ -3259,77 +3884,80 @@ def _projected_items(
         ).scalars()
     )
     items: list[core_forecasting.ExpectedItem] = []
+    last_slots: dict[uuid.UUID, date_type] = {}
+    calendars = schedule_timing.load(session, [s for s in schedules if s.timing_varies])
     for schedule in schedules:
         own_side = account.id in (schedule.account_id, schedule.counterparty_account_id)
-        taken = {
-            row
-            for row in session.execute(
-                select(Transaction.occurrence_date).where(
-                    Transaction.schedule_id == schedule.id,
-                    Transaction.occurrence_date.is_not(None),
-                )
-            ).scalars()
-        }
-        estimate = _cached_estimate(session, schedule, cache)
         plan = cycles_service.plan_schedule(session, schedule, through=end)
-        if plan is None and estimate.amount == 0:
-            continue
         # The forecast sees the schedule through THIS account's leg: the
         # counterparty of a transfer schedule receives what the payer sends.
         counterparty_side = schedule.counterparty_account_id == account.id
         # Slot evidence (#518) annotates certainty only; amount and basis stay the rule's.
         evidence = occurrences.live_slots(session, schedule.id)
-        for slot in core_forecasting.expand_rrule(
-            schedule.rrule, dtstart=schedule.dtstart, start=start, end=end
-        ):
-            if slot in taken:
+        calendar = calendars.get(schedule.id)
+        dates = (
+            calendar.dates(start, end)
+            if calendar is not None
+            else {
+                day: day
+                for day in core_forecasting.expand_rrule(
+                    schedule.rrule, dtstart=schedule.dtstart, start=start, end=end
+                )
+            }
+        )
+        taken = {
+            row
+            for row in session.execute(
+                select(Transaction.occurrence_date).where(
+                    Transaction.schedule_id == schedule.id,
+                    Transaction.occurrence_date.in_(dates),
+                )
+            ).scalars()
+        }
+        free = {slot: due for slot, due in dates.items() if slot not in taken}
+        figures = schedule_amounts.planned(session, schedule, free, plan=plan)
+        if plan is None and not any(f.amount for f in figures.values()):
+            continue
+        for slot, due in free.items():
+            last_slots[schedule.id] = max(due, last_slots.get(schedule.id, due))
+            figure = figures.get(slot)
+            if figure is None or figure.amount == 0:
                 continue
-            # A cycle-sized card payment sizes each slot on its own (#674).
-            rule_amount = (
-                slot_amount(session, schedule, slot, plan) if plan is not None else estimate.amount
-            )
-            if rule_amount == 0:
-                continue
+            rule_amount = figure.amount
             if not own_side:
                 items.extend(
                     _line_items(
                         schedule,
                         account,
-                        slot,
+                        due,
                         projected=True,
                         occurrence_date=slot,
-                        payee=schedule.payee.name if schedule.payee else None,
+                        payee=schedule.payee.label if schedule.payee else None,
                     )
                 )
                 continue
             amount = -rule_amount if counterparty_side else rule_amount
-            basis = instance_basis(
-                schedule, None, None, plan_basis=plan.basis(slot) if plan is not None else None
+            basis = instance_basis(schedule, None, None, plan_basis=figure.basis)
+            detail = occurrences.projected(
+                schedule, slot, rule_amount, evidence.get(slot), figure=figure, due=due
             )
-            band = (
-                _estimate_band(estimate, rule_amount, counterparty_side=counterparty_side)
-                if basis in _ESTIMATED_BASES
-                else None
-            )
-            detail = occurrences.projected(schedule, slot, rule_amount, evidence.get(slot))
             items.append(
                 core_forecasting.ExpectedItem(
-                    date=slot,
+                    date=due,
                     amount=amount,
-                    label=schedule.name,
+                    label=display_label(schedule),
                     projected=True,
                     certainty={
                         **occurrences.perspective(detail, reverse=counterparty_side),
                         "slot": occurrences.slot_ref(schedule, slot, None),
                     },
                     basis=basis,
-                    range=band,
                     schedule_id=schedule.id,
                     occurrence_date=slot,
-                    payee=schedule.payee.name if schedule.payee else None,
+                    payee=schedule.payee.label if schedule.payee else None,
                 )
             )
-    return items, len(schedules)
+    return items, len(schedules), last_slots
 
 
 FORECAST_MAX_DAYS = 365
@@ -3358,6 +3986,8 @@ class ForecastItems:
     schedules_active: int
     matches_pending: int
     matches_pending_net: Decimal
+    # The last day in the window each schedule has a slot with no instance.
+    last_slots: dict[uuid.UUID, date_type]
 
 
 def forecast_items(
@@ -3369,6 +3999,8 @@ def forecast_items(
     slots in [today, end] that hold no instance of any status (a matched or
     skipped slot stays silent). ``forecast_account`` folds these into the
     balance line; budgets sum them per category (#706)."""
+    from purser import schedule_amounts
+
     rows = list(
         session.execute(
             select(Transaction)
@@ -3406,11 +4038,10 @@ def forecast_items(
         if schedule_ids
         else {}
     )
+    calendars = schedule_timing.load(session, [s for s in owners.values() if s.timing_varies])
     statements = statements_for(session, rows)
-    # One estimate per schedule, shared with the projected occurrences (#247),
-    # and one statement-cycle plan per cycle-sized schedule (#674).
-    estimates: dict[uuid.UUID, ScheduleEstimate] = {}
-    plans: dict[uuid.UUID, cycles_service.SchedulePlan | None] = {}
+    # One read of each schedule's figures (#674, #1901).
+    figures = schedule_amounts.figures(session, rows, owners)
     items = []
     for tx in rows:
         leg = next((p for p in tx.postings if p.account_id == account.id), None)
@@ -3421,36 +4052,22 @@ def forecast_items(
             matches_pending_net += Decimal(leg.amount)
             continue
         owner = owners.get(tx.schedule_id) if tx.schedule_id and tx.entry_terms is None else None
-        detail = occurrences.describe(session, tx) if owner is not None else None
-        plan = _cached_plan(session, owner, plans) if owner is not None else None
+        window = schedule_timing.window_for(
+            session, tx, owner, timeline=calendars.get(owner.id) if owner is not None else None
+        )
+        detail = occurrences.describe(session, tx, figures=figures) if owner is not None else None
+        figure = figures.get(tx.id) if owner is not None else None
         basis = instance_basis(
             owner,
             tx,
             statements.get(tx.id),
             detail=detail,
-            plan_basis=(
-                plan.basis(tx.occurrence_date)
-                if plan is not None and tx.occurrence_date is not None
-                else None
-            ),
+            plan_basis=figure.basis if figure is not None else None,
         )
-        band = None
-        if (
-            owner is not None
-            and basis in _ESTIMATED_BASES
-            and detail is not None
-            and detail["amount_estimated"]
-        ):
-            own_leg = next((p for p in tx.postings if p.account_id == owner.account_id), None)
-            if own_leg is not None:
-                band = _estimate_band(
-                    _cached_estimate(session, owner, estimates),
-                    Decimal(own_leg.amount),
-                    counterparty_side=owner.account_id != account.id,
-                )
         items.append(
             core_forecasting.ExpectedItem(
                 date=tx.date,
+                late_after=window.through if window else None,
                 amount=Decimal(leg.amount),
                 label=tx.description or (tx.payee.name if tx.payee else "expected"),
                 transaction_id=tx.id,
@@ -3460,10 +4077,23 @@ def forecast_items(
                     else None
                 ),
                 basis=basis,
-                range=band,
                 schedule_id=tx.schedule_id,
                 occurrence_date=tx.occurrence_date,
-                payee=tx.payee.name if tx.payee else None,
+                payee=tx.payee.label if tx.payee else None,
+            )
+        )
+    # The debit is still to come, but the matched slot cannot be entered again.
+    for plan, debit in matching_service.outstanding_transfer_debits(
+        session, account_id=account.id, today=today, end=end
+    ):
+        items.append(
+            core_forecasting.ExpectedItem(
+                date=plan.date,
+                amount=debit,
+                label=plan.description or "Transfer",
+                basis="fixed",
+                schedule_id=plan.schedule_id,
+                occurrence_date=plan.occurrence_date,
             )
         )
     # A planned occurrence on another account books its [Account] lines
@@ -3480,28 +4110,35 @@ def forecast_items(
         )
         .order_by(Transaction.date, Transaction.id)
     ).scalars()
-    line_owners: dict[uuid.UUID, Schedule] = {}
+    line_owners: dict[uuid.UUID, Schedule] = dict(owners)
     for tx in planned:
         assert tx.schedule_id is not None
         if tx.schedule_id not in line_owners:
             line_owners[tx.schedule_id] = session.get_one(Schedule, tx.schedule_id)
+        line_owner = line_owners[tx.schedule_id]
+        if line_owner.timing_varies and line_owner.id not in calendars:
+            calendars.update(schedule_timing.load(session, [line_owner]))
+        window = schedule_timing.window_for(
+            session, tx, line_owner, timeline=calendars.get(line_owner.id)
+        )
         items.extend(
             _line_items(
                 line_owners[tx.schedule_id],
                 account,
                 tx.date,
                 projected=False,
+                late_after=window.through if window else None,
                 transaction_id=tx.id,
                 label=tx.description or (tx.payee.name if tx.payee else None),
                 occurrence_date=tx.occurrence_date,
-                payee=tx.payee.name if tx.payee else None,
+                payee=tx.payee.label if tx.payee else None,
             )
         )
     instances = len(items)
     # Honour the horizon (#235): slots past the window have no rows yet, so
     # the rules are expanded on the fly for them.
-    projected, schedules_active = _projected_items(
-        session, account, start=today, end=end, estimates=estimates
+    projected, schedules_active, last_slots = _projected_items(
+        session, account, start=today, end=end
     )
     items.extend(projected)
     return ForecastItems(
@@ -3511,7 +4148,102 @@ def forecast_items(
         schedules_active=schedules_active,
         matches_pending=matches_pending,
         matches_pending_net=matches_pending_net,
+        last_slots=last_slots,
     )
+
+
+@dataclass(frozen=True)
+class ScheduleEnding:
+    """A schedule whose last occurrence falls inside a forecast (#1903), or
+    those that share its name as one (#1924)."""
+
+    schedule_id: uuid.UUID
+    name: str
+    last_date: date_type
+
+
+def _schedules_ending(
+    session: Session, counted: ForecastItems, *, today: date_type, end: date_type
+) -> list[ScheduleEnding]:
+    """The active schedules among ``counted`` whose last occurrence lands in
+    [today, end], by that day then name (decision 505): the rule or timing
+    calendar has none after ``end``, and no planned one was moved past it. A
+    one-time schedule is not one that ends. ``name`` is what the chart's day
+    card calls the occurrence: its payee, else its label. Schedules that share
+    a name are one entry, the last to end, and the name says how many."""
+    last: dict[uuid.UUID, core_forecasting.ExpectedItem] = {}
+    for item in counted.items:
+        if item.schedule_id is None or item.date < today:
+            continue
+        kept = last.get(item.schedule_id)
+        if kept is None or item.date >= kept.date:
+            last[item.schedule_id] = item
+    if not last:
+        return []
+    schedules = [
+        s
+        for s in session.scalars(
+            select(Schedule).where(Schedule.id.in_(last), Schedule.status == "active")
+        )
+        if core_forecasting.rule_ends(s.rrule)
+    ]
+    # A slot holding an instance of any status is not to come (a skipped or
+    # settled one); an open one dated past the window is.
+    taken: dict[uuid.UUID, set[date_type | None]] = {s.id: set() for s in schedules}
+    goes_on: set[uuid.UUID] = set()
+    for sid, slot, on, status in session.execute(
+        select(
+            Transaction.schedule_id,
+            Transaction.occurrence_date,
+            Transaction.date,
+            Transaction.status,
+        ).where(
+            Transaction.schedule_id.in_(taken),
+            Transaction.superseded_by.is_(None),
+            or_(Transaction.occurrence_date >= today, Transaction.date > end),
+        )
+    ):
+        assert sid is not None
+        taken[sid].add(slot)
+        if status == "expected" and on > end:
+            goes_on.add(sid)
+    calendars = schedule_timing.load(session, [s for s in schedules if s.timing_varies])
+    ending: dict[str, list[ScheduleEnding]] = defaultdict(list)
+    for schedule in schedules:
+        calendar = calendars.get(schedule.id)
+        slots = taken[schedule.id]
+        if (
+            schedule.id in goes_on
+            or (
+                calendar is not None
+                and calendar.next_free(end + timedelta(days=1), taken=slots) is not None
+            )
+            or (
+                calendar is None
+                and any(
+                    slot not in slots
+                    for slot in core_forecasting.occurrences_after(
+                        schedule.rrule, dtstart=schedule.dtstart, day=end
+                    )
+                )
+            )
+        ):
+            continue
+        item = last[schedule.id]
+        name = item.payee or item.label
+        ending[name].append(
+            ScheduleEnding(
+                schedule_id=schedule.id,
+                name=name,
+                last_date=max(item.date, counted.last_slots.get(schedule.id, item.date)),
+            )
+        )
+    folded = []
+    for name, same in ending.items():
+        latest = max(same, key=lambda e: (e.last_date, e.schedule_id))
+        many = len(same) > 1
+        folded.append(replace(latest, name=f"{name} ({len(same)} schedules)") if many else latest)
+    return sorted(folded, key=lambda e: (e.last_date, e.name))
 
 
 def forecast_account(
@@ -3528,7 +4260,8 @@ def forecast_account(
     # pending row is not an `expected` row, so it never appears in the event
     # loop below; dropping it from the opening balance too would erase it
     # from the projection entirely.
-    balance = networth_service.reported_balances(session, [account.id])[account.id].balance
+    reported = networth_service.reported_balances(session, [account.id])[account.id]
+    balance = reported.balance
     from purser import matching
 
     pending_adjustments = [
@@ -3573,7 +4306,9 @@ def forecast_account(
         "account_id": account.id,
         "account_type": account.type,
         "forecast": result,
+        "holdings_value": reported.balance - reported.postings,
         "coverage": coverage,
+        "schedules_ending": _schedules_ending(session, counted, today=today, end=end),
     }
 
 

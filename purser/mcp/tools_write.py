@@ -1,6 +1,6 @@
 """Write tools: the agent acts with the user's authority (#436).
 
-Every tool here declares the ``write`` scope; a write is attributed in the
+Tools here declare the ``write`` or ``admin`` scope; a write is attributed in the
 audit log and reversible, and proposing instead is the caller's choice per
 call. Registered on import.
 """
@@ -10,12 +10,14 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date as date_type
 from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import memos, transaction_identity
+from purser import memos, transaction_identity, transfer_alerts
+from purser import tags as tag_service
 from purser.admin import security
 from purser.db import consistent_read
 from purser.mcp import asking
@@ -44,11 +46,15 @@ async def create_transaction(
     payee: str | None = None,
     status: str = "pending",
     memo: str | None = None,
+    tags: list[str] | None = None,
 ) -> dict[str, Any]:
     """Create a transaction in the flat form, with the requested status
     (pending = the bank has not posted it yet; posted is immutable after).
+    On a loan or property with a bank feed, posted is recorded as pending,
+    or expected if dated ahead.
     memo is the person's own note on the row (what the register shows under
-    the payee, at most 500 characters). A row's description is bank text, the
+    the payee, at most 500 characters). tags are names from list_tags; one
+    no tag has is refused with the nearest. A row's description is bank text, the
     text a bank or an import gave it: reads return it, nothing writes it by
     hand. When the row may be one side of a transfer,
     transfer_candidates lists the rows it may pair with, nearest first;
@@ -59,6 +65,7 @@ async def create_transaction(
         from purser.core import ledger as core
 
         principal = _principal()
+        chosen = tag_service.resolve(session, tags or [])
         tx = ledger_service.create_flat_transaction(
             session,
             account_ref=account,
@@ -70,6 +77,8 @@ async def create_transaction(
             token=(token := _token_row(session, principal)),
         )
         memos.set_memo(session, tx=tx, memo=memo, token_id=token.id)
+        if chosen:
+            tag_service.set_tags(session, tx=tx, tags=chosen, token_id=token.id)
         return {"id": str(tx.id), "status": tx.status, **_transfer_candidates(session, tx)}
 
     return await _run(op)
@@ -108,39 +117,49 @@ async def update_transaction(
     securities_trade: bool | None = None,
     memo: str | None = None,
 ) -> dict[str, Any]:
-    """Edit a transaction. pending/expected edit in place; posted becomes an
-    atomic reversal+replacement pair. Sending only the category the row
-    already has confirms it as the person's choice and rewrites nothing.
-    memo is the person's own note ("" clears it): a memo alone is an
-    annotation and writes no correction (set_memo does the same). The
-    description is bank text (the bank's or the import's words for the row)
-    and is not edited.
+    """Edit a transaction; only the fields sent change. pending/expected edit in
+    place; posted becomes an atomic reversal+replacement pair. Sending only the
+    category the row already has confirms it as the person's choice and rewrites
+    nothing. memo is the person's own note ("" clears it); the bank's
+    description is not edited.
 
     Transfers ride the category field: category='[account path]' converts the
-    row into a transfer to that account (absorbing or confirming it with the
-    bank transaction on the other side when one exists). To turn a transfer
-    back into a categorized row, send a plain category plus account='the side
-    that keeps the row'. Conversions must be the only change in the call.
-    An amount on an expected/pending transfer is the leg of account (a
-    schedule instance defaults to its schedule's account), keeps that leg's
-    sign and moves both legs; a posted or bank-linked transfer is refused,
-    and the error says how to correct it. On a schedule instance an amount,
-    date or category edit pins it (the rule stops re-estimating it; undo
-    with reset_instance); a payee edit is a label and does
-    not.
+    row into a transfer to that account (joining the bank transaction on the
+    other side when one exists). To turn a transfer back into a categorized row,
+    send a plain category plus account='the side that keeps the row'. A
+    conversion must be the only change in the call.
 
-    securities_trade=true (in place of category) marks a row on a brokerage
-    account whose holdings come from the feed as a securities trade — a buy
-    or sell ("YOU BOUGHT", "Buy", "Reinvestment"…), never spending or
-    income; the shares are already in the feed's holdings. Purser never
-    guesses which rows are trades. The result's suggestion_id is the rule
-    the mark proposes in the inbox (rows like this one, on this account).
-    To change a marked row back, send the category it should have. Refused
-    on other accounts, transfers, splits, expected rows, and the cash of a
-    trade recorded with record_sale (reverse that trade instead).
+    On a schedule's payment an amount or category edit pins it: the rule stops
+    re-estimating it (reset_instance undoes that). An amount on an
+    expected/pending transfer moves both legs and keeps the sign of account's
+    leg; a posted or bank-linked one is refused.
 
-    As with create_transaction, transfer_candidates lists the rows the
-    edited row may pair with as a transfer."""
+    securities_trade=true (in place of category) marks a row on a bank-fed
+    brokerage account as a buy or sell, never spending or income. Many rows at
+    once: categorize_transactions. Lines of a split: split_transaction. A row
+    that should not count: void_transaction.
+
+    Details:
+
+    A memo alone is an annotation and writes no correction (set_memo does the
+    same). The description is the bank's or the import's words for the row.
+
+    account on a transfer's amount defaults, for a schedule instance, to its
+    schedule's account; the error on a posted or bank-linked transfer says how
+    to correct it. A payee edit on a schedule instance is a label and does not
+    pin it.
+
+    A securities trade is a row such as "YOU BOUGHT", "Buy" or "Reinvestment" on
+    an account whose holdings come from the feed; the shares are already in the
+    feed's holdings. Purser never guesses which rows are trades. The result's
+    suggestion_id is the rule the mark proposes in the inbox (rows like this
+    one, on this account). To change a marked row back, send the category it
+    should have. Refused on other accounts, transfers, splits, expected rows,
+    and the cash of a trade recorded with record_sale (reverse that trade
+    instead).
+
+    As with create_transaction, transfer_candidates lists the rows the edited
+    row may pair with as a transfer."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -212,7 +231,12 @@ async def set_memo(transaction_id: str, memo: str | None = None) -> dict[str, An
     return await _run(op)
 
 
-@audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
+@audited_tool(
+    kind="write",
+    entity="transaction",
+    scope="write",
+    emits=Emits(amount=("transfer_clearing.sides[].amount",)),
+)
 async def mark_cleared(
     transaction_id: str,
     cleared: bool = True,
@@ -223,8 +247,9 @@ async def mark_cleared(
     a manual transaction, a transfer's side or a split's account line whose
     bank transaction has not come, a transaction rebuilt from a statement. The
     register shows a check dated the day it was marked. The mark changes what
-    is cleared and nothing else: the row still waits for its bank transaction, is late
-    without one, and once the two match the money counts once. On an account
+    is cleared: the side leaves the transfer clearing label and is still
+    eligible to match its bank transaction. A recorded waiting transfer side
+    on an investment account can also be marked. On an account
     with no bank feed (checking, savings, cash, credit card) a transaction is
     not cleared until it is marked. account names
     the side; omitted, it is the side the register row shows across accounts
@@ -237,7 +262,7 @@ async def mark_cleared(
     statement covered, or the ones it is given."""
 
     def op(session: Session) -> dict[str, Any]:
-        from purser import clearing, clock
+        from purser import clearing, clock, transfer_clearing
         from purser import ledger as ledger_service
 
         token = _token_row(session, _principal())
@@ -255,12 +280,22 @@ async def mark_cleared(
         row = ledger_service.get_transaction(session, exact)
         side = clearing.classify(session, [row], today).get((row.id, account_id))
         mark = side.mark if side is not None else None
+        transfer_state = (
+            transfer_clearing.read(session, [row], today).get(row.id)
+            if security.can_read(token.scopes)
+            else None
+        )
         return {
             "id": str(row.stable_id),
             "account_id": str(account_id),
             "clearing_status": mark.status if mark else None,
             "clearing_date": mark.date.isoformat() if mark else None,
             **({"clearing_marked": True} if mark and mark.marked else {}),
+            **(
+                {"transfer_clearing": transfer_state.model_dump(mode="json")}
+                if transfer_state
+                else {}
+            ),
         }
 
     return await _run(op)
@@ -273,28 +308,36 @@ async def void_transaction(
     restore: bool = False,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Void a row that should not count, or restore one (write scope).
+    """Void a row that should not count, or restore one (write scope). For a bank
+    transaction the bank delivered twice (void one copy), or one it lists only
+    for information and is already counted in another row (e.g. interest
+    itemized beside a loan payment that includes it).
 
-    For a bank transaction the bank delivered twice (void one copy), or one it lists
-    only for information and is already counted in another row (e.g. interest
-    itemized beside a loan payment that includes it). A posted row is
-    corrected to zero: it stays in the ledger as history and a sync never
-    brings it back. note is optional and shown on the voided row and in its
-    history. An expected entry, or a pending manual transaction still waiting
-    for its bank transaction, is skipped and takes no note (prefer skip_instance for
-    a schedule).
+    Void only a row that should not exist at all. A row in the wrong category is
+    recategorized (update_transaction); never void a row to hide a balance gap:
+    reconcile_account records that. To skip a scheduled payment, prefer
+    skip_instance.
 
-    Void only a row that should not exist at all. A row in the wrong category
-    is recategorized (update_transaction); never void a row to hide a balance
-    gap — reconcile_account records that. Refused, with what to do instead,
-    on transfers with bank transactions behind them (unlink_transfer first), splits,
-    trade cash, Purser's own entries, corrected rows and rows a match holds;
-    a posted transfer that was entered by hand or by a schedule, with no bank
-    transaction behind it, can be voided. A reconciliation's adjustment is voided like any
-    row: that is how a reconciliation is undone (reconciling the date again
-    then posts the difference that remains). restore=true undoes a void
-    (pass the void's zero row or the row it took out). dry_run=true checks
-    and answers without writing."""
+    A posted row is corrected to zero: it stays in the ledger as history and a
+    sync never brings it back. restore=true undoes a void (pass the void's zero
+    row or the row it took out). dry_run=true checks and answers without
+    writing. note is optional and shown on the voided row.
+
+    Refused, with what to do instead, on transfers with bank transactions behind
+    them, splits, trade cash, Purser's own entries, corrected rows and rows a
+    match holds. A reconciliation's adjustment is voided like any row: that is
+    how a reconciliation is undone.
+
+    Details:
+
+    note also shows in the row's history. An expected entry, or a pending manual
+    transaction still waiting for its bank transaction, is skipped and takes no
+    note.
+
+    A transfer with bank transactions behind it is unlinked first, in the app. A
+    posted transfer that was entered by hand or by a schedule, with no bank
+    transaction behind it, can be voided. After an adjustment is voided,
+    reconciling the date again posts the difference that remains."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import voids
@@ -365,6 +408,35 @@ def _decimal_arg(value: str | None, name: str) -> Decimal | None:
         raise LedgerError(f"{name} must be a decimal string, e.g. 25.00") from exc
 
 
+def _amount_choice_arg(
+    amount: str | None,
+    amount_from: str | None,
+    estimate_from: str | None,
+    estimate_count: int | None,
+    lines: list[Any] | None = None,
+    *,
+    new: bool = False,
+) -> Any:
+    """A schedule's amount as the call chooses it; None when it says nothing
+    about it. ``amount=""`` clears the amount, and split lines without one
+    give a fixed amount their total."""
+    from purser import amount_choice, schedule_lines
+
+    value = _decimal_arg(amount or None, "amount")
+    if amount_from in (None, amount_choice.FIXED) and estimate_from is None and amount is None:
+        value = schedule_lines.amount_for(lines, "fixed", value)
+    said = (amount, amount_from, estimate_from, estimate_count, value)
+    if not new and all(v is None for v in said):
+        return None
+    return amount_choice.Request(
+        amount_from=amount_from,
+        estimate_from=estimate_from,
+        estimate_count=estimate_count,
+        amount=value,
+        amount_set=new or amount is not None or value is not None,
+    )
+
+
 def _bank_texts_arg(texts: list[dict[str, Any]] | None) -> list[Any] | None:
     """A schedule's bank texts, ``{text, anywhere?}`` each."""
     from purser.core.matching import BankText
@@ -400,7 +472,7 @@ def _split_lines_arg(
     for i, line in enumerate(lines):
         if not isinstance(line, dict) or "category" not in line or "amount" not in line:
             raise LedgerError(f"line {i + 1}: give category and amount")
-        allowed = {"category", "amount", "memo", "backing_ids", "takes_difference"}
+        allowed = {"category", "amount", "memo", "backing_ids", "takes_difference", "tags"}
         if schedule:
             allowed.add("from_loan_terms")
         unknown = set(line) - allowed
@@ -417,6 +489,11 @@ def _split_lines_arg(
             )
         if line.get("memo") is not None and not isinstance(line["memo"], str):
             raise LedgerError(f"line {i + 1}: memo is text")
+        wanted = line.get("tags")
+        if wanted is not None and not (
+            isinstance(wanted, list) and all(isinstance(ref, str) for ref in wanted)
+        ):
+            raise LedgerError(f"line {i + 1}: tags is a list of tag names")
         try:
             amount = Decimal(str(line["amount"]))
             backing = tuple(uuid.UUID(str(row)) for row in raw_backing)
@@ -434,22 +511,31 @@ def _split_lines_arg(
                 backing_supplied="backing_ids" in line,
                 takes_difference=line.get("takes_difference", False),
                 from_loan_terms=line.get("from_loan_terms", False),
+                tags=(
+                    tuple(t.id for t in tag_service.resolve(session, wanted))
+                    if wanted is not None
+                    else None
+                ),
             )
         )
     return out
 
 
 def _split_out(session: Session, result: dict[str, Any], tx_id: str) -> dict[str, Any]:
-    """The compact result: each line's target, amount and backing; for an
+    """The compact result: each line's target, amount, tags and backing; for an
     unbacked [Account] line up to three exact-amount bank transactions near the row
     that could back it (pass their ids as backing_ids)."""
     from purser import splits
 
     lines = []
+    on_lines = {i for line in result.get("lines", []) for i in line.get("tag_ids", ())}
+    named = {t.id: t.name for t in tag_service.by_ids(session, on_lines)}
     for line in result.get("lines", []):
         item: dict[str, Any] = {"category": line["target"], "amount": _amount(line["amount"])}
         if line.get("memo"):
             item["memo"] = line["memo"]
+        if line.get("tag_ids"):
+            item["tags"] = [named[i] for i in line["tag_ids"]]
         if line.get("takes_difference"):
             item["takes_difference"] = True
         if line["kind"] == "account":
@@ -491,35 +577,46 @@ async def split_transaction(
     transaction_id: str, lines: list[dict[str, Any]], dry_run: bool = False
 ) -> dict[str, Any]:
     """Split a transaction across categories and accounts, Quicken style, or
-    replace the lines of a split (write scope). Each line is
-    {category, amount, memo?, backing_ids?}: category is a category path
-    (expenses.taxes.federal) or an account in brackets ([assets.retirement_401k])
-    for money that went to another account; amount is the line's share of
-    the row's amount in the row's sign (negative = money out) and the lines
-    must add up to the row's amount exactly — two to 50 lines, none zero,
-    never the row's own account; a memo is at most 500 characters. A
-    paycheck deposit of 2500.00: gross income.salary 4000.00, taxes
-    -900.00, [401k] -600.00 (the 401k account then shows +600.00 at once: a
-    split entry). An account line's backing_ids name that account's own
-    bank transactions (summing exactly to the line's leg, i.e. its amount negated;
-    at most 50 across the lines): the line and those are matched, so the
-    money counts once and they are the record on the bank's dates.
-    Unnamed, the entry waits for its bank transaction, which Purser matches on its own
-    when certain (one exact fit) or offers as a split_backing suggestion;
-    several entries for one bank transaction is merge_split_entries. The result lists,
-    for each waiting account line, exact-amount candidates. The row keeps
-    the bank's amount and transaction ID. A posted row becomes a reversal
-    and replacement. A pending split changes in place. Account lines can
-    clear on their own account before or after the main row. A split on a
-    pending row carries only when Purser links the posted row to it. A
-    matched manual transaction's lines carry. Set takes_difference=true
-    on one category line to assign any difference to it. The default uses
-    the largest category line in the transaction's direction. Account lines
-    keep their amounts and clearing state. Edits keep compatible matched lines.
-    Changing a matched leg
-    requires a reviewed historical edit through REST, or unmerge first.
-    dry_run=true validates and writes nothing. A split is never a transfer;
-    unsplit_transaction removes it."""
+    replace the lines of a split (write scope). lines is the WHOLE split, so
+    send every line: two to 50, none zero, adding up to the row's amount
+    exactly. Each is {category, amount, memo?, tags?, backing_ids?}. amount is
+    in the row's sign (negative = money out). category is a category path
+    (expenses.taxes.federal), or an account in brackets
+    ([assets.retirement_401k]) for money that went to another account, never the
+    row's own. get_transaction gives a split's present lines in this shape.
+    dry_run=true validates and writes nothing.
+
+    A paycheck deposit of 2500.00: gross income.salary 4000.00, taxes -900.00,
+    [401k] -600.00 (the 401k account then shows +600.00 at once: a split entry,
+    waiting for that account's own bank transaction, which Purser matches by
+    itself when certain). backing_ids names that bank transaction when you know
+    it.
+
+    tags are names from list_tags for that line alone; left out, a line keeps
+    those of the line it replaces ([] removes them). set_tags tags the whole
+    transaction. Changing a line a bank transaction is matched to needs unmerge
+    first. unsplit_transaction removes a split.
+
+    Details:
+
+    A memo is at most 500 characters. An account line's backing_ids name that
+    account's own bank transactions (summing exactly to the line's leg, i.e. its
+    amount negated; at most 50 across the lines): the line and those are
+    matched, so the money counts once and they are the record on the bank's
+    dates. Unnamed, the entry waits for its bank transaction, which Purser
+    matches on one exact fit or offers as a split_backing suggestion; several
+    entries for one bank transaction is merge_split_entries. The result lists,
+    for each waiting account line, exact-amount candidates. The row keeps the
+    bank's amount and transaction ID. A posted row becomes a reversal and
+    replacement. A pending split changes in place. Account lines can clear on
+    their own account before or after the main row. A split on a pending row
+    carries only when Purser links the posted row to it. A matched manual
+    transaction's lines carry. Set takes_difference=true on one category line to
+    assign any difference to it. The default uses the largest category line in
+    the transaction's direction. Account lines keep their amounts and clearing
+    state. Edits keep compatible matched lines. Changing a matched leg requires
+    a reviewed historical edit through REST, or unmerge first. A split is never
+    a transfer."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import splits
@@ -675,27 +772,33 @@ async def merge_split_entries(
     link_earlier: bool = False,
     confirm_links: int | None = None,
 ) -> dict[str, Any]:
-    """Match split entries with their bank transactions (write scope).
-    A split entry is a split's [Account] line ([assets.retirement_401k]
-    -100.00): it counts on that account at once, until that account's own
-    bank transaction arrives. When ONE of them (or one sync's set, a feed that
-    sends one per fund) covers SEVERAL entries — a regular paycheck and a
-    bonus check paid the same day, one plan contribution for both — Purser
-    never matches them itself: needs_attention (type split_entries) lists the
-    combinations the evidence supports (a bank transaction and the entries dated within
-    its window that sum exactly to it) and you match one here when the person
-    agrees. One bank transaction for one entry is
-    usually matched by Purser itself. entries: [{transaction_id, line?}]
-    (the split; line, counting from 1, only when the split has more than one
-    line on the account); row_ids: the account's bank transactions. Their totals
-    must be equal exactly. They become the record in the account's
-    register, on the bank's dates, listing what they cover; balances,
-    income and spending do not change. Ask the person before matching
-    entries they did not name. dry_run=true requires read scope and writes
-    nothing. A write-only caller receives a receipt. unmerge undoes it
-    exactly. For one entry and one bank transaction,
-    create_rule, link_earlier and confirm_links make the transfer_link rule
-    that matches entries like it on its own, as confirm_transfer does."""
+    """Match split entries with their bank transactions (write scope). A split
+    entry is a split's [Account] line ([assets.retirement_401k] -100.00): it
+    counts on that account at once, until that account's own bank transaction
+    arrives. Use this when ONE bank transaction covers SEVERAL entries (a
+    regular paycheck and a bonus check paid the same day, one plan contribution
+    for both): Purser never matches them itself, and needs_attention (type
+    split_entries) lists the combinations the evidence supports. One bank
+    transaction for one entry is usually matched by Purser.
+
+    entries: [{transaction_id, line?}] (the split; line, counting from 1, when
+    the split has more than one line on the account). row_ids: the account's
+    bank transactions. Their totals must be equal exactly.
+
+    Preview with dry_run=true, which writes nothing, then match when the person
+    agrees; ask before matching entries they did not name. The bank transactions
+    become the record in the account's register; balances, income and spending
+    do not change. unmerge undoes it exactly.
+
+    Details:
+
+    One sync's set of bank transactions (a feed that sends one per fund) counts
+    as one. A combination is a bank transaction and the entries dated within its
+    window that sum exactly to it. The record is on the bank's dates and lists
+    what it covers. dry_run=true requires read scope. A write-only caller
+    receives a receipt. For one entry and one bank transaction, create_rule,
+    link_earlier and confirm_links make the transfer_link rule that matches
+    entries like it on its own, as confirm_transfer does."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import link_rules
@@ -807,19 +910,19 @@ async def create_schedule(
     payee: str | None = None,
     memo: str | None = None,
     amount: str | None = None,
-    amount_type: str = "fixed",
+    amount_from: str | None = None,
+    estimate_from: str | None = None,
+    estimate_count: int | None = None,
+    statement_close_day: int | None = None,
     date_mode: str = "fixed",
     name: str | None = None,
     category: str | None = None,
     dtstart: str | None = None,
-    estimate_basis: str | None = None,
     autopost_policy: str = "auto_post",
+    timing_varies: bool = False,
     counterparty_account: str | None = None,
     note: str | None = None,
     propose: bool = False,
-    payment_amount: str | None = None,
-    later_estimate: str | None = None,
-    later_window: int | None = None,
     amount_match: str | None = None,
     within_amount: str | None = None,
     within_percent: str | None = None,
@@ -832,93 +935,124 @@ async def create_schedule(
     ends_on: str | None = None,
     payee_match: str | None = None,
     payee_match_texts: list[dict[str, Any]] | None = None,
+    tags: Annotated[
+        list[str] | None,
+        Field(
+            description="Names from list_tags, put on every transaction the schedule enters or "
+            "is matched to, beside the tags it has; a tag somebody takes off one of them stays "
+            "off. A line of lines takes tags of its own: {category, amount, tags}."
+        ),
+    ] = None,
 ) -> dict[str, Any]:
-    """Create a bill/income schedule (e.g. from a parsed statement email).
-    It is created active. When you are acting on your own initiative rather
-    than on the user's request (a pattern you noticed), pass propose=true:
-    it lands as a suggestion for the user to decide, and is refused when the
-    account already has a schedule for that payee or counterparty (the error
-    names it). note (200 characters or fewer) is a proposal's evidence for
-    the person deciding it, such as the statement line you read; it shows on
-    the suggestion's card. A direct create keeps no note.
+    """Create a bill, income or transfer schedule, active at once. When it is your
+    own idea rather than the user's request, pass propose=true (note is its
+    evidence): they decide.
 
-    payee is who is paid or pays (required for a flat schedule unless memo is
-    sent); memo is an optional free-text note. The schedule's label (its
-    instances' description) is the memo, else the payee, else a transfer's
-    counterparty account. name is the older single field: sent without memo
-    it becomes a transfer's memo, a flat schedule's payee when payee is
-    omitted, or otherwise its memo — prefer payee and memo.
+    payee is who is paid or pays. A bill or income takes a category; a recurring
+    TRANSFER (card payment, loan payment, contribution) names the other account
+    as counterparty_account instead. rrule is RFC 5545
+    (FREQ=MONTHLY;BYMONTHDAY=6,20); dtstart (YYYY-MM-DD) is the last real
+    occurrence. ends_on is the end: never write UNTIL. once: true, without
+    rrule, is one payment on dtstart.
 
-    rrule is RFC 5545 (FREQ=MONTHLY;BYMONTHDAY=6,20 is semi-monthly); dtstart
-    (YYYY-MM-DD) anchors it — pass the last real occurrence so anchor-sensitive
-    rules count from it. ends_on (YYYY-MM-DD) is the last day an occurrence can
-    fall on (a loan's last payment); never write UNTIL by hand. once: true,
-    without rrule or ends_on, is a one-time payment on dtstart (required).
-    amount is the schedule account's leg (negative = money out); required
-    for amount_type=fixed, the fallback for amount_type=estimated
-    (estimate_basis last | rolling_avg_3 | rolling_avg_12 from confirmed
-    matches, or counterparty_balance = pay the counterparty's full reported
-    balance, for card payments).
+    amount is the account's leg: negative = money out. amount_from: fixed
+    (amount) or estimate; for a CREDIT CARD payment statement_balance (the
+    default without amount), current_balance, minimum_due or fixed.
+    preview_schedule_payments shows what a choice would plan.
 
-    A recurring TRANSFER — card payment, loan payment, 529/IRA contribution —
-    names the other real account as counterparty_account instead of a
-    category; its instances are two-leg expected transfers. The schedule is
-    itself the signal that links its bank transactions (the same two accounts, the
-    instance amount or, when estimated, any amount_match allows, both sides
-    within the household's transfer window of the instance — also when the
-    sides post on different days), and the confirmed transfer matches the
-    instance once.
+    When the bank writes the payee differently, payee_match=contains with
+    payee_match_texts [{text}] names its text: a bank transaction without it
+    never matches on its own. lines [{category, amount, memo, tags}] splits each
+    payment, such as a paycheck. tags (from list_tags) go on every transaction
+    it enters or matches. timing_varies=true: only at the person's request.
 
-    A payment to a CREDIT CARD that has a statement closing day
-    (update_account statement_close_day) can be sized from the statement
-    cycle: payment_amount = statement_balance (what the statement showed,
-    less credits since), cycle_to_date (the same, but the next statement is
-    what the card owes so far, with no projected spending: for a card paid
-    in full; nothing owed plans no payment), minimum_due (a recorded
-    statement's minimum, else amount), fixed (amount, never more than the statement) or
-    current_balance; later_estimate sizes the payments after the next =
-    statement_average (the average of the last later_window statements,
-    default 6), same_cycle_last_year, fixed (amount) or none (not planned
-    until its statement is next; the default with cycle_to_date). An estimated payment
-    to a card with a closing day defaults to statement_balance and
-    statement_average.
+    Details:
 
-    amount_match says how far a bank transaction's amount may differ for the match
-    to be certain: exact = the same amount; within = at most within_amount
-    (money) or within_percent of the scheduled amount; any = any amount.
-    Unset: exact for a fixed amount, any for an estimated one (utilities,
-    interest, card payments sized from a statement). The bank's text
-    must agree (payee_match), the dates must be within match_days (0-5,
-    default 3), and nothing else may meet the same criteria. A certain match is automatic unless
+    propose=true is for a pattern you noticed; it is refused when the account
+    already has a schedule for that payee or counterparty (the error names it).
+    note (200 characters or fewer) is a proposal's evidence for the person
+    deciding it, such as the statement line you read; it shows on the
+    suggestion's card. A direct create keeps no note.
+
+    timing_varies=true is for purchases that move by days. The schedule waits
+    for the bank transaction, matches in a cadence-based window, and counts
+    future dates from a payment or a date someone set, and those dates are
+    estimates. It defaults to false. date_mode is kept for older callers and has
+    no effect.
+
+    payee is required for a flat schedule unless memo is sent; memo is an
+    optional free-text note. The schedule's label (its instances' description)
+    is the memo, else the payee, else a transfer's counterparty account. name is
+    the older single field: sent without memo it becomes a transfer's memo, a
+    flat schedule's payee when payee is omitted, or otherwise its memo — prefer
+    payee and memo.
+
+    BYMONTHDAY=6,20 is semi-monthly. dtstart anchors the rrule: anchor-sensitive
+    rules count from it. ends_on (YYYY-MM-DD) suits a loan's last payment. once:
+    true goes without ends_on too, and requires dtstart.
+
+    amount_from says how much. A bill, income or transfer: fixed (amount; the
+    default) or estimate; a transfer to a LOAN also current_balance (all it
+    owes). A payment to a CREDIT CARD: statement_balance (a closed statement;
+    while the statement is open, what is charged so far plus the usual daily
+    spending; the default without amount), current_balance (the next payment is
+    what the card owes today), minimum_due (amount if you know it, else Purser
+    estimates 40.00, or 1% of the statement when that is more) or fixed.
+    estimate_from is where the estimated payments come from: last (the last
+    payment, or the card's last statement), average (of the last estimate_count,
+    default 3 payments or 6 statements; the default), last_year (a year
+    earlier), typed (amount) or none (a card payment is planned only from what
+    the card says). It does not apply to fixed or to a minimum_due with an
+    amount. Under any other estimate, amount is what is planned until there are
+    past payments. On a card payment either sign of amount is a payment.
+    statement_close_day (1-31) is the day the card's statement closes, saved on
+    the card itself; without one (card_statement_cycle suggests it) every
+    payment by statement takes estimate_from.
+
+    A recurring transfer's instances are two-leg expected transfers. The
+    schedule is itself the signal that links its bank transactions (the same two
+    accounts, the instance amount or, when estimated, any amount_match allows,
+    both sides within the household's transfer window of the instance — also
+    when the sides post on different days), and the confirmed transfer matches
+    the instance once.
+
+    amount_match says how far a bank transaction's amount may differ for the
+    match to be certain: exact = the same amount; within = at most within_amount
+    (money) or within_percent of the scheduled amount; any = any amount. Unset:
+    exact for a fixed amount, any for an estimated one (utilities, interest,
+    card payments sized from a statement). The bank's text must agree
+    (payee_match), the dates must be within match_days (0-5, default 3), and
+    nothing else may meet the same criteria. A certain match is automatic unless
     the household's matching option is Recommend; anything else waits as a
-    kind='match' suggestion, review_reason price_changed when only the
-    amount differs: after accepting it, set the new amount with
+    kind='match' suggestion, review_reason price_changed when only the amount
+    differs: after accepting it, set the new amount with
     update_schedule(amount=...) if the price changed. A proposal keeps the
-    amount_match it is sent (unset: the kind's default). The answer names
-    the schedule's amount_match. autopost_policy defaults to auto_post, which
-    enters an occurrence on its due date. Use wait_for_match to leave it
-    planned until enter_instance or a bank match.
+    amount_match it is sent (unset: the kind's default). The answer names the
+    schedule's amount_match. autopost_policy defaults to auto_post, which enters
+    an occurrence on its due date. Use wait_for_match to leave it planned until
+    enter_instance or a bank match.
 
-    payee_match names the bank's own text when the payee is not how the bank
-    writes it: contains (any of payee_match_texts, 1 to 10 of {text,
-    anywhere?}, is in the bank transaction's payee or description as whole words;
-    anywhere=true also finds it inside a longer word and needs 4 or more
+    payee_match is contains (any of payee_match_texts, 1 to 10 of {text,
+    anywhere?}, is in the bank transaction's payee or description as whole
+    words; anywhere=true also finds it inside a longer word and needs 4 or more
     letters or digits) or equals (its one text is the whole payee or
-    description); case and
-    punctuation are ignored. A bank transaction without it never matches on its own.
-    Unset: automatic, the payee as whole words in the bank's text.
+    description); case and punctuation are ignored. Unset: automatic, the payee
+    as whole words in the bank's text.
 
     lines splits each matched bank transaction, as split_transaction's lines
     ({category, amount, memo}; two or more): a paycheck's gross, taxes and
-    [401k]. Or lines_from=<transaction id> copies a split on the account.
-    A fixed schedule sent lines without amount expects their total.
-    Set from_loan_terms=true on the [Loan] and its interest category lines
-    to calculate the pair at entry. Their amounts set the combined payment.
-    on_difference says where a differing bank amount goes: line (default;
-    onto the line difference_target names, else the largest in the row's
-    direction), category (an extra line to the category difference_target
-    names) or ask (a split card to accept or edit). The occurrence stays one
-    row in category, so forecasts and budgets are unchanged."""
+    [401k]. Or lines_from=<transaction id> copies a split on the account. A
+    fixed schedule sent lines without amount expects their total. Set
+    from_loan_terms=true on the [Loan] and its interest category lines to
+    calculate the pair at entry. Their amounts set the combined payment.
+    on_difference says where a differing bank amount goes: uncategorized
+    (default; an extra line with no category, so the transaction asks for
+    review), line (onto the line difference_target names, else the largest in
+    the row's direction; the default when a line is marked takes_difference, a
+    target is named or a line pays a loan), category (an extra line to the
+    category difference_target names) or ask (a split card to accept or edit).
+    The occurrence stays one row in category, so forecasts and budgets are
+    unchanged."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger, schedule_lines
@@ -944,24 +1078,22 @@ async def create_schedule(
             account_ref=account,
             rrule=rrule,
             date_mode=date_mode,
-            amount_type=amount_type,
-            amount=schedule_lines.amount_for(
-                wanted, amount_type, Decimal(amount) if amount is not None else None
+            choice=_amount_choice_arg(
+                amount or None, amount_from, estimate_from, estimate_count, wanted, new=True
             ),
+            statement_close_day=statement_close_day,
+            statement_close_day_set=statement_close_day is not None,
             payee_name=payee,
             memo=memo,
             category_path=category,
-            estimate_basis=estimate_basis,
             autopost_policy=autopost_policy,
+            timing_varies=timing_varies,
             dtstart=date_type.fromisoformat(dtstart) if dtstart else None,
             counterparty_account_ref=counterparty_account,
             source="agent",
             token=token,
             note=note,
             propose=propose,
-            payment_amount=payment_amount,
-            later_estimate=later_estimate,
-            later_window=later_window,
             amount_match=amount_match,
             within_amount=_decimal_arg(within_amount, "within_amount"),
             within_percent=_decimal_arg(within_percent, "within_percent"),
@@ -974,6 +1106,7 @@ async def create_schedule(
             on_difference=on_difference,
             difference_target=difference_target or None,
             difference_sent=difference_target is not None,
+            tag_list=tag_service.resolve(session, tags or []),
         )
         if isinstance(schedule, Suggestion):
             # propose=true: the draft landed in the inbox (#233).
@@ -983,15 +1116,19 @@ async def create_schedule(
                 "suggestion_id": str(schedule.id),
                 "next_due": None,
                 # Decision 197: the option the accepted schedule gets.
-                "amount_match": amount_match or service.default_amount_match(amount_type, None),
+                "amount_match": amount_match
+                or service.default_amount_match(schedule.draft["amount_type"], None),
             }
         return {
             "id": str(schedule.id),
             "status": schedule.status,
             "next_due": schedule.next_due.isoformat() if schedule.next_due else None,
             "lines": len(schedule.lines),
+            **service.amount_fields(session, schedule),
             "amount_match": schedule.amount_match,
             "autopost_policy": schedule.autopost_policy,
+            "timing_varies": schedule.timing_varies,
+            **({"tags": [t.name for t in tag_service.ordered(schedule.tags)]} if tags else {}),
         }
 
     return await _run(op)
@@ -1004,17 +1141,17 @@ async def update_schedule(
     rrule: str | None = None,
     dtstart: str | None = None,
     amount: str | None = None,
-    amount_type: str | None = None,
+    amount_from: str | None = None,
+    estimate_from: str | None = None,
+    estimate_count: int | None = None,
+    statement_close_day: int | None = None,
     date_mode: str | None = None,
-    estimate_basis: str | None = None,
     payee: str | None = None,
     memo: str | None = None,
     category: str | None = None,
     autopost_policy: str | None = None,
+    timing_varies: bool | None = None,
     counterparty_account: str | None = None,
-    payment_amount: str | None = None,
-    later_estimate: str | None = None,
-    later_window: int | None = None,
     amount_match: str | None = None,
     within_amount: str | None = None,
     within_percent: str | None = None,
@@ -1028,47 +1165,78 @@ async def update_schedule(
     payee_match: str | None = None,
     payee_match_texts: list[dict[str, Any]] | None = None,
     add_payee_match_text: str | None = None,
+    tags: Annotated[
+        list[str] | None,
+        Field(
+            description="The schedule's whole list from now on, names from list_tags; [] clears "
+            "it. Its upcoming payments follow, transactions already entered do not. In lines, a "
+            "line sent without tags keeps those of the line it replaces."
+        ),
+    ] = None,
+    propose: bool = False,
+    note: Annotated[str | None, Field(max_length=200)] = None,
 ) -> dict[str, Any]:
-    """Edit a schedule's rule (write scope); only the fields sent change
-    ("" clears payee or memo; a flat schedule keeps at least one).
-    Live instances the user has not overridden follow the new rule (slots the
-    rule no longer produces are dropped, amounts re-estimated, missing slots
-    added); overridden ("pinned") instances keep their amounts and dates.
-    A new payee or memo relabels every live instance, pinned ones too, whose
-    description or payee still equals the old one (`relabeled` counts them);
-    labels set by hand stay. category and counterparty_account are mutually
-    exclusive: sending one switches the schedule's shape between flat and
-    transfer. payment_amount, later_estimate and later_window size a card
-    payment from the statement cycle (see create_schedule);
-    payment_amount=off turns that off. amount_match (exact | within | any, see
-    create_schedule) replaces the tolerance with the one sent beside it. A new
-    payee, amount_match, match_days or bank text decides the schedule's
-    waiting match proposals again at once: one that now meets all three
-    criteria is matched (`auto_confirmed` counts them), one they no longer
-    support is withdrawn. An edit that switches the amount
-    kind (amount_type, or payment_amount on or off) and sends no
-    amount_match takes the new kind's default. A new fixed amount emits
-    recurring.price_changed. payee_match and payee_match_texts are
-    create_schedule's (automatic clears the texts, a list replaces
-    them). add_payee_match_text, sent without those two, adds one
-    whole-word text (such as the bank_text.offer a match answers with) and
-    keeps the payee, or the old text, as the first text: the rule becomes
-    contains. lines, lines_from, on_difference and
-    difference_target are create_schedule's: lines replaces the split
-    lines (lines=[] clears them), difference_target="" clears the target;
-    one call gives a paycheck its lines (lines_from=<its split row>).
-    ends_on (YYYY-MM-DD) sets or moves the schedule's end, dropping expected
-    occurrences after it; ends_on="" removes it. rrule replaces the whole
-    rule; ends_on keeps the rest of it. once: true makes it one payment on
-    dtstart (required with it)."""
+    """Edit a schedule (write scope); only the fields sent change. Its planned
+    payments follow; ones the user has overridden ("pinned") keep their amounts
+    and dates. When the edit is your own idea, pass propose=true (and a note):
+    the person decides.
+
+    Fields are create_schedule's. amount is the account's leg (negative = money
+    out). rrule replaces the whole rule; ends_on (YYYY-MM-DD) sets the end, ""
+    removes it. category and counterparty_account are mutually exclusive:
+    sending one switches the schedule between a flat payment and a transfer.
+
+    When the bank writes the payee differently, add_payee_match_text adds one
+    whole-word text (such as the bank_text.offer a match answers with) and keeps
+    what matches now; payee_match_texts replaces the list. amount_match is
+    exact, within (with within_amount or within_percent) or any: change it only
+    when the user asks.
+
+    lines replaces ALL the split lines ([] clears them). tags is the schedule's
+    WHOLE list from now on (names from list_tags; [] clears it), put on every
+    transaction it enters or matches: never tag its payments one by one. For one
+    payment only, use override_instance or skip_instance; to stop the schedule,
+    end_schedule.
+
+    Details:
+
+    "" clears payee or memo; a flat schedule keeps at least one. When live
+    instances follow the new rule, slots it no longer produces are dropped,
+    amounts re-estimated and missing slots added. Moving ends_on drops expected
+    occurrences after it and keeps the rest of the rule. Accepting a proposed
+    edit applies the displayed changes to this schedule. A new payee or memo
+    relabels every live instance, pinned ones too, whose description or payee
+    still equals the old one (`relabeled` counts them); labels set by hand stay.
+    amount_from, estimate_from, estimate_count and amount decide how much (see
+    create_schedule): one not sent keeps its value, amount="" clears the amount
+    (a minimum due Purser is to estimate), and statement_close_day sets the
+    card's own closing day (update_account clears it; not with propose).
+    amount_match replaces the tolerance with the one sent beside it. A new
+    payee, amount_match, match_days or bank text decides the schedule's waiting
+    match proposals again at once: one that now meets all three criteria is
+    matched (`auto_confirmed` counts them), one they no longer support is
+    withdrawn. An edit that switches between a fixed amount and any other
+    amount_from and sends no amount_match takes the new kind's default. A new
+    fixed amount emits recurring.price_changed. payee_match and
+    payee_match_texts are create_schedule's (automatic clears the texts, a list
+    replaces them). add_payee_match_text goes without those two and keeps the
+    payee, or the old text, as the first text: the rule becomes contains. lines,
+    lines_from, on_difference and difference_target are create_schedule's (a
+    schedule that has lines keeps its on_difference); difference_target=""
+    clears the target; one call gives a paycheck its lines (lines_from=<its
+    split row>). once: true makes it one payment on dtstart (required with it).
+
+    Set timing_varies at the person's request. True waits for the bank
+    transaction and uses the cadence's window. False returns to the saved entry
+    policy and match_days. Omit it to keep the choice."""
 
     def op(session: Session) -> dict[str, Any]:
-        from purser import ledger, schedule_lines
+        from purser import ledger, schedule_changes, schedule_lines
         from purser import schedules as service
         from purser.core import forecasting as core_forecasting
 
         principal = _principal()
-        current = service.get_schedule(session, uuid.UUID(schedule_id))
+        current = service.get_schedule(session, uuid.UUID(schedule_id), lock=True)
         wanted = schedule_lines.requested(
             session,
             account=ledger.resolve_account(session, str(current.account_id)),
@@ -1077,34 +1245,31 @@ async def update_schedule(
             if lines_from
             else None,
         )
-        cycle_off = payment_amount == "off"
-        cycle_sent = cycle_off or any(
-            v is not None for v in (payment_amount, later_estimate, later_window)
-        )
-        updated = service.update_schedule(
+        updated = schedule_changes.submit(
             session,
             schedule_id=uuid.UUID(schedule_id),
             token=_token_row(session, principal),
+            propose_only=propose,
+            note=note,
             name=name,
             rrule=rrule,
             dtstart=date_type.fromisoformat(dtstart) if dtstart else None,
             date_mode=date_mode,
-            amount_type=amount_type,
-            amount=schedule_lines.amount_for(
-                wanted,
-                amount_type or current.amount_type,
-                Decimal(amount) if amount is not None else None,
+            choice=_amount_choice_arg(
+                amount,
+                amount_from,
+                estimate_from,
+                estimate_count,
+                wanted if amount_from is not None or current.amount_type == "fixed" else None,
             ),
-            estimate_basis=estimate_basis,
+            statement_close_day=statement_close_day,
+            statement_close_day_set=statement_close_day is not None,
             category_path=category,
             payee_name=payee,
             memo=memo,
             autopost_policy=autopost_policy,
+            timing_varies=timing_varies,
             counterparty_account_ref=counterparty_account,
-            payment_amount=None if cycle_off else payment_amount,
-            later_estimate=None if cycle_off else later_estimate,
-            later_window=None if cycle_off else later_window,
-            cycle_set=cycle_sent,
             amount_match=amount_match,
             within_amount=_decimal_arg(within_amount, "within_amount"),
             within_percent=_decimal_arg(within_percent, "within_percent"),
@@ -1119,19 +1284,30 @@ async def update_schedule(
             on_difference=on_difference,
             difference_target=difference_target or None,
             difference_sent=difference_target is not None,
+            tag_list=tag_service.resolve(session, tags) if tags is not None else None,
         )
+        if isinstance(updated, Suggestion):
+            return {
+                "id": str(updated.id),
+                "suggestion_id": str(updated.id),
+                "kind": "schedule_update",
+                "status": "proposed",
+                "source": updated.source,
+                "headline": "Proposed schedule change",
+            }
         schedule = updated.schedule
         return {
             "id": str(schedule.id),
             "status": schedule.status,
             "lines": len(schedule.lines),
             "on_difference": schedule.on_difference,
-            "payment_amount": schedule.payment_amount,
-            "later_estimate": schedule.later_estimate,
+            **service.amount_fields(session, schedule),
             "amount_match": schedule.amount_match,
             "payee_match": schedule.payee_match,
             "payee_match_texts": len(schedule.payee_match_texts or ()),
             "autopost_policy": schedule.autopost_policy,
+            "timing_varies": schedule.timing_varies,
+            **({"tags": [t.name for t in tag_service.ordered(schedule.tags)]} if tags else {}),
             "auto_confirmed": updated.auto_confirmed,
             "rrule": schedule.rrule,
             "dtstart": schedule.dtstart.isoformat(),
@@ -1226,18 +1402,28 @@ async def skip_instance(transaction_id: str) -> dict[str, Any]:
     return await _run(op)
 
 
-@audited_tool(kind="write", entity="transaction", scope="write", emits=Emits(amount=("amount",)))
+@audited_tool(
+    kind="write",
+    entity="transaction",
+    scope="write",
+    emits=Emits(amount=("amount", "change_note"), description=("change_note",)),
+)
 async def override_instance(
-    transaction_id: str, amount: str | None = None, date: str | None = None
+    transaction_id: str,
+    amount: str | None = None,
+    date: str | None = None,
+    note: Annotated[str | None, Field(max_length=200)] = None,
 ) -> dict[str, Any]:
     """Override one occurrence of a schedule: a different amount ("this card
     payment is 8,067.37") and/or date ("it lands on the 3rd this month").
     The instance becomes pinned — the rule's estimate refresh and edits never
     touch it again. date is YYYY-MM-DD. amount is the schedule account's leg,
     in the schedule's sign (a card payment from checking: -8067.37); on a
-    transfer schedule both legs move. A credit card's statement balance
+    transfer schedule both legs move. Set an amount only when it is known: it
+    then shows as known, not as an estimate. A credit card's statement balance
     goes to record_statement_balance instead: it addresses the payment by
-    card and due date and keeps the statement on the instance."""
+    card and due date and keeps the statement on the instance. Send a note
+    on its own to explain the existing plan without pinning it."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import due_entries
@@ -1261,6 +1447,7 @@ async def override_instance(
             token=_token_row(session, principal),
             amount=Decimal(amount) if amount is not None else None,
             date=new_date,
+            change_note=note,
         )
         schedule = session.get(Schedule, tx.schedule_id)
         leg = next(
@@ -1276,6 +1463,7 @@ async def override_instance(
             "date": tx.date.isoformat(),
             "amount": str(leg.amount) if leg is not None else None,
             "pinned": tx.schedule_pinned_at is not None,
+            **({"change_note": tx.change_note} if tx.change_note else {}),
         }
 
     return await _run(op)
@@ -1334,27 +1522,31 @@ async def record_statement_balance(
     statement_date: str | None = None,
     minimum_due: str | None = None,
 ) -> dict[str, Any]:
-    """Record a credit card's statement balance against the payment it is
-    due on (write scope). Use it for a card statement email or notice
-    ("your Example Card statement balance is $8,347.00, payment due Oct
-    19"): account is the card (path or id), statement_balance the figure as
-    printed (the amount owed, positive), due_date the payment due date
-    (YYYY-MM-DD), statement_date the closing date if the statement gives one.
-    One call: the card's live payment instance due nearest due_date (within
-    14 days) takes the statement balance on both legs and is pinned, so the
-    card's current balance, which card-payment schedules estimate from by
-    default, no longer moves it. forecast_balance shows that event with
-    basis 'statement'. Recording again replaces the figure; reset_instance
-    hands the payment back to the rule's estimate. Credit cards only: for a
-    loan payment or any other bill, use override_instance.
+    """Record a credit card's statement balance against the payment it is due on
+    (write scope). Use it for a card statement email or notice ("your Example
+    Card statement balance is $8,347.00, payment due Oct 19"): account is the
+    card (path or id), statement_balance the figure as printed (the amount owed,
+    positive), due_date the payment due date (YYYY-MM-DD). Pass statement_date
+    (the closing date) and minimum_due whenever the statement gives them.
 
-    minimum_due is the statement's minimum payment, when it prints one: a
-    schedule whose payment_amount is minimum_due pays it, and one that pays
-    a fixed sum pays at most the statement. Pass statement_date whenever the
-    statement gives it: when its day differs from the card's
-    statement_close_day, close_day_hint in the result says what to set with
-    update_account; nothing is changed for you. On a card with no closing day
-    the date feeds card_statement_cycle's suggestion."""
+    One call: the card's live payment instance due nearest due_date (within 14
+    days) takes the statement balance on both legs and is pinned, so no estimate
+    moves it any more. Recording again replaces the figure; reset_instance hands
+    the payment back to the rule's estimate. Credit cards only: for a loan
+    payment or any other bill, use override_instance.
+
+    close_day_hint in the result means the statement's day differs from the
+    card's statement_close_day and says what to set with update_account: nothing
+    is changed for you, so tell the person.
+
+    Details:
+
+    forecast_balance shows the payment with basis 'statement'.
+
+    minimum_due is the statement's minimum payment: a schedule whose amount_from
+    is minimum_due pays it, and one that pays a fixed sum pays at most the
+    statement. On a card with no closing day statement_date feeds
+    card_statement_cycle's suggestion."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import schedules as service
@@ -1405,22 +1597,39 @@ async def record_statement_balance(
     scope="write",
     emits=Emits(description=("bank_text.offer",), amount=("variance",)),
 )
-async def match(expected_id: str, posted_id: str) -> dict[str, Any]:
-    """Match an expected or due pending transaction to its bank transaction
-    (write scope). Open proposals also wait in list_suggestions
-    (kind='match'), decided with decide_suggestion; calling match with
-    expected_id and proposed_posted_id (from list_unmatched) confirms the
-    proposal in place too, and can pair a bank transaction a rejected proposal
-    named. A bank transaction proposed for a different transaction is refused,
-    naming it. An exact amount match applies a manual transaction's split to
-    the bank transaction, and a match at a different amount keeps the bank transaction's
-    category. Scheduled occurrences use the schedule's split rules. For a flat transaction,
-    an existing bank category chosen by a person or agent takes priority.
-    bank_text{schedule_id, offer} is answered when the bank's text is not one
-    the schedule looks for: ask the person whether to match it next time too,
-    then update_schedule(add_payee_match_text=...). The offer is a starting
-    point: trim it to the words that name the payee ("ACH DEBIT" alone is in
-    every direct debit)."""
+async def match(
+    expected_id: str,
+    posted_id: str,
+    difference_category: str | None = None,
+    keep_for_schedule: bool = False,
+) -> dict[str, Any]:
+    """Match an expected or due pending transaction (expected_id) to its bank
+    transaction (posted_id), when the person agrees (write scope).
+    payment_candidates lists the bank transactions to choose from; for a match
+    Purser proposed, posted_id is the proposed_posted_id of list_unmatched,
+    which confirms it in place. An explicit match pairs them however late or
+    different the amount, a pair whose proposal was rejected too. A bank
+    transaction proposed for a different transaction is refused, naming it.
+
+    When the answer carries bank_text{schedule_id, offer}, the bank's text is
+    not one the schedule looks for: ask the person whether to match it next time
+    too, then update_schedule(add_payee_match_text=...). Trim the offer to the
+    words that name the payee ("ACH DEBIT" alone is in every direct debit).
+
+    difference_category (id or path) puts this match's difference from the
+    schedule's split lines there instead. keep_for_schedule=true also makes it
+    the schedule's from now on: only when the person said so.
+
+    Details:
+
+    Open proposals also wait in list_suggestions (kind='match'), decided with
+    decide_suggestion. An exact amount match applies a manual transaction's
+    split to the bank transaction, and a match at a different amount keeps the
+    bank transaction's category. Scheduled occurrences use the schedule's split
+    rules. difference_category goes on the line that has the category, else on
+    one added line; refused when there is no such difference. For a flat
+    transaction, an existing bank category chosen by a person or agent takes
+    priority."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import match_criteria
@@ -1430,7 +1639,13 @@ async def match(expected_id: str, posted_id: str) -> dict[str, Any]:
         expected = transaction_identity.resolve(session, uuid.UUID(expected_id))
         posted = transaction_identity.resolve(session, uuid.UUID(posted_id))
         outcome = match_criteria.text_outcome(session, expected_id=expected, posted_id=posted)
-        m = service.manual_match(session, expected_id=expected, posted_id=posted, token=token)
+        m = service.manual_match(
+            session,
+            expected_id=expected,
+            posted_id=posted,
+            token=token,
+            difference=service.difference_choice(difference_category, keep_for_schedule),
+        )
         return {
             "match_id": str(m.id),
             "state": m.state,
@@ -1455,7 +1670,27 @@ async def confirm_transfer(
     link_earlier: bool = False,
     confirm_links: int | None = None,
 ) -> dict[str, Any]:
-    """Confirm an opposite-amount pair as one transfer (write scope).
+    """Confirm two bank transactions of opposite amounts on two accounts as one
+    transfer, when the person agrees (write scope): outgoing_id is the money-out
+    row, incoming_id the money-in row, whatever their dates. Purser links pairs
+    that carry a clear sign of a transfer by itself; this is for the rest.
+    Either id may be a transfer waiting for its other side: the bank transaction
+    then joins it. When the pair is NOT a transfer, reject its card
+    (decide_suggestion) instead.
+
+    Split loan payment: when the cash leg pays more than the principal leg the
+    loan account shows, pass remainder_category = the expense category for the
+    rest (e.g. expenses.fees.interest). Both bank legs keep their exact amounts.
+
+    When the answer says repeats=true, with a drafted rule as a sentence, ask
+    the person whether to link pairs like this automatically from now on.
+    create_rule=true makes that rule, active from this pair's date, only on
+    their yes; link_earlier=true with confirm_links=N also links the earlier
+    pairs it covers (preview_link_rule answers repeats, and N as earlier, before
+    you link).
+
+    Details:
+
     Posted cross-account pairs within the household's transfer window (5 days
     unless changed in Settings) that carry a transfer signal (a transfer
     keyword, the counterparty account's name, a transfer_link rule, or an
@@ -1465,34 +1700,27 @@ async def confirm_transfer(
     this explicit confirm, as do pairs up to 7 days apart; this confirm takes
     any pair, whatever its dates (a recent pair of POSTED rows also waits in
     list_suggestions as a kind='transfer_pair' card, which decide_suggestion
-    accepts the same way or rejects as not a transfer; confirming the pair
-    here accepts its card — a pair with a pending row has no card). Either id
-    may be a transfer waiting for its other side: the bank transaction then joins it.
-    A row already matched to an expected transfer still pairs with that
-    transfer's other side, and the match moves onto the confirmed transfer. An
-    id of a row corrected since you read it (the categorize pass corrects
-    uncategorized posted rows) is followed to its replacement, the same bank
-    line.
+    accepts the same way or rejects as not a transfer; confirming the pair here
+    accepts its card — a pair with a pending row has no card). A row already
+    matched to an expected transfer still pairs with that transfer's other side,
+    and the match moves onto the confirmed transfer. An id of a row corrected
+    since you read it (the categorize pass corrects uncategorized posted rows)
+    is followed to its replacement, the same bank line.
 
-    Split loan payment: when the cash leg pays more than the principal leg
-    the loan account shows (the rest is interest or fees), pass
-    remainder_category = the expense category for that part (e.g.
-    expenses.fees.interest). Both bank legs keep their exact amounts, the
-    difference becomes one posting to that category, and no full-payment
-    loan leg is invented. The incoming (principal) amount must be positive
-    and smaller than the outgoing (cash) amount; the result then also
-    carries remainder and remainder_category. Never automatic; unlinking
-    the transfer restores both bank transactions.
+    Split loan payment: the rest is interest or fees. The difference becomes one
+    posting to that category, and no full-payment loan leg is invented. The
+    incoming (principal) amount must be positive and smaller than the outgoing
+    (cash) amount; the result then also carries remainder and
+    remainder_category. Never automatic; unlinking the transfer restores both
+    bank transactions.
 
-    A rule to link pairs like this automatically from now on: the answer
-    says repeats=true, with the drafted rule as a sentence, when the pattern
-    repeats (the payee was on another transfer of the pair in the last 400
-    days, or the rule would link another pair now): ask the person whether
-    to link it automatically. create_rule=true creates that transfer_link
-    rule, active, starting on this pair's date (rule_id in the answer);
-    link_earlier=true with confirm_links=N starts it with no date and links
-    every pair it covers now, later ones included (preview_link_rule answers
-    N as earlier). No second rule when one covers the pair (covered_by)."""
+    A rule to link pairs like this: repeats is true when the pattern repeats
+    (the payee was on another transfer of the pair in the last 400 days, or the
+    rule would link another pair now). create_rule=true answers the
+    transfer_link rule's rule_id; link_earlier=true with confirm_links=N starts
+    it with no date and links every pair it covers now, later ones included
+    (preview_link_rule answers N as earlier). No second rule when one covers the
+    pair (covered_by)."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import matching as service
@@ -1533,72 +1761,82 @@ async def update_account(
     feed_cost_basis: str | None = None,
     lot_method: str | None = None,
     type: str | None = None,
+    transfer_alert_days: transfer_alerts.StrictAlertInput | None = None,
+    feed_invert: bool | None = None,
+    feed_start: str | None = None,
 ) -> dict[str, Any]:
-    """Rename, re-describe or hide a real account, or set its floor (write
-    scope); only the fields sent change. type changes a checking, savings or
-    cash account to another of those three (they behave alike: only its icon
-    changes); a credit card, loan, property or brokerage account keeps its
+    """Change a real account (write scope); only the fields sent change, and ""
+    clears description, min_balance, credit_limit and secured_by.
+
+    name is the display name only: the path never changes, so nothing that
+    refers to the account breaks. hidden=true hides it in the app's account list
+    only. min_balance is the floor of a checking, savings or cash account, a
+    decimal string in ledger sign: "warn me if checking goes under $500" is
+    min_balance="500.00". credit_limit is a positive decimal string, credit
+    cards only. statement_close_day (1 to 31, 0 clears) is the day a card's
+    statement closes: only when the user confirms it or a statement says so.
+    investment_kind says what a brokerage account is: brokerage, stock_plan,
+    traditional_ira, roth_ira, 401k, roth_401k, hsa, 529 or other. type changes
+    only among checking, savings and cash. transfer_alert_days is 3, 7, 14, 30,
+    0 (never) or "default".
+
+    feed_invert, feed_start and feed_cost_basis change what the bank feed brings
+    from now on and need an admin token: without one, ask the person to set them
+    under Account settings -> Bank feed. Categories are renamed in the app, not
+    here, and so is moving an account to another path.
+
+    Details:
+
+    Checking, savings and cash behave alike: changing type among them changes
+    only the icon; a credit card, loan, property or brokerage account keeps its
     type. Set it when the person says an account is really savings, say.
-    investment_kind, on a brokerage (investment) account, says what it is: brokerage, stock_plan,
-    traditional_ira, roth_ira, 401k (a 403(b) too), roth_401k, hsa, 529 or
-    other. It fills investment_group (brokerage, retirement, other: the
-    heading the account sits under) and tax_treatment (taxable,
-    tax_deferred, tax_free) with the kind's own unless you send them too;
-    send either alone to change just that (an account outside the US, an HSA
-    kept as retirement money). Set the kind when the person tells you what
-    an account is; they show in list_accounts. lot_method, on a brokerage
-    account, is the lots a record_sale that names none draws on when every
-    share is in a lot that day: fifo (first in, the default), lifo (last in)
-    or hifo (highest cost per share); set it when the person says which lots
-    their broker sells first. asset_kind sets what a hand-valued
-    asset (type property) is: house, land, car, boat, rv, jewelry, art,
-    equipment or other (a label and an icon only). secured_by, on a loan,
-    names the hand-valued asset that secures it (its path or id; "" clears
-    it), so the asset reports its equity. revalue_after_days, on an asset,
-    is how many days its value may go without an update before Purser calls
-    it stale (asset.stale, whats_new.stale_assets); 0 turns that off.
-    balance_true_up, on a brokerage account whose holdings come from the
-    feed, switches the balance true-up (on by default): after each sync
-    Purser posts a labelled "Balance adjustment" against Securities trade so
-    the account's cash plus holdings equal the balance the broker reported
-    in the same fetch (it covers a buy the broker never sent). false
-    stops future adjustments; past ones stay.
-    feed_cost_basis, on a brokerage account, says what its feed's cost basis
-    is when it is neither shares x purchase price nor the purchase price
-    itself: total (the default), per_share (Purser multiplies it by the
-    shares) or ignore (stored as unknown, so no gain is shown). Set it when the person
-    says the bank's basis is per share or wrong, e.g. a gain near 100% on
-    every line. It needs an admin token (ask the person to set it under
-    Account options -> Bank feed settings otherwise) and applies from the
-    next sync.
-    name is the display name only: the account's path, which tools, rules
-    and outside integrations use to find it, never changes, so a rename breaks
-    nothing that refers to the account. The name is also
-    what transfer auto-link looks for in bank text (a row that mentions the
-    counterparty account's name is a transfer signal), so a rename changes
-    which bank descriptions link to the account. description="" clears it.
-    hidden=true hides the account in the app's account list only: it still
-    syncs, counts in net worth, and is listed by list_accounts with
-    hidden=true. favorite=true lists it first in its group in the app, for
-    everyone who signs in. min_balance is the account's floor, a decimal string in
-    ledger sign: use it when the user says "warn me if checking goes under
-    $500" (min_balance="500.00"). Each night Purser projects the next 30 days
-    and emits a forecast.shortfall event when the projection drops below the
-    floor. min_balance="" clears the floor. Checking, savings and cash
-    accounts only. credit_limit is a positive decimal string in the card's
-    currency, such as "10000.00". Credit cards only. The nightly forecast
-    emits forecast.shortfall when the projected amount owed goes over it.
-    credit_limit="" clears it. Categories are renamed in
-    the app, not here, and moving an account to another path is done in the
-    app too.
-    statement_close_day, on a credit card, is the day of the month its
-    statement closes (1..31; a day past a month's end means its last day; 0
-    clears it). With it, payments to the card whose schedule sets
-    payment_amount are sized from the statement cycle and resized at once:
-    what remains of the last statement, then a projection, then the average
-    of past statements. card_statement_cycle suggests the day from the
-    card's history; set it only when the user confirms or a statement says
-    so."""
+    investment_kind 401k is a 403(b) too. The kind fills investment_group
+    (brokerage, retirement, other: the heading the account sits under) and
+    tax_treatment (taxable, tax_deferred, tax_free) with the kind's own unless
+    you send them too; send either alone to change just that (an account outside
+    the US, an HSA kept as retirement money). Set the kind when the person tells
+    you what an account is; they show in list_accounts. lot_method, on a
+    brokerage account, is the lots a record_sale that names none draws on when
+    every share is in a lot that day: fifo (first in, the default), lifo (last
+    in) or hifo (highest cost per share); set it when the person says which lots
+    their broker sells first. asset_kind sets what a hand-valued asset (type
+    property) is: house, land, car, boat, rv, jewelry, art, equipment or other
+    (a label and an icon only). secured_by, on a loan, names the hand-valued
+    asset that secures it (its path or id), so the asset reports its equity.
+    revalue_after_days, on an asset, is how many days its value may go without
+    an update before Purser calls it stale (asset.stale,
+    whats_new.stale_assets); 0 turns that off. transfer_alert_days counts ledger
+    days; sending the current default value or "default" follows the account's
+    connection. The answer gives the effective value, whether it follows the
+    default, and the choices. balance_true_up, on a brokerage account whose
+    holdings come from the feed, switches the balance true-up (on by default):
+    after each sync Purser posts a labelled "Balance adjustment" against
+    Securities trade so the account's cash plus holdings equal the balance the
+    broker reported in the same fetch (it covers a buy the broker never sent).
+    false stops future adjustments; past ones stay. feed_cost_basis, on a
+    brokerage account, says what its feed's cost basis is when it is neither
+    shares x purchase price nor the purchase price itself: total (the default),
+    per_share (Purser multiplies it by the shares) or ignore (stored as unknown,
+    so no gain is shown). Set it when the person says the bank's basis is per
+    share or wrong, e.g. a gain near 100% on every line. It applies from the
+    next sync. feed_invert reverses future bank amounts when true. feed_start
+    sets the inclusive start date for future imports (YYYY-MM-DD, or empty for
+    available history). Confirm the date change with the person. Their existing
+    register entries stay. Tools, rules and outside integrations find the
+    account by its path, not its name. The name is also what transfer auto-link
+    looks for in bank text (a row that mentions the counterparty account's name
+    is a transfer signal), so a rename changes which bank descriptions link to
+    the account. A hidden account still syncs, counts in net worth, and is
+    listed by list_accounts with hidden=true. favorite=true lists it first in
+    its group in the app, for everyone who signs in. With a min_balance, each
+    night Purser projects the next 30 days and emits a forecast.shortfall event
+    when the projection drops below the floor. With a credit_limit (in the
+    card's currency), the nightly forecast emits forecast.shortfall when the
+    projected amount owed goes over it. A statement_close_day past a month's end
+    means its last day. With it, payments to the card whose schedule pays the
+    statement balance or the minimum due are sized from its statements, and
+    resized at once. card_statement_cycle suggests the day from the card's
+    history."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -1622,22 +1860,25 @@ async def update_account(
             feed_cost_basis,
             lot_method,
             type,
+            transfer_alert_days,
+            feed_invert,
+            feed_start,
         )
         if all(v is None for v in sent):
             raise ValueError(
                 "nothing to change: pass name, description, hidden, favorite, min_balance, "
                 "credit_limit, asset_kind, secured_by, revalue_after_days, balance_true_up, "
                 "statement_close_day, investment_kind, investment_group, tax_treatment, "
-                "feed_cost_basis, lot_method or type"
+                "feed_cost_basis, lot_method, type, transfer_alert_days, feed_invert or feed_start"
             )
-        if feed_cost_basis is not None and security.is_admin(list(principal.scopes)):
-            if not principal.may_administer:
+        if any(value is not None for value in (feed_cost_basis, feed_invert, feed_start)):
+            if security.is_admin(list(principal.scopes)) and not principal.may_administer:
                 raise McpAuthError(BROWSER_ONLY)
-        elif feed_cost_basis is not None:
-            raise ValueError(
-                "feed_cost_basis is feed configuration and needs an admin token: ask the person "
-                "to set it in Purser (Account options -> Bank feed settings)"
-            )
+            if not _acts_as_admin(principal):
+                raise ValueError(
+                    "Bank feed settings need an admin token: ask the person to change them "
+                    "under Account settings → Bank feed"
+                )
         if name is not None and not name.strip():
             raise ValueError("name must not be empty")
         floor: Decimal | None = None
@@ -1668,6 +1909,9 @@ async def update_account(
             credit_limit_set=credit_limit is not None,
             balance_true_up=balance_true_up,
             feed_cost_basis=feed_cost_basis,
+            feed_invert=feed_invert,
+            feed_start=date_type.fromisoformat(feed_start) if feed_start else None,
+            feed_start_set=feed_start is not None,
             statement_close_day=statement_close_day or None,
             statement_close_day_set=statement_close_day is not None,
             investment_kind=investment_kind,
@@ -1675,6 +1919,7 @@ async def update_account(
             tax_treatment=tax_treatment,
             lot_method=lot_method,
             account_type=type.strip().lower() if type is not None else None,
+            transfer_alert_days=transfer_alert_days,
             actor_token_id=principal.token_id,
         )
         from purser import assets as assets_service
@@ -1687,7 +1932,12 @@ async def update_account(
             "hidden": updated.hidden_at is not None,
             "favorite": updated.favorite_at is not None,
             "min_balance": _amount(updated.min_balance),
+            "transfer_alert": transfer_alerts.settings(updated),
         }
+        if feed_start is not None:
+            out["feed_start"] = updated.feed_start.isoformat() if updated.feed_start else None
+        if feed_invert is not None:
+            out["feed_invert"] = updated.feed_invert
         if updated.type == "brokerage":
             out["balance_true_up"] = updated.balance_true_up
             out["investment_kind"] = updated.investment_kind
@@ -1827,55 +2077,61 @@ async def reconcile_account(
     note: str | None = None,
     included_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Reconcile a checking, savings, cash or credit-card account to a
-    statement, or set a hand-valued asset's value or a loan's balance on a
-    date (write scope).
-    statement_balance is the figure AS THE STATEMENT SHOWS IT: positive =
-    money in the account, or for a credit card the amount owed. Purser
-    converts it to ledger sign (cards are negative when owed), and every
-    other amount in the answer is ledger sign. basis is posted (default) or
-    pending_inclusive (posted plus pending); as_of is YYYY-MM-DD, today or
-    earlier. Purser posts ONE adjustment dated as_of for the difference
-    between the figure and the register on that day, to a system category;
-    it needs review until it is recategorized or split to what it was, or
-    accepted (accept_reconciliation_adjustment). When the register already
-    matches nothing is posted and the reconcile is still recorded. Any date,
-    any number of times: the same date again posts whatever difference
-    remains, so a repeat of the same figure posts nothing (adjustment 0, no
-    adjustment_tx_id) but is recorded and announced again. An entry moves
-    every later day: reconcile oldest first; balance_today in the answer is
-    today's balance in the basis, with it. To undo
-    one, void its adjustment (void_transaction); for a property or a loan,
-    reverse_value_change. dry_run=true answers the same without writing.
-    For a manual brokerage account, component="cash" is REQUIRED and
-    statement_balance must be cash only, excluding securities and unvested
-    awards. Holdings and prices never change. Other accounts use the default
-    component="balance". Results identify which component was reconciled;
-    list_accounts gives last_reconciled_on. Every posted row on the account
-    dated on or before as_of that no bank transaction backs is marked cleared
-    (rows_cleared; a dry run counts them); mark_cleared with cleared=false
-    takes one mark away. On a checking, savings, cash or credit-card account
-    with no bank feed, the figure is compared with the whole balance whatever
-    basis says, and pending rows are marked too.
-    included_ids chooses instead which not cleared transactions the figure
-    includes: ids of the rows search_transactions lists for the account with
-    status ["unmatched", "pending"], dated on or before as_of, without those
-    whose clearing_status is cleared. With no bank feed that is every
-    transaction nobody has marked cleared, and the rows a file left
-    uncleared, which are posted. A loan, a property or an investment account
-    has none. The figure is then compared with the account's cleared balance plus those, basis
-    changes nothing, and only those are marked cleared; one the bank lists
-    as pending counts but is not marked. [] includes none. The answer adds
+    """Reconcile a checking, savings, cash or credit-card account to a statement,
+    or set a hand-valued asset's value or a loan's balance on a date (write
+    scope). statement_balance is the figure AS THE STATEMENT SHOWS IT: positive
+    = money in the account, or for a credit card or a loan the amount owed.
+    Every other amount in the answer is ledger sign (negative when owed). as_of
+    is YYYY-MM-DD, today or earlier.
+
+    Unless dry_run=true, Purser posts any difference on as_of for review
+    and marks posted rows through as_of cleared if no bank transaction backs
+    them. Adjustments affect later dates. Reconcile oldest first.
+
+    included_ids (transaction ids) chooses instead which not cleared rows the
+    figure includes: only those are marked; [] includes none. basis is posted
+    (default) or pending_inclusive (posted plus pending). On a loan or property,
+    both bases count the whole register.
+
+    On a manual brokerage account component="cash" is REQUIRED and the figure is
+    cash only, excluding securities and unvested awards. To undo a reconcile,
+    void its adjustment (void_transaction); for a property or a loan,
+    reverse_value_change.
+
+    Details:
+
+    The adjustment goes to a system category and needs review until it is
+    recategorized or split to what it was, or accepted
+    (accept_reconciliation_adjustment). When the register already matches
+    nothing is posted and the reconcile is still recorded. Any date, any number
+    of times: the same date again posts whatever difference remains, so a repeat
+    of the same figure posts nothing (adjustment 0, no adjustment_tx_id) but is
+    recorded and announced again. balance_today in the answer is today's balance
+    in the basis, with the entry. A cash reconcile never changes holdings or
+    prices. Other accounts use the default component="balance". Results identify
+    which component was reconciled; list_accounts gives last_reconciled_on.
+    rows_cleared is how many rows were marked cleared (a dry run counts them);
+    mark_cleared with cleared=false takes one mark away. On a checking, savings,
+    cash or credit-card account with no bank feed, the figure is compared with
+    the whole balance whatever basis says, and pending rows are marked too.
+    included_ids takes ids of the rows search_transactions lists for the account
+    with status ["unmatched", "pending"], dated on or before as_of, without
+    those whose clearing_status is cleared. With no bank feed that is every
+    transaction nobody has marked cleared, and the rows a file left uncleared,
+    which are posted. A loan, a property or an investment account has none. The
+    figure is then compared with the account's cleared balance plus those, basis
+    changes nothing, and only those are marked cleared; one the bank lists as
+    pending counts but is not marked. [] includes none. The answer adds
     cleared_balance (before them), included_total and included_count; use
     dry_run=true to try a choice until adjustment is 0. A manual transaction
-    marked this way still waits for its bank transaction and matches it.
-    A hand-valued asset (type property: a house, a car) reconciles to its
-    value: statement_balance is what it is worth on as_of, and the difference
-    posts against the system account equity.revaluation as a change in value
-    (category in the answer), so net worth moves and spending does not. note
-    says where the figure came from (an appraisal, an estimate) and is kept
-    on the entry beside the figure. A loan reconciles the same way to the
-    balance its lender states (owed positive, as the statement prints it)."""
+    marked this way still waits for its bank transaction and matches it. A
+    hand-valued asset (type property: a house, a car) reconciles to its value:
+    statement_balance is what it is worth on as_of, and the difference posts
+    against the system account equity.revaluation as a change in value (category
+    in the answer), so net worth moves and spending does not. note says where
+    the figure came from (an appraisal, an estimate) and is kept on the entry
+    beside the figure. A loan reconciles the same way to the balance its lender
+    states (owed positive, as the statement prints it)."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -1996,28 +2252,34 @@ async def set_starting_balance(
     dry_run: bool = False,
     reset: bool = False,
 ) -> dict[str, Any]:
-    """Start a bank-fed checking, savings, cash or credit-card account from
-    the balance its bank reported in the latest sync (write scope). Use it
-    to set or verify an account's starting balance. The feed usually only
-    brings about three months of its transactions.
-    You pass only the account. Purser takes the bank's figure, date, sign and
-    basis, and posts ONE entry for the difference against the system account
-    equity.opening_balances (neither income nor spending), dated the day
-    before the account's earliest transaction.
-    Verify setup from this operation's status. The dated account_balance
-    comparison can differ from setup when there are bank pendings or future
-    postings. The entry gives way by the amount of older history imported.
-    Mapping a new account in the Purser UI does this by default.
-    Safe to repeat: status is set (this call), unchanged (it already had
-    one), removed or none. Amounts are ledger sign (a card is negative when
-    owed). It is refused, with the reason, when the bank's balance cannot be
-    used (no balance, stale, another currency, not this account type).
-    remove=true takes the starting balance out again.
-    reset=true sets an existing one again in place, counting the ledger as
-    it is now: what a void_transaction refusal ("cannot tell what the
-    starting balance counted") asks for on a bank or card account (on a
-    brokerage account it asks for remove=true instead). dry_run=true answers
-    the same without writing."""
+    """Start a bank-fed checking, savings, cash or credit-card account from the
+    balance its bank reported in the latest sync (write scope). Use it to set or
+    verify an account's starting balance: the feed usually only brings about
+    three months of its transactions.
+
+    You pass only the account, never a figure. Purser takes the bank's figure,
+    date, sign and basis, and posts ONE entry for the difference against the
+    system account equity.opening_balances (neither income nor spending), dated
+    the day before the account's earliest transaction. Safe to repeat: status is
+    set (this call), unchanged (it already had one), removed or none. Verify
+    setup from that status, not from account_balance, which can differ when
+    there are bank pendings or future postings.
+
+    remove=true takes the starting balance out again. reset=true sets an
+    existing one again in place, counting the ledger as it is now: what a
+    void_transaction refusal ("cannot tell what the starting balance counted")
+    asks for on a bank or card account. dry_run=true answers the same without
+    writing. It is refused, with the reason, when the bank's balance cannot be
+    used.
+
+    Details:
+
+    The starting entry gives way by the amount of older history imported.
+    Mapping a new account in the Purser UI does this by default. Amounts are
+    ledger sign (a card is negative when owed). A bank's balance cannot be used
+    when there is none, or it is stale, in another currency or not for this
+    account type. On a brokerage account a void_transaction refusal asks for
+    remove=true instead."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
@@ -2067,47 +2329,53 @@ async def map_feed_accounts(
     accounts: list[dict[str, Any]] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Map the bank accounts the bank feed delivers onto
-    ledger accounts (write scope). A delivered account is not in Purser, and nothing from it is
-    imported, until it is mapped; feed_status lists the ones waiting as
-    not_connected.
-    Call it with no arguments first: it answers the plan and writes nothing.
-    Each line is one waiting account with Purser's proposal: name, type, path
-    and whether to start from the bank's balance. type_basis says what the
-    type rests on: provider (the feed stated it), name (the bank's own words),
-    holdings (the name says nothing and the feed lists holdings),
-    balance (a debt, with or without credit left) or default (nothing says;
-    offered as checking). A line with confident=false needs the person's
-    answer; its note says so when the bank names a cash product but also
-    lists holdings in it (ask whether it is an investment account, which is
-    type brokerage). A brokerage line also carries investment_kind, from the
-    same words of the bank's name (ira, roth, 401k/403b; otherwise
-    brokerage). A line with action=ignore is
+    """Map the accounts the bank feed delivers onto ledger accounts (write scope).
+    Nothing from a delivered account is imported until it is mapped; feed_status
+    lists the ones waiting as not_connected.
+
+    Call it with no arguments first: it answers the plan, one line per waiting
+    account (ref and the proposed name, type and path), and writes nothing. Show
+    the person the plan and get their yes before applying it: AN ACCOUNT'S TYPE
+    CANNOT BE CHANGED AFTER MAPPING. A line with confident=false needs the
+    person's answer.
+
+    Then call it with accounts=[{"ref": ...}, ...], one line per account to act
+    on. A line with only ref takes the proposal. Override any of name, type
+    (checking, savings, credit_card, cash, brokerage, loan, property), path,
+    starting_balance or investment_kind. To map onto an account Purser already
+    has instead of a new one, give account (its path or id). action="ignore"
+    leaves the account out of Purser. The whole batch lands or none of it;
+    dry_run=true answers the same without writing.
+
+    To stop future imports and keep the register, use disconnect_bank_feed.
+
+    Details:
+
+    Purser's proposal also says whether to start from the bank's balance.
+    type_basis says what the type rests on: provider (the feed stated it), name
+    (the bank's own words), holdings (the name says nothing and the feed lists
+    holdings), balance (a debt, with or without credit left) or default (nothing
+    says; offered as checking). The note of a line with confident=false says so
+    when the bank names a cash product but also lists holdings in it (ask
+    whether it is an investment account, which is type brokerage). A brokerage
+    line also carries investment_kind, from the same words of the bank's name
+    (ira, roth, 401k/403b; otherwise brokerage). A line with action=ignore is
     the same account arriving through a second login at the same bank
     (duplicate_of names the first); action=blocked cannot be mapped yet.
-    Show the person the plan and get their yes before applying it: AN
-    ACCOUNT'S TYPE CANNOT BE CHANGED AFTER MAPPING, and undoing a mapping
-    needs the delete-account command on the host.
-    Then call it with accounts=[{"ref": ...}, ...], one line per account to
-    act on. A line with only ref takes the proposal. Override any of name,
-    type (checking, savings, credit_card, cash, brokerage, loan, property),
-    path, starting_balance, investment_kind (a new brokerage account: brokerage,
-    stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa, 529,
-    other); give account (a path or id) to map onto an
-    existing open account instead of a new one (refused, naming its feed,
-    when that account already takes a feed: replacing one, replace_feed=true,
-    needs an admin token, so ask the person to do it in Purser). A line
-    onto an existing account that already has rows imports only rows dated
-    from the day after its last posted row, or its own later feed start
-    (feed_start, answered on the line), so a bank account that returns under
-    a new id is not counted twice; give feed_start (YYYY-MM-DD) to choose
-    another day.
-    action="ignore" leaves the account out of Purser. The whole batch is
-    checked first and lands whole or not at all; dry_run=true answers the
-    same without writing. Mapping imports what was already fetched, and
-    starting_balance (the default for a new checking, savings, cash or
-    credit-card account) makes the account match the bank at once. The
-    bank's account ids and balances are never shown."""
+    investment_kind is for a new brokerage account (brokerage, stock_plan,
+    traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other). account names
+    an existing open account (refused, naming its feed, when that account
+    already takes a feed: replacing one, replace_feed=true, needs an admin
+    token, so ask the person to do it in Purser). A line onto an existing
+    account that already has rows imports only rows dated from the day after its
+    last posted row, or its own later feed start (feed_start, answered on the
+    line), so a bank account that returns under a new id is not counted twice;
+    give feed_start (YYYY-MM-DD) to choose another day, or
+    use_available_history=true to clear the cutoff. Before applying, Purser
+    verifies each selected bank account against a current provider response.
+    Mapping imports what was already fetched, and starting_balance (the default
+    for a new checking, savings, cash or credit-card account) makes the account
+    match the bank at once. The bank's account ids and balances are never shown."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.feed import proposals
@@ -2126,6 +2394,25 @@ async def map_feed_accounts(
             may_replace=_acts_as_admin(principal),
         )
         return {"results": results, "dry_run": dry_run}
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="account", scope="admin", emits=NOTHING)
+async def disconnect_bank_feed(account: str, confirm: bool = False) -> dict[str, Any]:
+    """Disconnect the feed of one open account (ledger path or UUID), keeping
+    its register, balances and other bank links. Show the account and ask the
+    person before sending confirm=true. This stops future imports."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import ledger
+        from purser.feed import service
+
+        if not confirm:
+            raise ValueError("Confirm Disconnect this account first")
+        target = ledger.resolve_account(session, account)
+        service.disconnect_account(session, target.id, actor_token_id=_principal().token_id)
+        return {"account": target.path, "state": "manual"}
 
     return await _run(op)
 

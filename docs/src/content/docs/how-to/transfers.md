@@ -14,6 +14,45 @@ single interest/fee posting (see
 If you have already split a bank transaction, its individual lines stay with the split.
 To match an account line to a bank transaction, use **Match…** in the account's register.
 
+## Check where a transfer cleared
+
+Choose **Transfer details…** in the row menu of a transfer or a split to see
+each account. **Cleared** shows when the bank confirmed it or you did.
+**Waiting** means the account still expects its bank transaction. **Not
+tracked** tells you when Purser has no bank transaction to look for.
+
+Once a transfer has waited the number of days set for its account, the
+register says how many transfers are still waiting to clear. Select that label to see which accounts are waiting. On a split,
+the count follows the transfers in its lines. The split's own account shows
+its state in the details.
+
+If a transfer is already in the bank's balance, use **Mark cleared** beside
+the account. The label updates and your balance stays the same. Purser can
+still match the bank transaction when it arrives. **Undo** removes your mark.
+
+## Choose when Purser reminds you
+
+In **Account options**, choose **Transfer settings…**. Under **Transfers**,
+set **Tell me if a transfer hasn't arrived after** to 3, 7, 14 or 30 days,
+or Never. An account whose bank sends its transactions starts at 7 days.
+A manual account, loan or property starts at Never. A saved choice stays
+when you connect or disconnect that account. Choose the option marked
+**(default)** to follow the default again.
+
+When the wait is up, the register label and the Late transfers item in
+**Needs attention** use the affected account's setting. Select the item
+to open its transaction. **Find transaction** searches that account's bank
+transactions. **Mark cleared** confirms that the money is in its balance.
+**Transfer settings…** opens the account's setting.
+
+If the account gets bank transactions, Purser needs a successful sync
+that includes it on or after the reminder date and a bank transaction
+previously delivered to that account. A matching bank transaction
+or a match ready for review takes priority. The register still shows transfer
+labels for transactions dated before the upgrade. Needs attention shows
+reminders from that history only for pending transfers that the old unmatched
+list covered.
+
 ## Deterministic auto-linking
 
 At import (and on the daily sweep), Purser looks for opposite-amount pairs
@@ -531,7 +570,8 @@ it is voided into that transfer instead of duplicating it, whatever its text
 says (a `transfer.absorbed` event whose `signal` is `rule:<rule id>`, `name`
 or `amount`, the first that applies). It joins on its own only when it is the
 only candidate of that side and that side is its only candidate (a bank transaction
-of the opposite amount on another account counts as one too), and matching is
+of the opposite amount on another account counts as one too, unless the two are
+both sides of this one transfer: then each joins its own side), and matching is
 **Match on its own when certain**; otherwise, and for a row you or an agent
 categorized by hand, it is a card (Link as transfer joins it), which says that
 until you decide, the transfer's side and the bank transaction both count. A row

@@ -393,7 +393,14 @@ def test_encryption_status_block(admin_client: TestClient, db_session: Session) 
 def test_the_security_page_names_every_kind_of_secret_and_text(admin_client: TestClient) -> None:
     """The kinds the page left out (#1598)."""
     listed = " ".join(admin_client.get("/config").json()["encryption"]["encrypted_scopes"]).lower()
-    for word in ("plaid", "memos", "suggestions", "ask your agent", "certificate authority"):
+    for word in (
+        "plaid",
+        "bank link verification and update status",
+        "memos",
+        "suggestions",
+        "ask your agent",
+        "certificate authority",
+    ):
         assert word in listed, word
     assert "keyed" in listed  # content hashes: not encrypted, but not plain either
 

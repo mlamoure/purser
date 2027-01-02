@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
+import { cn } from "../lib/utils";
 import { useAgentUi } from "./AgentProvider";
 import { PICKABLE, pickedItem } from "./Pickable";
-import { pickKey, type Anchor, type PickableElement } from "./types";
+import { type Anchor, type PickableElement } from "./types";
 
 type Ref = Pick<components["schemas"]["ResolvedRef"], "kind" | "id">;
 export type Target = Anchor | Ref;
@@ -210,16 +211,11 @@ export function anchorItem(anchor: Anchor) {
   return { anchor, label: anchor.label ?? anchor.kind.replace("_", " "), element: targetElement(anchor) };
 }
 
-export function referenceLabel(ref: components["schemas"]["ResolvedRef"]) {
-  if (ref.kind !== "transaction") return ref.label;
-  const element = targetElement(ref);
-  const shown = element && pickedItem(element);
-  return shown?.label.replace(/^Transaction · /, "") ?? ref.label;
-}
-
 const chipStyle = "max-w-full rounded-md bg-agent-soft px-2 py-1 text-left text-xs font-medium break-words text-agent hover:underline focus-visible:ring-2 focus-visible:ring-agent";
 
-export function AgentChip({ target, label, history = false }: { target: Target; label: string; history?: boolean }) {
+export function AgentChip({ target, label, history = false, className }: {
+  target: Target; label: string; history?: boolean; className?: string;
+}) {
   const navigate = useNavigate();
   const ui = useAgentUi();
   const [error, setError] = useState<string>();
@@ -237,7 +233,7 @@ export function AgentChip({ target, label, history = false }: { target: Target; 
   };
   return (
     <>
-      <button type="button" className={chipStyle} onMouseEnter={tint} onMouseLeave={untint} onFocus={tint} onBlur={untint} onClick={async () => {
+      <button type="button" className={cn(chipStyle, className)} onMouseEnter={tint} onMouseLeave={untint} onFocus={tint} onBlur={untint} onClick={async () => {
         if (pending.current) return;
         setError(undefined);
         const element = !history && targetElement(target);
@@ -263,13 +259,4 @@ export function AgentChip({ target, label, history = false }: { target: Target; 
       {error && <span role="alert" className="text-xs text-destructive">{error}</span>}
     </>
   );
-}
-
-export function AnchorChips({ anchors }: { anchors: Anchor[] }) {
-  return <div className="flex flex-wrap gap-1.5">
-    {anchors.map((anchor, index) => {
-      const item = anchorItem(anchor);
-      return <AgentChip key={pickKey(item) + index} target={anchor} label={"About · " + item.label} />;
-    })}
-  </div>;
 }

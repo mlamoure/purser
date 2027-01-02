@@ -98,7 +98,7 @@ Docker already works, and it stops with instructions if Docker Desktop or
 OrbStack is installed but not running:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2027.1.0/scripts/install-docker-macos.sh
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2027.1.1/scripts/install-docker-macos.sh
 bash install-docker-macos.sh
 ```
 
@@ -131,17 +131,17 @@ into it:
 
 ```bash
 mkdir purser && cd purser
-curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2027.1.0/docker-compose.yml
-grep -c 'image: ghcr.io/mlamoure/purser:v2027.1.0' docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2027.1.1/docker-compose.yml
+grep -c 'image: ghcr.io/mlamoure/purser:v2027.1.1' docker-compose.yml
 ```
 
 If `mkdir` reports that `purser` already exists, stop and ask the human: it may
 hold an earlier installation and its key. The last command must print `1`.
 Every later command runs in this `purser` directory.
 
-This page installs the latest release, 2027.1.0. Each release has its own
+This page installs the latest release, 2027.1.1. Each release has its own
 compose file at the same address under its own tag (`vYYYY.M.PATCH`), and that
-file names the matching image, here `ghcr.io/mlamoure/purser:v2027.1.0`,
+file names the matching image, here `ghcr.io/mlamoure/purser:v2027.1.1`,
 published for linux/amd64 and linux/arm64.
 
 ## 3. Pull the images
@@ -295,9 +295,12 @@ not continue with this installation; follow
 [Start over after someone else created the admin](#start-over-after-someone-else-created-the-admin).
 
 If the human skipped the last step, they can create the token later on the
-**Settings -> Agents & API** page: name it, keep the `read` and `write`
-boxes ticked (the default), leave `admin` unticked, and select **Create token**.
-The same per-client steps appear under the new token, which is shown once.
+**Settings -> Agents & API** page: name it, choose its scopes, leave `admin` unticked, and select
+**Create token**. `read` lets you see their finances and answer requests from
+the Purser app. `write` also lets you make changes, step 9 included. Both are
+ticked unless the human changes them. `admin` adds managing users, connections
+and tokens. Tell the human what each allows; the choice is theirs. The same
+per-client steps appear under the new token, which is shown once.
 
 When the human confirms, check that the admin account exists:
 
@@ -368,7 +371,8 @@ from the vendor's servers.
 
 ## 8. Verify the connection
 
-1. Call `describe` first. Check that `your_scopes` is `["read", "write"]`.
+1. Call `describe` first. Check that `your_scopes` is `["read", "write"]`, or
+   the scopes the human chose on the settings page. Step 9 needs `write`.
    `describe` is the first call of every future session too: it returns the
    data model, conventions, category tree and accounts in one round-trip.
 2. Call `list_accounts`. It succeeds even on an empty instance.
@@ -450,13 +454,15 @@ secrets only they hold.
 ## 10. Optional next steps
 
 Recommend an app for the computer the person uses each day, which may
-differ from the server. On Linux, offer the [Purser for Linux
-app and pairing instructions](../../how-to/clients/). Let the person
-verify the server and sign in themselves. On a Mac, recommend the web app
-and mention that Purser for Mac is in beta: the person can download it
-from its [GitHub releases](https://github.com/mlamoure/purser-desktop-mac/releases).
+differ from the server. Offer [Purser for Linux](../../how-to/clients/#install-purser-for-linux)
+or [Purser for Mac](../../how-to/clients/#install-purser-for-mac).
+Let the person verify the server and sign in themselves.
 Everyone can keep using the web app at the address from step 6.
 
+- **Try a skill**. Show the person [Purser's built-in skills](../../how-to/agent-skills/).
+  Offer a [weekly review](../../skills/weekly-review/) once there are transactions.
+  If they accept, load the weekly review instructions through MCP or
+  `read_skill("weekly-review")` and start with a read-only summary.
 - **Live bank data**: if SimpleFIN was skipped, the human connects it later
   under **Settings**, then **Connections**, by pasting a setup token there. Details:
   [Connect banks with SimpleFIN](../../how-to/simplefin/). Then do step 9. Call
@@ -642,7 +648,8 @@ installation the human has used, and never to get past an error.
 - [ ] `docker compose ps` shows `purser` and `postgres` running, `purser` healthy.
 - [ ] `/auth/setup/status` returns `{"setup_needed":false}` (the admin account exists).
 - [ ] The human confirmed the encryption key is in their password manager.
-- [ ] `describe` returns `your_scopes` of `["read", "write"]`.
+- [ ] `describe` returns `your_scopes` of `["read", "write"]`, or the scopes
+      the human chose.
 - [ ] `list_accounts` answers without an error.
 - [ ] With SimpleFIN connected: `map_feed_accounts` answers an empty plan, or
       the human chose to leave what remains.
@@ -700,5 +707,5 @@ Read the application log with `docker compose logs purser --tail 50`.
 | `/mcp` returns 421 `misdirected request` | The request's host is not `localhost`, the host in `PURSER_PUBLIC_URL` or a name in `PURSER_ALLOWED_HOSTS`. The answer names the address that works. | Connect to that address, or add the name to `PURSER_ALLOWED_HOSTS` in `.env` and run `docker compose up -d`; see [Use Purser from another machine on the home network](#use-purser-from-another-machine-on-the-home-network). |
 | The container restarts and the log shows `error: PURSER_ALLOWED_HOSTS:` | An entry in `.env` is not an exact host name or IP address (a wildcard, `http://`, a path or a typo). The line names the entry. | Correct or remove that entry, then `docker compose up -d`. |
 | The address works on the Docker host but not from another machine | Purser still listens on `127.0.0.1` only, or a firewall blocks the port. | Follow the home-network section; then ask the human to allow the port in the host's firewall. |
-| A write tool is refused for scope | The token lacks `write`. | Ask the human for a `read + write` token. |
+| A write tool is refused for scope | The token lacks `write`. | Tell the human that the change needs a `read + write` token. Whether to create one is their choice. |
 | In step 9 `set_starting_balance` is refused | The bank's balance is stale (`stale_balance`), or the bank reported no balance Purser can use for the account. The message names which. | Tell the human the account and the reason. A stale balance needs a sync first; do not work a starting balance out yourself or use `reconcile_account` for it. |

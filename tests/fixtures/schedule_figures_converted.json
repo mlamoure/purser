@@ -1,0 +1,2513 @@
+{
+ "savings | estimated | counterparty_balance | -120.00 | 0 past payments": {
+  "becomes": "estimate average 3",
+  "before": [
+   "next 0.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -120.0000 rolling_avg_3",
+   "2026-03-28 -120.0000 rolling_avg_3",
+   "2026-04-28 -120.0000 rolling_avg_3",
+   "2026-05-28 -120.0000 rolling_avg_3",
+   "2026-06-28 -120.0000 rolling_avg_3"
+  ]
+ },
+ "savings | estimated | counterparty_balance | no amount | 5 past payments": {
+  "becomes": "estimate average 3",
+  "before": [
+   "next 0.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ]
+ },
+ "savings | estimated | counterparty_balance | -120.00 | 5 past payments": {
+  "becomes": "estimate average 3",
+  "before": [
+   "next 0.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | statement_balance | none | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | cycle_to_date | statement_average | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | cycle_to_date | same_cycle_last_year | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | minimum_due | none | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due average 6",
+  "before": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due"
+  ],
+  "after": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due",
+   "2026-05-28 -40.0000 minimum_due",
+   "2026-06-28 -40.0000 minimum_due"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | statement_balance | none | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | statement_average | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | fixed | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | minimum_due | none | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | fixed | none | window default | closes 5 | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | closes 5 | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -378.5000 statement_average",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | none | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | statement_average | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | same_cycle_last_year | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | none | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due average 6",
+  "before": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due"
+  ],
+  "after": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due",
+   "2026-05-28 -40.0000 minimum_due",
+   "2026-06-28 -40.0000 minimum_due"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | closes 5 | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -378.5000 statement_average",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | none | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | statement_average | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | fixed | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | none | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | none | window default | closes 5 | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | statement_balance | none | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | fixed | - | -40.00 | cycle_to_date | statement_average | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | fixed | - | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | fixed | - | -40.00 | cycle_to_date | fixed | window default | closes 5 | 0 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | minimum_due | none | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | fixed | none | window default | closes 5 | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | statement_balance | none | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | cycle_to_date | statement_average | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | cycle_to_date | same_cycle_last_year | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | minimum_due | none | window default | closes 5 | 5 past payments": {
+  "becomes": "minimum_due average 6",
+  "before": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due"
+  ],
+  "after": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due",
+   "2026-05-28 -40.0000 minimum_due",
+   "2026-06-28 -40.0000 minimum_due"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | statement_balance | none | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | statement_average | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | fixed | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | minimum_due | none | window default | closes 5 | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | fixed | none | window default | closes 5 | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | closes 5 | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -378.5000 statement_average",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | none | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | statement_average | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | same_cycle_last_year | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | none | window default | closes 5 | 5 past payments": {
+  "becomes": "minimum_due average 6",
+  "before": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due"
+  ],
+  "after": [
+   "next -40.0000 minimum_due",
+   "2026-03-28 -40.0000 minimum_due",
+   "2026-04-28 -40.0000 minimum_due",
+   "2026-05-28 -40.0000 minimum_due",
+   "2026-06-28 -40.0000 minimum_due"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | closes 5 | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -378.5000 statement_average",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | none | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | statement_average | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | fixed | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | none | window default | closes 5 | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | none | window default | closes 5 | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | statement_balance | none | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance none",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date"
+  ]
+ },
+ "card | fixed | - | -40.00 | cycle_to_date | statement_average | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | fixed | - | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | fixed | - | -40.00 | cycle_to_date | fixed | window default | closes 5 | 5 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | minimum_due | none | window default | closes 5 | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | fixed | none | window default | closes 5 | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | current_balance | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | current_balance | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | current_balance | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | fixed | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | fixed | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | fixed | window default | closes unknown | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | none | window default | closes unknown | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | fixed | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | none | window default | closes unknown | 0 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -40.0000 rolling_avg",
+   "2026-05-28 -40.0000 rolling_avg",
+   "2026-06-28 -40.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | statement_average | window default | closes unknown | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | same_cycle_last_year | window default | closes unknown | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | fixed | window default | closes unknown | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | none | window default | closes unknown | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | minimum_due | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | minimum_due | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | minimum_due | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | minimum_due | none | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | fixed | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | fixed | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | fixed | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | fixed | none | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -102.0000 rolling_avg_3",
+   "2026-03-28 -102.0000 rolling_avg_3",
+   "2026-04-28 -102.0000 rolling_avg_3",
+   "2026-05-28 -102.0000 rolling_avg_3",
+   "2026-06-28 -102.0000 rolling_avg_3"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | statement_balance | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | cycle_to_date | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | minimum_due | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | current_balance | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | current_balance | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | no amount | current_balance | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | statement_balance | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | cycle_to_date | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | minimum_due | none | window default | closes unknown | 5 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | current_balance | none | window default | closes unknown | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -103.0000 rolling_avg",
+   "2026-05-28 -103.0000 rolling_avg",
+   "2026-06-28 -103.0000 rolling_avg"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | statement_average | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | same_cycle_last_year | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | fixed | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | counterparty_balance | -40.00 | fixed | none | window default | closes unknown | 5 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -401.0000 counterparty_balance",
+   "2026-05-28 -401.0000 counterparty_balance",
+   "2026-06-28 -401.0000 counterparty_balance"
+  ],
+  "after": [
+   "next -40.0000 fixed",
+   "2026-03-28 -40.0000 fixed",
+   "2026-04-28 -40.0000 fixed",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | statement_balance | statement_average | window default | closes 5 | empty card | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -102.0000 statement_average",
+   "2026-03-28 -102.0000 statement_average",
+   "2026-05-28 -102.0000 statement_average",
+   "2026-06-28 -102.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-03-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | statement_balance | same_cycle_last_year | window 3 | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -363.7342 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | statement_average | window 3 | closes 5 | 0 past payments": {
+  "becomes": "statement_balance average 3",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -362.0000 statement_average",
+   "2026-06-28 -362.0000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -363.7342 cycle_projection",
+   "2026-05-28 -362.0000 statement_average",
+   "2026-06-28 -362.0000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | statement_average | window default | closes 5 | empty card | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -102.0000 statement_average",
+   "2026-03-28 -102.0000 statement_average",
+   "2026-05-28 -102.0000 statement_average",
+   "2026-06-28 -102.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-03-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | cycle_to_date | same_cycle_last_year | window 3 | closes 5 | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -50.0000 cycle_to_date",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -461.0000 same_cycle_last_year",
+   "2026-06-28 -450.0000 same_cycle_last_year"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | current_balance | statement_average | window default | closes 5 | empty card | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -102.0000 statement_average",
+   "2026-04-28 -102.0000 statement_average",
+   "2026-05-28 -102.0000 statement_average",
+   "2026-06-28 -102.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-04-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | fixed | - | -400.00 | fixed | statement_average | window default | closes 5 | 0 past payments": {
+  "becomes": "fixed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -400.0000 fixed",
+   "2026-05-28 -400.0000 fixed",
+   "2026-06-28 -400.0000 fixed"
+  ],
+  "after": [
+   "next -400.0000 fixed",
+   "2026-03-28 -400.0000 fixed",
+   "2026-04-28 -400.0000 fixed",
+   "2026-05-28 -400.0000 fixed",
+   "2026-06-28 -400.0000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | statement_average | window 3 | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -363.7342 fixed",
+   "2026-05-28 -362.0000 fixed",
+   "2026-06-28 -362.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | same_cycle_last_year | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -461.0000 fixed",
+   "2026-06-28 -450.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | same_cycle_last_year | window 3 | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -363.7342 fixed",
+   "2026-05-28 -461.0000 fixed",
+   "2026-06-28 -450.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | fixed | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -600.0000 fixed",
+   "2026-06-28 -600.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | fixed | window 3 | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -363.7342 fixed",
+   "2026-05-28 -600.0000 fixed",
+   "2026-06-28 -600.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | none | window default | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -600.00 | minimum_due | none | window 3 | closes 5 | 0 past payments": {
+  "becomes": "minimum_due",
+  "before": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -363.7342 fixed"
+  ],
+  "after": [
+   "next -351.0000 fixed",
+   "2026-03-28 -351.0000 fixed",
+   "2026-04-28 -376.2220 fixed",
+   "2026-05-28 -378.5000 fixed",
+   "2026-06-28 -378.5000 fixed"
+  ]
+ },
+ "card | fixed | - | -40.00 | statement_balance | statement_average | window default | closes 5 | empty card | 5 past payments": {
+  "becomes": "statement_balance average 6",
+  "before": [
+   "next -40.0000 statement_average",
+   "2026-03-28 -40.0000 statement_average",
+   "2026-05-28 -40.0000 statement_average",
+   "2026-06-28 -40.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-03-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | fixed | - | -40.00 | statement_balance | statement_average | window 24 | closes 5 | empty card | 5 past payments": {
+  "becomes": "statement_balance average 24",
+  "before": [
+   "next -40.0000 statement_average",
+   "2026-03-28 -40.0000 statement_average",
+   "2026-05-28 -40.0000 statement_average",
+   "2026-06-28 -40.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-03-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | fixed | - | -40.00 | current_balance | statement_average | window default | closes 5 | empty card | 5 past payments": {
+  "becomes": "current_balance average 6",
+  "before": [
+   "next -40.0000 statement_average",
+   "2026-04-28 -40.0000 statement_average",
+   "2026-05-28 -40.0000 statement_average",
+   "2026-06-28 -40.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-04-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | fixed | - | -40.00 | current_balance | statement_average | window 24 | closes 5 | empty card | 5 past payments": {
+  "becomes": "current_balance average 24",
+  "before": [
+   "next -40.0000 statement_average",
+   "2026-04-28 -40.0000 statement_average",
+   "2026-05-28 -40.0000 statement_average",
+   "2026-06-28 -40.0000 statement_average"
+  ],
+  "after": [
+   "next -103.0000 statement_average",
+   "2026-04-28 -103.0000 statement_average",
+   "2026-05-28 -103.0000 statement_average",
+   "2026-06-28 -103.0000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | -40.00 | statement_balance | fixed | window 3 | closes 5 | 0 past payments": {
+  "becomes": "statement_balance typed",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -363.7342 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -40.0000 fixed",
+   "2026-06-28 -40.0000 fixed"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | statement_balance | same_cycle_last_year | window 3 | closes 5 | card of eight months | 0 past payments": {
+  "becomes": "statement_balance last_year",
+  "before": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -363.7342 cycle_projection",
+   "2026-05-28 -362.0000 statement_average",
+   "2026-06-28 -362.0000 statement_average"
+  ],
+  "after": [
+   "next -351.0000 statement_close",
+   "2026-03-28 -351.0000 statement_close",
+   "2026-04-28 -376.2220 cycle_projection",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ },
+ "card | estimated | rolling_avg_3 | no amount | current_balance | same_cycle_last_year | window 3 | closes 5 | card of eight months | 0 past payments": {
+  "becomes": "current_balance last_year",
+  "before": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -362.0000 statement_average",
+   "2026-05-28 -362.0000 statement_average",
+   "2026-06-28 -362.0000 statement_average"
+  ],
+  "after": [
+   "next -401.0000 counterparty_balance",
+   "2026-03-28 -401.0000 counterparty_balance",
+   "2026-04-28 -378.5000 statement_average",
+   "2026-05-28 -378.5000 statement_average",
+   "2026-06-28 -378.5000 statement_average"
+  ]
+ }
+}

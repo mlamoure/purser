@@ -10,7 +10,8 @@ tool groups.
 """
 
 import json
-from typing import Annotated, Any, NotRequired, TypedDict
+import uuid
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from mcp.types import CallToolResult
 from sqlalchemy.orm import Session
@@ -62,7 +63,10 @@ from purser.privacy import NOTHING, Emits
 # fifteen busy the first round measures about 15,720 and with every type
 # but split entries about 14,540, so the budget is 15,700 and the same
 # holds.
-BUDGET_CHARS = 15700
+# Schedule changes (#1847) add a group and three decision calls. Keep room
+# for every recommendation's first card in the all-types test. Late transfers
+# (#1884) add one group with the account, amount, due day and reminder actions.
+BUDGET_CHARS = 18700
 DEFAULT_LIMIT = 3
 
 _ITEM = "groups[].items[]"
@@ -128,17 +132,31 @@ class AttentionItem(TypedDict):
     # A suggestion: its kind and its one-line headline (accounts by name).
     kind: NotRequired[str]
     headline: NotRequired[str]
-    # A late bill or a transaction that needs review.
-    payee: NotRequired[str]
+    # A late bill, a late transfer or a transaction that needs review.
+    payee: NotRequired[str | None]
     description: NotRequired[str]
     account: NotRequired[str | None]
     amount: NotRequired[str | None]
     date: NotRequired[str]
     aging_days: NotRequired[int]
+    transaction_id: NotRequired[str]
+    account_id: NotRequired[str]
+    account_name: NotRequired[str]
+    other_account_name: NotRequired[str | None]
+    context_prefix: NotRequired[Literal["From", "To"] | None]
+    due_on: NotRequired[str]
+    currency: NotRequired[str]
+    direction: NotRequired[Literal["in", "out"]]
+    line: NotRequired[int | None]
+    find_transaction: NotRequired[Literal["split_entry", "expected", "transfer_side"] | None]
     estimated: NotRequired[bool]
+    date_estimated: NotRequired[bool]
     paused: NotRequired[bool]
     reason: NotRequired[str]
     category: NotRequired[str | None]
+    # The transaction's tags, by name; line_tags only a split's lines have.
+    tags: NotRequired[list[str]]
+    line_tags: NotRequired[list[str]]
     # Confirmed automatically.
     label: NotRequired[str]
     posted_date: NotRequired[str]
@@ -202,6 +220,7 @@ class AttentionGroup(TypedDict):
     key: str
     title: str
     help: str
+    short_help: NotRequired[str]
     level: str
     count: int
     counted: int
@@ -383,6 +402,30 @@ def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | N
     return text
 
 
+# The types whose items are transactions: their ``id`` is the transaction's.
+_TRANSACTION_GROUPS = frozenset(
+    {"late_bills", "unmatched_entries", "uncategorized", "reconciliation_adjustments"}
+)
+
+
+def _tagged(session: Session, groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The groups with each listed transaction's tags on its item."""
+    from purser import tags
+
+    def transaction(group: dict[str, Any], item: dict[str, Any]) -> uuid.UUID | None:
+        if group["key"] in _TRANSACTION_GROUPS:
+            return uuid.UUID(str(item["id"]))
+        found = item.get("transaction_id")
+        return uuid.UUID(str(found)) if found else None
+
+    ids = {t for g in groups for item in g["items"] if (t := transaction(g, item)) is not None}
+    tagged: dict[Any, dict[str, list[str]]] = {**tags.names(session, ids), None: {}}
+    return [
+        {**g, "items": [{**item, **tagged[transaction(g, item)]} for item in g["items"]]}
+        for g in groups
+    ]
+
+
 # Plaid ships switched off (#1030): bank_connections below names no Plaid
 # action; restore the Plaid wording (git history) when Plaid is released.
 @audited_tool(
@@ -417,6 +460,7 @@ def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | N
             "groups[].key",
             "groups[].title",
             "groups[].help",
+            "groups[].short_help",
             "groups[].level",
             "groups[].kinds",
             "groups[].more",
@@ -435,123 +479,127 @@ def headline(picture: dict[str, Any], *, kind: str | None = None, title: str | N
 async def needs_attention(
     account: str | None = None, kind: str | None = None, limit: int = DEFAULT_LIMIT
 ) -> Annotated[CallToolResult, NeedsAttentionResult]:
-    """Everything that waits for the person, in one read: the web app's
-    Needs attention page as data, with a link and the allowed actions on
-    every item. Use it to show someone what to decide (in a messaging app,
-    one message per item with its actions as buttons).
+    """Everything that waits for the person, in one read: the web app's Needs
+    attention page as data. Use it to show someone what to decide (in a
+    messaging app, one message per item, its actions as buttons).
 
-    groups: one per type with something in it, in this order, each with
-    level, title and help. Problems (level problem): late_bills (planned
-    payments, deposits and transfers past their date with nothing recorded
-    yet: a schedule's occurrence, a one-off planned ahead, an uncleared
-    imported row), unmatched_entries (a manual transaction recorded after the
-    fact, or a schedule's occurrence entered on its date, that no bank transaction
-    has matched, only the entry match window plus 2 days past it (7 by
-    default), and a transfer recorded as pending from the day after its date:
-    for a manual transaction or transfer nothing is owed, its bank transaction is what
-    is missing; for a scheduled one ask whether it was paid, paid from
-    another account or came in at another amount),
-    reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
-    rows with the opposite sign, so it may have changed how it signs
-    amounts; the item carries pairs, advice and the account's settings_url;
-    tell the person, never change a setting yourself; Acknowledge once they
-    have seen it), bank_connections (a bank login that needs the person: its
-    institution, provider, code and action: simplefin_bridge, sign
-    in again at SimpleFIN Bridge; another action, as a provider reports it;
-    code con.access, with no institution: SimpleFIN Bridge refused Purser's
-    own access, renew it there; no actions: tell the person, never ask for a
-    bank password),
-    rules_to_closed_accounts (an active rule whose target account is closed,
-    so it files nothing: rule, account and message; no actions: the person
-    reopens the account or changes the rule). To decide
-    (decide):
-    payment_variations (suggestion kind match),
-    possible_transfers (transfer_pair, then split_backing: a bank transaction that may
-    be the other side of a split's account line), split_entries (below),
-    uncategorized (bank transactions with no category), then any suggestion kind
-    added later (its own type, no actions). Recommendations (recommended,
-    optional): recommended_schedules (schedule), category_rules (split, then
-    trade_rule; when the person wants none of a type's
-    cards, dismiss_recommendation rejects them all for good, given its
-    count), uncategorized_other (rows with no
-    category that need no review, such as imported history: count 1, one
-    item with rows, oldest_date, newest_date and q, the search_transactions
-    q that lists them; categorize them with update_transaction or a rule;
-    its actions, Snooze 30d and Don't show this again, are
-    dismiss_recommendation calls, for when the person says so), stale_prices
-    (one item per brokerage account whose holdings are valued at a price
-    older than the price_stale_days setting: account, holdings (the first 5
-    lines, each symbol, price_as_of and value at that price; holding_count
-    when more); url opens the account's holdings; Record price is
-    record_price, needing the date and close, and the symbol when the item
-    names several; ask the person for the price, never guess one). Done for
-    you (done):
-    confirmed_automatically (what schedules' rules confirmed and the rows the
-    import matched to a split entry in the last 7 days; nothing to decide —
-    unmerge undoes a split_backing item's match). split_entries (decide):
-    one item per account whose bank transactions support a match of several split
-    entries. combinations (the first 3; combination_count when more): each
-    is one unconfirmed bank transaction (row) and two or more waiting entries dated
-    within the row's window whose amounts sum exactly to it (entries, each
-    with days_from_row), with total, difference (0) and same_payee. Show
-    the person that evidence; Match (merge_split_entries, dry_run=true
-    first) needs entries ([{transaction_id, line}]) and row_ids (the row's
-    transaction_id) of the combination they choose. Purser never matches
-    one itself. undone counts matches the bank's change of a pending transaction
-    took back this week.
+    groups has one entry per type with something in it; total counts the problem
+    and decide types. Every item has url (opens Purser on it) and actions:
+    [{label, tool, arguments, needs?}]. Each action is a complete call: call the
+    named tool with arguments as given, adding a value for every name in needs
+    (posted_id: from payment_candidates, once the person compared payee, date
+    and amount). An item without actions is the person's to fix: tell them.
+    Never change a setting yourself, ask for a bank password or guess a price.
 
-    total counts the problem and decide types: what the web app shows on
-    its Needs attention link. Uncategorized adds only its rows dated within
-    its window (days, the attention_uncategorized_days setting): its count
-    is every row, counted the recent ones. Every group has count and counted
-    (what it adds to total; 0 for recommended and done); levels sums them
-    per level, each with its title and help line. The review types carry
-    accounts (with their register links).
+    kind keeps one type: late_bills, unmatched_entries, late_transfers,
+    reconciliation_adjustments, sign_changes, bank_connections,
+    rules_to_closed_accounts, payment_variations, possible_transfers,
+    split_entries, uncategorized, recommended_schedules, schedule_changes,
+    category_rules, uncategorized_other, stale_prices or
+    confirmed_automatically. account (id or path) keeps one account. limit is
+    items per type (1 to 10); a group's more is the call that lists the rest.
 
-    Each group lists its first items (at most limit, 1 to 10, default 3,
-    fitted to the response budget; truncated when the budget left one out):
-    a type of several suggestion kinds lists its kinds in order (kinds:
-    each kind's count), each oldest first, and every suggestion item names
-    its kind. more is the existing call that lists the rest: list_suggestions
-    with sort=oldest and offset for the first kind with items left (page on
-    with offset; then call it for each later kind in kinds with offset 0),
-    list_unmatched (keep rows by attention: late_bill or unmatched_entry),
-    review_batch with the type's reason and offset (page on with offset, 25
-    a call).
+    Details:
 
-    Every item has url (opens Purser on that item; ids only) and
-    actions: [{label, tool, arguments, needs?}]. Each action is a complete
-    call of the named tool: call it with arguments as given, adding a value
-    for every name in needs (a category path for update_transaction, the bank
-    transaction's id as posted_id for match). Labels are fixed words (the Purser UI's
-    buttons) and never carry a payee, description or amount, so use them as
-    button text. A late bill's first action follows its account: with a bank
-    feed "Find payment" ("Find deposit", "Find transfer"; match, needs
-    posted_id: payment_candidates lists the bank transactions to choose from, best
-    first, and the person compares payee, date and amount before you
+    groups come in this order, each with level, title and help. Problems (level
+    problem): late_bills (planned payments, deposits and transfers past their
+    date with nothing recorded yet: a schedule's occurrence, a one-off planned
+    ahead, an uncleared imported row), unmatched_entries (a manual transaction
+    recorded after the fact, or a schedule's occurrence entered on its date,
+    that no bank transaction has matched, only the entry match window plus 2
+    days past it (7 by default). Late transfers (late_transfers) wait past the
+    affected account's reminder setting. For a recorded entry or transfer the
+    bank transaction is what is missing; for a scheduled one ask whether it was
+    paid, paid from another account or came in at another amount),
+    reconciliation_adjustments, sign_changes (sign_change: the bank re-sent rows
+    with the opposite sign, so it may have changed how it signs amounts; the
+    item carries pairs, advice and the account's settings_url; Acknowledge once
+    they have seen it), bank_connections (a bank login that needs the person:
+    its institution, provider, code and action: simplefin_bridge, sign in again
+    at SimpleFIN Bridge; another action, as a provider reports it; code
+    con.access, with no institution: SimpleFIN Bridge refused Purser's own
+    access, renew it there; no actions: tell the person),
+    rules_to_closed_accounts (an active rule whose target account is closed, so
+    it files nothing: rule, account and message; no actions: the person reopens
+    the account or changes the rule). To decide (decide): payment_variations
+    (suggestion kind match), possible_transfers (transfer_pair, then
+    split_backing: a bank transaction that may be the other side of a split's
+    account line), split_entries (below), uncategorized (bank transactions with
+    no category), then any suggestion kind added later (its own type, no
+    actions). Recommendations (recommended, optional): recommended_schedules
+    (schedule), schedule_changes (schedule_update; proposed edits to an existing
+    schedule), category_rules (split, then trade_rule; when the person wants
+    none of a type's cards, dismiss_recommendation rejects them all for good,
+    given its count), uncategorized_other (rows with no category that need no
+    review, such as imported history: count 1, one item with rows, oldest_date,
+    newest_date and q, the search_transactions q that lists them; categorize
+    them with update_transaction or a rule; its actions, Snooze 30d and Don't
+    show this again, are dismiss_recommendation calls, for when the person says
+    so), stale_prices (one item per brokerage account whose holdings are valued
+    at a price older than the price_stale_days setting: account, holdings (the
+    first 5 lines, each symbol, price_as_of and value at that price;
+    holding_count when more); url opens the account's holdings; Record price is
+    record_price, needing the date and close, and the symbol when the item names
+    several). Done for you (done): confirmed_automatically (what schedules'
+    rules confirmed and the rows the import matched to a split entry in the last
+    7 days; nothing to decide — unmerge undoes a split_backing item's match).
+    split_entries (decide): one item per account whose bank transactions support
+    a match of several split entries. combinations (the first 3;
+    combination_count when more): each is one unconfirmed bank transaction (row)
+    and two or more waiting entries dated within the row's window whose amounts
+    sum exactly to it (entries, each with days_from_row), with total, difference
+    (0) and same_payee. Show the person that evidence; Match
+    (merge_split_entries, dry_run=true first) needs entries ([{transaction_id,
+    line}]) and row_ids (the row's transaction_id) of the combination they
+    choose. Purser never matches one itself. undone counts matches the bank's
+    change of a pending transaction took back this week.
+
+    total is what the web app shows on its Needs attention link. Uncategorized
+    adds only its rows dated within its window (days, the
+    attention_uncategorized_days setting): its count is every row, counted the
+    recent ones. Every group has count and counted (what it adds to total; 0 for
+    recommended and done); levels sums them per level, each with its title and
+    help line. A group's short_help is the phrase beside its heading in the app.
+    The review types carry accounts (with their register links).
+
+    Each group lists its first items (at most limit, default 3, fitted to the
+    response budget; truncated when the budget left one out): a type of several
+    suggestion kinds lists its kinds in order (kinds: each kind's count), each
+    oldest first, and every suggestion item names its kind. more is the existing
+    call that lists the rest: list_suggestions with sort=oldest and offset for
+    the first kind with items left (page on with offset; then call it for each
+    later kind in kinds with offset 0), list_unmatched (keep rows by attention:
+    late_bill or unmatched_entry), review_batch with the type's reason and
+    offset (page on with offset, 25 a call).
+
+    Labels are fixed words (the Purser UI's buttons) and never carry a payee,
+    description or amount, so use them as button text. url holds ids only. needs
+    names a category path for update_transaction, or the bank transaction's id
+    as posted_id for match. A late bill's first action follows its account: with
+    a bank feed "Find payment" ("Find deposit", "Find transfer"; match, needs
+    posted_id: payment_candidates lists the bank transactions to choose from,
+    best first, and the person compares payee, date and amount before you
     match), with none "Mark paid" ("Mark received", "Record transfer";
     settle_expected, needs the amount and date actually paid). Then "Change
-    expected date" (reschedule_expected, needs date: this payment only),
-    "Skip this payment" (an occurrence of a series) or "Cancel planned
-    payment" (a one-time one), and "Remind me tomorrow" (remind_tomorrow:
-    off this list until the next day, nothing else changes). An unmatched
-    entry has "Find transaction" (or the Mark paid call where no bank feeds
-    its account). A row no longer open is refused, saying what
-    happened to it. A decision missing from actions (editing a draft first,
-    activating a draft rule, undo) is made through url.
+    expected date" (reschedule_expected, needs date: this payment only), "Skip
+    this payment" (an occurrence of a series) or "Cancel planned payment" (a
+    one-time one), and "Remind me tomorrow" (remind_tomorrow: off this list
+    until the next day, nothing else changes). An unmatched entry has "Find
+    transaction" (or the Mark paid call where no bank feeds its account). A row
+    no longer open is refused, saying what happened to it. A decision missing
+    from actions (editing a draft first, activating a draft rule, undo) is made
+    through url.
 
-    account (id or path) narrows every type to one account; kind keeps one
-    type (a type key above; an old group key such as match is read as the
-    type it became, and review, which became two, is refused). total and
-    levels always cover every type (of the account, when given), whatever
-    kind keeps; with kind the headline
-    leads with that type and its counts, then says the whole picture as
-    "Everything together: ..."."""
+    kind also takes an old group key: match, for one, is read as the type it
+    became, and review, which became two, is refused. total and levels always
+    cover every type (of the account, when given), whatever kind keeps; with
+    kind the headline leads with that type and its counts, then says the whole
+    picture as "Everything together: ..."."""
 
     def op(session: Session) -> CallToolResult:
         picture = attention.picture(session, account_ref=account, kind=kind, limit=limit)
         base = {"total": picture["total"], "levels": picture["levels"]}
-        payload = fit_groups(picture["groups"], base)
+        payload = fit_groups(_tagged(session, picture["groups"]), base)
         kept = picture["kind"]  # kind as given, an old group key resolved
         title = attention.type_title(kept) if kept is not None else None
         text = headline(picture, kind=kept, title=title)

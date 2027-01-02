@@ -884,6 +884,7 @@ def update_account(
     tax_treatment: str | None = None,
     lot_method: str | None = None,
     account_type: str | None = None,
+    transfer_alert_days: object = None,
     actor_token_id: uuid.UUID | None,
 ) -> Account:
     """Rename / re-describe / hide / favorite / move a REAL account (DESIGN
@@ -1045,6 +1046,11 @@ def update_account(
         "statement_close_day": account.statement_close_day,
         **_investment_fields(account),
     }
+    if transfer_alert_days is not None:
+        from purser import transfer_alerts
+
+        before["transfer_alert_days"] = account.transfer_alert_days
+        transfer_alerts.set_days(account, transfer_alert_days)
     if name is not None:
         account.name = name
     if account_type is not None:
@@ -1127,6 +1133,11 @@ def update_account(
             "balance_true_up": account.balance_true_up,
             "feed_cost_basis": account.feed_cost_basis,
             "statement_close_day": account.statement_close_day,
+            **(
+                {"transfer_alert_days": account.transfer_alert_days}
+                if transfer_alert_days is not None
+                else {}
+            ),
             **_investment_fields(account),
             **switched,
         },

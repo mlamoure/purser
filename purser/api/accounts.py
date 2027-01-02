@@ -6,7 +6,8 @@ from decimal import Decimal
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+from pydantic.json_schema import SkipJsonSchema
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -20,17 +21,19 @@ from purser import (
     networth,
     reconciliation,
     starting_balance,
+    transfer_alerts,
 )
-from purser.admin import security
-from purser.admin.auth import ReadToken, WriteToken, require_admin
+from purser.admin import grants, security
+from purser.admin.auth import AdminToken, ReadToken, WriteToken, require_admin
 from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.positions import LotMethod
 from purser.api.spending import BalanceAdjustmentsOut
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
+from purser.feed import envelope, links
 from purser.feed.snapshot import BankSnapshot, account_snapshot
-from purser.live.topics import FEEDS, FINANCE, LEDGER, SCHEDULES, live
-from purser.models import Account, ApiToken, Connection
+from purser.live.topics import FEEDS, FINANCE, LEDGER, SCHEDULES, SETTINGS, live
+from purser.models import Account, ApiToken, Connection, RawFetch
 
 router = APIRouter(prefix="/accounts", tags=["accounts"])
 categories_router = APIRouter(prefix="/categories", tags=["categories"])
@@ -246,6 +249,7 @@ class AccountOut(BaseModel):
     # account, the day after its newest posted row (decision 207); None when
     # its own feed start is already later or it has no posted row.
     proposed_feed_start: date | None = None
+    transfer_alert: transfer_alerts.TransferAlert | None = None
     created_at: datetime
 
     @classmethod
@@ -304,6 +308,7 @@ class AccountOut(BaseModel):
             secured_loan_ids=secured_loan_ids or [],
             secured_by_id=a.secured_by_id,
             proposed_feed_start=proposed_feed_start,
+            transfer_alert=transfer_alerts.settings(a),
             created_at=a.created_at,
         )
 
@@ -392,6 +397,18 @@ class AccountUpdate(BaseModel):
     #466) and ``credit_limit`` are write scope, with the explicit-null-clears rule."""
 
     name: str | None = Field(default=None, min_length=1)
+    transfer_alert_days: transfer_alerts.AlertInput | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Days to wait for a recorded transfer. 0 means Never; "
+        "the current default value or 'default' follows the account's connection. "
+        "Omitted leaves it unchanged.",
+    )
+
+    @field_validator("transfer_alert_days", mode="before")
+    @classmethod
+    def _transfer_alert_days(cls, value: object) -> transfer_alerts.AlertInput:
+        return transfer_alerts.validate_setting(value)
+
     type: Literal["checking", "savings", "cash"] | None = Field(
         default=None,
         description="Change the account's type among `checking`, `savings` and `cash`, which "
@@ -451,7 +468,7 @@ class AccountUpdate(BaseModel):
         le=31,
         description="A credit card only (422 otherwise): the day of the month its statement "
         "closes, 1..31 (a day past a month's end means that month's last day). Payments to "
-        "the card whose schedule sets payment_amount are then sized from the statement "
+        "the card whose schedule follows its statement are then sized from the statement "
         "cycle (decision 136) and resized at once. GET /accounts/{id}/statement-cycle "
         "suggests a day from the card's history. An explicit null clears it; absent leaves "
         "it unchanged. Write scope.",
@@ -749,11 +766,14 @@ class AccountDetailOut(AccountOut):
     # Lists stay compact and do not decrypt a feed once per account.
     bank_snapshot: BankSnapshot
     today_balance: PlainDecimal | None = None
+    default_forecast_days: int
 
 
 @router.get("/{account_id}", dependencies=[disclose(Emits(amount=("credit_limit",)))])
 @live(*FINANCE, FEEDS)
 def get_account(account_id: uuid.UUID, token: ReadToken, session: DbSession) -> AccountDetailOut:
+    from purser.ledger.register import default_forecast_days
+
     today = clock.ledger_today()
     consistent_read(session)
     try:
@@ -774,7 +794,160 @@ def get_account(account_id: uuid.UUID, token: ReadToken, session: DbSession) -> 
         **_account_out(session, account, token).model_dump(),
         bank_snapshot=snapshot,
         today_balance=today_balance,
+        default_forecast_days=default_forecast_days(account),
     )
+
+
+class BankFeedCandidate(BaseModel):
+    connection_id: uuid.UUID
+    external_id: str
+    provider: str
+    institution: str | None
+    name: str | None
+    mask: str | None
+
+
+class BankAmountPreview(BaseModel):
+    illustration: bool
+    currency: str
+    bank_amount: PlainDecimal
+    keep_amount: PlainDecimal
+    reverse_amount: PlainDecimal
+
+
+class BankCostBasisPreview(BaseModel):
+    illustration: bool
+    currency: str
+    shares: PlainDecimal
+    reported_cost: PlainDecimal
+    market_value: PlainDecimal
+    total_cost: PlainDecimal
+    total_gain: PlainDecimal | None
+    per_share_cost: PlainDecimal
+    per_share_gain: PlainDecimal | None
+
+
+class BankFeedOut(BaseModel):
+    state: Literal["connected", "sync_problem", "manual"]
+    provider: str | None
+    institution: str | None
+    account_name: str | None
+    last_success_at: datetime | None
+    connection_id: uuid.UUID | None
+    cause: Literal["account_missing", "unverified", "provider_failure"] | None
+    message: str | None
+    recovery: Literal["relink", "simplefin_bridge", "repair", "link_again", "retry"] | None
+    can_manage: bool
+    feed_start: date | None
+    proposed_feed_start: date | None
+    feed_invert: bool
+    feed_cost_basis: FeedCostBasis | None
+    eligible_accounts: list[BankFeedCandidate]
+    amount_preview: BankAmountPreview
+    cost_basis_preview: BankCostBasisPreview | None
+
+
+@router.get(
+    "/{account_id}/bank-feed",
+    dependencies=[
+        disclose(
+            Emits(
+                amount=(
+                    "amount_preview.bank_amount",
+                    "amount_preview.keep_amount",
+                    "amount_preview.reverse_amount",
+                    "cost_basis_preview.reported_cost",
+                    "cost_basis_preview.market_value",
+                    "cost_basis_preview.total_cost",
+                    "cost_basis_preview.total_gain",
+                    "cost_basis_preview.per_share_cost",
+                    "cost_basis_preview.per_share_gain",
+                )
+            )
+        )
+    ],
+)
+@live(FEEDS, LEDGER, SCHEDULES, SETTINGS)
+def get_bank_feed(account_id: uuid.UUID, token: ReadToken, session: DbSession) -> BankFeedOut:
+    """The account's bank link, settings and server-calculated examples."""
+    from purser.feed import service
+    from purser.feed.inventory import redact_name
+
+    consistent_read(session)
+    try:
+        account = ledger.get_account(session, account_id)
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    if account.is_virtual:
+        raise HTTPException(404, "No bank feed for a category")
+
+    can_manage = account.closed_at is None and grants.acts_as_admin(session, token)
+    connection = session.get(Connection, account.connection_id) if account.connection_id else None
+    entry, cause, recovery = (
+        links.link_status(session, account, connection) if connection else ({}, None, None)
+    )
+    raw = service.latest_sync_fetch(session, connection.id) if connection else None
+    scope_payload = envelope.load(raw) if raw else {}
+    row = links.listing(scope_payload, complete=False).accounts.get(account.external_id or "", {})
+    if not row and entry.get("raw_id"):
+        evidence_raw = session.get(RawFetch, uuid.UUID(entry["raw_id"]))
+        if evidence_raw:
+            row = links.listing(envelope.load(evidence_raw), complete=False).accounts.get(
+                account.external_id or "", {}
+            )
+    costs_apply = (
+        account.type == "brokerage"
+        and account.holdings_source == "feed"
+        and connection is not None
+        and connection.provider == "simplefin"
+    )
+    name = entry.get("account_name")
+    provider = connection.provider if connection else None
+    return BankFeedOut(
+        state="sync_problem" if cause else "connected" if connection else "manual",
+        provider=provider,
+        institution=entry.get("institution"),
+        account_name=name if token.kind == "session" and can_manage else redact_name(name),
+        last_success_at=entry.get("last_success_at"),
+        connection_id=connection.id if connection and can_manage else None,
+        cause=cause,
+        message=links.describe(provider, cause) if provider else None,
+        recovery=recovery,
+        can_manage=can_manage,
+        feed_start=account.feed_start,
+        proposed_feed_start=service.proposed_feed_start(session, account) if can_manage else None,
+        feed_invert=account.feed_invert,
+        feed_cost_basis=_feed_cost_basis(account.feed_cost_basis) if costs_apply else None,
+        eligible_accounts=links.eligible_accounts(
+            session, account, show_mask=token.kind == "session"
+        )
+        if can_manage
+        else [],
+        amount_preview=BankAmountPreview(**links.amount_preview(account.currency, row)),
+        cost_basis_preview=BankCostBasisPreview(**links.cost_basis_preview(account.currency, row))
+        if costs_apply
+        else None,
+    )
+
+
+class BankFeedDisconnect(BaseModel):
+    confirm: Literal[True]
+
+
+@router.post("/{account_id}/bank-feed/disconnect", status_code=204)
+def disconnect_bank_feed(
+    account_id: uuid.UUID, body: BankFeedDisconnect, token: AdminToken, session: DbSession
+) -> None:
+    """Disconnect one ledger account while keeping its register."""
+    from purser.feed import service
+
+    try:
+        service.disconnect_account(session, account_id, actor_token_id=token.id)
+    except ledger.LedgerError as exc:
+        raise _handle(exc) from exc
+    except service.FeedConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    session.commit()
 
 
 class StatementOut(BaseModel):
@@ -1210,6 +1383,7 @@ def update_account(
             tax_treatment=body.tax_treatment,
             lot_method=body.lot_method,
             account_type=body.type,
+            transfer_alert_days=body.transfer_alert_days,
             actor_token_id=token.id,
         )
         asset_set = {
@@ -1313,8 +1487,8 @@ class ReconcileRequest(BaseModel):
         description="Which balance the statement reports: `posted` (cleared rows only, "
         "the usual statement balance) or `pending_inclusive` (posted plus pending, the "
         "'current balance' many banks show). With `included_ids` the list says which pending "
-        "transactions count, and an account no bank feeds is compared with its whole balance: "
-        "this then changes no figure and is only recorded.",
+        "transactions count. A checking, savings, cash or credit-card account without a feed "
+        "and a loan or property with or without a feed use the whole balance regardless of basis.",
     )
     included_ids: list[uuid.UUID] | None = Field(
         default=None,
@@ -1350,7 +1524,8 @@ class ReconcileResult(BaseModel):
     target_balance: PlainDecimal
     ledger_balance: PlainDecimal = Field(
         description="The balance on as_of the figure is compared with, before the adjustment: "
-        "the one in `basis` (the whole balance on an account no bank feeds), or with "
+        "the one in `basis` (the whole balance for a loan or property or a "
+        "checking, savings, cash or credit-card account without a feed), or with "
         "`included_ids` cleared_balance plus included_total."
     )
     adjustment: PlainDecimal  # target_balance - ledger_balance; 0 = already in balance
@@ -1417,7 +1592,8 @@ def reconcile_account(
     unmark one with ``PUT /transactions/{tx_id}/cleared``. On a checking,
     savings, cash or credit-card account no bank feeds, the figure is compared
     with the whole balance whatever ``basis`` says, and pending rows are
-    marked too (decision 461).
+    marked too (decision 461). Loans and property also compare the whole
+    balance, with or without a feed.
 
     With ``included_ids`` the caller chooses instead: the figure is compared
     with the account's cleared balance plus the transactions named, and only

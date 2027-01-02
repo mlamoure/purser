@@ -25,6 +25,8 @@ export type DayRange = { start: string; end: string };
 
 export type Period = DayRange & {
   key: PeriodKey;
+  /** A past occurrence of a preset, anchored to its first day. */
+  anchored?: true;
   /** The period before, of the same length, for the "than October" changes. */
   previous: DayRange;
 };
@@ -93,6 +95,18 @@ function shiftRange(range: { start: Ymd; end: Ymd }, months: number): DayRange {
   };
 }
 
+function wholeMonthCount(start: Ymd, end: Ymd): number | null {
+  return start.d === 1 && isMonthEnd(end) ? (end.y - start.y) * 12 + end.m - start.m + 1 : null;
+}
+
+function adjacentDays(start: Ymd, end: Ymd, direction: -1 | 1): DayRange {
+  const length = dayNumber(end) - dayNumber(start) + 1;
+  return {
+    start: formatDay(fromDayNumber(dayNumber(start) + length * direction)),
+    end: formatDay(fromDayNumber(dayNumber(end) + length * direction)),
+  };
+}
+
 /** The first and last day of the month "YYYY-MM". */
 export function monthRange(month: string): DayRange {
   const y = Number(month.slice(0, 4));
@@ -124,34 +138,34 @@ export function resolvePeriod(params: URLSearchParams, today: string): Period {
   const now = parseDay(today) ?? { y: 1970, m: 1, d: 1 };
   const key = (params.get("period") ?? "this-month") as PeriodKey;
   const monthStart = (y: number, m: number): Ymd => ({ y, m, d: 1 });
-  const build = (k: PeriodKey, start: Ymd, end: Ymd, months: number | null): Period => {
-    const range = { start: formatDay(start), end: formatDay(end) };
-    let previous: DayRange;
-    if (months !== null) {
-      previous = shiftRange({ start, end }, -months);
-    } else {
-      const length = dayNumber(end) - dayNumber(start) + 1;
-      previous = {
-        start: formatDay(fromDayNumber(dayNumber(start) - length)),
-        end: formatDay(fromDayNumber(dayNumber(start) - 1)),
-      };
+  const build = (k: PeriodKey, start: Ymd, end: Ymd, months: number | null): Period => ({
+    key: k,
+    start: formatDay(start),
+    end: formatDay(end),
+    previous: months === null ? adjacentDays(start, end, -1) : shiftRange({ start, end }, -months),
+  });
+  const preset = (k: PeriodKey, start: Ymd, end: Ymd, months: number): Period => {
+    const anchor = parseDay(params.get("period_start"));
+    if (anchor?.d === 1 && formatDay(anchor) < formatDay(start)) {
+      const last = addMonths(anchor.y, anchor.m, months - 1);
+      return { ...build(k, anchor, { ...last, d: daysInMonth(last.y, last.m) }, months), anchored: true };
     }
-    return { key: k, ...range, previous };
+    return build(k, start, end, months);
   };
   switch (key) {
     case "last-month": {
       const { y, m } = addMonths(now.y, now.m, -1);
-      return build(key, monthStart(y, m), { y, m, d: daysInMonth(y, m) }, 1);
+      return preset(key, monthStart(y, m), { y, m, d: daysInMonth(y, m) }, 1);
     }
     case "this-quarter": {
       const first = now.m - ((now.m - 1) % 3);
-      return build(key, monthStart(now.y, first), now, 3);
+      return preset(key, monthStart(now.y, first), now, 3);
     }
     case "this-year":
-      return build(key, monthStart(now.y, 1), now, 12);
+      return preset(key, monthStart(now.y, 1), now, 12);
     case "last-12-months": {
       const { y, m } = addMonths(now.y, now.m, -11);
-      return build(key, monthStart(y, m), now, 12);
+      return preset(key, monthStart(y, m), now, 12);
     }
     case "custom": {
       const range = customRange(params.get("start"), params.get("end"));
@@ -161,14 +175,54 @@ export function resolvePeriod(params: URLSearchParams, today: string): Period {
         // Whole calendar months compare with the same number of months
         // before (a chosen bar: October against September); any other
         // range with the same number of days just before it.
-        const wholeMonths = start.d === 1 && isMonthEnd(end);
-        const months = (end.y - start.y) * 12 + (end.m - start.m) + 1;
-        return build(key, start, end, wholeMonths ? months : null);
+        return build(key, start, end, wholeMonthCount(start, end));
       }
       break;
     }
   }
-  return build("this-month", monthStart(now.y, now.m), now, 1);
+  return key === "this-month"
+    ? preset("this-month", monthStart(now.y, now.m), now, 1)
+    : build("this-month", monthStart(now.y, now.m), now, 1);
+}
+
+/** Step a preset by its calendar unit, or a custom range by its own length.
+ * A preset's live occurrence runs through today; earlier ones are complete. */
+export function stepPeriod(
+  period: Period,
+  today: string,
+  current: URLSearchParams,
+  direction: -1 | 1,
+): URLSearchParams | null {
+  const next = new URLSearchParams(current);
+  next.delete("start");
+  next.delete("end");
+  next.delete("period_start");
+  if (period.key === "custom") {
+    const start = parseDay(period.start)!;
+    const end = parseDay(period.end)!;
+    const range = adjacentDays(start, end, direction);
+    if ((direction === 1 && range.start > today) || !customRange(range.start, range.end)) return null;
+    next.set("start", range.start);
+    next.set("end", range.end);
+    return next;
+  }
+
+  const step = period.key === "this-quarter" ? 3 : period.key === "this-year" || period.key === "last-12-months" ? 12 : 1;
+  const target = addToMonth(monthOf(period.start), step * direction);
+  if (!parseDay(`${target}-01`)) return null;
+  if (step === 1) {
+    if (target > monthOf(today)) return null;
+    const lastMonth = addToMonth(monthOf(today), -1);
+    if (target >= lastMonth) return paramsForMonth(target, today, current);
+    next.set("period", "last-month");
+    next.set("period_start", `${target}-01`);
+    return next;
+  }
+
+  if (direction === 1 && !period.anchored) return null;
+  const live = resolvePeriod(new URLSearchParams({ period: period.key }), today);
+  if (`${target}-01` < live.start) next.set("period_start", `${target}-01`);
+  return next;
 }
 
 /** How a range is named in the subtitle: "November 1 to November 17, 2026",
@@ -223,6 +277,7 @@ export function paramsForMonth(month: string, today: string, current: URLSearchP
   const next = new URLSearchParams(current);
   next.delete("start");
   next.delete("end");
+  next.delete("period_start");
   const thisMonth = monthOf(today);
   if (month === thisMonth) {
     next.delete("period");

@@ -1,6 +1,6 @@
 /* A waiting "Split like last time?" card opened on its row (#1080): the
  * same card the suggestions inbox shows (accept, edit, snooze, reject),
- * loaded when the row's tag opens it. */
+ * loaded when the row's badge opens it. */
 
 import { useQuery } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";

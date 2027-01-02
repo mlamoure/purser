@@ -13,28 +13,48 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
-from purser import ledger
+from purser import ledger, tags
 from purser.admin.auth import ReadToken
 from purser.api.disclosure import Emits, disclose
 from purser.api.posting_accounts import PostingAccountsQuery
+from purser.api.tags import TagBrief
 from purser.db import DbSession, consistent_read
 from purser.decimals import PlainDecimal
 from purser.live.topics import BUDGETS, LEDGER, SCHEDULES, live
+from purser.models import Tag
 
 router = APIRouter(prefix="/spending", tags=["spending"])
 
-GroupBy = Literal["category", "payee", "month"]
+GroupBy = Literal["category", "payee", "month", "tag"]
+
+SpendingTagQuery = Annotated[
+    str | None,
+    Query(
+        description="A tag's id, or its name in any case: every figure is that tag's alone. A tag "
+        "on a transaction covers all of it, and one on a split's line covers that line. 422 when "
+        "no tag has the name."
+    ),
+]
+
+
+def spending_tag(session: Session, ref: str | None) -> Tag | None:
+    try:
+        return tags.find(session, ref)
+    except ledger.LedgerError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
 
 class SpendingGroupOut(BaseModel):
     key: str = Field(
         description="The group: a category path, a payee's name ('(none)' for rows "
-        "without a payee) or a month 'YYYY-MM'."
+        "without a payee), a month 'YYYY-MM' or a tag's id."
     )
     name: str = Field(
-        description="What to show: the category's name, the payee's name or the month."
+        description="What to show: the name of the category, the payee or the tag, or the month."
     )
+    tag: TagBrief | None = Field(description="The tag (tag grouping only).")
     path: str | None = Field(
         description="The category path (category grouping only): pass it as `category` "
         "to drill into its sub-categories."
@@ -59,6 +79,27 @@ class SpendingGroupOut(BaseModel):
     )
     change: PlainDecimal | None = Field(
         description="`total` less `previous`; null when `previous` is."
+    )
+
+
+class SpendingNoTagOut(BaseModel):
+    total: PlainDecimal = Field(description="What no tag covers.")
+    share_pct: int | None = Field(description="Whole percent of `grand_total`, as a group's.")
+    previous: PlainDecimal | None = Field(description="Its total in the previous period.")
+    change: PlainDecimal | None
+
+
+class SpendingOverlapOut(BaseModel):
+    """Why the tags and `no_tag` add up to more than `grand_total`."""
+
+    transaction_count: int = Field(
+        description="Transactions with an amount that more than one tag covers, so it counts in "
+        "the group of each."
+    )
+    most_tags: int = Field(description="The most groups one of those amounts is in, 2 or more.")
+    total: PlainDecimal = Field(
+        description="What they add beyond `grand_total`: every group's total and `no_tag`'s, less "
+        "this, is `grand_total`."
     )
 
 
@@ -94,6 +135,13 @@ class SpendingSummaryOut(BaseModel):
         "and `grand_total` (decision 182). Null when `category` cannot hold them, or names them "
         "itself (then they are the report).",
     )
+    tag: TagBrief | None = Field(description="The tag every figure is limited to, when one is.")
+    no_tag: SpendingNoTagOut | None = Field(
+        description="Tag grouping only, and null with `tag`: the rest, which is in no group."
+    )
+    overlap: SpendingOverlapOut | None = Field(
+        description="Tag grouping only; null when no amount is under two tags."
+    )
 
 
 @router.get("/summary", dependencies=[disclose(Emits(payee=True))])
@@ -128,13 +176,16 @@ def spending_summary(
         ),
     ] = None,
     previous_end: Annotated[date | None, Query()] = None,
+    tag: SpendingTagQuery = None,
 ) -> SpendingSummaryOut:
-    """Spending grouped by category, payee or month: the MCP
+    """Spending grouped by category, payee, month or tag: the MCP
     ``spending_summary`` tool's answer (its classic mode) over REST, with
     the grand total over every matching row however many groups are listed.
     Each group carries its share of that total and, with a previous period,
     its change from it, as the spending chart read gives its categories.
-    Income for the same dates is the same call with ``category=income``."""
+    Income for the same dates is the same call with ``category=income``.
+    Grouped by tag, an amount with two tags counts in each group: `no_tag`
+    has the rest and `overlap` what was counted again."""
     if (previous_start is None) != (previous_end is None):
         raise HTTPException(422, "previous_start and previous_end go together")
     previous = None
@@ -142,7 +193,9 @@ def spending_summary(
         if previous_end < previous_start:
             raise HTTPException(422, "previous_end must be >= previous_start")
         previous = (previous_start, previous_end)
+    if previous is not None or group_by == "tag":
         consistent_read(session)
+    wanted = spending_tag(session, tag)
     try:
         result = ledger.spending_summary(
             session,
@@ -154,6 +207,7 @@ def spending_summary(
             rollup=rollup,
             account_filters=account_filters,
             previous=previous,
+            tag_id=wanted.id if wanted is not None else None,
         )
     except ledger.LedgerError as exc:  # a malformed category path (#214)
         raise HTTPException(422, str(exc)) from exc
@@ -164,10 +218,12 @@ def spending_summary(
     groups = []
     for g in result["groups"]:
         label = labels.get(g["key"], {})
+        of_tag = g.get("tag")
         groups.append(
             SpendingGroupOut(
                 key=g["key"],
-                name=label.get("name", g["key"]),
+                name=of_tag.name if of_tag is not None else label.get("name", g["key"]),
+                tag=TagBrief.of_one(of_tag),
                 path=g["key"] if by_category else None,
                 has_children=bool(label.get("has_children")) and g["key"] != category,
                 total=g["total"],
@@ -188,4 +244,7 @@ def spending_summary(
         group_count=result["group_count"],
         truncated=result["truncated"],
         balance_adjustments=result["balance_adjustments"],
+        tag=TagBrief.of_one(wanted),
+        no_tag=result["no_tag"],
+        overlap=result["overlap"],
     )

@@ -33,6 +33,7 @@ from purser import (
     matching,
     merges,
     splits,
+    tags,
     transaction_identity,
     transfers,
     voids,
@@ -64,6 +65,11 @@ class EditLine(BaseModel):
     memo: str | None = Field(default=None, max_length=splits.MAX_MEMO_CHARS)
     takes_difference: bool | None = None
     backing_ids: list[UID] = Field(default_factory=list, max_length=splits.MAX_BACKING_ROWS)
+    tags: list[str] | None = Field(
+        default=None,
+        description="the line's tags, each an id or a name. Left out, the line keeps the tags "
+        "of the one it replaces; an empty list removes them",
+    )
 
 
 class HistoricalEditIn(BaseModel):
@@ -117,6 +123,8 @@ def _snapshot(row: Transaction) -> dict[str, Any]:
                 "currency": p.currency.strip(),
                 "memo": p.memo,
                 "takes_difference": p.takes_difference,
+                # Only when it has any: a receipt from before tags still agrees.
+                **({"tags": sorted(str(t.tag_id) for t in p.tag_links)} if p.tag_links else {}),
             }
             for p in sorted(row.postings, key=lambda p: p.id)
         ],
@@ -475,6 +483,7 @@ def _correct(
     """``description``: bank text the ledger itself rewrites (an import's
     override); no person's edit carries one (decision 413)."""
     children = _children(session, row)
+    tags_before = tags.snapshots(session, [row.id])[row.id]
     head = ledger.reverse_and_replace_with_specs(
         session,
         tx=row,
@@ -493,6 +502,8 @@ def _correct(
             **({"payee_selected": True} if edit and edit.payee is not None else {}),
         },
     )
+    chosen = bool(edit and edit.lines)
+    tags.record_line_changes(session, head.id, tags_before, token.id, chosen=chosen)
     legs = hand_entries.flat_category(head) if edit and edit.category else None
     if legs is not None and not hand_entries.is_categorized(head):
         # The person took the category back. A category this edit names is read
@@ -516,7 +527,8 @@ def _postings(
     if edit.lines is not None:
         if sum(bool(line.takes_difference) for line in edit.lines) > 1:
             raise ledger.LedgerError("choose one category line to take the difference")
-        requested = []
+        requested: list[core.PostingSpec] = []
+        written: list[tuple[str, Decimal, str | None]] = []
         for n, line in enumerate(edit.lines):
             ref = core.parse_transfer_target(line.category)
             target = ledger.resolve_account(session, ref or line.category)
@@ -534,6 +546,8 @@ def _postings(
                 raise ledger.LedgerError("only a category line takes the difference")
             if line.backing_ids and not ref:
                 raise ledger.LedgerError("only account lines have backing")
+            path = f"[{target.path}]" if ref else str(target.path)
+            written.append((path, core.quantize(line.amount), line.memo or None))
             key = impact.keep_lines.get(n)
             if (
                 key
@@ -550,7 +564,17 @@ def _postings(
                     bool(line.takes_difference),
                 )
             )
-        specs = [core.PostingSpec(own.account_id, amt, currency), *requested]
+        kept = splits.kept_tags(splits.describe_lines(session, row), written)
+        tagged = [
+            replace(
+                spec,
+                tags=was
+                if line.tags is None
+                else tuple(t.id for t in tags.resolve(session, line.tags)),
+            )
+            for spec, line, was in zip(requested, edit.lines, kept, strict=True)
+        ]
+        specs = [core.PostingSpec(own.account_id, amt, currency), *tagged]
         if not core.is_balanced(specs):
             raise ledger.LedgerError("the split lines must sum to the intended deposit")
         return specs, own.account_id
@@ -1276,6 +1300,7 @@ def _undo(session: Session, edit_id: UID, token: ApiToken) -> dict[str, Any]:
                 old = ledger.get_transaction(session, UID(step["original"]))
                 row = _head(session, UID(step["edited"]))
                 children = _children(session, row)
+                tags_before = tags.snapshots(session, [row.id])[row.id]
                 head = ledger.reverse_and_replace_with_specs(
                     session,
                     tx=row,
@@ -1291,6 +1316,7 @@ def _undo(session: Session, edit_id: UID, token: ApiToken) -> dict[str, Any]:
                     # was chosen is read there, not on the edit undone.
                     audit_extra={"original_id": str(old.id)},
                 )
+                tags.record_line_changes(session, head.id, tags_before, token.id)
                 head.entered_on = old.entered_on
                 splits.carry_folded(session, children, head)
                 if step["lines"]:
@@ -1416,6 +1442,8 @@ def edit_settled_split(
         if line.backing_supplied or line.backing_ids:
             heads = lineage.current_rows(session, line.backing_ids)
             data["backing_ids"] = [i if i in legacy else heads[i] for i in line.backing_ids]
+        if line.tags is not None:
+            data["tags"] = [str(tag_id) for tag_id in line.tags]
         try:
             requested.append(EditLine.model_validate(data))
         except ValueError as exc:
@@ -1442,6 +1470,14 @@ def edit_settled_split(
         for left, right in zip(current, requested, strict=False)
     )
     result = tx.id
+    if unchanged and not dry_run:
+        retagged = {
+            left["posting_id"]: line.tags
+            for left, line in zip(current, lines, strict=True)
+            if line.tags is not None and set(line.tags) != set(left["tag_ids"])
+        }
+        if retagged:
+            tags.set_line_tags(session, tx_id=tx.id, lines=retagged, token_id=token.id)
     if not unchanged:
         view = preview(session, tx.id, edit, token)
         if not dry_run:

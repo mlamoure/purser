@@ -77,6 +77,7 @@ def fetch_accounts(
     start: date | None = None,
     end: date | None = None,
     include_pending: bool = True,
+    balances_only: bool = False,
     accounts: list[str] | None = None,
     version: int = envelope.PROTOCOL_VERSION,
     client: httpx.Client | None = None,
@@ -99,6 +100,8 @@ def fetch_accounts(
         params.append(("start-date", str(_utc_midnight(start))))
     if end is not None:
         params.append(("end-date", str(_utc_midnight(end))))
+    if balances_only:
+        params.append(("balances-only", "1"))
     if include_pending:
         params.append(("pending", "1"))
     for external_id in accounts or ():

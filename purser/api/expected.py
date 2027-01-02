@@ -120,6 +120,7 @@ class ExpectedOut(BaseModel):
     remind_on: date_type | None = Field(
         description="the ledger day Needs attention lists it again, while that is ahead"
     )
+    change_note: str | None = None
     ledger_today: date_type = Field(description="the ledger day: date choices count from it")
     resolution: ResolutionOut | None = Field(
         description="what happened to it, once `open` is false"
@@ -172,6 +173,7 @@ class SettleIn(BaseModel):
 
 
 class RescheduleIn(BaseModel):
+    note: str | None = Field(default=None, max_length=200)
     date: date_type = Field(description="the new expected date, for this row only")
 
 
@@ -187,6 +189,10 @@ class ActionOut(BaseModel):
         description="link: whether the schedule looks for the bank's text, as POST /matching/match "
         "answers it; null when no schedule made the entry",
     )
+
+
+class RescheduleOut(ActionOut):
+    change_note: str | None = None
 
 
 async def settled_handler(request: Request, exc: Exception) -> JSONResponse:
@@ -221,8 +227,8 @@ def _handle(exc: LedgerError) -> HTTPException:
 _ROW_EMITS = Emits(
     payee=True,
     narrative=True,
-    description=("description", "resolution.description"),
-    amount=("amount", "resolution.amount"),
+    description=("description", "resolution.description", "change_note"),
+    amount=("amount", "resolution.amount", "change_note"),
 )
 
 
@@ -262,15 +268,19 @@ def list_candidates(
     transaction_id: uuid.UUID,
     token: ReadToken,
     session: DbSession,
+    account: Annotated[
+        str | None, Query(description="Only search this account, by id or path")
+    ] = None,
     days: Annotated[
         int | None,
         Query(
             ge=0,
             le=expected.SEARCH_MAX_DAYS,
             description=(
-                "how far from the expected date to search; omit for the window the matcher "
-                "checks on its own. The response's `wider_days` is the value that searches "
-                "more dates"
+                "how far from the expected date to search; omit to start with the automatic "
+                "window and widen to 30 days if no bank transaction has the exact amount or "
+                "meets the bank text rule. "
+                "The response's `wider_days` is the value that searches more dates"
             ),
         ),
     ] = None,
@@ -278,9 +288,13 @@ def list_candidates(
     """The posted bank transactions that could match an open expected row, best
     first, for a person to compare and pick from: on one of its accounts, in
     the same direction and currency, that nothing else has matched (the
-    matcher's own pool), dated at most `days` from it. A row of exactly the amount comes
-    first, then the rows whose payee, amount and date agree best. Each says
-    how far it is from the expected row. A pure read; POST
+    matcher's own pool), dated at most `days` from it. Exact amounts come
+    first, with agreeing payees before others. Then come agreeing payees
+    with different amounts, then the rest. Each group is ordered by
+    closest amount and then nearest date. A payee's first word can affect
+    the order when both payees start with it and it consists of five or
+    more letters. Each row says how far it is from
+    the expected row. A pure read; POST
     /expected/{transaction_id}/link matches it to the one picked, at any
     distance in date or amount. What matches on its own does not change."""
     try:
@@ -289,6 +303,7 @@ def list_candidates(
                 session,
                 tx_id=transaction_identity.resolve(session, transaction_id, role="occurrence"),
                 days=days,
+                account=account,
             )
         )
     except expected.AlreadySettled:
@@ -371,27 +386,36 @@ def settle_expected(
     return _out(tx)
 
 
-@router.post("/{transaction_id}/reschedule", responses=_SETTLED)
+@router.post(
+    "/{transaction_id}/reschedule",
+    responses=_SETTLED,
+    dependencies=[disclose(Emits(description=("change_note",), amount=("change_note",)))],
+)
 def reschedule_expected(
     transaction_id: uuid.UUID, body: RescheduleIn, token: WriteToken, session: DbSession
-) -> ActionOut:
+) -> RescheduleOut:
     """Change the expected date of this one row (write scope). A schedule's
     occurrence keeps its slot and is pinned, so the series is unchanged and
     the rule does not move it back; the forecast and the dates the matcher
-    checks follow the new date. 409 when the row is no longer open."""
+    checks follow the new date. Send the current date with a note to keep the
+    date and add the note. 409 when the row is no longer open."""
     try:
         tx = expected.reschedule(
             session,
             tx_id=transaction_identity.resolve(session, transaction_id, role="occurrence"),
             date=body.date,
             token=token,
+            note=body.note,
         )
     except expected.AlreadySettled:
         raise
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return _out(tx)
+    return RescheduleOut(
+        **_out(tx).model_dump(),
+        change_note=tx.change_note if security.can_read(token.scopes) else None,
+    )
 
 
 @router.post("/{transaction_id}/enter")

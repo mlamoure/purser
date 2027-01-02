@@ -57,8 +57,8 @@ which one of those tables is something else (a virtual table, a computed
 column), is refused as one that "is not a Quicken for Mac data file Purser can
 read", and so is one that holds a value larger than 16 MiB, a name longer than
 1,024 characters (a payee, an account or its currency, a security or its
-symbol, a category or its whole path), more than 20,000 categories or a
-category nested more than 32 levels deep, or whose tables take longer to read
+symbol, a category or its whole path), a tag's name longer than 500 characters,
+more than 20,000 categories or a category nested more than 32 levels deep, or whose tables take longer to read
 than a minute plus a second per MiB of its size. A row dated before 1900 or
 after 2100 is counted as unreadable and not imported.
 
@@ -97,8 +97,10 @@ account against Quicken's year-end balances. The file is uploaded for each
 preview and for the commit, and nothing is kept on the server between them:
 twice before the first step (the file as it is, then the suggested request,
 whose preview says what it still needs, such as a symbol for a fund without a
-ticker), once more for Review only when you changed something, and once for
-the commit. For a token without the admin scope (a member's, or an agent's
+ticker), again for Review if you changed something, and once for the commit.
+If you choose a different Purser account, the old cutoff goes away. The rule
+for old uncleared rows stays. If the new account has a feed, Purser takes its
+suggested cutoff and counts the file again before showing Review. For a token without the admin scope (a member's, or an agent's
 read and write token), the suggestion leaves the investment accounts out with
 a `review` note and keeps the investment part, and the page says to ask an
 admin for them; such a token may still map one to an existing brokerage
@@ -249,6 +251,8 @@ saying what to do:
 | `unknown_account_types` | accounts of a Quicken type Purser does not know; no type is suggested |
 | `duplicate_account_names` | accounts that share a name; the later ones are shown as `Name (number)` |
 | `unlinked_transfers` | transfers with no row on the other side; imported one-sided, as Quicken counts them |
+| `tags_not_found` | Purser cannot tell from this file which transactions its tags are on; everything else is imported, without [tags](#tags) |
+| `category_map_unmatched` | names in the request's `category_map` that match no category in the file, so they do nothing; not checked when the request has `investments` |
 | `wal_standalone`, `wal_copied` | the file is a write-ahead-log database; see step 1 |
 | `overlapping_import` | rows this import adds fall in months whose Purser account already holds rows there, and those months would then not match the file; see [If you imported a CSV export first](#if-you-imported-a-csv-export-first) |
 
@@ -623,7 +627,7 @@ half's `closed` and `left_open` list only the other accounts.
 
 - **Imported:** every register row of a bank, card, cash, loan or asset
   account, with its date (the register's date; the bank's posting date is
-  used only for a row that has no register date), amount, payee, memo, category, split lines, cleared state and
+  used only for a row that has no register date), amount, payee, memo, category, [tags](#tags), split lines, cleared state and
   transfer links; opening balances, as opening balances: against the system
   account `equity.opening_balances`, the one a starting balance from the
   bank uses, so they are neither income nor spending.
@@ -633,8 +637,8 @@ half's `closed` and `left_open` list only the other accounts.
   [investment half](#investment-accounts) imports.
   Rows Quicken has deleted are counted in `file.deleted_rows`.
 - **Left behind:** check numbers (Purser has no field for them), the bank's
-  original payee text, attachments, tags, budgets, bank connection settings,
-  and, for investment accounts, trades as trades, tax lots and realized
+  original payee text, attachments, budgets, bank connection settings,
+  and, for investment accounts, tags, trades as trades, tax lots and realized
   gains.
 - **Transfers that link nothing.** A row that names another account but has
   no matching row there (`file.unlinked_transfers`), or is only categorized
@@ -642,6 +646,23 @@ half's `closed` and `left_open` list only the other accounts.
   register with that category. Quicken's balance for the other account does
   not include it, so Purser's does not either, unless you send it to an
   account (see [Transfers Quicken did not link](#transfers-quicken-did-not-link)).
+
+### Tags
+
+Your Quicken tags arrive as
+[tags](../../how-to/search-transactions/#tag-your-transactions), on the
+transaction or on the split line that has them, with their descriptions. Hidden
+tags come too. Colors do not: Purser picks its own. A tag you already have in
+Purser is used, whatever its capitals, and a tag that no imported transaction has
+is not created. The preview lists the tags and how many transactions each goes on.
+
+**This has not been tried on a real Quicken file with tagged transactions.** It
+was built and tested with a made-up file. After the preview, compare a few tags
+and their counts with Quicken before you commit. When Purser cannot tell which
+transactions the tags are on, it imports everything else and says so with the
+`tags_not_found` warning.
+
+Transactions from an earlier import do not get their tags from a new one.
 
 ## Investment accounts
 

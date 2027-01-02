@@ -11,6 +11,7 @@ const EXAMPLES: [string, string][] = [
   ["payee:costco", "only the payee (also desc: for bank text, memo:)"],
   ["account:checking", "account name or path"],
   ["category:dining", "category, with its subcategories"],
+  ["tag:maine", "has the tag (-tag:maine leaves those out)"],
   ["amount:>100", "size of the amount (also 42.10, 10..20)"],
   ["is:debit", "money out (is:credit for money in)"],
   ["date:2026-10", "a year, month or day; also 2026-01..2026-03"],

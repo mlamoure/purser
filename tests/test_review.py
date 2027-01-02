@@ -441,6 +441,12 @@ class TestUncategorized:
         assert resp.status_code == 200, resp.text
         split = str(resp.json()["transaction_id"])
         assert _assert_one_predicate(client, db_session) == {split: UNCATEGORIZED}
+        response = client.get(
+            "/transactions/review-batch", params={"reason": "uncategorized", "attention": True}
+        )
+        assert response.status_code == 200, response.text
+        (row,) = response.json()["rows"]
+        assert row["id"] == split and row["is_split"] is True
 
         resp = client.put(
             f"/transactions/{split}/split",

@@ -1,7 +1,10 @@
 import { render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
 import { shownText, spokenText } from "../test/a11y";
+import { closeTip, focusTip, hoverTip, openTip } from "../test/tooltip";
 import { EstimateText, EstimatedAmount } from "./EstimatedAmount";
+import { TooltipProvider } from "./Tooltip";
 
 describe("EstimatedAmount (#556)", () => {
   it("shows ≈ −$95.00 and is heard as estimated −$95.00", () => {
@@ -30,6 +33,39 @@ describe("EstimatedAmount (#556)", () => {
     expect(shownText(container)).toBe("≈ $0.00");
     rerender(<EstimatedAmount value={null} />);
     expect(container.textContent).toBe("—"); // a missing amount is not marked
+  });
+});
+
+describe("Where an estimate comes from (#1901)", () => {
+  const source = "Average of the last 6 statements";
+  const row = (onClick = () => {}) => (
+    <TooltipProvider>
+      <div onClick={onClick}>
+        <EstimatedAmount value="-95.0000" source={source} />
+      </div>
+    </TooltipProvider>
+  );
+  const amount = (container: HTMLElement) => container.querySelector<HTMLElement>('[tabindex="0"]')!;
+
+  it("says so on pointing and on focus", async () => {
+    const { container } = render(row());
+    expect(await hoverTip(amount(container))).toHaveTextContent(source);
+    await closeTip();
+    expect(await focusTip(amount(container))).toHaveTextContent(source);
+    expect(amount(container)).toHaveAccessibleDescription(source);
+  });
+
+  it("says so on a tap, which does nothing to the row under it", async () => {
+    const opened = vi.fn();
+    const { container } = render(row(opened));
+    await userEvent.setup().pointer([{ keys: "[TouchA]", target: amount(container) }]);
+    expect(openTip()).toHaveTextContent(source);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
+  it("is plain text when the server sends no words", () => {
+    const { container } = render(<EstimatedAmount value="-95.0000" source={null} />);
+    expect(amount(container)).toBeNull();
   });
 });
 

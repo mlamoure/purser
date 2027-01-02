@@ -278,7 +278,8 @@ export function AccountsStep({
     const option = said ?? {};
     const now = latest.get(row.name) ?? row;
     const account = accountOf(target) ?? accountOf(now.found_created);
-    const check = now.cutoff_check ?? row.cutoff_check;
+    // Until Review recounts a Quicken remap, the choices describe the old feed.
+    const check = now.mapped?.path === target || now.mapped?.id === target ? now.cutoff_check : null;
     const parts: ReactNode[] = [];
     if (check && typeof target === "string") {
       const differs = check.file_balance !== check.ledger_balance;

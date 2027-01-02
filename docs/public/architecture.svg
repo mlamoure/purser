@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 408" width="960" height="408" role="img" aria-labelledby="arch-title arch-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <title id="arch-title">How Purser works</title>
-<desc id="arch-desc">Purser runs on your own computer or server. Inside it your records are encrypted, you set what each agent may see and change, and every agent call that reads or changes your finances is logged. The Purser apps reach it with your sign-in: the web app in any browser, Purser for Linux and Purser for Mac, which is in beta, with Purser for Windows and Purser for iPhone and iPad coming soon. Your AI agent, such as OpenClaw, Claude, OpenAI Codex or Meta Muse among many more, reaches it over MCP or REST with a token you create. Purser connects to your banks itself; the banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon.</desc>
+<desc id="arch-desc">Purser runs on your own computer or server. Inside it your records are encrypted, you set what each agent may see and change, and every agent call that reads or changes your finances is logged. The Purser apps reach it with your sign-in: the web app in any browser, Purser for Linux and Purser for Mac, with Purser for Windows and Purser for iPhone and iPad coming soon. Your AI agent, such as OpenClaw, Claude, OpenAI Codex or Meta Muse among many more, reaches it over MCP or REST with a token you create. Purser connects to your banks itself; the banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon.</desc>
 <defs><linearGradient id="lobster-gradient" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#ff4d4d"/><stop offset="100%" stop-color="#991b1b"/></linearGradient><clipPath id="sf-clip"><circle cx="200.404" cy="200.404" r="200.404"/></clipPath></defs>
 <rect width="960" height="408" rx="12" fill="#ffffff"/>
 <g transform="translate(20 20)">
@@ -30,7 +30,6 @@
 <g>
 <svg x="16" y="106.5" width="14" height="14" viewBox="0 0 24 24"><path fill="#1f2328" d="M12.152 6.896c-.948 0-2.415-1.078-3.96-1.04-2.04.027-3.91 1.183-4.961 3.014-2.117 3.675-.546 9.103 1.519 12.09 1.013 1.454 2.208 3.09 3.792 3.039 1.52-.065 2.09-.987 3.935-.987 1.831 0 2.35.987 3.96.948 1.637-.026 2.676-1.48 3.676-2.948 1.156-1.688 1.636-3.325 1.662-3.415-.039-.013-3.182-1.221-3.22-4.857-.026-3.04 2.48-4.494 2.597-4.559-1.429-2.09-3.623-2.324-4.39-2.376-2-.156-3.675 1.09-4.61 1.09zM15.53 3.83c.843-1.012 1.4-2.427 1.245-3.83-1.207.052-2.662.805-3.532 1.818-.78.896-1.454 2.338-1.273 3.714 1.338.104 2.715-.688 3.559-1.701"/></svg>
 <text x="38" y="118" font-size="14" fill="#59636e">Mac</text>
-<text x="218" y="118" font-size="12" fill="#59636e" text-anchor="end">in beta</text>
 </g>
 <g>
 <svg opacity="0.55" x="16" y="126.5" width="14" height="14" viewBox="0 0 24 24"><path fill="#1f2328" d="M0,0H11.377V11.372H0ZM12.623,0H24V11.372H12.623ZM0,12.623H11.377V24H0Zm12.623,0H24V24H12.623"/></svg>

@@ -1,8 +1,10 @@
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { AgentProvider } from "../agent-ui/AgentProvider";
+import { createMockAgentUi } from "../agent-ui/testClient";
 import { apiMock, fail, mockApi, ok, type CallInit } from "../test/api";
-import { accountOut } from "../test/fixtures";
+import { accountOut, brief, tagOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import { moneySign, negateMoney, percentOf, sumMoney } from "../lib/money";
 import type { SpendingChart, SpendingGroup, SpendingSummary } from "./spending/summary";
@@ -20,6 +22,7 @@ type Query = {
   limit?: number;
   include_accounts?: string[];
   exclude_account_types?: string[];
+  tag?: string;
 };
 
 const group = (key: string, name: string, total: string, extra: Partial<SpendingGroup> = {}): SpendingGroup => ({
@@ -32,6 +35,7 @@ const group = (key: string, name: string, total: string, extra: Partial<Spending
   share_pct: null,
   previous: null,
   change: null,
+  tag: null,
   ...extra,
 });
 
@@ -52,6 +56,9 @@ function summary(query: Query, groups: SpendingGroup[], grandTotal: string, more
     grand_total: grandTotal,
     group_count: groups.length,
     truncated: false,
+    tag: null,
+    no_tag: null,
+    overlap: null,
     ...more,
   };
 }
@@ -80,6 +87,8 @@ function answer(q: Query, overrides: Partial<Record<string, (q: Query) => Spendi
   const same = (r: { start: string; end: string }) => q.start === r.start && q.end === r.end;
   let key: string;
   if (!q.start) key = "anything";
+  else if (q.group_by === "tag") key = "tags";
+  else if (q.group_by === "category" && q.tag && !q.category && !same(OCT)) key = "ofTag";
   else if (q.category === "income") key = same(NOV) ? "income" : "incomeBefore";
   else if (q.group_by === "month") key = "months";
   else if (q.group_by === "payee") key = "payees";
@@ -149,6 +158,7 @@ function chartAnswer(q: ChartQuery, overrides: Parameters<typeof answer>[1]): Sp
     end: q.end!,
     previous_start: q.previous_start ?? null,
     previous_end: q.previous_end ?? null,
+    tag: null,
     total: now.grand_total,
     group_count: now.group_count,
     bars: now.groups.map((g) => {
@@ -315,6 +325,43 @@ describe("Spending", () => {
     expect(search().get("end")).toBe("2026-11-17");
   });
 
+  it("uses the arrows to step months and preserves the chart category and account filters", async () => {
+    routeSummary();
+    const { user } = renderPage("/spending?chart=expenses.dining&exclude_account_types=brokerage");
+    const back = await screen.findByRole("button", { name: "Previous period" });
+    const next = screen.getByRole("button", { name: "Next period" });
+    expect(next).toBeDisabled();
+    await user.click(back);
+    expect(subtitle()).toBe("October 2026");
+    await user.click(back);
+    expect(subtitle()).toBe("September 2026");
+    expect(search().get("period_start")).toBe("2026-09-01");
+    expect(search().get("chart")).toBe("expenses.dining");
+    expect(search().get("exclude_account_types")).toBe("brokerage");
+
+    await user.click(next);
+    expect(subtitle()).toBe("October 2026");
+    await user.click(next);
+    expect(subtitle()).toBe("November 1 to November 17, 2026");
+    expect(next).toBeDisabled();
+    expect(search().has("period_start")).toBe(false);
+  });
+
+  it("steps custom dates by their inclusive length and updates both inputs", async () => {
+    routeSummary();
+    const { user } = renderPage("/spending?period=custom&start=2026-10-22&end=2026-11-03");
+    const next = await screen.findByRole("button", { name: "Next period" });
+    await user.click(next);
+    expect(screen.getByLabelText("From")).toHaveValue("2026-11-04");
+    expect(screen.getByLabelText("To")).toHaveValue("2026-11-16");
+    await user.click(next);
+    expect(screen.getByLabelText("From")).toHaveValue("2026-11-17");
+    expect(screen.getByLabelText("To")).toHaveValue("2026-11-29");
+    expect(next).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Previous period" }));
+    expect(subtitle()).toBe("November 4 to November 16, 2026");
+  });
+
   it("opens a whole custom month from a link", async () => {
     routeSummary();
     renderPage("/spending?period=custom&start=2026-03-01&end=2026-03-31");
@@ -334,8 +381,6 @@ describe("Spending", () => {
     expect(bars).toHaveLength(12);
     const november = within(chart).getByRole("button", { name: "November 2026: $2,187.80" });
     expect(november).toHaveAttribute("aria-current", "true");
-    // What a bar does is in its hover chip, not a sentence by the title (#1490).
-    expect(november).toHaveTextContent("Click to open");
     expect(screen.queryByText("Select a month to open it")).toBeNull();
     expect(within(chart).getByRole("button", { name: "October 2026: $2,410.00" })).not.toHaveAttribute("aria-current");
     // The tallest month fills the plot; a month without spending is empty.
@@ -353,6 +398,30 @@ describe("Spending", () => {
       category: "expenses",
       limit: 12,
     });
+  });
+
+  it.each([
+    { positive: "75.00", height: "25%", baseline: "clamp(2px, 75%, 100% - 2px)", total: "50.00", shown: "$50.00" },
+    { positive: "0.00", height: "100%", baseline: "0%", total: "-25.00", shown: "-$25.00" },
+  ])("draws signed refunds below zero with a positive month of $positive", async ({ positive, height, baseline, total, shown }) => {
+    const periodTotal = (q: Query) => summary(q, [group("expenses.dining", "Dining", total)], total);
+    routeSummary({
+      current: periodTotal,
+      other: periodTotal,
+      months: (q) => summary(q, [group("2026-10", "2026-10", positive), group("2026-11", "2026-11", "-25.00")], total),
+    });
+    renderPage("/spending?period=custom&start=2026-10-01&end=2026-11-17");
+    const chart = await screen.findByRole("group", { name: /by month/ });
+    expect(within(chart).getByRole("button", { name: "November 2026: -$25.00" })).toBeInTheDocument();
+    expect(screen.getByTestId("spending-zero-line").style.top).toBe(baseline);
+    const bar = screen.getByTestId("bar-2026-11");
+    expect(bar).toHaveStyle({ height });
+    expect(bar.style.top).toBe(baseline);
+    expect(bar).not.toHaveClass("-translate-y-full");
+    expect(screen.getByTestId("bar-2026-10")).toHaveClass("-translate-y-full");
+    expect(within(screen.getByRole("table", { name: "Spending by month" }))
+      .getByRole("row", { name: "November 2026 -$25.00" })).toBeInTheDocument();
+    expect(within(await screen.findByRole("region", { name: "Spending" })).getByText(shown)).toBeInTheDocument();
   });
 
   it("opens a month from its bar", async () => {
@@ -519,6 +588,169 @@ describe("Spending", () => {
     routeSummary();
     renderPage("/spending?view=payees");
     expect(await screen.findByRole("list", { name: "Spending by payee" })).toBeInTheDocument();
+  });
+
+  describe("by tag (#1728)", () => {
+    const TRIP = tagOut("Maine trip", { color: "blue" });
+    const WORK = tagOut("Work expense", { color: "amber" });
+    const ofTag = (tag: typeof TRIP, total: string, extra: Partial<SpendingGroup> = {}): SpendingGroup => ({
+      ...group(tag.id, tag.name, total),
+      path: null,
+      tag: brief(tag),
+      ...extra,
+    });
+    const compared = (q: Query) =>
+      summary(
+        q,
+        [ofTag(TRIP, "691.80", { share_pct: 32, transaction_count: 6 }), ofTag(WORK, "412.00", { share_pct: 19 })],
+        "2187.80",
+        {
+          no_tag: { total: "1496.00", share_pct: 68, previous: null, change: null },
+          overlap: { transaction_count: 1, most_tags: 2, total: "412.00" },
+        },
+      );
+    const route = (overrides: Parameters<typeof answer>[1] = {}) => {
+      routeSummary({
+        tags: compared,
+        ofTag: (q) =>
+          summary(
+            q,
+            [group("expenses.travel", "Travel", "412.00", { has_children: true }), group("expenses.fuel", "Fuel", "279.80")],
+            "691.80",
+          ),
+        ...overrides,
+      });
+      mockApi({ "GET /tags": ok([TRIP, WORK]) });
+    };
+    const hrefOf = (link: HTMLElement) => {
+      const [path, query] = (link.getAttribute("href") ?? "").split("?");
+      return { path, ...Object.fromEntries(new URLSearchParams(query)) };
+    };
+    const menu = () => screen.getByRole("combobox", { name: "Tag" });
+
+    it("compares the tags, then what has none, each with its transactions", async () => {
+      route();
+      const { user } = renderPage();
+      await user.click(await screen.findByRole("button", { name: "Tags" }));
+      expect(search().get("view")).toBe("tags");
+      const rows = within(await screen.findByRole("list", { name: "Spending by tag" })).getAllByRole("listitem");
+      expect(rows.map((r) => r.textContent)).toEqual([
+        "Maine trip32% · 6 transactions$691.80View transactions",
+        "Work expense19% · 1 transaction$412.00View transactions",
+        "No tag68%$1,496.00View transactions",
+      ]);
+      const here = { path: "/transactions", category: "expenses", ...NOV };
+      expect(hrefOf(within(rows[0]).getByRole("link"))).toEqual({ ...here, tag: TRIP.id });
+      expect(hrefOf(within(rows[2]).getByRole("link"))).toEqual({ ...here, untagged: "true" });
+      expect(hrefOf(screen.getByRole("link", { name: "View transactions for all spending" }))).toEqual(here);
+      // The overlap is the server's, and the page adds nothing up.
+      expect(screen.getByText("1 transaction has two tags, so the rows add up to $412.00 more than the total.")).toBeInTheDocument();
+      expect(summaryQueries().filter((q) => q.group_by === "tag")).toEqual([{ group_by: "tag", limit: 200, ...NOV }]);
+    });
+
+    it("opens a tag to its categories, which stay that tag's all the way down", async () => {
+      route({
+        other: (q) => summary(q, [group("expenses.travel.hotels", "Hotels", "412.00")], "412.00"),
+      });
+      const { user } = renderPage("/spending?view=tags");
+      await user.click(await screen.findByRole("button", { name: "Maine trip" }));
+      const categories = await screen.findByRole("list", { name: "Maine trip categories" });
+      expect(hrefOf(within(categories).getByRole("link", { name: "View transactions for Maine trip, Fuel" }))).toEqual({
+        path: "/transactions", category: "expenses.fuel", tag: TRIP.id, ...NOV,
+      });
+      await user.click(within(categories).getByRole("button", { name: "Travel" }));
+      await screen.findByRole("list", { name: "Travel sub-categories" });
+      const asked = { group_by: "category", rollup: true, limit: 200, tag: TRIP.id, ...NOV };
+      expect(summaryQueries()).toContainEqual(asked);
+      expect(summaryQueries()).toContainEqual({ ...asked, category: "expenses.travel" });
+    });
+
+    it.each([
+      [{ transaction_count: 3, most_tags: 2, total: "90.00" }, "3 transactions have two tags, so the rows add up to $90.00 more than the total."],
+      [{ transaction_count: 2, most_tags: 3, total: "55.10" }, "2 transactions have two or more tags, so the rows add up to $55.10 more than the total."],
+    ])("says what counts more than once: %o", async (overlap, words) => {
+      route({ tags: (q) => ({ ...compared(q), overlap }) });
+      renderPage("/spending?view=tags");
+      expect(await screen.findByText(words)).toBeInTheDocument();
+    });
+
+    it("draws no rest and no note when there is none", async () => {
+      route({
+        tags: (q) => summary(q, [ofTag(TRIP, "20.00")], "20.00", { no_tag: { total: "0", share_pct: 0, previous: null, change: null } }),
+      });
+      renderPage("/spending?view=tags");
+      await screen.findByRole("list", { name: "Spending by tag" });
+      expect(screen.queryByText("No tag")).not.toBeInTheDocument();
+      expect(screen.queryByText(/two tags/)).not.toBeInTheDocument();
+    });
+
+    it("makes the whole page one tag's report from All tags", async () => {
+      route();
+      const { user } = renderPage("/spending?view=tags&chart=expenses.dining");
+      await within(await screen.findByRole("combobox", { name: "Tag" })).findByRole("option", { name: "Maine trip" });
+      expect(menu()).toHaveDisplayValue("All tags");
+      await user.selectOptions(menu(), "Maine trip");
+      expect(search().get("tag")).toBe(TRIP.id);
+      expect(subtitle()).toBe("Maine trip November 1 to November 17, 2026");
+
+      // It opens on the categories, as the screen for one tag does.
+      const list = await screen.findByRole("list", { name: "Spending by category" });
+      expect(hrefOf(within(list).getByRole("link", { name: "View transactions for Housing" }))).toEqual({
+        path: "/transactions", category: "expenses.housing", tag: TRIP.id, ...NOV,
+      });
+      await waitFor(() => {
+        expect(chartQueries()).toContainEqual(expect.objectContaining({ ...NOV, tag: TRIP.id }));
+        expect(summaryQueries()).toContainEqual(expect.objectContaining({ group_by: "month", tag: TRIP.id }));
+      });
+      await user.click(screen.getByRole("button", { name: "Payees" }));
+      await waitFor(() => expect(summaryQueries()).toContainEqual(expect.objectContaining({ group_by: "payee", tag: TRIP.id })));
+      await user.click(screen.getByRole("button", { name: "Previous period" }));
+      expect(search().get("tag")).toBe(TRIP.id);
+
+      await user.selectOptions(menu(), "All tags");
+      expect(search().has("tag")).toBe(false);
+      expect(subtitle()).toBe("October 2026");
+    });
+
+    it("lists the tags that share an amount with the report's own, without a list they cannot give", async () => {
+      route({ tags: (q) => ({ ...compared(q), tag: brief(TRIP), no_tag: null }) });
+      renderPage(`/spending?view=tags&tag=${TRIP.id}`);
+      const rows = within(await screen.findByRole("list", { name: "Spending by tag" })).getAllByRole("listitem");
+      expect(rows).toHaveLength(2);
+      expect(within(rows[0]).getByRole("button", { name: "Maine trip" })).toBeInTheDocument();
+      expect(within(rows[0]).getByRole("link")).toBeInTheDocument();
+      expect(within(rows[1]).queryByRole("button")).not.toBeInTheDocument();
+      expect(within(rows[1]).queryByRole("link")).not.toBeInTheDocument();
+    });
+
+    it("tells an agent which tag the page is about, by name", async () => {
+      route();
+      mockApi({ "GET /agent-requests": ok([]), "GET /agent-requests/{id}": fail(404, "Request not found") });
+      const client = createMockAgentUi({ state: "connected" });
+      const send = vi.spyOn(client, "send");
+      const { user } = renderWithProviders(
+        <AgentProvider client={client} isAdmin><Spending /></AgentProvider>,
+        { route: `/spending?tag=${TRIP.id}&period=last-month` },
+      );
+      await waitFor(() => expect(menu()).toHaveDisplayValue("Maine trip"));
+      await user.click(screen.getByRole("button", { name: "Ask about this page" }));
+      await user.type(screen.getByRole("textbox"), "What did it cost?");
+      await user.keyboard("{Control>}{Enter}{/Control}");
+      await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+        view: { route: "/spending", filters: { period: "last-month", tag: "Maine trip" } },
+      })));
+    });
+
+    it("takes the tag's name from a link, and says when the tag is gone", async () => {
+      route();
+      const { unmount } = renderPage("/spending?tag=maine+TRIP");
+      await waitFor(() => expect(menu()).toHaveDisplayValue("Maine trip"));
+      unmount();
+      renderPage("/spending?tag=id-gone");
+      expect(await screen.findByText("This tag no longer exists")).toBeInTheDocument();
+      expect(menu()).toHaveDisplayValue("Deleted tag");
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
   });
 
   it("says so when the period has no spending", async () => {

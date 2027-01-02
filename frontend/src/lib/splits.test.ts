@@ -168,3 +168,10 @@ describe("the split card (#1114)", () => {
   });
 });
 
+it("gives a split's card each line's own tags (#1728)", () => {
+  const tags = [{ id: "t-1", name: "Gift", color: "pink" as const }];
+  const split_brief = [{ ...line("expenses.household", "-40.00"), tags }, line("expenses.groceries", "-60.00")];
+  const card = splitCard({ split_brief, split_account_path: "assets.checking" }, name)!;
+  const lines = card.groups.flatMap((group) => group.lines);
+  expect(lines.map((l) => [l.name, l.tags])).toEqual(expect.arrayContaining([["Household", tags], ["Groceries", []]]));
+});

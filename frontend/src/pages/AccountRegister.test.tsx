@@ -2,9 +2,9 @@ import { act, cleanup as cleanupView, fireEvent, screen, waitFor, within } from 
 import { Route, Routes, useLocation } from "react-router-dom";
 import { describe, expect, it, vi } from "vitest";
 import type { components } from "../api/schema";
-import { apiMock, fail, mockApi, ok } from "../test/api";
+import { apiMock, fail, mockApi as mockRequests, ok, type Route as MockRoute } from "../test/api";
 import { meQuery } from "../lib/me";
-import { accountOut, allocationHistoryOut, allocationOut, taxSalesOut, taxSummaryOut, taxUnsoldOut, linkPreview, transferCandidate, balanceChartRoute, holdingsSummaryOut, mergeOut, performanceOut, portfolioOut, priceStatusOut, splitEntriesOut } from "../test/fixtures";
+import { sessionOut, accountOut, allocationHistoryOut, allocationOut, taxSalesOut, taxSummaryOut, taxUnsoldOut, linkPreview, transferCandidate, balanceChartRoute, holdingsSummaryOut, mergeOut, performanceOut, portfolioOut, priceStatusOut, splitEntriesOut, tagOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import AccountRegister, { RegisterRow } from "./AccountRegister";
 import { savedCandidates } from "../components/register/AddTransaction";
@@ -12,6 +12,18 @@ import { connectionOut } from "../test/overview";
 
 /** A checking account's Balance card reads its forecast too (#1144): flat, nothing scheduled. */
 type TransactionOut = components["schemas"]["TransactionOut"];
+
+function mockApi(routes: Record<string, MockRoute>, ahead: MockRoute = ok({ items: [], total: 0 })) {
+  const list = routes["GET /transactions"];
+  if (!list) return mockRequests(routes);
+  mockRequests({
+    ...routes,
+    "GET /transactions": (init) => {
+      const route = init.params?.query?.register_section === "ahead" ? ahead : list;
+      return typeof route === "function" ? route(init) : route;
+    },
+  });
+}
 
 // A card-payment instance seen from the checking register: its amount is
 // the checking leg.
@@ -63,8 +75,9 @@ async function chooseAccountOption(user: User, item: string) {
 /** The register's page query, not the "Needs review" count (limit 1). */
 const pageQueries = () =>
   apiMock.GET.mock.calls
-    .filter(([path, init]) => path === "/transactions" && (init as { params: { query: { limit?: number } } }).params.query.limit !== 1)
-    .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
+    .filter(([path]) => path === "/transactions")
+    .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query)
+    .filter((query) => query.limit !== 1 && query.register_section !== "ahead");
 
 async function openOverride() {
   mockApi({
@@ -314,23 +327,336 @@ describe("AccountRegister balance chart (#594)", () => {
         .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
     await waitFor(() => expect(reads().some((q) => q.start === "2026-11-02")).toBe(true));
 
-    // A day ahead opens in Upcoming, where its plans are (#1144, #1186).
+    // A day ahead stays in All activity so the shared range still applies.
     fireEvent.keyDown(chart, { key: "End" });
     fireEvent.keyDown(chart, { key: "Enter" });
-    expect(tab("Upcoming")).toHaveAttribute("aria-selected", "true");
+    expect(tab("All activity")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-04");
     expect(screen.getByLabelText("End date")).toHaveValue("2026-11-04");
     await waitFor(() =>
-      expect(reads().some((q) => q.start === "2026-11-04" && q.end === "2026-11-04" && String(q.status) === "upcoming")).toBe(
+      expect(reads().some((q) => q.start === "2026-11-04" && q.end === "2026-11-04" && q.register_section === "ahead")).toBe(
         true,
       ),
     );
 
-    // Back to a past day: the register leaves Upcoming.
+    // Back to a past day in the same view.
     fireEvent.keyDown(chart, { key: "Home" });
     fireEvent.keyDown(chart, { key: "Enter" });
     expect(tab("All activity")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByLabelText("Start date")).toHaveValue("2026-11-01");
+  });
+
+  it("keeps the chart's chosen days and the Dates control in step (#1902)", async () => {
+    mockApi({
+      "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
+      "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
+      "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
+      "GET /holdings/portfolio": ok(portfolioOut()),
+      "GET /transactions": ok({ items: [], total: 0, limit: 50, offset: 0 }),
+      "GET /matching/transfer-candidates": ok([]),
+      "GET /matching/proposed": ok([]),
+    });
+    const { user } = renderWithProviders(
+      <Routes>
+        <Route path="/accounts/:accountId" element={<AccountRegister />} />
+      </Routes>,
+      { route: "/accounts/acct-1?status=upcoming" },
+    );
+    const chart = await screen.findByRole("img", { name: /^Balance past 3 months/ });
+    const start = screen.getByLabelText("Start date");
+    const end = screen.getByLabelText("End date");
+    // November 1 to 4 across the plot: a day is 232 px, the first at 12.
+    const at = (day: number) => ({ pointerType: "mouse", button: 0, clientX: 12 + 232 * (day - 1) });
+    const band = () => {
+      const rect = screen.queryByTestId("chart-chosen")?.querySelector("rect");
+      return rect && [Number(rect.getAttribute("x")), Number(rect.getAttribute("width"))];
+    };
+    const reads = () =>
+      apiMock.GET.mock.calls
+        .filter(([path]) => path === "/transactions")
+        .map(([, init]) => (init as { params: { query: Record<string, unknown> } }).params.query);
+    expect(screen.queryByRole("button", { name: "Clear dates" })).toBeNull();
+
+    // A drag is the register's date filter, read once, in All activity.
+    fireEvent.pointerDown(chart, at(1));
+    fireEvent.pointerMove(chart, at(2));
+    fireEvent.pointerMove(chart, at(3));
+    expect(start).toHaveValue("");
+    fireEvent.pointerUp(chart, at(3));
+    expect(start).toHaveValue("2026-11-01");
+    expect(end).toHaveValue("2026-11-03");
+    expect(screen.getByRole("tab", { name: "All activity" })).toHaveAttribute("aria-selected", "true");
+    await waitFor(() => expect(reads().some((q) => q.start === "2026-11-01" && q.end === "2026-11-03")).toBe(true));
+    expect(reads().some((q) => q.end === "2026-11-02")).toBe(false);
+    expect(band()).toEqual([12, 580]);
+
+    // Changing the control moves the band; clearing it clears the band.
+    fireEvent.change(start, { target: { value: "2026-11-02" } });
+    expect(band()).toEqual([128, 464]);
+    await user.click(screen.getByRole("button", { name: "Clear dates" }));
+    expect(start).toHaveValue("");
+    expect(end).toHaveValue("");
+    expect(band()).toBeUndefined();
+
+    // Clearing on the chart (a second click on its one day) clears the control.
+    for (const value of ["2026-11-02", ""]) {
+      fireEvent.pointerDown(chart, at(2));
+      fireEvent.pointerUp(chart, at(2));
+      fireEvent.click(chart, at(2));
+      expect(start).toHaveValue(value);
+      expect(end).toHaveValue(value);
+    }
+    expect(band()).toBeUndefined();
+  });
+});
+
+describe("All activity and Today (#1840)", () => {
+  const table = () => within(screen.getByRole("region", { name: "Account register" }));
+  const register = (over: Partial<components["schemas"]["RegisterOut"]> = {}) => ({
+    today: "2026-11-12", forecast_days: 30, forecast_state: "ready" as const,
+    today_balance: "1000.00", forecast_only_count: 0, today_index: null, ...over,
+  });
+  const list = (items: TransactionOut[]) => ({
+    items, total: items.length, has_more: false, limit: 50, offset: 0,
+  });
+  const routes = (transactions: MockRoute) => ({
+    "GET /accounts": ok([]),
+    "GET /accounts/{account_id}": ok(accountOut({ id: "acct-1" })),
+    "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
+    "GET /categories": ok([]),
+    "GET /matching/proposed": ok([]),
+    "GET /transactions": transactions,
+  });
+  const open = (route = "/accounts/acct-1") => renderWithProviders(
+    <Routes><Route path="/accounts/:accountId" element={<AccountRegister />} /></Routes>,
+    { route },
+  );
+
+  it("loads history first and gives the chart and planned rows one look-ahead", async () => {
+    const recorded = instanceRow({ id: "recorded", payee: "Grocery Shop", status: "posted", balance: "990.00" });
+    const scheduled = instanceRow({
+      id: "late",
+      payee: "Water bill",
+      register_state: "late",
+      projected_balance: "945.00",
+      projected_balance_date: "2026-11-12",
+      schedule: { id: "s-1", name: "Water bill", cadence: "monthly" },
+    });
+    const future = instanceRow({
+      id: "future",
+      payee: "Recorded future transfer",
+      status: "posted",
+      register_state: "future_recorded",
+      schedule_id: null,
+    });
+    let settle = () => {};
+    const waiting = new Promise<void>((resolve) => { settle = resolve; });
+    mockApi(routes((init) => ok(list(
+        init.params?.query?.status?.toString() === "upcoming" ? [scheduled, future] : [recorded],
+    ))), async (init) => {
+      await waiting;
+      const days = Number(init.params?.query?.forecast_days);
+      return ok({
+        ...list(days ? [future, scheduled] : [future]),
+        register: register({
+          forecast_days: days,
+          forecast_state: days ? "ready" : "off",
+          today_balance: "1000.00",
+          forecast_only_count: days === 90 ? 2 : 0,
+        }),
+      });
+    });
+    const { user } = open();
+    expect(await screen.findByText("Grocery Shop")).toBeInTheDocument();
+    expect(screen.queryByText("Water bill")).not.toBeInTheDocument();
+    settle();
+    expect(await table().findByText("Late")).toBeInTheDocument();
+    expect(table().getAllByRole("row").slice(1).map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Recorded future transfer"),
+      expect.stringContaining("Water bill"),
+      expect.stringContaining("Today"),
+      expect.stringContaining("Grocery Shop"),
+    ]);
+    expect(table().getByText("Projected").parentElement).toHaveTextContent("$945.00");
+    expect(table().getByText(/Planned. Not in the balance yet/).closest("tr")).toHaveClass("bg-muted/35");
+    expect(table().getByText(/Recorded. Already in the balance/).closest("tr")).not.toHaveClass("bg-muted/35");
+    expect(screen.getByText("2 ahead")).toBeInTheDocument();
+    expect(screen.getByText("History 1–1 of 1")).toBeInTheDocument();
+
+    const forecast = within(screen.getByRole("group", { name: "Forecast" }));
+    await user.click(forecast.getByRole("button", { name: "90d" }));
+    expect(await table().findByText("2 more scheduled transactions in the forecast")).toBeInTheDocument();
+    expect(apiMock.GET).toHaveBeenCalledWith("/accounts/{account_id}/charts/balance", {
+      params: { path: { account_id: "acct-1" }, query: { history: "3m", forecast: 90 } },
+    });
+    await user.click(forecast.getByRole("button", { name: "Off" }));
+    await waitFor(() => expect(table().queryByText("Late")).not.toBeInTheDocument());
+    expect(await table().findByText(/Recorded. Already in the balance/)).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Upcoming" }));
+    expect(await screen.findByText("Late")).toBeInTheDocument();
+    expect(screen.queryByText("Projected")).not.toBeInTheDocument();
+  });
+
+  it("uses the server's seam on a single oldest-first page and clears it on the next page", async () => {
+    const past = instanceRow({ id: "past", payee: "Recorded purchase", status: "posted", balance: "980.00" });
+    const late = instanceRow({
+      id: "late", payee: "Late payment", register_state: "late", projected_balance: "975.00",
+    });
+    const future = instanceRow({
+      id: "future", date: "2027-01-01", payee: "Future recorded purchase", status: "posted",
+      register_state: "future_recorded", projected_balance: null, balance: "960.00", schedule_id: null,
+    });
+    const fetchAhead = vi.fn(() => ok({ ...list([late]), register: register() }));
+    mockApi(routes((init) => {
+      const query = init.params?.query;
+      if (query?.direction !== "asc") return ok(list([past]));
+      return query.offset ? ok({
+        ...list([future]), register: register({ today_balance: null }), offset: 50, total: 51,
+      }) : ok({
+        ...list([past, late]), register: register({ today_index: 1 }), has_more: true, total: 51,
+      });
+    }), fetchAhead);
+    const { user } = open();
+    await screen.findByText("Late payment");
+    screen.getByRole("region", { name: "Account register" }).scrollTop = 180;
+    await user.click(screen.getByRole("button", { name: "Date" }));
+    await waitFor(() => expect(table().getAllByRole("row").slice(1).map((row) => row.textContent)).toEqual([
+      expect.stringContaining("Recorded purchase"),
+      expect.stringContaining("Today"),
+      expect.stringContaining("Late payment"),
+    ]));
+    expect(table().getByText("Projected").parentElement).toHaveTextContent("$975.00");
+    expect(screen.getByRole("region", { name: "Account register" }).scrollTop).toBe(0);
+    const request = pageQueries().find((query) => query.direction === "asc");
+    expect(request).toMatchObject({ register_view: "activity", forecast_days: 30, sort: "date" });
+    expect(request).not.toHaveProperty("register_section");
+    expect(fetchAhead).toHaveBeenCalledTimes(1);
+    screen.getByRole("region", { name: "Account register" }).scrollTop = 180;
+    await user.click(screen.getByRole("button", { name: "Next" }));
+    expect(await screen.findByText("Future recorded purchase")).toBeInTheDocument();
+    expect(table().queryByText("Today")).not.toBeInTheDocument();
+    expect(table().queryByText("$960.00")).not.toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "Account register" }).scrollTop).toBe(0);
+  });
+
+  it("offers the history spelling only when the ahead search also finds no rows", async () => {
+    const plan = instanceRow({ id: "plan", payee: "Water bill", register_state: "planned" });
+    mockApi(routes((init) => ok({
+      ...list([]), did_you_mean: init.params?.query?.q ? "water" : null,
+    })), (init) => ok({
+      ...list(init.params?.query?.q === "watre" ? [] : [plan]),
+      register: register({ forecast_only_count: 2 }),
+    }));
+    const { user } = open();
+    expect(await screen.findByText("Water bill")).toBeInTheDocument();
+    expect(screen.getByText("1 ahead")).toBeInTheDocument();
+    expect(screen.getByText("History 0")).toBeInTheDocument();
+    expect(screen.queryByText("0 transactions")).not.toBeInTheDocument();
+    const search = screen.getByRole("searchbox", { name: "Search transactions" });
+    fireEvent.change(search, { target: { value: "wate" } });
+    await waitFor(() => expect(pageQueries().some((query) => query.q === "wate")).toBe(true));
+    expect(await screen.findByText("Water bill")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "water" })).not.toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "watre" } });
+    const suggestion = await screen.findByRole("button", { name: "water" });
+    expect(screen.getByText(/No transactions match/)).toBeInTheDocument();
+    expect(table().getByText("2 more scheduled transactions in the forecast")).toBeInTheDocument();
+    await user.click(suggestion);
+    expect(search).toHaveValue("water");
+  });
+
+  it.each(["scroll", "focus", "selection"])("keeps the history in place after a delayed forecast when the person moves by %s", async (move) => {
+    const past = instanceRow({ id: "past", payee: "Recent purchase", status: "posted" });
+    const plan = instanceRow({ id: "plan", payee: "Future payment", register_state: "planned" });
+    let settle = () => {};
+    let arrived = false;
+    const waiting = new Promise<void>((resolve) => { settle = resolve; });
+    mockApi(routes(ok(list([past]))), async () => {
+      await waiting;
+      return ok({ ...list([plan]), register: register() });
+    });
+    const { user } = open();
+    const history = await screen.findByText("Recent purchase");
+    const viewport = screen.getByRole("region", { name: "Account register" });
+    const line = table().getByText("Today").closest("tr")!;
+    Object.defineProperty(line, "offsetTop", { get: () => arrived ? 100 : 0 });
+    if (move === "scroll") {
+      fireEvent.wheel(viewport, { deltaY: 120 });
+      viewport.scrollTop = 120;
+      fireEvent.scroll(viewport);
+    } else if (move === "focus") {
+      fireEvent.focusIn(within(history.closest("tr")!).getByRole("button", { name: /More actions/ }));
+    } else {
+      await user.click(screen.getByRole("button", { name: "Select" }));
+      fireEvent.click(within(history.closest("tr")!).getByRole("checkbox"));
+    }
+    arrived = true;
+    settle();
+    expect(await table().findByText("Future payment")).toBeInTheDocument();
+    expect(viewport.scrollTop).toBe(move === "scroll" ? 220 : 100);
+  });
+
+  it("keeps a linked history row in view after the delayed ahead rows arrive", async () => {
+    const past = instanceRow({ id: "past", payee: "Linked purchase", status: "posted" });
+    const plans = Array.from({ length: 12 }, (_, i) => instanceRow({
+      id: `plan-${i}`, payee: `Planned payment ${i}`, register_state: "planned",
+    }));
+    let settle = () => {};
+    const waiting = new Promise<void>((resolve) => { settle = resolve; });
+    mockApi(routes(ok(list([past]))), async () => {
+      await waiting;
+      return ok({ ...list(plans), register: register() });
+    });
+    const original = Element.prototype.scrollIntoView;
+    const reveal = vi.fn(function (this: Element) {
+      const viewport = this.closest<HTMLElement>('[aria-label="Account register"]');
+      if (viewport) viewport.scrollTop = viewport.querySelector("#transaction-plan-0") ? 560 : 20;
+    });
+    Element.prototype.scrollIntoView = reveal;
+    try {
+      open("/accounts/acct-1?transaction=past");
+      const row = (await screen.findByText("Linked purchase")).closest("tr");
+      const viewport = screen.getByRole("region", { name: "Account register" });
+      await waitFor(() => expect(viewport.scrollTop).toBe(20));
+      settle();
+      await screen.findByText("Planned payment 0");
+      expect(reveal.mock.contexts).toEqual([row, row]);
+      expect(viewport.scrollTop).toBe(560);
+    } finally {
+      Element.prototype.scrollIntoView = original;
+    }
+  });
+
+  it("reopens at Today after changing Forecast even when the old list clamps its scroll position", async () => {
+    const past = instanceRow({ id: "past", payee: "Recent purchase", status: "posted" });
+    const plan = instanceRow({ id: "plan", payee: "Near payment", register_state: "planned" });
+    const farther = instanceRow({ id: "far", payee: "Farther payment", register_state: "planned" });
+    let settle = () => {};
+    let arrived = false;
+    const waiting = new Promise<void>((resolve) => { settle = resolve; });
+    mockApi(routes(ok(list([past]))), async (init) => {
+      if (init.params?.query?.forecast_days !== 90) {
+        return ok({ ...list([plan]), register: register() });
+      }
+      await waiting;
+      return ok({ ...list([farther, plan]), register: register({ forecast_days: 90 }) });
+    });
+    const { user } = open();
+    await screen.findByText("Near payment");
+    const viewport = screen.getByRole("region", { name: "Account register" });
+    const line = table().getByText("Today").closest("tr")!;
+    Object.defineProperty(line, "offsetTop", { get: () => arrived ? 250 : 60 });
+    fireEvent.wheel(viewport, { deltaY: 120 });
+    viewport.scrollTop = 120;
+    fireEvent.scroll(viewport);
+    await user.click(screen.getByRole("button", { name: "90d" }));
+    await waitFor(() => expect(screen.queryByText("Near payment")).not.toBeInTheDocument());
+    viewport.scrollTop = 0;
+    fireEvent.scroll(viewport);
+    arrived = true;
+    settle();
+    expect(await screen.findByText("Farther payment")).toBeInTheDocument();
+    expect(viewport.scrollTop).toBe(250);
   });
 });
 
@@ -388,9 +714,9 @@ describe("AccountRegister Balance card ranges in the address (#1144)", () => {
     expect(screen.getByTestId("search")).toHaveTextContent(/^\?status=expected$/);
   });
 
-  it("opens a non-cash account's forecast from a link, though off by default", async () => {
+  it("opens a non-cash account at the server's default forecast", async () => {
     routes(accountOut({ id: "acct-1", type: "brokerage" }));
-    open("/accounts/acct-1?forecast=30");
+    open("/accounts/acct-1");
     await screen.findByRole("img", { name: /^Balance past year/ });
     expect(lastQuery("/accounts/{account_id}/charts/balance")).toEqual({ history: "1y", forecast: 30 });
     expect(within(screen.getByRole("group", { name: "Forecast" })).getByRole("button", { name: "30d" })).toHaveAttribute(
@@ -421,7 +747,7 @@ describe("AccountRegister manual holdings (#390)", () => {
       </Routes>,
       { route: "/accounts/acct-b" },
     );
-    const session: Record<string, unknown> = { scopes: admin ? ["admin"] : ["read"] };
+    const session = sessionOut({ scopes: admin ? ["admin"] : ["read"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
     return view;
   };
@@ -531,7 +857,7 @@ describe("AccountRegister manual holdings (#390)", () => {
       </Routes>,
       { route: "/accounts/acct-b?tab=tax" },
     );
-    view.queryClient.setQueryData(meQuery.queryKey, { scopes: ["read"] });
+    view.queryClient.setQueryData(meQuery.queryKey, sessionOut({ scopes: ["read"] }));
     const tablist = await screen.findByRole("tablist", { name: "Account" });
     expect(within(tablist).queryByRole("tab", { name: "Tax" })).not.toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "Holdings" })).toHaveAttribute("aria-selected", "true");
@@ -961,6 +1287,12 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/bank-feed": ok({
+        ...bankFeed, feed_cost_basis: "total", cost_basis_preview: {
+          illustration: true, currency: "USD", shares: "10", reported_cost: "50", market_value: "600",
+          total_cost: "50", total_gain: "550", per_share_cost: "500", per_share_gain: "100",
+        },
+      }),
       "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /accounts/{account_id}/holdings/summary": ok(holdingsSummaryOut()),
       "GET /holdings/portfolio": ok(portfolioOut()),
@@ -976,7 +1308,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       </Routes>,
       { route: "/accounts/acct-b" },
     );
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
     await chooseAccountOption(view.user, "Holdings…");
     await view.user.click(await screen.findByLabelText("Feed balance is cash"));
@@ -987,6 +1319,15 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       }),
     );
   });
+
+  const bankFeed = {
+    state: "connected", provider: "simplefin", institution: "Example Bank", account_name: "Checking",
+    last_success_at: "2026-01-05T12:00:00Z", connection_id: "conn-1", cause: null, message: null,
+    recovery: null, can_manage: true, feed_start: null, proposed_feed_start: null, feed_invert: false,
+    eligible_accounts: [], feed_cost_basis: null,
+    amount_preview: { illustration: true, currency: "USD", bank_amount: "-25", keep_amount: "-25", reverse_amount: "25" },
+    cost_basis_preview: null,
+  } as const;
 
   it("lets an admin flip a synced account's feed sign, from a sign change's link (#638)", async () => {
     const account = accountOut({
@@ -999,6 +1340,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/bank-feed": ok(bankFeed),
       "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /connections": ok([
         { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
@@ -1009,41 +1351,27 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       "PATCH /accounts/{account_id}": ok({ ...account, feed_invert: true }),
       "GET /merges": ok([]),
     });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
-    const scrolled = vi.fn();
-    Element.prototype.scrollIntoView = scrolled;
     const view = renderWithProviders(
       <Routes>
         <Route path="/accounts/:accountId" element={<AccountRegister />} />
       </Routes>,
       { route: "/accounts/acct-c?feed_settings=1" },
     );
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
-    // The link opens the feed settings, marks them and scrolls to them once
-    // they are on the page.
-    const toggle = await screen.findByLabelText("The bank sends amounts with the opposite sign");
-    expect(toggle.closest("label")).toHaveClass("ring-2");
-    // What the switch does is visible help text under it (#1114).
-    expect(toggle).toHaveAccessibleDescription(
-      "Turn on when the bank sends this account's money in as negative and money out as positive. Purser flips the sign of every transaction it imports from now on; transactions already in the register keep theirs, so correct any that landed backwards.",
-    );
-    expect(screen.getByText(/^Turn on when the bank sends this account's money in as negative/)).toBeVisible();
-    await waitFor(() => expect(scrolled).toHaveBeenCalledTimes(1));
-    expect(scrolled.mock.contexts[0]).toBe(toggle.closest("label"));
-    delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView;
-    // Focus moved into the panel.
-    expect(toggle).toHaveFocus();
-    expect(screen.getByText("Synced through", { selector: "dt" }).nextElementSibling).toHaveTextContent("SimpleFIN");
-    await view.user.click(toggle);
-    expect(confirm).toHaveBeenCalled();
+    const reverse = await screen.findByRole("radio", { name: "Reverse amounts" });
+    expect(screen.getByRole("button", { name: "Bank feed" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByText("Last successful update")).toBeVisible();
+    await view.user.click(reverse);
+    expect(screen.getByText(/Register \+\$25/)).toBeVisible();
+    expect(apiMock.PATCH).not.toHaveBeenCalled();
+    await view.user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
         params: { path: { account_id: "acct-c" } },
         body: { feed_invert: true },
       }),
     );
-    confirm.mockRestore();
   });
 
   it("lets an admin say how a brokerage feed sends its cost basis (#1325)", async () => {
@@ -1057,6 +1385,12 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/bank-feed": ok({
+        ...bankFeed, feed_cost_basis: "total", cost_basis_preview: {
+          illustration: true, currency: "USD", shares: "10", reported_cost: "50", market_value: "600",
+          total_cost: "50", total_gain: "550", per_share_cost: "500", per_share_gain: "100",
+        },
+      }),
       "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /connections": ok([
         { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
@@ -1076,12 +1410,13 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       </Routes>,
       { route: "/accounts/acct-e?feed_settings=1" },
     );
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
-    const select = await screen.findByLabelText("Cost basis from the feed");
+    const select = await screen.findByLabelText("Ambiguous costs");
     expect(select).toHaveValue("total");
-    expect(select).toHaveAccessibleDescription(/^A cost basis that matches shares times the purchase price is the holding's total/);
     await view.user.selectOptions(select, "per_share");
+    expect(screen.getByText(/\$500.00 cost basis/)).toBeVisible();
+    await view.user.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
       expect(apiMock.PATCH).toHaveBeenCalledWith("/accounts/{account_id}", {
         params: { path: { account_id: "acct-e" } },
@@ -1094,6 +1429,7 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
     const account = accountOut({ id: "acct-f", type: "checking", connection_id: "conn-1", feed_provider: "simplefin" });
     mockApi({
       "GET /accounts/{account_id}": ok(account),
+      "GET /accounts/{account_id}/bank-feed": ok(bankFeed),
       "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
       "GET /connections": ok([
         { id: "conn-1", provider: "simplefin", status: "active", created_at: "2026-01-05T12:00:00Z", last_fetch_at: null },
@@ -1109,10 +1445,10 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       </Routes>,
       { route: "/accounts/acct-f?feed_settings=1" },
     );
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
-    await screen.findByLabelText("The bank sends amounts with the opposite sign");
-    expect(screen.queryByLabelText("Cost basis from the feed")).not.toBeInTheDocument();
+    await screen.findByRole("radio", { name: "Keep bank amounts" });
+    expect(screen.queryByLabelText("Ambiguous costs")).not.toBeInTheDocument();
   });
 
   it("shows no feed sign setting on an account with no feed", async () => {
@@ -1130,11 +1466,11 @@ describe("AccountRegister securities trades (#390 phase 1b)", () => {
       </Routes>,
       { route: "/accounts/acct-d" },
     );
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
     expect(await screen.findByText("Balance", { selector: "p" })).toBeInTheDocument();
     expect(
-      screen.queryByLabelText("The bank sends amounts with the opposite sign"),
+      screen.queryByRole("radio", { name: "Keep bank amounts" }),
     ).not.toBeInTheDocument();
   });
 });
@@ -1194,7 +1530,8 @@ describe("Account register: transactions that need review (#694)", () => {
     expect(pageQueries()[0]).toMatchObject({
       account: "a1",
       needs_review: true,
-      status: ["pending", "posted", "unmatched"],
+      register_view: "activity",
+      register_section: "history",
     });
     // The toggle carries the count, by the same predicate, in its name.
     const only = screen.getByRole("button", { name: "Needs review, 1 row" });
@@ -1211,13 +1548,13 @@ describe("Account register: transactions that need review (#694)", () => {
     await screen.findByText("Example shop");
 
     const table = within(screen.getByRole("table"));
-    // A tag under the payee; its reason is the tooltip (an Explainer, #1114)
+    // A badge under the payee; its reason is the tooltip (an Explainer, #1114)
     // and, for a screen reader, part of its name (#824). Status is no longer
     // a column.
-    const tags = table.getAllByText(/^Needs review/);
-    expect(tags).toHaveLength(2);
-    expect(tags[0]).toHaveTextContent("Needs review: no category");
-    expect(tags[1]).toHaveTextContent(/^Needs review: reconciliation adjustment\. The difference a reconcile posted\./);
+    const badges = table.getAllByText(/^Needs review/);
+    expect(badges).toHaveLength(2);
+    expect(badges[0]).toHaveTextContent("Needs review: no category");
+    expect(badges[1]).toHaveTextContent(/^Needs review: reconciliation adjustment\. The difference a reconcile posted\./);
     expect(table.queryByRole("columnheader", { name: "Status" })).not.toBeInTheDocument();
     expect(within(screen.getByText("Filed shop").closest("tr")!).queryByText(/Needs review/)).not.toBeInTheDocument();
     // Review marks, escalation and the bulk review are gone.
@@ -2064,6 +2401,27 @@ describe("Account register: adding a transaction by hand (#824)", () => {
     });
   });
 
+  it("adds a transaction with a tag made as it is typed (#1728)", async () => {
+    const { user } = register(accountOut({ connection_id: "conn-9", feed_provider: "simplefin" }), [], undefined, {
+      "POST /tags": ok(tagOut("Maine 2026")),
+    });
+    await user.click(await screen.findByRole("button", { name: "Add transaction" }));
+    const form = within(screen.getByRole("form", { name: "Add transaction" }));
+    await form.findByRole("option", { name: "Groceries" });
+    await user.selectOptions(form.getByLabelText("Category or account"), "Groceries");
+    await user.type(form.getByLabelText("Amount"), "12.00");
+    await user.type(form.getByLabelText("Tags (optional)"), "Maine 2026");
+    await screen.findByRole("option", { name: "Create “Maine 2026”" });
+    await user.keyboard("{Enter}");
+    await form.findByRole("button", { name: "Remove Maine 2026" });
+    await user.click(form.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.POST).toHaveBeenCalledWith("/transactions", {
+        body: expect.objectContaining({ tags: ["id-maine-2026"] }),
+      }),
+    );
+  });
+
   it("reads a save's transfer candidates as the register's list entries (#1229)", () => {
     const [entry] = savedCandidates(
       {
@@ -2324,7 +2682,7 @@ describe("Account register: adding a transaction by hand (#824)", () => {
     expect(screen.queryByRole("button", { name: "Add transaction" })).not.toBeInTheDocument();
   });
 
-  it("says an entry dated ahead is listed under Upcoming", async () => {
+  it("confirms a planned entry was saved", async () => {
     const { user } = register(accountOut({ connection_id: "conn-9", feed_provider: "simplefin" }));
     const form = await fill(user, { payee: "Book Shop", category: "Groceries", amount: "55.00" });
     await user.clear(within(form).getByLabelText("Date"));
@@ -2335,15 +2693,13 @@ describe("Account register: adding a transaction by hand (#824)", () => {
         body: expect.objectContaining({ date: "2026-12-20", status: "expected" }),
       }),
     );
-    expect(await screen.findByRole("status")).toHaveTextContent(
-      "Dated ahead, it is listed under Upcoming until its date.",
-    );
+    expect(await screen.findByText("Saved.")).toBeInTheDocument();
   });
 
   it("lists hand entries in All activity", async () => {
     register(accountOut({ connection_id: "conn-9", feed_provider: "simplefin" }), [handEntry]);
     expect(await screen.findByText("Book Shop")).toBeInTheDocument();
-    expect(pageQueries()[0]).toMatchObject({ status: ["pending", "posted", "unmatched"] });
+    expect(pageQueries()[0]).toMatchObject({ register_view: "activity", register_section: "history" });
   });
 });
 
@@ -2411,7 +2767,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     const { user } = register(FED);
     await screen.findByText("No transactions match.");
     expect(selected()).toEqual(["All activity"]);
-    expect(lastStatus()).toEqual(["pending", "posted", "unmatched"]);
+    expect(lastStatus()).toBeUndefined();
     expect(screen.queryByLabelText("Transaction status")).not.toBeInTheDocument();
 
     await user.click(tab("Not cleared"));
@@ -2426,7 +2782,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     expect(screen.getByTestId("search")).toHaveTextContent("?status=upcoming");
 
     await user.click(tab("All activity"));
-    await waitFor(() => expect(lastStatus()).toEqual(["pending", "posted", "unmatched"]));
+    await waitFor(() => expect(lastStatus()).toBeUndefined());
     // All activity is the address with no status.
     expect(screen.getByTestId("search")).toBeEmptyDOMElement();
   });
@@ -2544,7 +2900,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     expect(lastStatus()).toEqual(["unmatched"]);
 
     await user.click(tab("All activity"));
-    await waitFor(() => expect(lastStatus()).toEqual(["pending", "posted", "unmatched"]));
+    await waitFor(() => expect(lastStatus()).toBeUndefined());
     expect(selected()).toEqual(["All activity"]);
   });
 
@@ -2561,7 +2917,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     await user.click(within(filter).getByRole("button", { name: "Posted" }));
     await waitFor(() => expect(lastStatus()).toEqual(["posted"]));
     await user.click(within(filter).getByRole("button", { name: "All" }));
-    await waitFor(() => expect(lastStatus()).toEqual(["pending", "posted", "unmatched"]));
+    await waitFor(() => expect(lastStatus()).toBeUndefined());
 
     // The other views have no secondary filter.
     await user.click(tab("Upcoming"));
@@ -2665,7 +3021,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
       }),
     ];
     const { user } = register(FED, rows, "/accounts/a-1?status=unmatched");
-    // A hand entry keeps its tag and its actions.
+    // A hand entry keeps its badge and its actions.
     expect(await screen.findByText("Book Shop")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "More actions for Book Shop" }));
     expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual(["Edit", "Mark paid", "Delete"]);
@@ -2675,7 +3031,7 @@ describe("Account register: the three views (#1186, decision 229)", () => {
     const transfer = document.getElementById("transaction-tx-atm")!;
     expect(within(transfer).getByText("Transfer to Wallet", { selector: "span" })).toBeInTheDocument();
     expect(within(transfer).queryByText("waiting for its bank transaction")).not.toBeInTheDocument();
-    // A waiting split entry is tagged by its own state.
+    // A waiting split entry has a badge for its own state.
     const split = document.getElementById("transaction-tx-split")!;
     expect(within(split).getByText("waiting for its bank transaction")).toHaveTextContent(/matches it to the entry/);
   });
@@ -2984,7 +3340,7 @@ describe("Void and restore (#637, decision 174)", () => {
     });
   });
 
-  it("shows a voided row's note in the tooltip of its Voided tag", async () => {
+  it("shows a voided row's note in the tooltip of its Voided badge", async () => {
     mockApi({ "GET /categories": ok([]), "GET /accounts": ok([]) });
     const { user } = renderRow(voidedRow({ void: { ...voidedRow().void!, note: "test charge" } }));
     expect(screen.queryByText("test charge")).not.toBeInTheDocument();

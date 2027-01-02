@@ -10,7 +10,9 @@ register's search box, REST ``q`` and MCP ``q``. Pure: no I/O.
 - ``payee:`` ``desc:`` ``memo:`` look in that field only. ``payee:py_...``
   (or a bare ``py_...``) is a payee reference: exactly that payee.
 - ``account:`` and ``category:`` match account and category names or paths
-  (a category's subtree included); ``amount:`` compares the magnitude of the
+  (a category's subtree included); ``tag:`` matches a tag by name, on the
+  transaction or on a line of it (``tag:maine``, ``tag:"work expense"``,
+  ``-tag:maine``); ``amount:`` compares the magnitude of the
   row's account leg (``42.10``, ``>100``, ``<=20``, ``10..20``); ``date:``
   takes a year, a month or a day, a comparison or a range; ``status:`` one or
   more statuses; ``is:`` ``needs-review`` ``debit`` ``credit``
@@ -33,8 +35,8 @@ from datetime import date
 from decimal import Decimal
 
 TEXT_FIELDS = ("payee", "desc", "memo")
-FIELDS = ("payee", "desc", "memo", "account", "category", "amount", "date", "status", "is")
-ALIASES = {"description": "desc"}
+FIELDS = ("payee", "desc", "memo", "account", "category", "tag", "amount", "date", "status", "is")
+ALIASES = {"description": "desc", "tags": "tag"}
 STATUSES = ("expected", "pending", "posted", "void")
 IS_VALUES = ("needs-review", "debit", "credit")
 PAYEE_REF_RE = re.compile(r"py_[a-z2-7]{10}")
@@ -111,6 +113,7 @@ class Query:
     payee_refs: tuple[tuple[str, bool], ...] = ()  # (reference, negated)
     accounts: tuple[tuple[str, bool], ...] = ()  # (name or path part, negated)
     categories: tuple[tuple[str, bool], ...] = ()
+    tags: tuple[tuple[str, bool], ...] = ()  # (name or part of it, negated)
     amounts: tuple[AmountRange, ...] = ()
     start: date | None = None
     end: date | None = None
@@ -132,6 +135,7 @@ class _Builder:
     payee_refs: list[tuple[str, bool]] = field(default_factory=list)
     accounts: list[tuple[str, bool]] = field(default_factory=list)
     categories: list[tuple[str, bool]] = field(default_factory=list)
+    tags: list[tuple[str, bool]] = field(default_factory=list)
     amounts: list[AmountRange] = field(default_factory=list)
     start: date | None = None
     end: date | None = None
@@ -163,7 +167,8 @@ def _near_field(name: str) -> str | None:
     if len(name) < 3:
         return None
     for known in (*FIELDS, *ALIASES):
-        if len(known) >= 3 and _distance(name, known) == 1:
+        # "tax:", "tab:" and "bags:" are a bank's words, not "tag:" mistyped.
+        if len(known) >= 3 and not known.startswith("tag") and _distance(name, known) == 1:
             return known
     return None
 
@@ -286,8 +291,8 @@ def _apply(out: _Builder, name: str, value: str, negated: bool, quoted: bool) ->
         out.payee_refs.append((value, negated))
     elif name in TEXT_FIELDS:
         _add_text(out, name, value, negated, quoted)
-    elif name in ("account", "category"):
-        target = out.accounts if name == "account" else out.categories
+    elif name in ("account", "category", "tag"):
+        target = {"account": out.accounts, "category": out.categories, "tag": out.tags}[name]
         if value.strip():
             target.append((value.strip(), negated))
     elif name == "amount":
@@ -424,6 +429,7 @@ def parse(q: str) -> Query:
         payee_refs=tuple(out.payee_refs),
         accounts=tuple(out.accounts),
         categories=tuple(out.categories),
+        tags=tuple(out.tags),
         amounts=tuple(out.amounts),
         start=out.start,
         end=out.end,

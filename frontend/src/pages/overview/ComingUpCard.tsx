@@ -87,23 +87,6 @@ export function ComingUpCard() {
   });
   const rows = expected.data ?? [];
 
-  // An estimate is marked as the schedule pages mark it: by its schedule's
-  // amount type. Read only when a row comes from a schedule.
-  const needSchedules = rows.some((t) => t.schedule_id);
-  const schedules = useQuery({
-    queryKey: ["schedules", "overview"],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/schedules", { params: { query: {} } });
-      if (error) throw new Error(errorDetail(error));
-      return data ?? [];
-    },
-    enabled: needSchedules,
-  });
-  const estimated = useMemo(
-    () => new Set((schedules.data ?? []).filter((s) => s.amount_type === "estimated").map((s) => s.id)),
-    [schedules.data],
-  );
-
   const accounts = useAccounts();
   const checking = (accounts.data ?? []).filter((a) => a.type === "checking").slice(0, CHECKING_SHOWN);
   const forecasts = useQueries({
@@ -141,7 +124,7 @@ export function ComingUpCard() {
             const amount = view.amount;
             const text = view.transfer ?? (t.payee || t.description || "—");
             const scheduleId = t.schedule_id;
-            const isEstimate = !!scheduleId && estimated.has(scheduleId);
+            const isEstimate = !!t.amount_estimated;
             const fields = {
               date: shortDay(t.date),
               text,
@@ -196,7 +179,7 @@ export function ComingUpCard() {
                   )}
                 >
                   {isEstimate ? (
-                    <EstimatedAmount value={amount} />
+                    <EstimatedAmount value={amount} source={t.amount_source} />
                   ) : (
                     fields.amount
                   )}
@@ -209,7 +192,6 @@ export function ComingUpCard() {
           })}
         </ul>
       )}
-      {schedules.error && <ErrorText>{`Could not load schedules: ${schedules.error.message}`}</ErrorText>}
 
       {checking.length > 0 && (
         <div className="mt-auto space-y-1 border-t border-border pt-3 text-sm">

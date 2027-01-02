@@ -37,6 +37,7 @@ ENTITIES = {
     "CashFlowTransactionEntry": (7, 0),
     "Tag": (30, 0),
     "CategoryTag": (32, 30),
+    "UserTag": (23, 30),
     "UserPayee": (35, 0),
     "Transaction": (40, 0),
     "CashFlowTransaction": (41, 40),

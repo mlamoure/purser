@@ -16,6 +16,7 @@ the name (#961), and the inventory never reads it, for any token.
 """
 
 import re
+import uuid
 from datetime import date
 from typing import Any
 
@@ -86,6 +87,58 @@ def feed_inventory(session: Session, *, redact: bool) -> list[dict[str, Any]]:
         entry["access_refused"] = refused.get(connection.id)
         out.append(entry)
     return out
+
+
+def attention_inventory(session: Session, *, redact: bool) -> list[dict[str, Any]]:
+    """The bank problems the summary counted, without loading raw fetches."""
+    from purser import attention
+    from purser.feed import health
+
+    stale_days = appsettings.effective().feed_stale_days
+    connections: dict[uuid.UUID, dict[str, Any]] = {
+        connection.id: {
+            "connection_id": None if redact else connection.id,
+            "provider": connection.provider,
+            "status": connection.status,
+            "last_sync_at": connection.last_fetch_at,
+            "stale_days": stale_days,
+            "logins": [],
+        }
+        for connection in session.scalars(
+            select(Connection)
+            .where(Connection.status != "disabled")
+            .order_by(Connection.created_at)
+        )
+    }
+    for problem in health.login_problems(session):
+        entry = connections.get(problem["connection_id"])
+        if entry is None:
+            continue
+        entry["logins"].append(
+            {
+                "attention_id": crypto.bank_login_ref(
+                    problem["connection_id"], str(problem["conn_id"])
+                ),
+                "institution": problem["institution"],
+                "account_id": problem.get("account_id"),
+                "cause": (
+                    "account_missing"
+                    if problem.get("account_id")
+                    else "provider_failure"
+                    if problem["conn_id"] == health.ACCESS_CODE
+                    else None
+                ),
+                "settings_url": (
+                    attention.feed_settings_url(problem["account_id"])
+                    if problem.get("account_id")
+                    else None
+                ),
+                "issue": {"code": problem["code"] or "", "message": problem["message"] or ""},
+                "action": problem["action"],
+                "accounts": [],
+            }
+        )
+    return list(connections.values())
 
 
 def _with_provider_facts(

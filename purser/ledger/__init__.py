@@ -19,6 +19,7 @@ importing only the ones listed before it:
 - tx_sort: the order of a register or search page (sort, direction)
 - tx_read: get_transaction, search_transactions and why a listed row is
   unmatched (unmatched_kinds)
+- register: the Today line, its row states and the chart forecast by row
 - tx_totals: what a selection of register rows adds up to
 - tx_update: edits, correction pairs, recategorize_posted, transition_status,
   and the row lock and corrected-row refusal every merge and correction runs
@@ -112,8 +113,10 @@ from purser.ledger.reporting import (
     account_balances,
     category_labels,
     category_rollup,
+    report_period,
     spending_baseline,
     spending_summary,
+    year_before,
 )
 from purser.ledger.tx_create import (
     SPLIT_REMAINDER_MEMO,
@@ -132,7 +135,12 @@ from purser.ledger.tx_read import (
     unmatched_kinds,
 )
 from purser.ledger.tx_sort import SortDirection, SortKey
-from purser.ledger.tx_totals import SelectionTotals, totals_of_filter, totals_of_rows
+from purser.ledger.tx_totals import (
+    SelectionTotals,
+    rows_of_filter,
+    totals_of_filter,
+    totals_of_rows,
+)
 from purser.ledger.tx_update import _flat_legs as _flat_legs
 from purser.ledger.tx_update import _specs_of as _specs_of
 from purser.ledger.tx_update import (
@@ -214,11 +222,13 @@ __all__ = [
     "refuse_system_path",
     "refuse_trade_cash_lineage",
     "reopen_account",
+    "report_period",
     "require_securities_trade_account",
     "resolve_account",
     "resolve_payee",
     "revaluation_account",
     "reverse_and_replace_with_specs",
+    "rows_of_filter",
     "search_transactions",
     "securities_account",
     "securities_trade_refusal",
@@ -235,4 +245,5 @@ __all__ = [
     "update_account",
     "update_category",
     "update_transaction",
+    "year_before",
 ]

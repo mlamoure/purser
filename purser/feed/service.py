@@ -15,11 +15,22 @@ from typing import Any
 
 import httpx
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from purser import appsettings, audit, clearing, clock, crypto, inert, lineage
 from purser import ledger as ledger_service
-from purser.feed import drift, envelope, health, importer, providers, reconcile, simplefin
+from purser.feed import (
+    drift,
+    envelope,
+    health,
+    importer,
+    links,
+    plaid,
+    providers,
+    reconcile,
+    simplefin,
+)
 from purser.feed.providers import simplefin as simplefin_provider
 from purser.ledger.errors import closed_account
 from purser.logging import get_logger
@@ -67,6 +78,15 @@ class FeedError(Exception):
 
 class FeedConflict(FeedError):
     """The request clashes with the connection's state (HTTP 409)."""
+
+
+class MappingConflict(FeedConflict):
+    """A bank account is already assigned, or incompatible with its destination."""
+
+
+class UnableToVerify(MappingConflict):
+    def __init__(self) -> None:
+        super().__init__("Unable to verify this account")
 
 
 def create_connection(
@@ -135,7 +155,11 @@ def next_fetch_at(session: Session, connection_id: uuid.UUID) -> datetime | None
 
 
 def _archive_payload(
-    session: Session, connection_id: uuid.UUID, payload: dict[str, Any]
+    session: Session,
+    connection_id: uuid.UUID,
+    payload: dict[str, Any],
+    *,
+    bank_link_check: bool = False,
 ) -> RawFetch:
     """Archive a fetched payload verbatim in raw_fetches (append-only) before
     anything interprets it. content_hash is SHA-256 over the canonical
@@ -149,6 +173,7 @@ def _archive_payload(
         source=get_connection(session, connection_id).provider,
         content_hash=hashlib.sha256(canonical.encode()).hexdigest(),
         payload_enc=crypto.encrypt(canonical),
+        bank_link_check=bank_link_check,
     )
     session.add(raw)
     session.flush()
@@ -238,7 +263,23 @@ def sync_connection(
     # The provider's own sync (#688): it checks the daily limit every
     # provider shares (every sync appends raw_fetches rows no code path may
     # trim), fetches, archives and imports.
-    imported = providers.of_connection(connection).sync(session, connection, client=client)
+    previous_status = connection.status
+    try:
+        imported = providers.of_connection(connection).sync(session, connection, client=client)
+    except FeedError:
+        if connection.status != previous_status:
+            # A scheduled transport failure also has to refresh open account
+            # settings and Needs attention through the connection's topic.
+            audit.record(
+                session,
+                actor_token_id=actor_token_id,
+                action="connection.sync_failed",
+                entity_type="connection",
+                entity_id=connection.id,
+                before={"status": previous_status},
+                after={"status": connection.status},
+            )
+        raise
     return _finish_sync(
         session, connection, imported, actor_token_id=actor_token_id, earlier=earlier
     )
@@ -363,6 +404,14 @@ def _finish_sync(
         payload=payload,
         raw_fetch=raw,
         stale_days=appsettings.effective().feed_stale_days,
+    )
+    links.observe(
+        session,
+        connection,
+        links.listing(payload, complete=imported.complete_account_list),
+        raw,
+        _latest_sync_after(session, connection.id),
+        outside_scope=imported.accounts_outside_scope,
     )
     connection.last_fetch_at = datetime.now(UTC)
     connection.status = "warning" if envelope.needs_attention(payload) else "active"
@@ -596,7 +645,9 @@ def _first_fetch_window_start(session: Session, connection_id: uuid.UUID) -> dat
     caller can't backfill a connection that has never synced. This is the seed
     for ``backfill_cursor`` (the archive doesn't record request params)."""
     earliest = session.execute(
-        select(func.min(RawFetch.fetched_at)).where(RawFetch.connection_id == connection_id)
+        select(func.min(RawFetch.fetched_at)).where(
+            RawFetch.connection_id == connection_id, RawFetch.bank_link_check.is_(False)
+        )
     ).scalar_one()
     if earliest is None:
         return None
@@ -1021,7 +1072,7 @@ def _latest_sync_after(session: Session, connection_id: uuid.UUID) -> dict[str, 
             AuditLog.entity_type == "connection",
             AuditLog.entity_id == connection_id,
         )
-        .order_by(AuditLog.at.desc(), AuditLog.id.desc())
+        .order_by(*audit.latest_first())
         .limit(1)
     ).scalar_one_or_none()
     return dict((row.before_after or {}).get("after") or {}) if row else {}
@@ -1050,7 +1101,7 @@ def latest_sync_fetch(session: Session, connection_id: uuid.UUID) -> RawFetch | 
             return found
     return session.execute(
         select(RawFetch)
-        .where(RawFetch.connection_id == connection_id)
+        .where(RawFetch.connection_id == connection_id, RawFetch.bank_link_check.is_(False))
         .order_by(RawFetch.fetched_at.desc())
         .limit(1)
     ).scalar_one_or_none()
@@ -1364,6 +1415,60 @@ def remove_simplefin_connection(
     return {"connection_id": connection.id, "unmapped_accounts": unmapped}
 
 
+def verify_account_list(
+    session: Session,
+    connection: Connection,
+    *,
+    client: httpx.Client | None = None,
+) -> tuple[links.AccountList, RawFetch]:
+    """Fetch directly from the provider. Discovery and historical archives
+    can help choose an account, but cannot commit a mapping."""
+    if connection.credential_enc is None or (
+        _fetches_today(session, connection.id) >= simplefin.BRIDGE_MAX_FETCHES_PER_DAY
+    ):
+        raise UnableToVerify()
+    provider = providers.of_connection(connection)
+    try:
+        payload, complete = provider.verify_payload(connection, client=client)
+    except (simplefin.SimpleFinError, plaid.PlaidError, crypto.EncryptionKeyMissing) as exc:
+        raise UnableToVerify() from exc
+    if not isinstance(payload, dict):
+        raise UnableToVerify()
+    raw = _archive_payload(session, connection.id, payload, bank_link_check=True)
+    return links.listing(provider.account_set(payload), complete=complete), raw
+
+
+def disconnect_account(
+    session: Session, account_id: uuid.UUID, *, actor_token_id: uuid.UUID | None
+) -> None:
+    from purser.holdings import projection
+    from purser.holdings import service as holdings_service
+
+    account = ledger_service.get_account(session, account_id)
+    projection.lock_accounts(session, [account.id])
+    if account.is_virtual or account.closed_at is not None:
+        raise FeedConflict("Only open ledger accounts can disconnect a bank feed")
+    if account.connection_id is None:
+        return
+    before = {"external_id": account.external_id, "connection_id": str(account.connection_id)}
+    holdings_service.end_period_unmapped(session, account, actor_token_id=actor_token_id)
+    marked = clearing.leave_feed(session, account, clock.ledger_today())
+    audit.record(
+        session,
+        actor_token_id=actor_token_id,
+        action="account.unmap",
+        entity_type="account",
+        entity_id=account.id,
+        before=before,
+        after={
+            "external_id": None,
+            "connection_id": None,
+            "reason": "account_disconnected",
+            "marked_cleared": [str(stable_id) for stable_id in marked],
+        },
+    )
+
+
 def map_account(
     session: Session,
     *,
@@ -1373,7 +1478,10 @@ def map_account(
     create: dict[str, str] | None = None,
     starting_balance: bool = False,
     feed_start: date | None = None,
+    use_available_history: bool = False,
+    verified_lists: dict[uuid.UUID, tuple[links.AccountList, RawFetch]] | None = None,
     actor_token_id: uuid.UUID | None,
+    client: httpx.Client | None = None,
 ) -> Account:
     """Map a feed account onto a Purser account (existing or new), then re-import
     the archived fetch(es) for it — the archive makes this free.
@@ -1396,6 +1504,19 @@ def map_account(
     if (account_id is None) == (create is None):
         raise FeedError("provide exactly one of account_id or create")
 
+    if feed_start is not None and use_available_history:
+        raise FeedError("Choose available history or a specific start date")
+    gap_fetches = latest_sync_gap_fetches(session, connection.id)
+    latest = latest_sync_fetch(session, connection.id)
+    cache = {} if verified_lists is None else verified_lists
+    if connection.id not in cache:
+        cache[connection.id] = verify_account_list(session, connection, client=client)
+    verified, raw = cache[connection.id]
+    row = verified.verify(external_id)
+    if row is None:
+        raise UnableToVerify()
+    verification = links.fact(verified, row, raw.fetched_at, raw.id)
+
     if account_id is not None:
         account = ledger_service.get_account(session, account_id)
     else:
@@ -1416,7 +1537,6 @@ def map_account(
     # Account before watermark (decision 88): the connection's accounts and
     # this one are locked in id order before the re-import below marks it.
     from purser.holdings import projection
-    from purser.holdings import service as holdings_service
 
     projection.lock_accounts(
         session,
@@ -1427,44 +1547,17 @@ def map_account(
             account.id,
         ],
     )
-    # Remapped onto another feed account, an open manual period stays open:
-    # the account is still mapped, so the new mapping's first fetch after the
-    # switch ends it with its own set, and the hand-tracked set holds until
-    # then (#422). Ending it today with nothing reported blanked the account.
-    # A holder that loses its mapping below has no fetch coming: it ends.
-
-    # Remapping: if another account already holds this (connection, external_id)
-    # pair, clear it first — two accounts matching the same feed account breaks
-    # the importer's scalar_one_or_none() lookups on every subsequent sync.
-    holders = (
-        session.execute(
-            select(Account).where(
-                Account.connection_id == connection.id,
-                Account.external_id == external_id,
-                Account.id != account.id,
-            )
+    if row.get("currency", "USD") != account.currency:
+        raise MappingConflict("The bank account uses a different currency")
+    holder = session.scalar(
+        select(Account.id).where(
+            Account.connection_id == connection.id,
+            Account.external_id == external_id,
+            Account.id != account.id,
         )
-        .scalars()
-        .all()
     )
-    for holder in holders:
-        holdings_service.end_period_unmapped(session, holder, actor_token_id=actor_token_id)
-        marked = clearing.leave_feed(session, holder, clock.ledger_today())
-        audit.record(
-            session,
-            actor_token_id=actor_token_id,
-            action="account.unmap",
-            entity_type="account",
-            entity_id=holder.id,
-            before={"external_id": external_id, "connection_id": str(connection.id)},
-            after={
-                "external_id": None,
-                "connection_id": None,
-                "moved_to_account_id": str(account.id),
-                "marked_cleared": [str(stable_id) for stable_id in marked],
-            },
-        )
-    session.flush()  # release the old mapping before claiming it below
+    if holder is not None:
+        raise MappingConflict("This bank account already feeds another Purser account")
 
     # The feed this account took until now, on the row that replaces it
     # (guardrail 5; #648 M1): a replaced mapping is otherwise lost.
@@ -1474,6 +1567,7 @@ def map_account(
     }
     account.external_id = external_id
     account.connection_id = connection.id
+    account.bank_link_evidence = verification
     # A mapped account is tracked: an earlier "ignore" no longer applies.
     session.execute(
         delete(IgnoredFeedAccount).where(
@@ -1481,7 +1575,13 @@ def map_account(
             IgnoredFeedAccount.external_id == external_id,
         )
     )
-    session.flush()
+    try:
+        session.flush()
+    except IntegrityError as exc:
+        diag = getattr(exc.orig, "diag", None)
+        if getattr(diag, "constraint_name", None) != "accounts_connection_external_uniq":
+            raise
+        raise MappingConflict("This bank account already feeds another Purser account") from exc
     audit.record(
         session,
         actor_token_id=actor_token_id,
@@ -1491,7 +1591,7 @@ def map_account(
         before=before,
         after={"external_id": external_id, "connection_id": str(connection.id)},
     )
-    if feed_start is not None and feed_start != account.feed_start:
+    if (use_available_history or feed_start is not None) and feed_start != account.feed_start:
         ledger_service.update_account(
             session,
             account_id=account.id,
@@ -1502,9 +1602,8 @@ def map_account(
 
     # The latest sync's every page (#490), oldest first: its older pages are
     # gap windows (no pending reconciliation), its final page as before.
-    for gap_raw in latest_sync_gap_fetches(session, connection.id):
+    for gap_raw in gap_fetches:
         importer.import_fetch(session, gap_raw, window_start=None)
-    latest = latest_sync_fetch(session, connection.id)
     if latest is not None:
         importer.import_fetch(session, latest)
     # Mapping a card/loan brings its history in (and lets the auto-linker

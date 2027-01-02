@@ -538,15 +538,16 @@ def hand_over(
     purser_row.status = core.Status.VOID.value
     purser_row.superseded_by = holder.id
     session.flush()
-    from purser import memos
+    from purser import memos, tags
 
-    memos.carry(
-        session,
-        source=purser_row,
-        survivor=holder,
-        token_id=None,
-        reason={"cash_id": str(purser_row.stable_id)},
-    )
+    for kept in (memos, tags):
+        kept.carry(
+            session,
+            source=purser_row,
+            survivor=holder,
+            token_id=None,
+            reason={"cash_id": str(purser_row.stable_id)},
+        )
     balances.mark_dirty(session, min(purser_row.date, holder.date))
     audit.record(
         session,

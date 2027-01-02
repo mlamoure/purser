@@ -2519,54 +2519,32 @@ class TestSyncFailureVisibility:
                 {"id": connection_id},
             ).scalar_one()
         assert events_count == 1
+        changes = harness.client.get("/audit", params={"action": "connection.sync_failed"}).json()[
+            "items"
+        ]
+        assert any(row["entity_id"] == connection_id for row in changes)
 
 
 class TestRemapping:
-    """Issue #39: remapping an external account releases the old holder so a
-    single (connection_id, external_id) match remains and sync keeps working."""
-
-    def test_remap_then_sync_succeeds(self, harness: FeedHarness, migrated_engine: Engine) -> None:
-        txns = [
-            {"id": "1", "posted": _recent_epoch(2), "amount": "-12.34", "description": "Coffee"},
-        ]
-        harness.use_payload(payload_of(txns))
+    def test_duplicate_assignment_keeps_the_original_holder(self, harness: FeedHarness) -> None:
+        harness.use_payload(payload_of([]))
         connection_id = harness.connect()
-        account_a = harness.map_new(connection_id, "Demo Checking", "assets.checking_a")
-        harness.sync(connection_id)
-
-        account_b = harness.map_new(connection_id, "Demo Checking", "assets.checking_b")
-
-        # Exactly one holder remains, and it is B.
+        original = harness.map_new(connection_id, "Demo Checking", "assets.checking_a")
+        response = harness.client.post(
+            f"/connections/{connection_id}/map",
+            json={
+                "external_id": "Demo Checking",
+                "create": {
+                    "name": "Second account",
+                    "type": "checking",
+                    "path": "assets.checking_b",
+                },
+            },
+        )
+        assert response.status_code == 409
+        assert harness.sync(connection_id)["unmapped_accounts"] == 0
         discovered = harness.client.get(f"/connections/{connection_id}/discovered").json()
-        checking = next(d for d in discovered if d["external_id"] == "Demo Checking")
-        assert checking["mapped_account_id"] == account_b["account_id"]
-        with migrated_engine.connect() as conn:
-            holders = conn.execute(
-                text("SELECT COUNT(*) FROM accounts WHERE external_id = 'Demo Checking'")
-            ).scalar_one()
-            a_external = conn.execute(
-                text("SELECT external_id FROM accounts WHERE id = :id"),
-                {"id": account_a["account_id"]},
-            ).scalar_one()
-            unmap_enc = conn.execute(
-                text(
-                    "SELECT before_after_enc FROM audit_log "
-                    "WHERE action = 'account.unmap' AND entity_id = :id"
-                ),
-                {"id": account_a["account_id"]},
-            ).scalar_one()
-        from purser import crypto
-
-        unmap_audit = crypto.decrypt_json(bytes(unmap_enc))
-        assert holders == 1
-        assert a_external is None
-        assert unmap_audit["before"]["external_id"] == "Demo Checking"
-        assert unmap_audit["after"]["external_id"] is None
-        assert unmap_audit["after"]["moved_to_account_id"] == account_b["account_id"]
-
-        # The regression: this sync raised MultipleResultsFound (a 500) before.
-        sync = harness.sync(connection_id)
-        assert sync["unmapped_accounts"] == 0
+        assert discovered[0]["mapped_account_id"] == original["account_id"]
 
 
 class TestBackfill:
@@ -5018,6 +4996,7 @@ class TestManualHoldingsSource:
         )
         self._import_dated(connection_id, self._cash_only(payload), today())  # still manual
         self._switch_back(harness, account_id)
+        harness.use_payload(payload)
         resp = harness.client.post(
             f"/connections/{connection_id}/map",
             json={
@@ -5094,21 +5073,17 @@ class TestManualHoldingsSource:
     def test_losing_the_feed_mapping_ends_an_open_period_that_day(
         self, harness: FeedHarness, migrated_engine: Engine
     ) -> None:
-        """Back on the feed but never fetched, then its feed account is mapped
-        onto another account: no fetch will end this one's period, so it ends
+        """Back on the feed but never fetched, then disconnected: no fetch will
+        end this account's period, so it ends
         the day it is unmapped, with tombstones and an audit row."""
         from purser import db
         from purser.models import AuditLog
 
-        connection_id, account_id = self._manual_then_feed(harness, today() - timedelta(days=3))
-        other = harness.client.post(
-            "/accounts", json={"name": "Plan 2", "type": "brokerage", "path": "assets.plan2"}
-        ).json()["id"]
+        _, account_id = self._manual_then_feed(harness, today() - timedelta(days=3))
         resp = harness.client.post(
-            f"/connections/{connection_id}/map",
-            json={"external_id": "SF-PLAN", "account_id": other},
+            f"/accounts/{account_id}/bank-feed/disconnect", json={"confirm": True}
         )
-        assert resp.status_code == 200, resp.text
+        assert resp.status_code == 204, resp.text
         assert self._value(account_id, today()) is None
         assert self._rows_on(migrated_engine, account_id, today()) == [
             ("ACME", "manual", Decimal("0.000000"))
@@ -5139,6 +5114,7 @@ class TestManualHoldingsSource:
         second["holdings"] = [{"symbol": "ACME", "shares": "5", "market_value": "500.00"}]
         two["accounts"].append(second)
         self._import_dated(connection_id, two, today() - timedelta(days=1))
+        harness.use_payload(two)
         resp = harness.client.post(
             f"/connections/{connection_id}/map",
             json={"external_id": "SF-PLAN2", "account_id": account_id},

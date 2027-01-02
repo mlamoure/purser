@@ -160,7 +160,8 @@ selection, payee memory, and transfer direction. The preview computes a sign
 diagnostic and suggests `invert` when a credit-card or loan target looks
 income-positive. On the Import page the box **Amounts look reversed for a
 credit card: flip their signs** then appears under the account, ticked; untick
-it if the file is right as it is. **Footgun:** re-importing the same file with invert toggled
+it if the file is right as it is. **Review** names each account whose amounts
+will have their signs flipped. **Footgun:** re-importing the same file with invert toggled
 produces a disjoint set of content hashes and therefore duplicates. The
 preview's `skipped_dedup` count stays 0 across such a flip, which is the tell —
 watch it.
@@ -250,6 +251,63 @@ apply-history touches it. A file imported before split lines were read landed ea
 `expenses.split`; importing it again dedups against those rows, so to get the
 lines, purge that import's batch first (`purser admin purge-retired-rows`, see
 the [CLI reference](../../reference/cli/)) and import again.
+
+## Classes become tags
+
+A QIF class, the part of a category after a slash, arrives as a
+[tag](../../how-to/search-transactions/#tag-your-transactions):
+
+| In the file | In Purser |
+| --- | --- |
+| `LFood:Dining/Trip` | category Food:Dining, tag Trip |
+| `SFood/Trip` | the same, on that line of the split |
+| `L/Trip` | no category, tag Trip |
+| `L[Savings]/Trip` | a transfer to Savings, tag Trip |
+| `LFood/Trip:Work` | category Food, tags Trip and Work |
+
+Purser reads a colon in a class as the separator between two tags. No
+description of the format settles this: Quicken documents `tag1:tag2` for its
+CSV import. A subclass from an old version of Quicken (`/Elm St:Repairs`)
+therefore arrives as a second tag, Repairs. Anything else after the first slash
+is part of the tag's name. So a category that has a slash
+in its own name, such as `Gas/Electric`, becomes category Gas with tag Electric:
+rename it in the other program before you export, or merge or delete the tag
+later.
+
+A tag you already have is used, whatever its capitals. The import creates the
+others, with the description from the file's class or tag list. The preview lists
+them in `tags`, each with its `name`, the number of new `transactions` it goes
+on and whether it is `created`. The result has the same list.
+
+Rows you imported earlier do not change. If you import an old file again, it adds
+nothing: rows that came in under a category such as `food.dining_trip` keep it
+and get no tag.
+
+`[Savings]/Trip` is a transfer now. Before Purser read tags, it was a category,
+so the move counted as spending in one account and income in the other. Moves
+imported then stay that way. To get them as transfers, with their tags,
+[remove that import](#replace-an-earlier-import) and import the file again.
+
+Purser does not count such a move twice when you import one side of it alone,
+one account's file at a time. If the other account already has its side as an
+ordinary row, Purser books only the new side. It then links the two as one
+transfer, or suggests it under Needs attention. If the file has only the side
+you already imported, nothing is added. A cleared mark the file now has on that
+side still posts it.
+
+If such a transfer names an account that is not in the file or in your
+`account_map`, Purser treats that account as left out. The transfer arrives as a
+one-sided row in the account you import, and the preview and the result count it
+in `one_leg_transfers`.
+
+Did you save a request for your imports? Names in `category_map`, in the
+`file_categories` of an override and in `balance_only_categories` have no class
+any more: `Food/Trip` needs `Food` now. The preview and the result list names in
+`category_map` that match no category in the file in `warnings`, under the code
+`category_map_unmatched`. A Quicken import with `investments` in its request
+does not check them.
+
+A CSV import brings no tags. A slash in its category stays part of the name.
 
 ## Fix categories before you import
 
@@ -737,10 +795,10 @@ takes longer; a typical file costs far less.
   leave some out of `account_map` with `null` and import them in a second
   request. The parts can overlap: rows an earlier import brought in are
   skipped.
-- **Accounts and categories.** A file may name at most 2,000 accounts (in
-  `!Account` blocks, an account column, or as `[Account]` transfer targets)
-  and 20,000 categories (a category with a class, `Food/Trip`, counts as its
-  own), and `account_map` and `account_options` take at most 2,000 entries,
+- **Accounts, categories and tags.** A file may name at most 2,000 accounts (in
+  `!Account` blocks, an account column, or as `[Account]` transfer targets),
+  20,000 categories and 20,000 tags. A tag's name has at most 500 characters.
+  In a request, `account_map` and `account_options` take at most 2,000 entries,
   `category_map` at most 20,000. Real files name dozens of accounts, so these
   are fixed, not settings.
 - **Override matching.** With `category_overrides`, every line is checked

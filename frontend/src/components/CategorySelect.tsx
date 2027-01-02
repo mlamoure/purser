@@ -68,6 +68,7 @@ export default function CategorySelect({
   transfers = true,
   includeClosed = false,
   className,
+  placeholder = "—",
   "aria-label": ariaLabel = "Category",
 }: {
   value: string; // category path, or "[other.account.path]" for transfers
@@ -92,6 +93,7 @@ export default function CategorySelect({
   /** Classes merged over the default look (the register's text-like cell, #824). */
   className?: string;
   "aria-label"?: string;
+  placeholder?: string;
 }) {
   const categories = useQuery(categoriesQuery);
   const accounts = useQuery({
@@ -138,7 +140,7 @@ export default function CategorySelect({
         if (e.target.value !== value) onChange(e.target.value);
       }}
     >
-      {value === "" && <option value="">—</option>}
+      {value === "" && <option value="">{placeholder}</option>}
       {!known && <option value={value}>{unknownLabel}</option>}
       {/* One select per register row: a failed load is said inside the
           list (#540) rather than as an error on every row. */}

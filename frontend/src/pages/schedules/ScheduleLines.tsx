@@ -1,7 +1,7 @@
 /** The "Split" box of the schedule form (#1079, decision 189): the lines a
  * matched bank transaction is split into, written as a split's lines are (a
  * category or a `[Account]` target, an amount in the schedule's sign, a
- * memo), and what happens when the bank amount differs from their total.
+ * memo, tags of its own), and what happens when the bank amount differs from their total.
  * "Use a transaction's split" copies one of the payee's recent splits on the
  * schedule's account. The occurrence itself stays
  * one row in the schedule's category, so nothing here changes the forecast.
@@ -13,28 +13,54 @@ import { useEffect, useId, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
 import CategorySelect from "../../components/CategorySelect";
+import { TagsField } from "../../components/TagsField";
 import { DifferenceLineControl, fromUnits, toUnits } from "../../components/SplitEditor";
 import { Button, ErrorText, Input, Label } from "../../components/ui";
 import { formatDate } from "../../lib/dates";
 import { formatMoney, moneySign } from "../../lib/money";
 import { accountNamesQuery, usePathNames } from "../../lib/names";
+import { tagIds, type TagBrief } from "../../lib/tags";
 import { selectClass } from "./cadence";
 
 export type ScheduleLine = {
+  /** Keeps the row's fields its own when another line is removed. */
+  key?: number;
   category: string;
   amount: string;
   memo: string;
   takesDifference?: boolean;
   fromLoanTerms?: boolean;
+  /** Put on the line of each transaction's split (#1728). */
+  tags?: readonly TagBrief[];
 };
-export type OnDifference = "line" | "category" | "ask";
+
+let nextKey = 1;
+export const scheduleLine = (over: Partial<ScheduleLine> = {}): ScheduleLine => ({
+  key: nextKey++,
+  category: "",
+  amount: "",
+  memo: "",
+  ...over,
+});
+export type OnDifference = "line" | "category" | "uncategorized" | "ask";
 
 export type LinesState = {
   lines: ScheduleLine[];
-  on_difference: OnDifference;
+  /** "" on a new split nobody chose for: the server's default (decision 492),
+   * which `shownRule` names. */
+  on_difference: OnDifference | "";
   /** line: a line's target ("" = the largest line); category: a category path. */
   difference_target: string;
 };
+
+/** The rule the form shows. Left alone, a new split leaves the difference
+ * uncategorized; a marked line or a loan payment puts it on a line. */
+export function shownRule(state: LinesState, paysLoan: boolean): OnDifference {
+  if (state.on_difference) return state.on_difference;
+  return paysLoan || state.lines.some((l) => l.takesDifference || l.fromLoanTerms)
+    ? "line"
+    : "uncategorized";
+}
 
 /** Lines that can be sent: none, or two or more each with a target and a
  * non-zero amount. */
@@ -61,14 +87,21 @@ export function linesBody(state: LinesState) {
       category: l.category,
       amount: l.amount.trim(),
       memo: l.memo.trim() || null,
-      ...(l.takesDifference && state.on_difference === "line" ? { takes_difference: true } : {}),
+      ...(l.takesDifference && (state.on_difference || "line") === "line"
+        ? { takes_difference: true }
+        : {}),
       ...(l.fromLoanTerms ? { from_loan_terms: true } : {}),
+      tags: tagIds(l.tags ?? []),
     })),
-    on_difference: state.on_difference,
-    difference_target:
-      state.on_difference === "ask" || state.difference_target === ""
-        ? null
-        : state.difference_target,
+    ...(state.on_difference
+      ? {
+          on_difference: state.on_difference,
+          difference_target:
+            ["ask", "uncategorized"].includes(state.on_difference) || state.difference_target === ""
+              ? null
+              : state.difference_target,
+        }
+      : {}),
   };
 }
 
@@ -77,6 +110,7 @@ function total(lines: ScheduleLine[]): bigint {
 }
 
 const DIFFERENCE_LABELS: Record<OnDifference, string> = {
+  uncategorized: "Leave it uncategorized",
   line: "Add it to a line",
   category: "Put it in its own category",
   ask: "Ask me",
@@ -112,7 +146,12 @@ function TransactionPicker({
       return;
     }
     onPick(
-      data.split.lines.map((l) => ({ category: l.target, amount: l.amount, memo: l.memo ?? "", takesDifference: l.takes_difference })),
+      data.split.lines.map((l) =>
+        scheduleLine({
+          category: l.target, amount: l.amount, memo: l.memo ?? "",
+          takesDifference: l.takes_difference, tags: l.tags,
+        }),
+      ),
     );
   };
   if (recent.isLoading) return <p className="text-xs text-muted-foreground">Looking for splits…</p>;
@@ -171,10 +210,11 @@ export default function ScheduleLines({
   const lines = state.lines;
   const loanTargets = new Set(accounts.data?.filter((item) => item.type === "loan").map((item) => `[${item.path}]`));
   const hasLoanLine = lines.some((line) => loanTargets.has(line.category));
+  const rule = shownRule(state, hasLoanLine);
   const setLines = (next: ScheduleLine[]) => {
     const targets = new Set(next.map((l) => l.category));
     const keep =
-      state.on_difference !== "line" || targets.has(state.difference_target)
+      rule !== "line" || targets.has(state.difference_target)
         ? state.difference_target
         : "";
     onChange({ ...state, lines: next, difference_target: keep });
@@ -192,12 +232,7 @@ export default function ScheduleLines({
           size="sm"
           onClick={() => {
             setOpen(true);
-            if (lines.length === 0) {
-              setLines([
-                { category: "", amount: "", memo: "" },
-                { category: "", amount: "", memo: "" },
-              ]);
-            }
+            if (lines.length === 0) setLines([scheduleLine(), scheduleLine()]);
           }}
         >
           Split…
@@ -221,22 +256,25 @@ export default function ScheduleLines({
           the loan. Purser calculates the split when the occurrence enters.
         </p>
       )}
-      <table className="mt-2 block w-full text-sm sm:table">
+      {/* Fixed widths: a field of tags would take the amount's and the memo's room. */}
+      <table className="mt-2 block w-full text-sm sm:table sm:table-fixed">
         <thead className="hidden sm:table-header-group">
           <tr className="text-left text-xs text-muted-foreground">
-            <th className="font-normal">Category or account</th>
-            <th className="font-normal">Amount</th>
-            <th className="font-normal">Memo</th>
-            <th />
+            <th className="w-1/4 font-normal">Category or account</th>
+            <th className="w-26 font-normal">Amount</th>
+            <th className="w-1/5 font-normal">Memo</th>
+            <th className="font-normal">Tags</th>
+            <th className="w-11" />
           </tr>
         </thead>
         <tbody className="block sm:table-row-group">
           {lines.map((l, i) => (
-            <tr key={i} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2 py-2 sm:table-row">
-              <td className="col-span-3 min-w-0 sm:pr-2">
+            <tr key={l.key ?? `line-${i}`} className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] items-end gap-2 py-2 sm:table-row sm:align-top">
+              <td className="col-span-3 min-w-0 sm:py-1 sm:pr-2">
                 <CategorySelect
                   id={`${id}-line-${i}`}
                   aria-label={`Line ${i + 1} category or account`}
+                  className="w-full min-w-0"
                   value={l.category}
                   currentAccountPath={account}
                   direction={moneySign(l.amount) > 0 ? "credit" : "debit"}
@@ -255,7 +293,7 @@ export default function ScheduleLines({
                     From the loan's terms
                   </label>
                 )}
-                {state.on_difference === "line" && l.category && !l.category.startsWith("[") && (
+                {rule === "line" && l.category && !l.category.startsWith("[") && (
                   <DifferenceLineControl
                     label="Takes the difference"
                     checked={!!l.takesDifference}
@@ -269,7 +307,7 @@ export default function ScheduleLines({
                   />
                 )}
               </td>
-              <td className="min-w-0 sm:pr-2">
+              <td className="min-w-0 sm:py-1 sm:pr-2">
                 <label htmlFor={`${id}-line-${i}-amount`} className="text-xs text-muted-foreground sm:hidden">Amount</label>
                 <Input
                   id={`${id}-line-${i}-amount`}
@@ -279,7 +317,7 @@ export default function ScheduleLines({
                   onChange={(e) => setLine(i, { amount: e.target.value })}
                 />
               </td>
-              <td className="min-w-0 sm:pr-2">
+              <td className="min-w-0 sm:py-1 sm:pr-2">
                 <label htmlFor={`${id}-line-${i}-memo`} className="text-xs text-muted-foreground sm:hidden">Memo</label>
                 <Input
                   id={`${id}-line-${i}-memo`}
@@ -289,7 +327,17 @@ export default function ScheduleLines({
                   onChange={(e) => setLine(i, { memo: e.target.value })}
                 />
               </td>
-              <td>
+              <td className="col-span-3 row-start-3 min-w-0 sm:py-1 sm:pr-2">
+                <TagsField
+                  label={`Line ${i + 1} tags`}
+                  showLabel={false}
+                  placeholder="Tags"
+                  boxClassName="text-xs"
+                  value={l.tags ?? []}
+                  onChange={(tags) => setLine(i, { tags })}
+                />
+              </td>
+              <td className="sm:py-1">
                 <Button
                   variant="ghost"
                   aria-label={`Remove line ${i + 1}`}
@@ -307,7 +355,7 @@ export default function ScheduleLines({
           type="button"
           variant="outline"
           size="sm"
-          onClick={() => setLines([...lines, { category: "", amount: "", memo: "" }])}
+          onClick={() => setLines([...lines, scheduleLine()])}
         >
           Add a line
         </Button>
@@ -357,7 +405,7 @@ export default function ScheduleLines({
             <select
               id={`${id}-on-difference`}
               className={`${selectClass} w-full`}
-              value={state.on_difference}
+              value={rule}
               onChange={(e) =>
                 onChange({
                   ...state,
@@ -373,13 +421,19 @@ export default function ScheduleLines({
               ))}
             </select>
           </div>
-          {state.on_difference === "line" && (
+          {rule === "uncategorized" && (
             <p className="text-xs text-muted-foreground">
-              The largest category line in the transaction's direction takes the difference
-              when you leave every line unmarked.
+              The difference gets its own line with no category, and the transaction asks for review.
             </p>
           )}
-          {state.on_difference === "category" && (
+          {rule === "line" && (
+            <p className="text-xs text-muted-foreground">
+              {!state.on_difference && lines.some((l) => l.fromLoanTerms)
+                ? "The interest line takes the difference when you leave every line unmarked."
+                : "The largest category line in the transaction's direction takes the difference when you leave every line unmarked."}
+            </p>
+          )}
+          {rule === "category" && (
             <div>
               <Label htmlFor={`${id}-difference-category`}>Category for the difference</Label>
               <CategorySelect
@@ -392,7 +446,7 @@ export default function ScheduleLines({
               />
             </div>
           )}
-          {state.on_difference === "ask" && (
+          {rule === "ask" && (
             <p className="text-xs text-muted-foreground">
               Nothing is split on its own when the amount differs: you get a card with these lines and
               the difference, to accept or edit.

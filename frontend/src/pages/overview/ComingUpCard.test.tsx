@@ -11,6 +11,7 @@ import { routeOverview, txRow } from "../../test/overview";
 import { BalanceCard } from "../../components/BalanceCard";
 import { ComingUpCard } from "./ComingUpCard";
 import { FakeLive } from "../../test/live";
+import { closeTip, focusTip } from "../../test/tooltip";
 
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 
@@ -48,12 +49,11 @@ describe("ComingUpCard", () => {
       accounts: [checking, savings],
       // Newest first, as the server orders them.
       expected: [
-        expected(3, "2026-12-10", { payee: "City Power", schedule_id: "s-est", amount: "-95.0000" }),
+        expected(3, "2026-12-10", { payee: "City Power", schedule_id: "s-est", amount_estimated: true, amount_source: "Average of the last 3 payments", amount: "-95.0000" }),
         // Read without an account, a transfer comes from its outgoing side, sized positive.
         expected(2, "2026-11-20", { is_transfer: true, payee: null, transfer_account_path: "assets.savings", amount: "200.0000" }),
         expected(1, "2026-11-18", { payee: "Northwind Payroll", amount: "2400.0000" }),
       ],
-      schedules: [schedule({ id: "s-est", amount_type: "estimated" })],
       charts: { "a-chk": forecastChart("1000.00", [["2026-11-20", "800.00"], ["2026-12-01", "3200.00"]], 1) },
     });
     renderWithProviders(<ComingUpCard />);
@@ -71,7 +71,11 @@ describe("ComingUpCard", () => {
     expect(within(rows[1]).getByText("-$200.00")).not.toHaveClass("text-success");
     expect(await within(rows[2]).findByText("estimated")).toHaveClass("sr-only");
     expect(spokenText(rows[2])).toContain("estimated −$95.00");
+    expect(await focusTip(rows[2].querySelector<HTMLElement>('[tabindex="0"]')!)).toHaveTextContent("Average of the last 3 payments");
+    await closeTip();
     expect(shownText(rows[2])).toContain("≈ −$95.00");
+    // The mark is the row's own: the schedules are not read for it (#1901).
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/schedules", expect.anything());
 
     expect(transactionCalls()[0]).toEqual({ status: ["expected"], start: "2026-11-17", end: "2026-12-17", limit: 8 });
     // The forecast line opens the account's forecast (#1144).
@@ -119,6 +123,7 @@ describe("ComingUpCard", () => {
           account_path: "assets.checking",
           transfer_account_path: "liabilities.card",
           schedule_id: "s-card",
+          amount_estimated: true,
           amount: "300.0000",
         }),
         expected(1, "2026-11-20", {
@@ -129,7 +134,6 @@ describe("ComingUpCard", () => {
           amount: "200.0000",
         }),
       ],
-      schedules: [schedule({ id: "s-card", amount_type: "estimated" })],
     });
     renderWithProviders(<ComingUpCard />);
 

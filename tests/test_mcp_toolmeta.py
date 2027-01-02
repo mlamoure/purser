@@ -34,11 +34,15 @@ from tests.test_privacy import (  # noqa: F401 (fixture re-export)
     SPLIT_CASH,
     _call_all,
     _read_calls,
+    payee_display_edit,
     seeded,
 )
 
 # Idempotent tools whose repeat needs a bank feed: proven by these tests.
 FEED_PROVEN = {
+    "disconnect_bank_feed": (
+        "tests/test_mcp.py::TestMcpServer::test_bank_feed_tools_explain_and_confirm_disconnection"
+    ),
     "set_starting_balance": (
         "tests/test_starting_balance.py::TestMcp::test_the_tool_sets_repeats_and_removes"
     ),
@@ -197,6 +201,7 @@ def _extra_read_calls(seeded: dict[str, Any]) -> list[tuple[str, dict[str, Any]]
         ("account_balance", {"account": "assets.checking"}),
         ("account_equity", {"account": "assets.house"}),
         ("list_categories", {}),
+        ("list_tags", {}),
         ("search_docs", {"query": "budget"}),
         ("present", {"transaction_ids": seeded["tx_ids"][:2], "note": "two rows"}),
         ("list_holdings", {}),
@@ -502,6 +507,10 @@ class TestIdempotent:
             ("reverse_value_change", {"transaction_id": seeded["value_change"]}),
             # A repeat writes nothing: the memo is already that text (#1487).
             ("set_memo", {"transaction_id": seeded["tx_ids"][0], "memo": "Synthetic note"}),
+            # A repeat is refused: the name is taken (#1728).
+            ("create_tag", {"name": "Maine trip"}),
+            # A repeat writes nothing: the transactions already have it.
+            ("set_tags", {"transaction_ids": seeded["tx_ids"][:2], "add": ["Maine trip"]}),
             ("match", {"expected_id": seeded["late_bill"], "posted_id": seeded["tx_ids"][5]}),
             ("unsplit_transaction", {"transaction_id": seeded["tx_ids"][3]}),
             # A repeat is refused: the entry is already kept, then the keep
@@ -584,6 +593,7 @@ class TestIdempotent:
                 {"account": "assets.house", "as_of": today().isoformat()},
             ),  # The sale closed it. A repeat is refused: the account is open.
             ("reopen_account", {"account": "assets.house"}),
+            ("correct_payee_display_name", payee_display_edit(admin_client)),
         ]
         idempotent_writes = {
             name

@@ -5,7 +5,7 @@ import type { components } from "../../api/schema";
 import AccountRegister from "../../pages/AccountRegister";
 import Transactions from "../../pages/Transactions";
 import { apiMock, fail, mockApi, ok, type CallInit, type Reply } from "../../test/api";
-import { accountOut, balanceChartRoute } from "../../test/fixtures";
+import { accountOut, balanceChartRoute, tagOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { focusTip, hoverTip } from "../../test/tooltip";
 
@@ -63,8 +63,8 @@ function routes(totals: (init: CallInit) => Reply | Promise<Reply> = answered) {
     "GET /categories": ok([]),
     "GET /matching/proposed": ok([]),
     "GET /transactions": (init) => {
-      const { offset = 0, limit } = init.params?.query ?? {};
-      const items = limit === 1 ? [] : [1, 2, 3, 4].map((n) => row(n + Number(offset)));
+      const { offset = 0, limit, register_section } = init.params?.query ?? {};
+      const items = limit === 1 || register_section === "ahead" ? [] : [1, 2, 3, 4].map((n) => row(n + Number(offset)));
       return ok({ items, total: VIEW, has_more: true, limit, offset });
     },
     [`POST ${TOTALS}`]: totals,
@@ -335,17 +335,17 @@ describe("Selecting transactions (#1590)", () => {
   it("selects in every view of an account's register, from its side", async () => {
     routes();
     const { user } = register();
-    for (const [tab, status] of [
-      ["All activity", ["pending", "posted", "unmatched"]],
-      ["Not cleared", ["unmatched"]],
-      ["Upcoming", ["upcoming"]],
+    for (const [tab, filters] of [
+      ["All activity", { register_view: "activity", forecast_days: 30 }],
+      ["Not cleared", { status: ["unmatched"] }],
+      ["Upcoming", { status: ["upcoming"] }],
     ] as const) {
       await user.click(screen.getByRole("tab", { name: new RegExp(tab) }));
       await screen.findByText("Shop 1");
       if (screen.queryAllByRole("checkbox").length === 0) await user.click(screen.getByRole("button", { name: "Select" }));
-      await user.click(await line().findByRole("button", { name: "Select All 1,284" }));
+      await user.click(await line().findByRole("button", { name: tab === "All activity" ? "Select All" : "Select All 1,284" }));
       await reads("All 1,284 selected · -$52,300.10");
-      expect(asked().at(-1)).toEqual({ query: { account: "a-1", status }, body: { excluded_ids: [] } });
+      expect(asked().at(-1)).toEqual({ query: { account: "a-1", ...filters }, body: { excluded_ids: [] } });
     }
     await user.click(line().getByRole("button", { name: "Clear" }));
     await user.click(box(3));
@@ -367,5 +367,108 @@ describe("Selecting transactions (#1590)", () => {
     expect(screen.queryByRole("checkbox", { name: /Shop 99/ })).toBeNull();
     await user.click(screen.getByRole("checkbox", { name: "Select every row on this page" }));
     await reads("4 selected");
+  });
+});
+
+describe("Tag… on a selection (#1728)", () => {
+  const STATE = "/transactions/selection/tags/state";
+  const APPLY = "/transactions/selection/tags";
+  const [MAINE, WORK, GIFT] = ["Maine 2026", "Work expense", "Gift"].map((name) => tagOut(name));
+  const share = ({ id, name, color }: typeof MAINE, count: number) => ({ id, name, color, count });
+  const sent = (path: string) => apiMock.POST.mock.calls.filter(([p]) => p === path).map(([, init]) => init);
+
+  /** Three rows ticked: all have Maine 2026, one has Work expense. */
+  async function openPicker(more: ReturnType<typeof share>[] = []) {
+    const count = 3;
+    routes();
+    mockApi({
+      "GET /tags": ok([GIFT, MAINE, WORK]),
+      [`POST ${STATE}`]: ok({ count, tags: [share(MAINE, count), share(WORK, 1), ...more] }),
+      [`POST ${APPLY}`]: ok({ count, tags: [], changed: 2 }),
+    });
+    const { user } = register();
+    await select(user);
+    for (const n of [1, 2, 3]) await user.click(box(n));
+    await user.click(line().getByRole("button", { name: "Tag…" }));
+    const picker = within(await screen.findByRole("dialog", { name: "Tag the selected transactions" }));
+    await picker.findByRole("checkbox", { name: /Maine 2026/ });
+    return { user, picker, tick: (name: string) => picker.getByRole("checkbox", { name: new RegExp(name) }) };
+  }
+
+  it("says how many have each tag, those with one first, and asks with the rows' ids", async () => {
+    const { picker, tick } = await openPicker();
+    expect(picker.getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "Maine 2026all 3", "Work expense1 of 3", "Gift",
+    ]);
+    expect(tick("Maine 2026")).toBeChecked();
+    expect(tick("Work expense")).toBePartiallyChecked();
+    expect(tick("Gift")).not.toBeChecked();
+    expect(picker.getByRole("button", { name: "Apply" })).toBeDisabled();
+    expect(sent(STATE)).toEqual([
+      { params: { query: { account: "a-1" } }, body: { transaction_ids: ["tx-1", "tx-2", "tx-3"] } },
+    ]);
+  });
+
+  it("changes only what was clicked, and a mixed tag clicked round is left alone", async () => {
+    const { user, picker, tick } = await openPicker();
+    await user.click(tick("Gift"));
+    await user.click(tick("Maine 2026"));
+    await user.click(tick("Work expense"));
+    expect(tick("Work expense")).toBeChecked();
+    await user.click(tick("Work expense"));
+    expect(tick("Work expense")).not.toBeChecked();
+    await user.click(tick("Work expense"));
+    expect(tick("Work expense")).toBePartiallyChecked();
+    await user.click(picker.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(sent(APPLY)).toEqual([
+      {
+        params: { query: { account: "a-1" } },
+        body: { transaction_ids: ["tx-1", "tx-2", "tx-3"], add: [GIFT.id], remove: [MAINE.id] },
+      },
+    ]);
+    expect(screen.getByText("2 transactions changed")).toBeInTheDocument();
+    // The selection stays, for another tag or the total.
+    expect(box(1)).toBeChecked();
+  });
+
+  it("shows a tag that is only on split lines as one that some have", async () => {
+    const { picker, tick } = await openPicker([share(GIFT, 0)]);
+    expect(tick("Gift")).toBePartiallyChecked();
+    expect(picker.getByText("on split lines")).toBeInTheDocument();
+  });
+
+  it("creates a tag from the name typed, ticked, and applies it only on Apply", async () => {
+    const { user, picker, tick } = await openPicker();
+    const made = tagOut("Camping");
+    mockApi({ "POST /tags": ok(made), "GET /tags": ok([GIFT, MAINE, WORK, made]) });
+    await user.type(picker.getByRole("textbox", { name: "Find or create a tag" }), "Camping{Enter}");
+    await waitFor(() => expect(tick("Camping")).toBeChecked());
+    expect(sent(APPLY)).toEqual([]);
+    await user.click(picker.getByRole("button", { name: "Apply" }));
+    await waitFor(() => expect(sent(APPLY)).toHaveLength(1));
+    expect(sent(APPLY)[0]).toMatchObject({ body: { add: [made.id], remove: [] } });
+  });
+
+  it("tags all of a filtered list by its filters, and says a refusal in the picker", async () => {
+    routes();
+    mockApi({
+      "GET /tags": ok([MAINE]),
+      [`POST ${STATE}`]: ok({ count: VIEW, tags: [] }),
+      [`POST ${APPLY}`]: fail(422, "Nothing was changed."),
+    });
+    const { user } = transactions("/transactions?q=shop");
+    await select(user);
+    await user.click(box(1));
+    await user.click(line().getByRole("button", { name: /^Select All/ }));
+    await user.click(box(2));
+    await user.click(line().getByRole("button", { name: "Tag…" }));
+    await user.click(await screen.findByRole("checkbox", { name: "Maine 2026" }));
+    await user.click(screen.getByRole("button", { name: "Apply" }));
+    expect(await screen.findByText("Nothing was changed.")).toBeInTheDocument();
+    expect(sent(APPLY)[0]).toMatchObject({
+      params: { query: { q: "shop" } },
+      body: { excluded_ids: ["tx-2"], add: [MAINE.id], remove: [] },
+    });
   });
 });

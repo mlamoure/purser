@@ -615,7 +615,7 @@ class TestBudgets:
     max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
 @given(
-    rule=st.sampled_from(["line", "category", "ask"]),
+    rule=st.sampled_from(["line", "category", "ask", "uncategorized"]),
     cents=st.integers(min_value=-200000, max_value=200000),
 )
 def test_entry_keeps_the_amount_and_the_account_line(

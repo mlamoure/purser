@@ -1,6 +1,6 @@
 import { cn } from "../lib/utils";
 
-export type SegmentedOption<T extends string> = { value: T; label: string };
+export type SegmentedOption<T extends string> = { value: T; label: string; accessibleLabel?: string };
 
 /** The one pill switch for ranges and modes (#818): 1M 3M … All, Month Year,
  * System Light Dark. A named group of toggle buttons, the chosen one
@@ -30,6 +30,7 @@ export function Segmented<T extends string>({
           key={option.value}
           type="button"
           aria-pressed={option.value === value}
+          aria-label={option.accessibleLabel}
           onClick={() => onChange(option.value)}
           className={cn(
             "rounded-full px-2.5 py-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",

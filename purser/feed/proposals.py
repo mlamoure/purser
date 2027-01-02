@@ -40,11 +40,11 @@ from sqlalchemy.orm import Session
 from purser import crypto
 from purser import ledger as ledger_service
 from purser.core import ledger as core
-from purser.feed import drift, envelope
+from purser.feed import drift, envelope, links
 from purser.feed.envelope import MASK, STATED_TYPE
 from purser.feed.inventory import redact_name
 from purser.ledger.errors import closed_account
-from purser.models import Account, Connection
+from purser.models import Account, Connection, RawFetch
 
 LIABILITY_TYPES = frozenset({"credit_card", "loan"})
 MAPPABLE_TYPES = ("checking", "savings", "credit_card", "cash", "brokerage", "loan", "property")
@@ -378,6 +378,7 @@ class Step:
     replaces: dict[str, Any] | None = None
     # Import only rows dated on or after this day (decision 207).
     feed_start: date | None = None
+    use_available_history: bool = False
     investment_kind: str | None = None  # a new brokerage account's kind
 
 
@@ -486,6 +487,12 @@ def _resolve(
             except ValueError:
                 problems.append(f"{where}: feed_start must be a date (YYYY-MM-DD)")
                 continue
+        available_history = item.get("use_available_history", False)
+        if not isinstance(available_history, bool) or (
+            available_history and given_start is not None
+        ):
+            problems.append(f"{where}: choose available history or a specific start date")
+            continue
         if action == "ignore":
             extra = set(item) - {"ref", "action"}
             if extra:
@@ -542,7 +549,12 @@ def _resolve(
                     account=existing,
                     starting_balance=wanted and existing.type in drift.ELIGIBLE_TYPES,
                     replaces=feed,
-                    feed_start=given_start or service.proposed_feed_start(session, existing),
+                    feed_start=(
+                        None
+                        if available_history
+                        else given_start or service.proposed_feed_start(session, existing)
+                    ),
+                    use_available_history=available_history,
                 )
             )
             continue
@@ -602,6 +614,7 @@ def _resolve(
                 path=path,
                 starting_balance=starting,
                 feed_start=given_start,
+                use_available_history=available_history,
                 investment_kind=kind,
             )
         )
@@ -661,6 +674,7 @@ def apply(
     if dry_run:
         return [_line(step) for step in steps]
     results: list[dict[str, Any]] = []
+    verified_lists: dict[uuid.UUID, tuple[links.AccountList, RawFetch]] = {}
     for step in steps:
         proposal = step.proposal
         if step.action == "ignore":
@@ -691,6 +705,8 @@ def apply(
             ),
             starting_balance=step.starting_balance,
             feed_start=step.feed_start,
+            use_available_history=step.use_available_history,
+            verified_lists=verified_lists,
             actor_token_id=actor_token_id,
         )
         marker = starting_balance.get(session, account.id) if step.starting_balance else None

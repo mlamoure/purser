@@ -10,6 +10,7 @@ still refuses: REST answers 422, MCP a clean tool error.
 from collections.abc import Iterator
 from typing import Annotated, Any
 
+import httpx
 import pytest
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
@@ -21,7 +22,9 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 from typer.testing import CliRunner
 
+from purser import crypto
 from purser.core import ledger as core
+from tests.test_feed import ACCESS_URL, make_transport, payload_of
 from tests.test_mcp import (  # noqa: F401 (fixture re-export)
     LiveServer,
     _mcp_call,
@@ -198,8 +201,17 @@ LGroceries
 
 
 @pytest.fixture
-def world(admin_client: TestClient, migrated_engine: Engine) -> Iterator[dict[str, str]]:
+def world(
+    admin_client: TestClient, migrated_engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[dict[str, str]]:
     """Admin session plus one of every entity a path-taking route needs."""
+    # The bank behind the connection delivers ext-1: the map route asks it
+    # before it creates the account the path is for (#1887).
+    bank = make_transport(payload_of([], account_id="ext-1"))
+    real_client = httpx.Client
+    monkeypatch.setattr(
+        httpx, "Client", lambda *args, **kw: real_client(*args, **{**kw, "transport": bank})
+    )
 
     def created(resp: Any) -> dict[str, Any]:
         assert resp.status_code == 201, resp.text
@@ -267,7 +279,8 @@ def world(admin_client: TestClient, migrated_engine: Engine) -> Iterator[dict[st
     )
     with migrated_engine.begin() as conn:
         connection_id = conn.execute(
-            text("INSERT INTO connections DEFAULT VALUES RETURNING id")
+            text("INSERT INTO connections (credential_enc) VALUES (:credential) RETURNING id"),
+            {"credential": crypto.encrypt(ACCESS_URL)},
         ).scalar_one()
     yield {
         "wallet": wallet_id,
@@ -276,8 +289,8 @@ def world(admin_client: TestClient, migrated_engine: Engine) -> Iterator[dict[st
         "suggestion": suggestion["suggestion_id"],
         "connection": str(connection_id),
     }
-    # clean_db never truncates connections; leave no URL-less row behind for
-    # later files' sync-all/health checks (the map call failed, so nothing
+    # clean_db never truncates connections; leave no row behind for later
+    # files' sync-all/health checks (the map call failed, so nothing
     # references it).
     with migrated_engine.begin() as conn:
         conn.execute(text("DELETE FROM connections WHERE id = :id"), {"id": connection_id})

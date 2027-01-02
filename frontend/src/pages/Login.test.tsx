@@ -68,3 +68,26 @@ describe("Login", () => {
     );
   });
 });
+
+describe("Returning from single sign-on", () => {
+  it.each([
+    ["cancelled", "Single sign-on was cancelled or declined."],
+    ["expired", "This sign-in attempt is no longer valid."],
+    ["provider", "Purser could not verify your sign-in with your provider."],
+    ["account", "Purser could not link your sign-in to an account."],
+    ["disabled", "You can’t sign in because this account is disabled."],
+  ])("explains %s and offers another attempt", async (reason, message) => {
+    mockApi({ "GET /auth/methods": ok({ password: true, oidc: true }) });
+    renderWithProviders(<Login onLogin={vi.fn()} />, { route: `/authorize?sso=${reason}` });
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(await screen.findByRole("button", { name: "Sign in with SSO" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Sign in" })).toBeEnabled();
+  });
+
+  it("never prints arbitrary text from the address", async () => {
+    mockApi({ "GET /auth/methods": ok({ password: true, oidc: true }) });
+    renderWithProviders(<Login onLogin={vi.fn()} />, { route: "/?sso=private-text" });
+    expect(await screen.findByRole("button", { name: "Sign in with SSO" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+});

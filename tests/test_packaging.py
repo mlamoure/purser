@@ -39,7 +39,7 @@ def test_wheel_contains_the_served_skills(wheel: Path) -> None:
 
     names = set(zipfile.ZipFile(wheel).namelist())
     served = sorted(p.name for p in (REPO / "purser" / "skills").iterdir() if p.is_dir())
-    assert served
+    assert "orders-and-receipts" in served
     for name in served:
         assert f"purser/skills/{name}/SKILL.md" in names
 

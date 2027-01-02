@@ -29,6 +29,8 @@ import { moneySign } from "../../lib/money";
 import CategorySelect from "../CategorySelect";
 import { PayeeInput } from "../PayeeInput";
 import { Segmented } from "../Segmented";
+import { tagIds, type TagBrief } from "../../lib/tags";
+import { TagsField } from "../TagsField";
 import { addSavedTransferPairs } from "../../lib/savedTransferPairs";
 import { Button, ErrorText, Input } from "../ui";
 
@@ -143,6 +145,7 @@ export function AddTransaction({
   const category = pickedCategory || (listed?.payee === payee ? (listed.category ?? "") : "");
   const [amount, setAmount] = useState("");
   const [direction, setDirection] = useState<Direction>("out");
+  const [tags, setTags] = useState<readonly TagBrief[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   // The picker's own list of transfer targets (the same query, so one fetch):
@@ -174,6 +177,7 @@ export function AddTransaction({
       const text = {
         ...(payee.trim() ? { payee: payee.trim() } : {}),
         ...(memo.trim() ? { memo: memo.trim() } : {}),
+        ...(tags.length > 0 ? { tags: tagIds(tags) } : {}),
       };
       if (transferTo) {
         const [from_account, to_account] =
@@ -260,6 +264,7 @@ export function AddTransaction({
             onChange={(e) => setAmount(e.target.value)}
           />
         </label>
+        <TagsField label="Tags (optional)" className="min-w-52 grow sm:max-w-72" value={tags} onChange={setTags} />
         <Button type="submit" disabled={!valid || save.isPending}>
           {save.isPending ? "Saving…" : "Save"}
         </Button>

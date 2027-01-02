@@ -22,6 +22,7 @@ Every suggestion has a `kind`, and the kind decides what its draft is:
 | Kind | Draft | Accepting it creates |
 | --- | --- | --- |
 | `schedule` | a schedule (name, account, rrule, amount, ...) | an **active** schedule, materialized immediately |
+| `schedule_update` | current and proposed values on an existing schedule, with an optional note | applies the displayed changes to that schedule |
 | `match` | an expected row and the bank transaction the matcher proposed for it, with both amounts and the variance | the confirmed **match**: the bill is paid by that row |
 | `transfer_pair` | two rows of exactly opposite amounts on two of your accounts (bank transactions, or a row you entered by hand), close in date, that nothing links on its own | the **transfer**: one transaction in place of the two rows |
 | `split` | a new bank transaction and the lines of the payee's split on that account closest to it in amount, with the amount difference on the largest category line | the **split**: the row split into those lines |
@@ -154,16 +155,16 @@ as small cards, with the same buttons and links as the page: late bills with
 their two actions and **More**, accounts with **Open in register**, and the cards of
 Confirm matches and Possible transfers as they are; accounts come with
 the most rows first. Uncategorized transactions also shows its two numbers. When a tab leaves items out, a link such as **See all 5 late
-bills** or **See all 11 accounts** opens the page filtered to that type. The
+bills** or **See all 11 accounts** opens the page at that type’s heading. The
 **Recommendations** tab shows one card per type, each with a **Review N**
-button that opens the page filtered to it. What was confirmed automatically
+button that opens its heading on the Recommendations tab. What was confirmed automatically
 is one quiet line at the bottom, with **See them** (**See it** when there is
 one). Your agent reads the same
 list with the `needs_attention` tool (see [Decide from a chat](../../how-to/decide-from-a-chat/)).
 
-The page sorts what it lists into **types**, each with a heading and one line
-saying what it holds. Every type has a **level**, which sets where it appears,
-how it is coloured and whether it counts:
+The page opens on **Needs attention**, with **Recommendations** and
+**Done for you** in their own tabs. Each type has a heading with its count,
+a short phrase and a help button. Its level determines its tab and count:
 
 - **Problems**: something may be wrong; left alone, a bill may stay unpaid or
   a balance may stay off.
@@ -178,12 +179,13 @@ how it is coloured and whether it counts:
 | Type | Level | What is in it |
 | --- | --- | --- |
 | Late bills | Problems | Planned payments, deposits and transfers past their date with nothing recorded for them yet: a schedule's occurrence, a one-off you planned ahead on an account a bank feeds, a file import's uncleared row |
-| Unmatched entries | Problems | Entries you recorded after the fact, and scheduled transactions entered on their due date, that no bank transaction has matched (one waits 7 days first, or the entry match window plus 2 days if you changed it); and transfers you recorded as pending, from the day after their date. Only where a bank feed can send the transaction |
+| Unmatched entries | Problems | Entries you recorded after the fact, and scheduled transactions entered on their due date, that no bank transaction has matched (one waits 7 days first, or the entry match window plus 2 days if you changed it). Only where a bank feed can send the transaction |
+| Late transfers | Problems | Recorded transfers that haven't cleared by the account's reminder date |
 | Reconciliation adjustments | Problems | Differences a reconcile posted that nobody has explained or accepted (see [Reconciliation adjustments](../../how-to/review-new-transactions/#reconciliation-adjustments)) |
 | Bank sign changes | Problems | A bank re-sent transactions Purser already had with the opposite sign, so it may have changed how it signs amounts on that account (`sign_change` cards; see [When a bank changes its sign convention](../../how-to/simplefin/#when-a-bank-changes-its-sign-convention)). **Acknowledge** clears one; only a newly re-sent transaction brings it back |
 | Bank connections | Problems | A bank login that needs you: for SimpleFIN, sign in again at SimpleFIN Bridge, or, when the Bridge refused Purser's own access (code `con.access`, no institution), renew that access there (see [Bank errors and connection status](../../how-to/simplefin/#bank-errors-and-connection-status)). It leaves the list at the first sync that no longer reports the login |
 | Rules to closed accounts | Problems | An active rule sends rows to an account that is closed, so it files nothing: rows it matches stay as if no rule matched. Reopen the account or change or pause the rule, and the warning leaves the list |
-| Confirm matches | To decide | Compare a bank transaction with a scheduled payment. A match can need approval even when every detail agrees. |
+| Confirm matches | To decide | Compare a bank transaction with a scheduled payment. A badge names what does not agree with the schedule: the amount ("Amount differs"), the date ("4 days early") or the bank text. A match can need approval even when every detail agrees. |
 | Possible transfers | To decide | Two bank transactions that may be one movement between your accounts (`transfer_pair` cards), and a bank transaction that may match a split's account line (`split_backing` cards) |
 | Split entries to match | To decide | Per account, a bank transaction that equals several split lines counted before it came: the bank transaction, the lines dated around it that add up to it exactly, and what agrees (their total, their payee). **Review** opens the match with those lines and that bank transaction ticked; Purser never matches them by itself. A line no bank transaction fits is not listed here: see [Match an account line](../../how-to/split-transactions/#match-an-account-line) |
 | Uncategorized transactions | To decide | Bank transactions with no category (see [Rows with no category](../../how-to/review-new-transactions/#rows-with-no-category)) |
@@ -208,10 +210,10 @@ shows its own count.
 **Uncategorized transactions** count toward that number only when they are
 recent: when their transaction date falls within the look-back window, which
 is today and the 90 days before it, in the household time zone, unless you
-change the number of days. The type always shows how many there are in
-all, and every one stays listed; nothing is hidden or dismissed. The window
-goes by the date of the transaction, not the day it arrived, so a first bank
-sync that brings in months of history does not swell the number.
+change the number of days. The heading counts recent transactions, and a line
+below them gives the older count and opens the corresponding Transactions search.
+The window uses transaction dates so a first bank sync with months of history
+does not swell the number.
 
 ### Change the look-back window
 
@@ -226,24 +228,19 @@ effect without a restart. Over REST it is `PUT /config` with
 
 ### Working through the page
 
-Chips at the top of the page filter it by type, and **All** (with the number
-that counts) shows every type; a type with nothing in it has no chip. The
-first row holds **All** and the problem and decision chips, each with the
-number it adds to the count, as on the Overview card's tabs: for Uncategorized
-transactions that is the recent ones, and no number when none are recent
-(its section still shows both numbers). Problem chips carry a warning mark.
-**Recommendations** and **Done for you** each have a row of their own, led
-by that label, with each type's own count. **Account**
-filters every type to one account (either side of a transfer). **Suggestion
-order**, shown when the page has suggestion cards, is **Oldest first**,
-**Strongest first** or **Largest difference first** (`sort=difference`: the
-match cards whose bank transaction differs most from the scheduled amount). A type
-that holds more than one kind of card lists each kind's cards in turn. Pattern strength is a heuristic evidence score, not a
-probability; "checked" counts detector runs, not transactions. Evidence dates
-link to the underlying records.
+Each row shows the payee, why it is here, the date, the amount and the
+actions. Select a row with the pointer, Enter or Space to open its figures
+below it. Selecting another row closes the first. You can decide from a
+closed row. The result and any available **Undo** stay on the page during
+your visit.
 
-**Late bills** shows each one's account, amount and how late it is, with an
-**Estimate** tag when its amount or date is an estimate and a label when its
+**Account** narrows the list to one account. For suggestions, **Suggestion
+order** offers **Oldest first**, **Strongest first** and **Largest difference
+first**. When nothing counts, the first tab says **Nothing needs your attention**
+and provides a shortcut to each other tab that has items.
+
+**Late bills** shows each one's account, amount and how late it is, with
+**≈** when its amount is an estimate and a label when its
 schedule is paused. Its name opens it in the register, and it carries its
 actions: **Find payment** on an account with a bank feed or **Mark paid** on
 one without, **Change expected date**, and under **More** skipping or
@@ -273,9 +270,12 @@ bank transaction to confirm it: the bill was not paid, was paid from
 another account, or came in at an amount too different to match on its
 own. One on an account no bank feeds, or on a loan or property, is never
 listed: no bank transaction has to come for it.
-A transfer you recorded as pending that no bank transaction has joined or
-matched is listed from the day after its date, on the account the money
-leaves.
+
+**Late transfers** lists recorded transfers that haven't cleared by the
+[reminder date](../../how-to/transfers/#choose-when-purser-reminds-you).
+Purser uses the setting for the account still waiting for the transfer to
+clear. You can set the wait to 3, 7, 14 or 30 days, or choose Never to turn
+off reminders for that account.
 
 ### Confirm matches
 
@@ -301,7 +301,7 @@ time** adds that text to the schedule (see
   paid with.
 - **Confirm n with small differences** confirms, in one step, the shown cards
   that differ by less than a quarter of the amount and have no reason to look
-  closer.
+  closer. A card where you chose another category is left for you to confirm.
 - After at least two confirmed matches on an active schedule set to match the
   exact amount, Purser can suggest an amount tolerance based on the recent
   differences. This offer appears when the household uses **Match on its own
@@ -310,7 +310,7 @@ time** adds that text to the schedule (see
   automatically**, each with **Send to review**. See
   [How much the amount may differ](../../how-to/schedules-and-bills/#how-much-the-amount-may-differ).
 
-A card whose reason is **The amount changed** is a bill charged at another
+A card with the badge **Price changed** is a fixed bill charged at another
 amount than its schedule allows. Confirming it offers to make the new amount the
 schedule's; see
 [A fixed amount at a new price](../../how-to/schedules-and-bills/#a-fixed-amount-at-a-new-price).
@@ -347,10 +347,10 @@ type's count and what counts, and `GET /transactions/review-summary` the
 transactions that need review by reason and account.
 
 When a check fails, the page and the card say the results may be incomplete
-and offer **Retry attention checks**. When nothing counts, they say "All
-clear." if no problem or decision type has anything, or "Nothing new needs a
-decision." if older uncategorized transactions are still listed;
-recommendations can be listed below either way.
+and offer **Retry attention checks**. When nothing counts, the page says
+"Nothing needs your attention" and links to Recommendations and Done for you
+when they have items. If older uncategorized transactions remain, the page
+shows their count and a link to Transactions beneath that message.
 
 ## Detection safeguards
 
@@ -409,7 +409,7 @@ or household-specific exceptions.
 | Decision | Effect |
 | --- | --- |
 | `accept` | Applies the draft exactly as shown. A `schedule` becomes an **active** schedule, materialized immediately; a `match` confirms the match; a `transfer_pair` links the two bank transactions as one transfer, exactly as confirming them in the register does — the response's `transfer` names the linked transfer and, with `create_rule`, the rule it made (`rule_id`), or says whether the pattern `repeats`; a `split` splits the row with the draft's lines (the response's `split_transaction_id`, MCP `split.transaction_id`, is the split row); a `trade_rule` becomes a **draft** securities-trade rule (below); a `sign_change` is acknowledged (nothing else changes); a `split_backing` matches the split entry to its bank transactions (the response's `split_backing` names the split and the bank transactions, and its rule the same way). Accepting a `transfer_pair` or `split_backing` card takes `create_rule`, and `link_earlier` with `confirm_links`, as the link calls do. |
-| `edit_then_accept` | Same, after merging your `edits`. A schedule takes any draft field — `name`, `rrule`, `dtstart`, `amount`, `amount_type`, `estimate_basis`, `payee`, `category`, `counterparty_account`, `amount_match` with `within_amount` or `within_percent` (unset: the amount kind's default when it is accepted), and `payee_match` (`equals` or `contains`) with `payee_match_texts` (unset: automatic). The draft's `autopost_policy` sets whether an occurrence enters the register on its due date (`auto_post`, the default) or waits for the bank (`wait_for_match`). A match has nothing to edit: to pay the bill with a different row, mark it paid with that row (`POST /matching/match`, MCP `match`). A transfer pair has nothing to edit either: to link other rows, confirm them (`POST /matching/confirm-transfer`, MCP `confirm_transfer`). A split takes `lines` (the draft's line shape: `target`, `amount`, `memo`, `backing_ids`) — the card's Edit opens the split editor prefilled and saves through the card. A trade rule takes `match_field`, `match_mode`, `match_text` and `direction` — its account is what it proposes. A split_backing card has nothing to edit: to match the line to other bank transactions, save the split with them in the line's `backing_ids` The edits are validated by the same schema before anything is created. |
+| `edit_then_accept` | Same, after merging your `edits`. A schedule takes any draft field — `name`, `rrule`, `dtstart`, `amount`, `amount_from`, `estimate_from`, `estimate_count`, `payee`, `category`, `counterparty_account`, `amount_match` with `within_amount` or `within_percent` (unset: the amount kind's default when it is accepted), and `payee_match` (`equals` or `contains`) with `payee_match_texts` (unset: automatic). The draft's `autopost_policy` sets whether an occurrence enters the register on its due date (`auto_post`, the default) or waits for the bank (`wait_for_match`). A match has nothing to edit: to pay the bill with a different row, mark it paid with that row (`POST /matching/match`, MCP `match`). A transfer pair has nothing to edit either: to link other rows, confirm them (`POST /matching/confirm-transfer`, MCP `confirm_transfer`). A split takes `lines` (the draft's line shape: `target`, `amount`, `memo`, `backing_ids`) — the card's Edit opens the split editor prefilled and saves through the card. A trade rule takes `match_field`, `match_mode`, `match_text` and `direction` — its account is what it proposes. A split_backing card has nothing to edit: to match the line to other bank transactions, save the split with them in the line's `backing_ids` The edits are validated by the same schema before anything is created. |
 | `reject` | Durable. `reject_scope = counterparty` means "never suggest this payee or counterparty on this account again"; `exact` (default) rejects just this pattern. A match is rejected exactly: the matcher never proposes that bank transaction for that bill again, nor the posted row that replaces it when it was pending. A transfer pair is rejected exactly too: "not a transfer" — nothing links those two rows automatically again, not even a rule you activate later. A split is rejected for that row (`exact`) or for the payee on that account (`counterparty`). A trade rule is rejected for that wording (`exact`) or for every trade rule on that account (`counterparty`). A split_backing card is rejected exactly: those bank transactions are never matched to that line, by a card or automatically. |
 | `snooze` | Hides it until `snooze_until` (default 30 days). Nothing auto-accepts on expiry — it simply returns to the inbox. A snoozed match stays proposed: its bank transaction is still held, and the forecast still counts the bill as paid pending your confirmation, so the card has no snooze action. |
 
@@ -441,13 +441,11 @@ current one. A card whose evidence is all gone — every row it names no longer
 marked a trade — is withdrawn by the nightly detection pass. Evidence that is
 only old stays. A later mark that files the card again opens the same card.
 
-On the Needs attention page each open suggestion is a card: the headline, its source and
-confidence, an evidence summary that expands into the occurrences, and the four
-decisions (rejecting asks whether to reject just this one or never suggest
-it again). A card
-names accounts and categories as you named them ("Checking", "Groceries"),
-and a schedule card's **Edit first** picks the category, or a transfer
-account, from the same list as the register.
+On **Recommendations**, a suggested schedule's row shows how often it repeats,
+the account, how many charges support it, the next date and the amount. Open
+it to see the charges. **Create scheduled transaction** adds it to the forecast.
+**Edit first…** opens the draft. **More** offers **Snooze 30d**, **Reject this one**
+and **Never for this payee**. Creating a schedule sends no payment.
 `GET /suggestions` lists the open inbox by confidence, a page at a time
 (`limit`, at most 25, and `offset` for the next page) — `?kind=schedule`,
 `?kind=match`, `?kind=transfer_pair`, `?kind=split`, `?kind=trade_rule`, `?kind=sign_change` or `?kind=split_backing` narrows it, and
@@ -462,7 +460,9 @@ amount is an estimate (`amount_estimated`), its schedule and why Purser asked
 text does not agree, `price_changed` when the amount falls outside the allowed
 range, `difference` when only the date does, `recommend` when a certain match
 needs your approval, or `returned` for a pair someone sent back; `estimate`
-appears only on older cards). A transfer pair
+appears only on older cards). `failed` lists each of the schedule's criteria the
+bank transaction does not meet (`bank_text`, `amount`, `date`), and
+`price_changed` says that the amount failed on a fixed bill. A transfer pair
 card shows where the money left and arrived, both dates and both bank texts,
 with **Link as transfer**, **Snooze 30d** and **Reject** (then **Not a
 transfer**).
@@ -481,6 +481,18 @@ people read what an agent relays; the draft keeps the account paths
 an estimated amount (the draft's `amount_type` is `estimated`), written with
 a real minus sign; a fixed amount is a plain decimal string such as `-15.99`.
 Withholding amounts removes the number either way (`≈ [withheld]`).
+
+
+### Proposed schedule changes
+
+An agent can send `propose=true` and an optional note when it calls
+`update_schedule` or `PATCH /schedules/{schedule_id}`. This places one card
+under **Proposed schedule changes** in Recommendations. The schedule changes
+when you choose **Apply changes**. **Snooze 30d** puts the card aside, and
+**Reject** remembers that exact change.
+
+A newer proposal replaces the open card for the same schedule. Purser
+withdraws a card if one of its proposed fields changes or the schedule ends.
 
 ### Accepting a securities-trade rule
 

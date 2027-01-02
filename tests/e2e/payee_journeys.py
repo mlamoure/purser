@@ -74,9 +74,34 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
         expect(payee).to_have_value(PAYEE)
         form.get_by_role("button", name="Cancel").click()
 
+    def correct_a_payee() -> None:
+        sidebar = page.get_by_role("navigation", name="Main")
+        sidebar.get_by_role("link", name="Overview", exact=True).click()
+        page.get_by_role("heading", name="Overview", exact=True).wait_for()
+        sidebar.get_by_role("link", name="Settings", exact=True).click()
+        page.get_by_role("link", name="Payees Correct a shared name", exact=False).click()
+        page.get_by_label("Find a payee").fill("Zinnia Example")
+        page.get_by_role("button", name="Search", exact=True).click()
+        page.get_by_role("button", name=f"Edit display name for {PAYEE}").click()
+        page.get_by_text("past and future transactions and schedules", exact=False).wait_for()
+        corrected = "Zinnia Example Bakeshop"
+        page.get_by_label("Display name", exact=True).fill(corrected)
+        page.get_by_role("button", name="Save display name").click()
+        page.get_by_role("button", name=f"Edit display name for {corrected}").click()
+        page.get_by_role("button", name="Restore original name").click()
+        page.get_by_role("button", name=f"Edit display name for {PAYEE}").wait_for()
+
     id_, what = "J9", "a payee typed once completes the next time"
     try:
         complete_a_payee()
+    except Exception as exc:
+        page.screenshot(path=str(Path(tempfile.gettempdir()) / f"purser-journey-{id_}.png"))
+        add(id_, what, False, f"{type(exc).__name__}: {str(exc)[:300]} (at {page.url})")
+        return False
+    add(id_, what, True, "")
+    id_, what = "J9b", "a shared display name can be corrected and restored"
+    try:
+        correct_a_payee()
     except Exception as exc:
         page.screenshot(path=str(Path(tempfile.gettempdir()) / f"purser-journey-{id_}.png"))
         add(id_, what, False, f"{type(exc).__name__}: {str(exc)[:300]} (at {page.url})")

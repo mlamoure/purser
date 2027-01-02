@@ -919,6 +919,13 @@ def test_confirm_and_undo_competing_proposals(
     other = response.json()
     assert other["suggestion_id"] == second["id"]
     assert other["draft"]["account_name"] == "Checking"
+    response = client.get("/suggestions", params={"kind": "match", "attention": True})
+    assert response.status_code == 200, response.text
+    (attention_card,) = [row for row in response.json() if row["id"] == first["id"]]
+    assert attention_card["attention_competitor"] == other
+    assert attention_card["attention_difference"]["direction"] == "same"
+    assert Decimal(attention_card["attention_difference"]["amount"]) == 0
+
     request = {
         "suggestion_ids": [first["id"], second["id"]],
         "match_ids": [other["source_match_id"], other["match_id"]],

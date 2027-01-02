@@ -244,7 +244,14 @@ const reachText = (days: number, date: string) =>
 /* --------------------------------------------------------------- the hook */
 
 /** What happened, and for a link the bank text to offer the schedule `name`. */
-export type Notice = { id: string; text: string; name?: string; bankText?: BankTextAnswer };
+export type Notice = {
+  id: string;
+  bill: Bill;
+  text: string;
+  name?: string;
+  bankText?: BankTextAnswer;
+  bankTextResolution?: string | null;
+};
 
 export type BillActions = ReturnType<typeof useBillActions>;
 
@@ -255,7 +262,7 @@ export function useBillActions(entries = false) {
   const [active, setActive] = useState<{ id: string; panel: PanelKind } | null>(null);
   const [notices, setNotices] = useState<Notice[]>([]);
   // The control that opened the panel: Cancel hands focus back to it.
-  const opener = useRef<HTMLElement | null>(null);
+  const opener = useRef<{ id: string; element: HTMLElement | null } | null>(null);
   const noticesRef = useRef<HTMLDivElement>(null);
   // The open panel's region, so a menu that opened it can hand it focus
   // once the menu has closed (a menu holds focus while it is open).
@@ -272,17 +279,21 @@ export function useBillActions(entries = false) {
     void qc.invalidateQueries({ queryKey: ATTENTION_KEY });
   };
   const notify = (bill: Bill, text: string, bankText?: BankTextAnswer) => {
-    const notice = { id: bill.transaction_id, text, name: billName(bill, entries), bankText };
+    const notice = { id: bill.transaction_id, bill, text, name: billName(bill, entries), bankText };
     setNotices((was) => [...was.filter((n) => n.id !== notice.id), notice]);
     setAnnounced((n) => n + 1);
+  };
+
+  const clearPanel = (id: string) => {
+    setActive((was) => was?.id === id ? null : was);
+    if (opener.current?.id === id) opener.current = null;
   };
 
   /** The row was settled by something else: say what, and read the lists
    * again. `complete`: `found` already carries the payee and amount (it came
    * from the row's own read, not from a 409, which leaves them out). */
   const stale = async (bill: Bill, found: Resolution | null, complete = false) => {
-    setActive(null);
-    opener.current = null;
+    clearPanel(bill.transaction_id);
     let resolution = found;
     if (!complete) {
       try {
@@ -299,8 +310,7 @@ export function useBillActions(entries = false) {
   const run = useMutation({
     mutationFn: send,
     onSuccess: (out, call) => {
-      setActive(null);
-      opener.current = null;
+      clearPanel(call.bill.transaction_id);
       notify(call.bill, doneText(call, billName(call.bill, entries), out), out.bank_text);
       refresh();
     },
@@ -322,7 +332,7 @@ export function useBillActions(entries = false) {
     error: run.error && !(run.error instanceof SettledElsewhere) ? run.error.message : null,
     open(bill: Bill, panel: PanelKind, from: HTMLElement | null) {
       run.reset();
-      opener.current = from;
+      opener.current = { id: bill.transaction_id, element: from };
       setActive({ id: bill.transaction_id, panel });
     },
     close() {
@@ -330,10 +340,13 @@ export function useBillActions(entries = false) {
       setActive(null);
       const back = opener.current;
       opener.current = null;
-      back?.focus();
+      back?.element?.focus();
     },
     act: run.mutate,
     stale,
+    resolveBankText(id: string, resolution: string | null) {
+      setNotices((was) => was.map((n) => n.id === id ? { ...n, bankTextResolution: resolution } : n));
+    },
     dismiss(id: string) {
       setNotices((was) => was.filter((n) => n.id !== id));
     },
@@ -369,7 +382,9 @@ export function BillNotices({ actions }: { actions: BillActions }) {
 
 /** A row's two buttons and, for a bill, its More menu. An entry's second
  * button is Edit entry, a link to the register's own form. */
-export function BillButtons({ bill, actions }: { bill: Bill; actions: BillActions }) {
+export function BillButtons({ bill, actions, primary = false }: {
+  bill: Bill; actions: BillActions; primary?: boolean;
+}) {
   const entry = actions.entries;
   const name = billName(bill, entry);
   const first = firstAction(bill, entry);
@@ -386,7 +401,7 @@ export function BillButtons({ bill, actions }: { bill: Bill; actions: BillAction
     <div className="flex flex-wrap items-center gap-2">
       <Button
         size="sm"
-        variant="outline"
+        variant={primary ? "default" : "outline"}
         aria-label={`${first.label}: ${name}`}
         aria-expanded={openOf(first.panel)}
         onClick={(e) => actions.open(bill, first.panel, e.currentTarget)}
@@ -489,6 +504,7 @@ export function BillPanel({ bill, panel, actions }: { bill: Bill; panel: PanelKi
       <p className="font-medium">
         {label}: {name}
       </p>
+      {detail.data?.change_note && <p className="whitespace-pre-wrap break-words">{detail.data.change_note}</p>}
       {detail.isPending && (
         <p role="status" className="text-muted-foreground">
           Loading {name}…

@@ -247,7 +247,7 @@ function UnclassifiedCard({ data, currency, asked, onClassify, onMore }: {
   // A change request with each fund as its own item, largest first.
   const askAgent = (button: HTMLElement) => {
     const items = classifyItems(symbols.map((s) => s.symbol), asked.scope, asked.asOf, button);
-    agent?.openPopover(items, "change", CLASSIFY_REQUEST, button);
+    agent?.startConversation(items, "change", CLASSIFY_REQUEST, button);
   };
   return (
     <Pickable anchor={allocationAnchor("unclassified", asked.scope, asked.asOf)}

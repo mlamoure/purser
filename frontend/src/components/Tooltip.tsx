@@ -2,7 +2,7 @@
  * Tooltip for the behaviour, instead of the browser's `title`:
  *
  * - `Hint`: a dark chip with a name or one short sentence (an icon button, a
- *   small tag, a button's consequence).
+ *   small badge, a button's consequence).
  * - `Explainer`: a card saying what a word on the page means: its name, what
  *   it is, and an optional muted last line for what the person can do.
  * - `DetailCard`: a wider card with the figures behind one figure (a split's
@@ -50,6 +50,10 @@ type TriggerProps = {
   focusable?: boolean;
   /** The trigger already says these words to a screen reader. */
   announced?: boolean;
+  /** Open on a tap too, for words a touch screen has no other way to read. The
+   * tap does nothing else: a row under the trigger neither opens nor closes.
+   * Nor does a tooltip of that row open beside this one. */
+  clickToOpen?: boolean;
 };
 
 const FOCUSABLE = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -60,14 +64,28 @@ function Tip({
   align = "center",
   focusable = false,
   announced = false,
+  clickToOpen = false,
   label,
   className,
   content,
 }: TriggerProps & { label?: string; className: string; content: React.ReactNode }) {
+  const [open, setOpen] = React.useState(false);
   const trigger = announced ? <Undescribed>{children}</Undescribed> : children;
   return (
-    <RadixTooltip.Root>
-      <RadixTooltip.Trigger asChild {...(focusable ? { tabIndex: 0, className: FOCUSABLE } : {})}>
+    <RadixTooltip.Root open={clickToOpen ? open : undefined} onOpenChange={clickToOpen ? setOpen : undefined}>
+      <RadixTooltip.Trigger
+        asChild
+        {...(focusable ? { tabIndex: 0, className: FOCUSABLE } : {})}
+        {...(clickToOpen && {
+          onPointerMove: (event: React.PointerEvent) => event.stopPropagation(),
+          onFocus: (event: React.FocusEvent) => event.stopPropagation(),
+          onClick: (event: React.MouseEvent) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setOpen(true);
+          },
+        })}
+      >
         {trigger}
       </RadixTooltip.Trigger>
       <RadixTooltip.Portal>

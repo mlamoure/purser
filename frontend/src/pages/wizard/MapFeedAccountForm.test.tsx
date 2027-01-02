@@ -247,13 +247,13 @@ describe("MapFeedAccountForm", () => {
     await user.click(screen.getByRole("button", { name: "Map account" }));
     expect(onMap).toHaveBeenLastCalledWith({ account_id: "a-card", feed_start: "2026-07-01" });
 
-    expect(from).toHaveAccessibleDescription(/^Proposed: .*last posted transaction/);
-    // An account whose own start date is later keeps it: no field, nothing sent.
+    expect(screen.getByText(/Suggested start date/)).toBeVisible();
+    // An account with its own cutoff offers that date and lets the person clear it.
     await user.selectOptions(screen.getByLabelText("Purser account"), "a-own");
-    expect(screen.queryByLabelText("Import transactions from")).not.toBeInTheDocument();
-    expect(screen.getByText(/this account's own start date/)).toBeInTheDocument();
+    expect(screen.getByLabelText("Import transactions from")).toHaveValue("2026-03-01");
+    await user.click(screen.getByRole("radio", { name: "Available history" }));
     await user.click(screen.getByRole("button", { name: "Map account" }));
-    expect(onMap).toHaveBeenLastCalledWith({ account_id: "a-own" });
+    expect(onMap).toHaveBeenLastCalledWith({ account_id: "a-own", use_available_history: true });
   });
 
   it("asks for a starting balance from the bank on a new account, unless unticked", async () => {

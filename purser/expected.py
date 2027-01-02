@@ -9,7 +9,7 @@ late row a **Late bill**. This module is what the person does with one from
 that list:
 
 - ``candidates``: the bank rows that could settle it, best first, in the
-  automatic date window or a wider one the person asks for;
+  automatic date window or a wider one;
 - ``link``: settle it against the posted bank row the person picked;
 - ``settle``: on an account with no bank feed, post it with the amount and
   date that were actually paid (refused where a bank feeds the account: the
@@ -33,7 +33,6 @@ in ``purser.matching``.
 """
 
 import uuid
-from dataclasses import replace
 from datetime import date as date_type
 from datetime import timedelta
 from decimal import Decimal
@@ -42,7 +41,17 @@ from typing import Any
 from sqlalchemy import ColumnElement, and_, select
 from sqlalchemy.orm import Session
 
-from purser import appsettings, audit, clock, due_entries, hand_entries, matching
+from purser import (
+    appsettings,
+    audit,
+    clock,
+    due_entries,
+    hand_entries,
+    match_criteria,
+    matching,
+    schedule_timing,
+    schedules,
+)
 from purser import ledger as ledger_service
 from purser.admin import security
 from purser.core import forecasting as core_forecasting
@@ -123,7 +132,12 @@ def reminded_clause(today: date_type) -> ColumnElement[bool]:
 
 
 def attention_of(
-    tx: Transaction, today: date_type, *, proposed: bool, waiting: bool = False
+    tx: Transaction,
+    today: date_type,
+    *,
+    proposed: bool,
+    waiting: bool = False,
+    late: bool | None = None,
 ) -> str | None:
     """The Needs attention type that lists an open expected row on
     ``today``, or None: not late, held by a proposal (its review card lists
@@ -138,18 +152,22 @@ def attention_of(
     (#1453, decision 398); one no bank row can come for (no bank feed) is
     never listed.
 
-    A pending manual transfer (``matching._pending_transfer``) is an
-    Unmatched entry from the day after its date (#1609): it already counts
-    on both accounts, so its bank row is what is missing, not a payment.
+    A recorded transfer uses the affected account's transfer reminder (#1884).
 
     A manual transaction or transfer no feed sends a bank row for is never
     listed, whether it was entered after the fact or ahead of its date
     (``hand_entries.is_late``, decision 461)."""
-    if proposed or reminded(tx, today):
+    from purser import transfers
+
+    if (
+        proposed
+        or reminded(tx, today)
+        or (tx.status in matching.MATCHABLE_STATUSES and transfers.is_transfer(tx))
+    ):
         return None
     if tx.entry_terms is not None:
         return UNMATCHED_ENTRY if waiting and entered_late(tx, today) else None
-    if not hand_entries.is_late(tx, today):
+    if not (hand_entries.is_late(tx, today) if late is None else late):
         return None
     if hand_entries.waits_for_the_bank(tx) or matching._pending_transfer(tx):
         return UNMATCHED_ENTRY
@@ -160,7 +178,8 @@ def entered_late(tx: Transaction, today: date_type) -> bool:
     """An entered occurrence dated further back than the entry match window
     plus 2 days (``hand_entries.grace_days``): its bank row would have come
     by now (#1453). ``matching.late_expected_count`` says it in SQL."""
-    return (today - tx.date).days > hand_entries.grace_days()
+    window_days = int((tx.entry_terms or {}).get("timing_late_days", 0))
+    return (today - tx.date).days > max(window_days, hand_entries.grace_days())
 
 
 def is_open(session: Session, tx: Transaction) -> bool:
@@ -217,11 +236,14 @@ def next_date(session: Session, tx: Transaction, schedule: Schedule | None) -> d
             )
         ).all()
     }
+    calendar = (
+        schedule_timing.load(session, [schedule])[schedule.id] if schedule.timing_varies else None
+    )
     slots = core_forecasting.occurrences_after(schedule.rrule, dtstart=schedule.dtstart, day=after)
     for _, slot in zip(range(NEXT_DATE_SLOTS), slots, strict=False):
         held = holders.get(slot)
         if held is None:
-            return slot
+            return calendar.due(slot) if calendar is not None else slot
         if held[0] == core.Status.EXPECTED.value:
             return held[1]
     return None
@@ -313,6 +335,13 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
         is not None
     )
     flow = flow_of(tx, leg)
+    window = schedule_timing.window_for(session, tx, schedule) if open_ or entered else None
+    late = hand_entries.is_late(tx, today, window=window)
+    if flow == TRANSFER and tx.status in matching.MATCHABLE_STATUSES:
+        from purser import transfer_clearing
+
+        projection = transfer_clearing.read(session, [tx], today).get(tx.id)
+        late = projection is not None and projection.overdue_count > 0
     return {
         "transaction_id": tx.id,
         "open": open_,
@@ -334,18 +363,20 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
         "next_date": next_date(session, tx, schedule) if open_ else None,
         "hand_entry": hand_entries.is_hand_entry(tx),
         # As the unmatched report says it, entered occurrences included.
-        "late": (open_ or entered) and hand_entries.is_late(tx, today),
+        "late": (open_ or entered) and late,
         "attention": (
             attention_of(
                 tx,
                 today,
                 proposed=proposed,
                 waiting=entered and tx.id in due_entries.waiting_for_bank(session, [tx]),
+                late=late,
             )
             if open_ or entered
             else None
         ),
         "remind_on": tx.remind_on if open_ and reminded(tx, today) else None,
+        "change_note": tx.change_note,
         "ledger_today": today,
         "resolution": resolution(session, tx),
     }
@@ -356,11 +387,16 @@ def describe(session: Session, tx_id: uuid.UUID) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def automatic_days(session: Session, tx: Transaction) -> int:
+def automatic_days(
+    session: Session, tx: Transaction, *, window: schedule_timing.Window | None = None
+) -> int:
     """The farthest a bank row's date may be from this row's and still be
     one the matcher considers on its own: the schedule's ``match_days`` for
     an occurrence, the household's entry match window for a row no schedule
     made (decision 222)."""
+    window = window or schedule_timing.window_for(session, tx)
+    if window is not None:
+        return max(window.early_days, window.late_days)
     if tx.schedule_id is not None:
         schedule = session.get(Schedule, tx.schedule_id)
         if schedule is not None:
@@ -373,7 +409,9 @@ def wider_days(days: int) -> int | None:
     return next((step for step in SEARCH_STEPS if step > days), None)
 
 
-def candidates(session: Session, *, tx_id: uuid.UUID, days: int | None = None) -> dict[str, Any]:
+def candidates(
+    session: Session, *, tx_id: uuid.UUID, days: int | None = None, account: str | None = None
+) -> dict[str, Any]:
     """The bank rows that could settle an open expected row, best first.
 
     Eligible by the matcher's own pool (``matching._candidates_for``: a bank
@@ -382,14 +420,16 @@ def candidates(session: Session, *, tx_id: uuid.UUID, days: int | None = None) -
     change or vanish, so a person links only what the bank has posted), in
     the same direction and currency, and for a transfer between compatible
     accounts: exactly the rows ``link`` can settle it against. Dated at most
-    ``days`` from the row (default: the automatic window, ``automatic_days``;
-    at most ``SEARCH_MAX_DAYS``). A rejected proposal's row and a row without
+    ``days`` from the row (at most ``SEARCH_MAX_DAYS``). If omitted, start in
+    the automatic window, then search 30 days if it contains neither an
+    exact amount nor a row that meets the bank text rule. Partial payee
+    agreement only affects the order. A rejected proposal's row and a row without
     the schedule's bank text are listed too: both keep a row
     from settling on its own, and neither binds a person's own choice.
 
     Ranked for a person to compare (``core.matching.search_rank``): a row of
-    exactly the amount first, then by how well payee, amount and date
-    agree. Each row says how far it is from the expected row
+    exactly the amount first, then payee agreement, closest amount and
+    nearest date. Each row says how far it is from the expected row
     (``days_apart``, ``amount_difference``, both posted minus expected) and
     whether it is inside the automatic window. At most ``CANDIDATES_SHOWN``
     rows; ``truncated`` says more were found."""
@@ -398,53 +438,104 @@ def candidates(session: Session, *, tx_id: uuid.UUID, days: int | None = None) -
         found = resolution(session, tx)
         assert found is not None
         raise AlreadySettled(tx.id, found)
-    automatic = automatic_days(session, tx)
-    if days is None:
-        days = automatic
-    if not 0 <= days <= SEARCH_MAX_DAYS:
+    timing = schedule_timing.window_for(session, tx)
+    automatic = automatic_days(session, tx, window=timing)
+    searched = automatic if days is None else days
+    if not 0 <= searched <= SEARCH_MAX_DAYS:
         raise LedgerError(f"days must be between 0 and {SEARCH_MAX_DAYS}")
+
+    schedule = session.get(Schedule, tx.schedule_id) if tx.schedule_id else None
+    if schedule is not None:
+        payee = schedules.schedule_payee(schedule)
+    else:
+        payee = tx.payee.name if tx.payee else tx.description
     payee_rule = matching._payee_rule(session, tx)
     claimed = ledger_service.trade_cash_lineage_set(session)
-    ranked: dict[uuid.UUID, tuple[tuple[int, float, int], dict[str, Any]]] = {}
-    for leg, pool in matching.candidate_pools(session, tx, claimed, days=days):
-        ei = matching._match_input(tx, leg.account_id)
-        if ei is None:
-            continue
-        for row in pool:
-            if row.status != core.Status.POSTED.value:
+    next_days = wider_days(searched) if days is None else None
+    # Read the eligible bank rows once. Loading both windows together avoids
+    # walking the ledger's bank lineage again when the first has no good fit.
+    pools = list(matching.candidate_pools(session, tx, claimed, days=next_days or searched))
+    if account is not None:
+        account_id = ledger_service.resolve_account(session, account).id
+        pools = [(leg, pool) for leg, pool in pools if leg.account_id == account_id]
+    account_names = {leg.account_id: leg.account.name for leg in matching._real_legs(tx)}
+
+    def search(window: int, *, exact_window: bool = False) -> tuple[list[dict[str, Any]], bool]:
+        ranked: dict[uuid.UUID, tuple[tuple[bool, bool, Decimal, int], dict[str, Any]]] = {}
+        exact_or_full = False
+        for leg, pool in pools:
+            ei = matching._match_input(tx, leg.account_id)
+            if ei is None:
                 continue
-            ci = matching._match_input(row, leg.account_id)
-            if ci is None or not core_matching.compatible(ei, ci):
-                continue
-            if payee_rule is not None and matching.passes_payee_rule(payee_rule, row):
-                ci = replace(ci, payee_agreed=True)
-            rank = core_matching.search_rank(ei, ci, window_days=max(days, 1))
-            if row.id in ranked and ranked[row.id][0] <= rank:
-                continue
-            gap = (row.date - tx.date).days
-            ranked[row.id] = (
-                rank,
-                {
-                    "transaction_id": row.id,
-                    "account_id": leg.account_id,
-                    "account_name": leg.account.name,
-                    "date": row.date,
-                    "amount": ci.amount,
-                    "payee": row.payee.name if row.payee else None,
-                    "description": row.description,
-                    "status": row.status,
-                    "days_apart": gap,
-                    "amount_difference": ci.amount - ei.amount,
-                    "in_automatic_window": abs(gap) <= automatic,
-                },
+            side = (
+                core_matching.TransferSide(account_names[ei.counterparty_account_id], ei.amount > 0)
+                if ei.counterparty_account_id is not None
+                else None
             )
-    ordered = sorted(ranked.values(), key=lambda pair: (pair[0], str(pair[1]["transaction_id"])))
+            posted = [
+                row
+                for row in pool
+                if row.status == core.Status.POSTED.value
+                and (
+                    timing.includes(row.date)
+                    if exact_window and timing is not None
+                    else abs((row.date - tx.date).days) <= window
+                )
+            ]
+            sent = matching.bank_text_rows(session, posted) if payee_rule is not None else {}
+            for row in posted:
+                ci = matching._match_input(row, leg.account_id)
+                if ci is None or not core_matching.compatible(ei, ci):
+                    continue
+                linked = True if side and ci.counterparty_account_id is not None else None
+                agreement = max(
+                    match_criteria.search_payee_agreement(
+                        payee_rule, payee, side, text, linked=linked
+                    )
+                    for text in sent.get(row.id, [row])
+                )
+                exact_or_full |= ci.amount == ei.amount or (
+                    agreement == match_criteria.SearchPayeeAgreement.FULL
+                )
+                rank = core_matching.search_rank(
+                    ei, ci, payee_agreed=agreement != match_criteria.SearchPayeeAgreement.NONE
+                )
+                if row.id in ranked and ranked[row.id][0] <= rank:
+                    continue
+                gap = (row.date - tx.date).days
+                ranked[row.id] = (
+                    rank,
+                    {
+                        "transaction_id": row.id,
+                        "account_id": leg.account_id,
+                        "account_name": leg.account.name,
+                        "date": row.date,
+                        "amount": ci.amount,
+                        "payee": row.payee.name if row.payee else None,
+                        "description": row.description,
+                        "status": row.status,
+                        "days_apart": gap,
+                        "amount_difference": ci.amount - ei.amount,
+                        "in_automatic_window": (
+                            timing.includes(row.date)
+                            if timing is not None
+                            else abs(gap) <= automatic
+                        ),
+                    },
+                )
+        ordered = sorted(ranked.values(), key=lambda pair: (pair[0], pair[1]["transaction_id"]))
+        return [row for _, row in ordered], exact_or_full
+
+    ordered, exact_or_full = search(searched, exact_window=days is None)
+    if next_days is not None and not exact_or_full:
+        searched = next_days
+        ordered, _ = search(searched)
     return {
         "transaction_id": tx.id,
-        "days": days,
+        "days": searched,
         "automatic_days": automatic,
-        "wider_days": wider_days(days),
-        "rows": [row for _, row in ordered[:CANDIDATES_SHOWN]],
+        "wider_days": wider_days(searched),
+        "rows": ordered[:CANDIDATES_SHOWN],
         "truncated": len(ordered) > CANDIDATES_SHOWN,
     }
 
@@ -547,7 +638,12 @@ def settle(
     if (date or tx.date) > clock.ledger_today():
         raise LedgerError("the actual payment date must be today or earlier")
     leg = matching.listed_leg(session, tx)
-    if amount is not None and leg is not None and core.quantize(amount) * leg.amount <= 0:
+    if (
+        amount is not None
+        and leg is not None
+        and leg.amount  # with none planned yet, the edit below checks it
+        and core.quantize(amount) * leg.amount <= 0
+    ):
         raise LedgerError("the actual amount must keep the planned direction of the payment")
     new_amount = None
     if amount is not None and (leg is None or core.quantize(amount) != Decimal(leg.amount)):
@@ -573,17 +669,21 @@ def settle(
 
 
 def reschedule(
-    session: Session, *, tx_id: uuid.UUID, date: date_type, token: ApiToken
+    session: Session, *, tx_id: uuid.UUID, date: date_type, token: ApiToken, note: str | None = None
 ) -> Transaction:
     """Move this one row to ``date`` (Change expected date). The ordinary
     in-place edit: a schedule's occurrence keeps its slot
     (``occurrence_date``) and is pinned, so the rule neither moves it back
     nor makes a second instance, and every other occurrence is untouched.
-    The forecast and the matcher both read the row's date, so both follow."""
+    The forecast and the matcher both read the row's date, so both follow.
+    A note can also confirm the existing date without moving the row."""
     tx = _open(session, tx_id, token, "editing a transaction", edits_date=True)
-    if date == tx.date:
+    new_date = date if date != tx.date else None
+    if new_date is None and note is None:
         return tx
-    return ledger_service.update_transaction(session, tx_id=tx.id, token=token, date=date)
+    return ledger_service.update_transaction(
+        session, tx_id=tx.id, token=token, date=new_date, change_note=note
+    )
 
 
 def skip(

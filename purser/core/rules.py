@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import date as date_type
 from decimal import Decimal
 from enum import StrEnum
+from functools import lru_cache
 
 from purser.core.ledger import normalize_payee
 
@@ -73,13 +74,19 @@ class Predicate:
     effective_to: date_type | None = None
 
 
+@lru_cache(maxsize=4096)
+def _normalized(text: str) -> str:
+    """``normalize_payee``, kept: every rule reads the same row."""
+    return normalize_payee(text)
+
+
 def _haystack(candidate: Candidate, field: MatchField) -> str:
     if field is MatchField.PAYEE:
-        return normalize_payee(candidate.payee or "")
+        return _normalized(candidate.payee or "")
     if field is MatchField.DESCRIPTION:
-        return normalize_payee(candidate.description or "")
+        return _normalized(candidate.description or "")
     both = f"{candidate.payee or ''} {candidate.description or ''}"
-    return normalize_payee(both)
+    return _normalized(both)
 
 
 def text_matches(haystack: str, needle: str, mode: MatchMode) -> bool:
@@ -133,7 +140,7 @@ def matches(predicate: Predicate, candidate: Candidate) -> bool:
         assert predicate.match_mode is not None
         assert predicate.match_text is not None
         haystack = _haystack(candidate, predicate.match_field)
-        if not text_matches(haystack, normalize_payee(predicate.match_text), predicate.match_mode):
+        if not text_matches(haystack, _normalized(predicate.match_text), predicate.match_mode):
             return False
     return True
 

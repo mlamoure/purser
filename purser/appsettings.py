@@ -142,7 +142,9 @@ ENTRY_MATCH_KEY = "entry_match_days"
 # ("always"). Standalone like "Ask me before": no PURSER_* default, no field
 # in Settings; absent means shown. Written by attention.dismiss.
 UNCATEGORIZED_OTHER_HIDDEN_KEY = "uncategorized_other_hidden"
+UPDATE_CHECKS_KEY = "update_checks_enabled"
 ALL_KEYS = (
+    UPDATE_CHECKS_KEY,
     SYNC_SCHEDULE_KEY,
     ASK_BEFORE_KEY,
     AUTO_MATCH_KEY,

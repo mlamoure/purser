@@ -1,3 +1,4 @@
+import { sessionOut } from "../../test/fixtures";
 import { act, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { AgentProvider } from "../../agent-ui/AgentProvider";
@@ -53,7 +54,7 @@ describe("Agent Purser UI integration settings", () => {
     const { user, queryClient } = renderWithProviders(
       <AgentProvider client={client} isAdmin><AgentUiIntegration /></AgentProvider>,
     );
-    await act(async () => queryClient.setQueryData(meQuery.queryKey, { scopes: ["admin"] }));
+    await act(async () => queryClient.setQueryData(meQuery.queryKey, sessionOut({ scopes: ["admin"] })));
     await user.click(await screen.findByRole("button", { name: "terminal" }));
     await user.click(screen.getByRole("button", { name: "Save" }));
     expect(await screen.findByText("Agent settings saved.")).toBeInTheDocument();

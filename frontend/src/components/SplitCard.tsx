@@ -2,13 +2,14 @@
  * Detail card (components/Tooltip.tsx). Its lines grouped Income / Expenses
  * / Transfers with each group's subtotal (no headings when every line is of
  * one kind: each line's share instead), an account line still waiting for
- * its bank row marked under it, and the total the bank amount on the split's
+ * its bank row marked under it, a line's own tags under it (#1728), and the total the bank amount on the split's
  * own account. The content comes from lib/splits' splitCard. */
 
 import type { ReactNode } from "react";
 import { formatMoney, moneySign, typographicMinus } from "../lib/money";
-import type { LineChange, SplitCardData, SplitCardLine } from "../lib/splits";
+import type { SplitCardData, SplitCardLine } from "../lib/splits";
 import { cn } from "../lib/utils";
+import { TagName } from "./TagLabels";
 
 /** An amount with its sign: "+$6,250.00" in the success colour for money
  * in, "−$812.40" (a real minus sign) for money out. */
@@ -24,26 +25,7 @@ function Signed({ value, currency, className }: { value: string; currency?: stri
 /** A tinted row: the line a recommended match's difference is on. */
 export const CHANGED_ROW = "-mx-2 rounded-md bg-warning-soft px-2 py-1";
 
-function ChangedLine({ line, change, currency }: { line: SplitCardLine; change: LineChange; currency?: string | null }) {
-  const money = (value: string) => typographicMinus(formatMoney(value, { currency, signDisplay: "always" }));
-  return (
-    <div className={CHANGED_ROW} data-testid="changed-line">
-      <div className="flex justify-between gap-4 font-medium">
-        <span className="min-w-0 break-words">{line.name}</span>
-        <Signed value={line.amount} currency={currency} />
-      </div>
-      <div className="flex justify-between gap-4 text-xs leading-4">
-        <span className="text-warning">
-          {change.scheduled === null ? "added line" : `difference ${money(change.difference)}`}
-        </span>
-        {change.scheduled !== null && <s className="text-muted-foreground">{money(change.scheduled)}</s>}
-      </div>
-    </div>
-  );
-}
-
 function Line({ line, currency, shares }: { line: SplitCardLine; currency?: string | null; shares: boolean }) {
-  if (line.change) return <ChangedLine line={line} change={line.change} currency={currency} />;
   const name = (
     <span className={cn("min-w-0 break-words", line.thisAccount && "flex items-center gap-2 font-medium")}>
       {line.name}
@@ -62,7 +44,19 @@ function Line({ line, currency, shares }: { line: SplitCardLine; currency?: stri
         {shares && <span className="text-right text-muted-foreground">{line.share}%</span>}
         <Signed value={line.amount} currency={currency} className={cn(line.thisAccount && "font-medium")} />
       </div>
-      {line.waiting && (
+      {line.tags.length > 0 && (
+        <div className="-mt-0.5 flex flex-wrap gap-x-3 text-xs leading-4 text-muted-foreground">
+          {line.tags.map((tag) => (
+            <TagName key={tag.id} tag={tag} />
+          ))}
+        </div>
+      )}
+      {line.confirmation ? (
+        <p className={cn("text-xs", line.confirmation === "Cleared" ? "text-success" :
+          line.confirmation === "Waiting" ? "text-warning" : "text-muted-foreground")}>
+          {line.confirmation}
+        </p>
+      ) : line.waiting && (
         <div className="-mt-0.5 mb-0.5 flex items-center gap-1.5 text-xs leading-4 text-warning">
           <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning" />
           <span>Waiting for its bank transaction</span>

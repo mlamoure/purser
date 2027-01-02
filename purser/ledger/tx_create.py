@@ -20,7 +20,7 @@ from purser.ledger.accounts import (
 )
 from purser.ledger.errors import LedgerError
 from purser.ledger.payees import resolve_payee
-from purser.models import Account, ApiToken, Posting, Transaction
+from purser.models import Account, ApiToken, Posting, PostingTag, Transaction
 
 # ---------------------------------------------------------------------------
 # Transactions — create
@@ -81,10 +81,22 @@ def create_flat_transaction(
     if amount == 0:
         raise LedgerError("amount must be nonzero")
 
+    actor = origin or _actor_origin(token)
+    # Only a manual entry must stay open to the lender's own row (decision 469).
+    # A value change uses this form too, with a system leg, and stays posted.
+    if (
+        requested_status == core.Status.POSTED
+        and not system_leg
+        and schedule_id is None
+        and actor in hand_entries.HAND_ENTRY_ORIGINS
+        and account.connection_id is not None
+        and not hand_entries.sends_own_rows(account)
+    ):
+        requested_status = core.Status.PENDING
     requested_status = due_entries.dated_status(
         requested_status,
         date,
-        origin=origin or _actor_origin(token),
+        origin=actor,
         scheduled=schedule_id is not None,
     )
     specs = core.expand_flat(
@@ -323,6 +335,7 @@ def _persist_transaction(
     content_hash: str | None = None,
     reverses_id: uuid.UUID | None = None,
     entry_terms: dict[str, Any] | None = None,
+    change_note: str | None = None,
     split_account_id: uuid.UUID | None = None,
     split_line_date: date_type | None = None,
     stable_id: uuid.UUID | None = None,
@@ -354,6 +367,7 @@ def _persist_transaction(
     tx = Transaction(
         stable_id=stable_id,
         entry_terms=entry_terms,
+        change_note=change_note,
         is_reversal=correction is not None and correction.get("part") == "reversal",
         date=date,
         payee_id=resolve_payee(session, payee_name).id if payee_name else None,
@@ -381,6 +395,7 @@ def _persist_transaction(
                 currency=spec.currency,
                 memo=spec.memo,
                 takes_difference=spec.takes_difference,
+                tag_links=[PostingTag(tag_id=tag_id) for tag_id in spec.tags],
             )
         )
     session.flush()

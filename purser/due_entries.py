@@ -91,14 +91,20 @@ def is_plan(tx: Transaction) -> bool:
 
 
 def capture_terms(session: Session, schedule: Schedule, tx: Transaction) -> dict[str, Any]:
-    from purser import schedule_lines
+    from purser import schedule_lines, schedule_timing
 
     amounts = schedule_lines.capture_amounts(session, schedule, tx)
+    window = schedule_timing.window_for(session, tx, schedule)
     return {
         "amount_match": schedule.amount_match,
         "within_amount": None if schedule.within_amount is None else str(schedule.within_amount),
         "within_percent": None if schedule.within_percent is None else str(schedule.within_percent),
         "match_days": schedule.match_days,
+        **(
+            {"timing_early_days": window.early_days, "timing_late_days": window.late_days}
+            if window is not None
+            else {}
+        ),
         "payee_match": schedule.payee_match,
         "payee_match_texts": schedule.payee_match_texts,
         "estimated": schedule.amount_type == "estimated",
@@ -223,6 +229,18 @@ def live_match(session: Session, tx: Transaction) -> tuple[UUID, UUID, date] | N
     )
 
 
+def _unsized(tx: Transaction) -> bool:
+    """Planned at nothing, because its schedule has no figure for it (#1927)."""
+    return not any(p.amount for p in tx.postings)
+
+
+def refuse_unsized(tx: Transaction) -> None:
+    """A payment with no amount cannot count: entering it, Post, Mark paid and
+    a match refuse it."""
+    if is_plan(tx) and _unsized(tx):
+        raise LedgerError("this payment has no amount yet: set its amount first")
+
+
 def refuse_proposed(session: Session, tx: Transaction) -> None:
     """Post and Mark paid refuse a planned occurrence that holds a proposed
     match, as entry leaves it planned: the bank row proposed for it already
@@ -234,7 +252,7 @@ def refuse_proposed(session: Session, tx: Transaction) -> None:
 def _enter_locked(
     session: Session, tx: Transaction, schedule: Schedule, token: ApiToken | None
 ) -> bool:
-    from purser import schedule_lines, schedules
+    from purser import occurrences, schedule_lines, schedules
     from purser.ledger.accounts import _assert_accounts_open
 
     if live_match(session, tx) is not None:
@@ -242,7 +260,17 @@ def _enter_locked(
     _hold_line_accounts(session, schedule)
     _assert_accounts_open(session, {p.account_id for p in tx.postings})
     schedules.refresh_entry_amount(session, schedule, tx)
-    tx.entry_terms = capture_terms(session, schedule, tx)
+    if _unsized(tx):
+        return False  # it stays planned, and late once its day has passed
+    answer = occurrences.describe(session, tx)
+    tx.entry_terms = {
+        **capture_terms(session, schedule, tx),
+        # The payment keeps what the schedule said of its amount that day.
+        "amount_answer": {
+            "estimated": answer["amount_estimated"],
+            "source": answer["amount_source"],
+        },
+    }
     tx.status = Status.PENDING.value
     session.flush()
     # A scheduled split is real from entry onward (decision 308).
@@ -277,6 +305,7 @@ def enter(session: Session, *, tx_id: UUID, token: ApiToken) -> Transaction:
     if _enter_locked(session, tx, schedule, token):
         schedules.refresh_next_due(session, schedule)
         _dirty(session, tx.date)
+    refuse_unsized(tx)
     return tx
 
 
@@ -290,6 +319,7 @@ def enter_edited_occurrence(
         is_plan(tx)
         and tx.date <= clock.ledger_today()
         and schedule.status == "active"
+        and not schedule.timing_varies
         and schedule.autopost_policy == "auto_post"
     ):
         return
@@ -445,6 +475,7 @@ def _promote_schedules(
             Transaction.date <= today,
             Schedule.status == "active",
             Schedule.autopost_policy == "auto_post",
+            Schedule.timing_varies.is_(False),
             *((Schedule.id.in_(schedule_ids),) if schedule_ids is not None else ()),
             *((Transaction.id.not_in(deferred),) if deferred else ()),
         )
@@ -469,7 +500,12 @@ def _promote_schedules(
         if owner_id not in owners:
             owners[owner_id] = lock_schedule(session, owner_id, skip_locked=True)
         owner = owners[owner_id]
-        if owner is None or owner.autopost_policy != "auto_post" or owner.status != "active":
+        if (
+            owner is None
+            or owner.timing_varies
+            or owner.autopost_policy != "auto_post"
+            or owner.status != "active"
+        ):
             continue
         try:
             tx = ledger.lock_transaction(session, row.id, skip_locked=True)
@@ -477,7 +513,7 @@ def _promote_schedules(
             continue
         if not (is_plan(tx) and tx.date <= today):
             continue
-        if schedules.drop_unowed_entry(session, owner, tx):
+        if schedules.leave_unentered(session, owner, tx):
             touched.add(owner.id)
             continue
         try:

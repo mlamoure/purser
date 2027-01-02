@@ -37,7 +37,8 @@ from sqlalchemy.orm import Session
 from purser import balances
 from purser.core import search_query
 from purser.ledger.accounts import SYSTEM_TYPES
-from purser.models import Account, Payee, Posting
+from purser.ledger.payees import displayed_names
+from purser.models import Account, Posting
 
 SortKey = Literal["date", "amount", "category", "cleared", "payee"]
 SortDirection = Literal["asc", "desc"]
@@ -69,8 +70,10 @@ class RegisterOrder:
     def is_default(self) -> bool:
         return self.sort == "date" and self.direction == "desc"
 
-    def apply(self, stmt: Select[Any], row: Any) -> Select[Any]:
+    def apply(self, stmt: Select[Any], row: Any, *, history: Any = None) -> Select[Any]:
         if self.sort == "date":
+            if history is not None:
+                stmt = stmt.order_by(history.asc() if self.direction == "desc" else history.desc())
             if self.direction == "desc":
                 return stmt.order_by(*balances.transaction_order_desc(row))
             return stmt.order_by(*balances.transaction_order_asc(row))
@@ -144,7 +147,7 @@ def _payee_ranks(session: Session) -> dict[uuid.UUID, int]:
     are ordered here; a ledger has far fewer payees than rows."""
     names = {
         payee_id: (search_query.fold(name), name)
-        for payee_id, name in session.execute(select(Payee.id, Payee.name))
+        for payee_id, name in session.execute(displayed_names())
     }
     place = {name: rank for rank, name in enumerate(sorted(set(names.values())))}
     return {payee_id: place[name] for payee_id, name in names.items()}

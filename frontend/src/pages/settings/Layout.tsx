@@ -60,16 +60,30 @@ export const SETTINGS_SECTIONS: SettingsSection[] = [
     ],
   },
   {
+    path: "payees",
+    label: "Payees",
+    description: "Correct a shared name on transactions and schedules.",
+    group: "finances",
+    adminOnly: false,
+  },
+  {
+    path: "tags",
+    label: "Tags",
+    description: "Labels you put on transactions to find them again and add them up.",
+    group: "finances",
+    adminOnly: false,
+  },
+  {
     path: "rules",
     label: "Rules",
-    description: "What Purser does on its own: link transfers, file and rename transactions.",
+    description: "What Purser does on its own: link transfers, file, rename and tag transactions.",
     group: "finances",
     adminOnly: false,
     // A tab per kind of rule, like Categories' (#1488, D6), opening on
     // Categorize; each label carries the kind's live rules.
     tabs: [
       { path: "", label: "Categorize", adminOnly: false },
-      { path: "rename", label: "Rename", adminOnly: false },
+      { path: "rename", label: "Rename & tag", adminOnly: false },
       { path: "transfers", label: "Transfers", adminOnly: false },
     ],
   },

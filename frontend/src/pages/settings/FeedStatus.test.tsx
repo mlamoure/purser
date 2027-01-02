@@ -142,6 +142,30 @@ describe("Banks and accounts (issues #489, #561)", () => {
 });
 
 describe("Re-fetch a date range (issue #489)", () => {
+  it("offers only accounts mapped to each connection", async () => {
+    const first = INVENTORY[0];
+    setup({
+      "GET /connections": ok([CONNECTION, { ...CONNECTION, id: "conn-2" }]),
+      "GET /connections/inventory": ok([
+        {
+          ...first,
+          connection_id: "conn-2",
+          logins: [{
+            ...first.logins[0],
+            accounts: [account({ name: "Savings", account: "assets.savings" })],
+          }],
+        },
+        { ...first, connection_id: "conn-1" },
+      ]),
+    });
+    const lists = await screen.findAllByRole("listbox");
+    expect(lists).toHaveLength(2);
+    expect(Array.from(lists[0].querySelectorAll("option"), (o) => o.value)).toEqual([
+      "assets.checking", "assets.brokerage",
+    ]);
+    expect(Array.from(lists[1].querySelectorAll("option"), (o) => o.value)).toEqual(["assets.savings"]);
+  });
+
   it("posts the range and the chosen accounts and reports the result", async () => {
     const { user } = setup({
       "GET /accounts": ok([accountOut({ name: "Everyday Checking", path: "assets.checking" })]),

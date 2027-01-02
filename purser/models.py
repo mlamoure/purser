@@ -14,10 +14,12 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Column,
     FetchedValue,
     ForeignKey,
     Numeric,
     SmallInteger,
+    Table,
     UniqueConstraint,
     text,
 )
@@ -40,6 +42,21 @@ class LtreeType(UserDefinedType[str]):
 
 class Base(DeclarativeBase):
     pass
+
+
+def _tag_links(name: str, owner: str, target: str) -> Table:
+    """The tags of a schedule, a schedule's line or a rule (#1728, migration 0169)."""
+    return Table(
+        name,
+        Base.metadata,
+        Column(owner, ForeignKey(target, ondelete="CASCADE"), primary_key=True),
+        Column("tag_id", ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True),
+    )
+
+
+schedule_tags = _tag_links("schedule_tags", "schedule_id", "schedules.id")
+schedule_line_tags = _tag_links("schedule_line_tags", "line_id", "schedule_lines.id")
+rule_tags = _tag_links("rule_tags", "rule_id", "rules.id")
 
 
 class User(Base):
@@ -440,6 +457,8 @@ class RawFetch(Base):
     content_hash: Mapped[str]
     payload_enc: Mapped[bytes] = mapped_column(BYTEA)
     source: Mapped[str] = mapped_column(server_default=text("'simplefin'"))
+    # Verification carries bank account evidence, outside the import stream.
+    bank_link_check: Mapped[bool] = mapped_column(server_default=text("false"))
 
 
 class EncryptionCanary(Base):
@@ -588,13 +607,15 @@ class Schedule(Base):
     amount_type: Mapped[str]
     amount: Mapped[Decimal | None] = mapped_column(Numeric(20, 4))
     estimate_basis: Mapped[str | None]
+    # How many payments ``rolling_avg`` reads; NULL under every other basis.
+    estimate_window: Mapped[int | None] = mapped_column(SmallInteger)
     # Statement-cycle sizing of a card payment (#674, decision 136), used when
     # the counterparty card has a closing day: how much is paid
     # (statement_balance | cycle_to_date | minimum_due | fixed |
     # current_balance) and how
     # payments after the next are estimated (statement_average |
-    # same_cycle_last_year | fixed | none, the average over ``later_window``
-    # statements). Both NULL = the estimate basis sizes every payment.
+    # same_cycle_last_year | last_statement | fixed | none, the average over
+    # ``later_window`` statements). Both NULL = the estimate basis sizes every payment.
     payment_amount: Mapped[str | None]
     later_estimate: Mapped[str | None]
     later_window: Mapped[int | None] = mapped_column(SmallInteger)
@@ -608,6 +629,7 @@ class Schedule(Base):
     next_due: Mapped[date | None]
     # Whether the occurrence enters the pending ledger when due (decision 250).
     autopost_policy: Mapped[str] = mapped_column(server_default="auto_post")
+    timing_varies: Mapped[bool] = mapped_column(server_default=text("false"))
     # How far a bank row may differ from an occurrence whose amount is an
     # estimate for the match to be certain (#705, decisions 142 and 186):
     # exact (the same amount), within (the amount or the percent of the
@@ -634,7 +656,8 @@ class Schedule(Base):
     created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
 
     # What a settled occurrence's bank row is split into (#1079, decision
-    # 189), and where a differing bank amount goes: line | category | ask;
+    # 189), and where a differing bank amount goes: line | category |
+    # uncategorized (a new split schedule's, decision 492) | ask;
     # ``difference_account_id`` is the line's target (line; NULL = the
     # largest line in the row's direction) or the category (category).
     on_difference: Mapped[str] = mapped_column(server_default="line")
@@ -646,6 +669,8 @@ class Schedule(Base):
     lines: Mapped[list["ScheduleLine"]] = relationship(
         order_by="ScheduleLine.position", cascade="all, delete-orphan", passive_deletes=True
     )
+    # Put on each transaction the schedule plans (#1728).
+    tags: Mapped[list["Tag"]] = relationship(secondary=schedule_tags, passive_deletes=True)
 
 
 class ScheduleLine(Base):
@@ -670,6 +695,12 @@ class ScheduleLine(Base):
     from_loan_terms: Mapped[bool] = mapped_column(server_default=text("false"))
 
     account: Mapped["Account | None"] = relationship()
+    # Put on the split line written from this one (#1728).
+    tags: Mapped[list["Tag"]] = relationship(secondary=schedule_line_tags, passive_deletes=True)
+
+    @property
+    def tag_ids(self) -> tuple[uuid.UUID, ...]:
+        return tuple(tag.id for tag in self.tags)
 
 
 class Suggestion(Base):
@@ -695,6 +726,10 @@ class Suggestion(Base):
     confidence: Mapped[Decimal | None] = mapped_column(Numeric(4, 3))
     subject_account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     subject_payee_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payees.id"))
+    subject_schedule_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("schedules.id", ondelete="CASCADE")
+    )
+    subject_schedule: Mapped[Schedule | None] = relationship()
     counterparty_account_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     draft: Mapped[dict[str, Any]] = mapped_column("draft_enc", EncryptedJSON)
     evidence: Mapped[dict[str, Any] | None] = mapped_column("evidence_enc", EncryptedJSON)
@@ -732,6 +767,16 @@ class Payee(Base):
     # immutable on posted rows. Reversible: clear it.
     merged_into_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("payees.id"))
 
+    display_name: Mapped[str | None] = mapped_column("display_name_enc", EncryptedText)
+    display_name_bidx: Mapped[str | None]
+    alias_target: Mapped["Payee | None"] = relationship(remote_side=[id])
+
+    @property
+    def label(self) -> str:
+        """The display correction shared by the group, or this payee's own name."""
+        survivor = self.alias_target if self.merged_into_id is not None else self
+        return (survivor.display_name if survivor is not None else None) or self.name
+
 
 class Transaction(Base):
     __tablename__ = "transactions"
@@ -763,6 +808,7 @@ class Transaction(Base):
     # instances are never amount-refreshed or voided by rule changes.
     occurrence_date: Mapped[date_type | None]
     schedule_pinned_at: Mapped[datetime | None]
+    change_note: Mapped[str | None] = mapped_column("change_note_enc", EncryptedText)
     source_fetch_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("raw_fetches.id"))
     superseded_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
     reverses_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("transactions.id"))
@@ -802,6 +848,68 @@ class TransactionMemo(Base):
     stable_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
     memo: Mapped[str] = mapped_column("memo_enc", EncryptedText)
     updated_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class Tag(Base):
+    """One of a person's tags (#1728, decision 510, migration 0167), unique by
+    name without regard to case. ``color`` is one of ``purser.tags.COLORS``."""
+
+    __tablename__ = "tags"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    name: Mapped[str]
+    color: Mapped[str]
+    description: Mapped[str | None]
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class TransactionTag(Base):
+    """A tag on a register row (#1728), keyed by the row's public identity as
+    its memo is. ``carried`` names the schedule that put it on its planned
+    payment, and the matches, transfers and pending rows that brought it from
+    another row; empty when it was put on this one."""
+
+    __tablename__ = "transaction_tags"
+
+    stable_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tag_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
+    )
+    carried: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUIDType), server_default=text("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class TransactionTagOff(Base):
+    """A tag a person or an agent took off a transaction (#1728): nothing but
+    a person or an agent puts it back. ``from_line``: off a split line, and the
+    transaction had it nowhere else. ``carried`` names the matches, transfers
+    and pending rows that brought this from another row, as a tag's does."""
+
+    __tablename__ = "transaction_tags_off"
+
+    stable_id: Mapped[uuid.UUID] = mapped_column(primary_key=True)
+    tag_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
+    )
+    from_line: Mapped[bool] = mapped_column(server_default=text("false"))
+    carried: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(UUIDType), server_default=text("'{}'"))
+    created_at: Mapped[datetime] = mapped_column(server_default=text("now()"))
+
+
+class PostingTag(Base):
+    """A tag on one line of a split (#1728), beside the line's posting and
+    outside the posted guard."""
+
+    __tablename__ = "posting_tags"
+
+    posting_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("postings.id", ondelete="CASCADE"), primary_key=True
+    )
+    tag_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("tags.id", ondelete="CASCADE"), primary_key=True
+    )
 
 
 class ClearedMark(Base):
@@ -1010,6 +1118,10 @@ class Posting(Base):
 
     transaction: Mapped[Transaction] = relationship(back_populates="postings")
     account: Mapped["Account"] = relationship()
+    # A split line's tags (#1728); other postings have none.
+    tag_links: Mapped[list[PostingTag]] = relationship(
+        cascade="all, delete-orphan", passive_deletes=True
+    )
 
 
 class HoldingsSnapshot(Base):
@@ -1477,6 +1589,12 @@ class Match(Base):
     # A pending transfer stays pending when its grouped bank match is released.
     # Set on the proposal so it can expire if the receiver leaves that path.
     restore_expected_status: Mapped[str | None]
+    # The category a person or an agent named for this match's difference
+    # (decision 493); NULL leaves it to the schedule's rule. Kept so the
+    # posted row takes it when the match carries on from its pending.
+    difference_account_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("accounts.id", ondelete="SET NULL")
+    )
 
 
 class Event(Base):
@@ -1519,6 +1637,11 @@ class Account(Base):
     # dated strictly before it — manual < boundary <= feed (DESIGN §7.1).
     # NULL = unscoped. Real accounts only (CHECK, migration 0018).
     feed_start: Mapped[date | None]
+    # Last reliable account-list observation for this mapping. It stays
+    # available during an interruption even when the audit trail is pruned.
+    bank_link_evidence: Mapped[dict[str, Any] | None] = mapped_column(
+        "bank_link_evidence_enc", EncryptedJSON
+    )
     # Feed sign inversion (issue #170, decision 43): the importer negates
     # this account's feed transaction amounts AFTER content-hashing — row
     # identity stays the bytes the bank sent, so flipping the flag never
@@ -1575,6 +1698,8 @@ class Account(Base):
     # past the month's end is its last day): card payments are sized from
     # the balance on that day (#674, decision 136). Credit cards only.
     statement_close_day: Mapped[int | None] = mapped_column(SmallInteger)
+    # None follows the account's feed default. Zero is an explicit Never.
+    transfer_alert_days: Mapped[int | None] = mapped_column(SmallInteger)
     # Lifecycle timestamps (real accounts only; CHECK + trigger enforce the
     # invariants — DESIGN §3.4). hidden_at hides an account from the default
     # /accounts listing; closed_at makes it read-only (no new postings).
@@ -1849,7 +1974,9 @@ class Rule(Base):
     # categorize: may name a VIRTUAL account (an ordinary category) or a REAL
     # one, which is the [account] transfer sugar (decision 46, clarification 2).
     category_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
+    # rename: a name, tags (``rule_tags``, #1728) or both.
     payee_name: Mapped[str | None] = mapped_column("payee_name_enc", EncryptedText)
+    tags: Mapped[list["Tag"]] = relationship(secondary=rule_tags, passive_deletes=True)
     pair_account_a: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     pair_account_b: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("accounts.id"))
     # transfer_link only (migration 0029, decision 66): how many days apart the

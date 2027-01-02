@@ -10,6 +10,7 @@ import { postingAccountsQuery, readPostingAccounts, writePostingAccounts } from 
 import { keepWhileSorting, nextOrder, orderQuery, readOrder, writeOrder } from "../lib/registerSort";
 import { STATUS_QUERY, statusFromParam, statusToParam, type RegisterStatus } from "../lib/registerViews";
 import { acrossAccountsRow } from "../lib/transfers";
+import { useTagNamed } from "../lib/tags";
 import { useDebouncedValue } from "../lib/useDebouncedValue";
 import { cn } from "../lib/utils";
 import { Explainer } from "../components/Tooltip";
@@ -18,6 +19,7 @@ import { PageHeader } from "../components/PageHeader";
 import { PostingAccountFilters } from "../components/PostingAccountFilters";
 import { QueryState } from "../components/QueryState";
 import { SearchHelp } from "../components/SearchHelp";
+import { TagOptions } from "../components/TagLabels";
 import { AddTransaction } from "../components/register/AddTransaction";
 import { RegisterTable } from "../components/register/RegisterTable";
 import { SelectButton, SelectionLine, useRowSelection } from "../components/register/Selection";
@@ -28,6 +30,8 @@ type TransactionOut = components["schemas"]["TransactionOut"];
 const PAGE_SIZE = 50;
 // As the register's box: one search once typing pauses (#141).
 const SEARCH_DEBOUNCE_MS = 250;
+/** The tag menu's value for the rows no tag covers: never a tag's id. */
+const NO_TAG = "untagged";
 const controlClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 
 // The status filter is the register's views as one select (#1186,
@@ -36,7 +40,7 @@ const controlClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 
 /** The address keys this page reads; every filter lives in the address so a
  * view can be bookmarked and linked (the Spending page links here, #828). */
-type Filter = "q" | "account" | "category" | "payee" | "status" | "start" | "end" | "needs_review";
+type Filter = "q" | "account" | "category" | "tag" | "untagged" | "payee" | "status" | "start" | "end" | "needs_review";
 
 /** "Dining" under "Food" reads "  Dining": a category's depth below its
  * top level, as indentation in a native select. */
@@ -56,6 +60,9 @@ export default function Transactions() {
 
   const account = params.get("account") ?? "";
   const category = params.get("category") ?? "";
+  const tag = params.get("tag") ?? "";
+  // The rows behind "No tag" in Spending; a tag in the address wins.
+  const untagged = !tag && params.get("untagged") === "true";
   const payee = params.get("payee") ?? "";
   const statusFilter = statusFromParam(params.get("status"));
   const start = params.get("start") ?? "";
@@ -110,11 +117,15 @@ export default function Transactions() {
   // The query sent is the address's: it is what the person sees bookmarked.
   const sentQ = urlQ.trim();
 
+  // A link may name the tag in place of its id; the API takes either.
+  const { tag: chosenTag } = useTagNamed(tag);
   const agentFilters = {
     status: statusFilter,
     ...(sentQ ? { q: sentQ } : {}),
     ...(account ? { account } : {}),
     ...(category ? { category } : {}),
+    ...(tag ? { tag: chosenTag?.name ?? tag } : {}),
+    ...(untagged ? { untagged } : {}),
     ...(payee ? { payee } : {}),
     ...(start ? { start } : {}),
     ...(end ? { end } : {}),
@@ -131,20 +142,22 @@ export default function Transactions() {
     ...(sentQ ? { q: sentQ } : {}),
     ...(account ? { account } : {}),
     ...(category ? { category } : {}),
+    ...(tag ? { tag } : {}),
+    ...(untagged ? { untagged } : {}),
     ...(payee ? { payee } : {}),
     ...(start ? { start } : {}),
     ...(end ? { end } : {}),
     ...(reviewOnly ? { needs_review: true } : {}),
   };
   const selection = useRowSelection(filters);
-  const listKey = ["transactions", "list", sentQ, account, category, payee, statusFilter, start, end, reviewOnly, accountQuery, offset, order];
+  const listKey = ["transactions", "list", sentQ, account, category, tag, untagged, payee, statusFilter, start, end, reviewOnly, accountQuery, offset, order];
   const page = useQuery({
     queryKey: listKey,
     placeholderData: keepWhileSorting(listKey),
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
-          query: { ...filters, ...orderQuery(order), limit: PAGE_SIZE, offset },
+          query: { ...filters, ...orderQuery(order), register_view: "annotated", limit: PAGE_SIZE, offset },
         },
       });
       if (error) throw new Error(errorDetail(error));
@@ -270,6 +283,18 @@ export default function Transactions() {
             ))}
           </select>
           <select
+            className={cn(controlClass, "max-w-56")}
+            aria-label="Tag"
+            value={untagged ? NO_TAG : chosenTag?.id ?? tag}
+            onChange={({ target: { value } }) =>
+              update(value === NO_TAG ? { tag: "", untagged: "true" } : { tag: value, untagged: "" })
+            }
+          >
+            <option value="">All tags</option>
+            <option value={NO_TAG}>No tag</option>
+            <TagOptions value={chosenTag?.id ?? tag} />
+          </select>
+          <select
             className={controlClass}
             aria-label="Transaction status"
             value={statusFilter}
@@ -281,20 +306,20 @@ export default function Transactions() {
             <option value="unmatched">Not cleared</option>
             <option value="upcoming">Upcoming</option>
           </select>
-          <div role="group" aria-label="Dates" className="flex items-center gap-1">
+          <div role="group" aria-label="Dates" className="flex flex-col items-center gap-1 min-[420px]:flex-row">
             <Input
               type="date"
-              className="w-36"
+              className="w-42"
               aria-label="Start date"
               value={start}
               onChange={(e) => update({ start: e.target.value })}
             />
-            <span aria-hidden="true" className="text-muted-foreground">
+            <span aria-hidden="true" className="hidden text-muted-foreground min-[420px]:inline">
               –
             </span>
             <Input
               type="date"
-              className="w-36"
+              className="w-42"
               aria-label="End date"
               value={end}
               onChange={(e) => update({ end: e.target.value })}
@@ -332,7 +357,7 @@ export default function Transactions() {
         </div>
         {payee && (
           // The Spending page links a payee's rows here (#828); there is no
-          // payee control, so the filter shows as a tag that clears it.
+          // payee control, so the filter shows here with a button that clears it.
           <div className="flex items-center gap-2 border-b border-border px-4 py-2 text-sm sm:px-6">
             <span className="text-muted-foreground">Payee:</span>
             <span className="font-medium">{payee}</span>

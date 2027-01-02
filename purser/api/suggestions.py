@@ -10,14 +10,15 @@ never by hand.
 
 import uuid
 from datetime import date as date_type
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session
 
-from purser import match_criteria
+from purser import clock, match_criteria, matching, schedule_changes
 from purser import rules as rules_service
 from purser import suggestions as service
 from purser.admin import security
@@ -26,23 +27,30 @@ from purser.api.disclosure import NOTHING, Emits, disclose
 from purser.api.matching import (
     CONFIRM_LINKS_DOC,
     CREATE_RULE_DOC,
+    DIFFERENCE_CATEGORY_DOC,
+    KEEP_FOR_SCHEDULE_DOC,
     LINK_EARLIER_DOC,
+    AttentionDifferenceOut,
+    CompetingProposalOut,
     LinkRuleOutcomeOut,
     MatchOut,
+    attention_difference,
     decided_match,
 )
 from purser.api.rules import RuleOut, _Accounts
 from purser.api.schedules import ScheduleOut
+from purser.core import forecasting
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
 from purser.ledger import LedgerError, NotFoundError
-from purser.live.topics import LEDGER, SCHEDULES, live
+from purser.live.topics import CLOCK, LEDGER, SCHEDULES, live
 from purser.models import Match, Rule, Schedule, Transaction
 
 router = APIRouter(prefix="/suggestions", tags=["suggestions"])
 
 SuggestionKind = Literal[
     "schedule",
+    "schedule_update",
     "match",
     "transfer_pair",
     "split",
@@ -56,11 +64,20 @@ ListedSuggestionKind = Literal[SuggestionKind, "transfer_link"]
 SuggestionStatus = Literal["open", "accepted", "rejected", "withdrawn"]
 
 
+class AttentionChargeOut(BaseModel):
+    date: date_type
+    account: str | None
+    amount: PlainDecimal
+    transaction_id: uuid.UUID | None = None
+
+
 class SuggestionOut(BaseModel):
     id: uuid.UUID
     kind: ListedSuggestionKind = Field(
         description=(
             "schedule: a recurring bill or transfer to expect (draft = a schedule). "
+            "schedule_update: a proposed change to an existing schedule, with its currency and "
+            "the current and proposed values. "
             "match: an open match proposal pairing an expected row with a bank transaction "
             "(draft = the pair; accept confirms it, reject rejects it for good). "
             "transfer_pair: a transfer candidate, two bank transactions of exactly opposite "
@@ -102,10 +119,14 @@ class SuggestionOut(BaseModel):
     draft: dict[str, Any] = Field(
         description=(
             "The typed draft accept applies unchanged. schedule: name, account, "
-            "counterparty_account, rrule, dtstart, amount_type, amount, estimate_basis, payee, "
-            "category, autopost_policy. match: expected_id, posted_id, account, "
+            "counterparty_account, rrule, dtstart, amount_from, estimate_from, estimate_count, "
+            "amount, payee, category, autopost_policy, tags (names). "
+            "match: expected_id, posted_id, account, "
             "label, expected_date, expected_amount, posted_date, posted_amount, variance (posted -"
-            " expected). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount"
+            " expected), reason, failed (each criterion the bank transaction does not meet now: "
+            "bank_text, amount, date; empty when it meets all) and price_changed (the amount "
+            "failed on a fixed bill, whose new price accepting offers). "
+            "transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount"
             " (moved, positive), outgoing_date, incoming_date, date_gap_days, "
             "outgoing_description, incoming_description. split: transaction_id, template_id, "
             "account, date, amount, template_amount, payee, lines ({target, amount, memo, "
@@ -129,6 +150,11 @@ class SuggestionOut(BaseModel):
         )
     )
     evidence: dict[str, Any] | None = None
+    attention_charges: list[AttentionChargeOut] | None = None
+    attention_cadence: str | None = None
+    attention_next_date: date_type | None = None
+    attention_difference: AttentionDifferenceOut | None = None
+    attention_competitor: CompetingProposalOut | None = None
     snooze_until: date_type | None
     seen_count: int
     created_at: str
@@ -167,6 +193,10 @@ class DecisionRequest(BaseModel):
     )
     link_earlier: bool | None = Field(default=None, description=LINK_EARLIER_DOC)
     confirm_links: int | None = Field(default=None, description=CONFIRM_LINKS_DOC)
+    difference_category: str | None = Field(
+        default=None, description="accepting a match card only: " + DIFFERENCE_CATEGORY_DOC
+    )
+    keep_for_schedule: bool | None = Field(default=None, description=KEEP_FOR_SCHEDULE_DOC)
 
 
 class TransferPairDecisionOut(LinkRuleOutcomeOut):
@@ -304,6 +334,7 @@ def suggestion_out(
                 rule_text=True,
                 description=(
                     "[].draft.name",
+                    *schedule_changes.value_paths("[].", schedule_changes.DESCRIPTION_FIELDS),
                     "[].draft.label",
                     "[].draft.note",
                     "[].draft.posted_description",
@@ -315,10 +346,15 @@ def suggestion_out(
                     "[].draft.lines[].memo",
                     "[].draft.schedule",
                     "[].draft.match_text",
+                    "[].attention_competitor.draft.label",
+                    "[].attention_competitor.draft.posted_description",
+                    "[].attention_competitor.draft.note",
                 ),
                 amount=(
                     "[].draft.amount",
+                    *schedule_changes.value_paths("[].", schedule_changes.AMOUNT_FIELDS),
                     "[].draft.expected_amount",
+                    "[].draft.amount_source",
                     "[].draft.posted_amount",
                     "[].draft.variance",
                     "[].draft.from_amount",
@@ -334,12 +370,18 @@ def suggestion_out(
                     "[].evidence_summary.amount_range",
                     "[].evidence_summary.latest_amount",
                     "[].evidence_summary.earlier_amount_range",
+                    "[].attention_charges[].amount",
+                    "[].attention_difference",
+                    "[].attention_competitor.draft.expected_amount",
+                    "[].attention_competitor.draft.amount_source",
+                    "[].attention_competitor.draft.posted_amount",
+                    "[].attention_competitor.draft.variance",
                 ),
             )
         )
     ],
 )
-@live(LEDGER, SCHEDULES)
+@live(LEDGER, SCHEDULES, CLOCK)
 def list_suggestions(
     token: ReadToken,
     session: DbSession,
@@ -360,6 +402,9 @@ def list_suggestions(
     offset: Annotated[
         int, Query(ge=0, description="rows of earlier pages to skip, for the next page")
     ] = 0,
+    attention: Annotated[
+        bool, Query(description="include the evidence and comparisons for Needs attention")
+    ] = False,
 ) -> list[SuggestionOut]:
     """The inbox: open suggestions by confidence (snoozed ones hidden until
     their date unless include_snoozed). `kind` narrows it to schedules, to
@@ -381,7 +426,68 @@ def list_suggestions(
     except LedgerError as exc:
         raise _handle(exc) from exc
     names = service.AccountNames(session)
-    return [suggestion_out(session, r, names=names) for r in rows]
+    if not attention:
+        return [suggestion_out(session, row, names=names) for row in rows]
+
+    pairs = matching.competing_proposals(
+        session,
+        [
+            row
+            for row in rows
+            if row.kind == service.KIND_MATCH and row.draft.get("reason") == "ambiguous"
+        ],
+    )
+    result: list[SuggestionOut] = []
+    for row in rows:
+        payload = suggestion_out(session, row, names=names)
+        draft = payload.draft
+        if row.kind == service.KIND_SCHEDULE:
+            payload.attention_charges = [
+                AttentionChargeOut(
+                    date=date_type.fromisoformat(charge["date"]),
+                    account=names(draft.get("account")) or None,
+                    amount=Decimal(charge["amount"]),
+                    transaction_id=uuid.UUID(charge["transaction_id"])
+                    if charge.get("transaction_id")
+                    else None,
+                )
+                for charge in (row.evidence or {}).get("occurrences", ())
+                if charge.get("date") and charge.get("amount") is not None
+            ]
+            today = clock.ledger_today()
+            prior_day = max(
+                (charge.date for charge in payload.attention_charges),
+                default=today - timedelta(days=1),
+            )
+            day = max(prior_day, today - timedelta(days=1))
+            anchor = date_type.fromisoformat(draft["dtstart"])
+            try:
+                payload.attention_cadence = forecasting.cadence_label(draft["rrule"]).capitalize()
+                payload.attention_next_date = next(
+                    forecasting.occurrences_after(draft["rrule"], dtstart=anchor, day=day), None
+                )
+            except ValueError:
+                # An old proposal with an invalid rule can still be edited or declined.
+                pass
+        elif row.kind == service.KIND_MATCH:
+            payload.attention_difference = attention_difference(
+                expected_amount=Decimal(draft["expected_amount"]),
+                posted_amount=Decimal(draft["posted_amount"]),
+                expected_date=date_type.fromisoformat(draft["expected_date"]),
+                posted_date=date_type.fromisoformat(draft["posted_date"]),
+            )
+            if pair := pairs.get(row.id):
+                source, other = pair
+                parts = service._match_card(session, other.match, other.expected, other.posted)
+                if parts is not None:
+                    payload.attention_competitor = CompetingProposalOut(
+                        suggestion_id=other.suggestion.id,
+                        match_id=other.match.id,
+                        source_match_id=source.match.id,
+                        draft=parts[0],
+                    )
+        result.append(payload)
+    return result
 
 
 @router.get(
@@ -423,6 +529,7 @@ class SuggestionCountsOut(BaseModel):
 
     total: int
     schedule: int
+    schedule_update: int = 0
     match: int
     transfer_pair: int
     split: int
@@ -456,6 +563,7 @@ def suggestion_counts(
                 rule_text=True,
                 description=(
                     "draft.name",
+                    *schedule_changes.value_paths("", schedule_changes.DESCRIPTION_FIELDS),
                     "draft.label",
                     "draft.note",
                     "draft.posted_description",
@@ -474,7 +582,9 @@ def suggestion_counts(
                 ),
                 amount=(
                     "draft.amount",
+                    *schedule_changes.value_paths("", schedule_changes.AMOUNT_FIELDS),
                     "draft.expected_amount",
+                    "draft.amount_source",
                     "draft.posted_amount",
                     "draft.variance",
                     "draft.from_amount",
@@ -572,6 +682,30 @@ def undo(
 @router.post(
     "/{suggestion_id}/decide",
     response_model=DecisionOut,
+    dependencies=[
+        disclose(
+            Emits(
+                payee=True,
+                narrative=True,
+                description=(
+                    "suggestion.evidence_summary.note",
+                    "schedule.memo",
+                    "schedule.name",
+                    "schedule.payee_match_texts[].text",
+                    "schedule.lines[].memo",
+                    *schedule_changes.value_paths(
+                        "suggestion.", schedule_changes.DESCRIPTION_FIELDS
+                    ),
+                ),
+                amount=(
+                    "schedule.amount",
+                    "schedule.lines[].amount",
+                    "schedule.within_amount",
+                    *schedule_changes.value_paths("suggestion.", schedule_changes.AMOUNT_FIELDS),
+                ),
+            )
+        )
+    ],
     responses={204: {"description": "Decision recorded by a write-only token."}},
 )
 def decide(
@@ -584,7 +718,7 @@ def decide(
     dry run first). reject is
     durable and scoped; snooze hides it until a date. Nothing ever
     auto-accepts, and nothing here activates a rule. A match suggestion's
-    accept confirms the proposal and reject
+    accept confirms the proposal (with `difference_category`, its difference goes there) and reject
     rejects it for good; it has nothing to edit. If its proposal is already
     gone the suggestion is withdrawn and the call answers 422. A
     transfer_pair suggestion's accept confirms the transfer (as POST
@@ -620,6 +754,8 @@ def decide(
             create_rule=bool(body.create_rule),
             link_earlier=bool(body.link_earlier),
             confirm_links=body.confirm_links,
+            difference_category=body.difference_category,
+            keep_for_schedule=bool(body.keep_for_schedule),
         )
     except service.SuggestionWithdrawn as exc:
         session.commit()  # the withdrawal stands; the card leaves the inbox

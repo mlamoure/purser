@@ -1,7 +1,7 @@
 /* Needs attention's counts (#750, decision 154): GET /attention/summary is the
  * one source of the types, their titles and help lines, their levels and
  * every number the web app shows for them (the main navigation's count, the
- * Dashboard preview's header, the page's chips). The server owns the table
+ * Dashboard preview's header, the page's tabs). The server owns the table
  * (purser/attention.py); nothing here restates which type holds what, what a
  * level counts or how a title reads. */
 
@@ -76,7 +76,7 @@ export const levelOf = (summary: AttentionSummary, key: LevelKey) =>
  * done are quieter and come after them. */
 export const isQuiet = (level: LevelKey) => level === "recommended" || level === "done";
 
-/** The page, optionally filtered to one type and scrolled to one card. */
+/** The page, optionally opened at a type and one of its lines. */
 export function attentionPath(type?: string | null, card?: string | null): string {
   const query = new URLSearchParams();
   if (type) query.set("type", type);

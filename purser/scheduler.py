@@ -84,6 +84,7 @@ FREQUENT_JOBS = frozenset(
         "sessions.cleanup",
         "plaid.link_poll",
         "agent_requests.sweep",
+        "updates.check_due",
     }
 )
 # What a sync missed while Purser was down is followed by: the pass that
@@ -108,6 +109,7 @@ def register_job(job_id: str, cron: dict[str, str | int], fn: Callable[[], None]
 def _register_builtin_jobs() -> None:
     if _JOBS:
         return
+    from purser import updates
     from purser.agent_ui.requests import sweep_job as sweep_agent_requests
     from purser.due_entries import run_job as promote_due_entries
     from purser.feed.service import sync_all_active
@@ -173,6 +175,9 @@ def _register_builtin_jobs() -> None:
     # even with the admin page closed. Nothing to ask: no Plaid call.
     register_job("plaid.link_poll", {"minute": "*"}, advance_open)
     register_job("agent_requests.sweep", {"minute": "*"}, sweep_agent_requests)
+    # The database sets the daily cadence. Poll shortly after startup and
+    # spread due requests across installations through the trigger's jitter.
+    register_job("updates.check_due", {"minute": "*/5", "jitter": 240}, updates.check_if_due)
 
     from purser.admin.service import cleanup_sessions_job
 

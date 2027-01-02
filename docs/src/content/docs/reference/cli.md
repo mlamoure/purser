@@ -5,7 +5,7 @@ description: "One image, multiple roles: purser serve, worker and migrate, plus 
 
 The `purser` command is the single entrypoint for every role. `purser
 --version` prints the version, the commit the build was made from and when
-(`purser 2027.1.0 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
+(`purser 2027.1.1 (commit 0123abc..., built 2026-11-30T12:00:00Z)`;
 `unknown` for a build that was not stamped, such as a plain `docker build` or
 a source checkout); `GET /healthz` reports the same of a running instance. All role
 commands **fail fast without a valid `PURSER_ENCRYPTION_KEY`** (or
@@ -261,6 +261,23 @@ Hard-delete a **duplicate** account and free its content hashes for
 re-import. Dry-run by default; refuses virtual, SimpleFIN-attached, and
 parent accounts. The append-only raw feed archive is never touched. This is
 deliberately a CLI, not an API — no token scope can delete an account.
+
+Bank transactions on your other accounts stay there: a split with a line to the
+deleted account, or a transfer that matched two bank transactions, becomes an
+ordinary transaction again. A transaction you changed into a transfer with the
+account goes back to what it was before you changed it: its category, and its
+payee and date if you edited them since. A memo stays. A transfer you entered as one,
+with no bank transaction behind it, is deleted with the account.
+
+Scheduled transactions that pay from the account or into it are deleted too,
+with their planned payments; a planned payment on another account stays if you
+set its amount or date yourself. A schedule that only has a split line to the
+account stays, without that line's account: check it and choose another.
+
+Rules that name the account are deleted in every state, archived ones too: a
+transfer rule with the account on either side, and a rule that files
+transactions to it. A rule that only looks at transactions on the account stays.
+The dry run lists the schedules and the rules that will go.
 
 ### purser admin purge-feed-rows
 

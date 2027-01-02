@@ -4,12 +4,15 @@ Registered on import by ``purser.mcp.server``, like the other tool groups.
 """
 
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 
+from pydantic import Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
-from purser.mcp._registry import _principal, _run, _token_row, audited_tool
+from purser import tags as tag_service
+from purser.admin.security import can_read
+from purser.mcp._registry import _principal, _run, _token_row, audited_tool, withheld_now
 from purser.privacy import Emits
 
 _LIST_CAP = 50
@@ -38,7 +41,9 @@ async def list_rules(state: str | None = None, type: str | None = None) -> dict[
     history counts once), once per link (confirm or absorb) a transfer_link
     rule made. Previews and the projected link count at activation never
     count, and an unlink does not take a count back. A transfer_link rule
-    reads as a sentence; last_applied is when it last acted."""
+    reads as a sentence; last_applied is when it last acted. A rename rule
+    has a name to show, tags to add, or both: the first match with a name
+    names the payee, and every match adds its tags."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser.api.rules import (
@@ -50,7 +55,11 @@ async def list_rules(state: str | None = None, type: str | None = None) -> dict[
         )
         from purser.models import Rule
 
-        stmt = select(Rule).order_by(Rule.priority, Rule.created_at, Rule.id)
+        stmt = (
+            select(Rule)
+            .options(selectinload(Rule.tags))
+            .order_by(Rule.priority, Rule.created_at, Rule.id)
+        )
         if state:
             stmt = stmt.where(Rule.state == state)
         if type:
@@ -68,6 +77,7 @@ async def list_rules(state: str | None = None, type: str | None = None) -> dict[
                     "when": _render_predicate(r, accounts),
                     "then": _render_action(r, accounts),
                     "applied": r.applied_count,
+                    **({"tags": [t.name for t in tag_service.ordered(r.tags)]} if r.tags else {}),
                     **({"sentence": text} if (text := accounts.sentence(r)) else {}),
                     **(
                         {"last_applied": r.last_applied_at.isoformat()}
@@ -221,6 +231,16 @@ async def propose_rule(
     type: str,
     category: str | None = None,
     payee_name: str | None = None,
+    tags: Annotated[
+        list[str] | None,
+        Field(
+            description="For a rename rule: names from list_tags, put on each new transaction the "
+            "rule matches, beside the tags it has; a tag somebody took off stays off. Alone they "
+            "tag without renaming. Recorded transactions are not tagged: past_transactions says "
+            "how many it would tag ('at least N' when more than 5,000 could match: the newest "
+            "5,000 are counted), and set_tags tags those, once the person wants it."
+        ),
+    ] = None,
     pair_accounts: list[str] | None = None,
     window_days: int | None = None,
     match_field: str | None = None,
@@ -235,39 +255,43 @@ async def propose_rule(
     activate: bool = False,
     securities_trade: bool = False,
 ) -> dict[str, Any]:
-    """Create a deterministic rule. By default it lands as a DRAFT for the
-    user to review and never executes until activated. Pass activate=true
-    when the user asked for this rule; leave it false when the rule is your
-    own idea (a pattern you noticed), so the user decides. A transfer_link
-    rule is always a draft: the user activates it after confirming how many
-    historical pairs it would link.
-    type is categorize | rename | transfer_link. Each type takes its own
-    arguments, and one that belongs to another type is refused:
-    - categorize: `category` (or securities_trade=true) and a row predicate.
-    - rename: `payee_name` (the friendly name to show) and a row predicate.
-    - transfer_link: `pair_accounts` (two account references), optionally
-      window_days. Only amount_exact, effective_from and a payee prefix
-      (match_field='payee', match_mode='prefix', match_text: a leg's payee
-      starts with it) narrow it.
-    A row predicate picks the rows a categorize or rename rule acts on:
-    match_field (payee | description | payee_or_description), match_mode
-    (equals | prefix | contains) and match_text, the three together, and
-    optionally `account`, amount_exact, direction (debit | credit) and
-    effective_from (YYYY-MM-DD). To categorize a payee's rows, match on the
-    payee (match_field='payee'): payee_name is what a rename shows and
-    selects nothing. note and priority fit every type.
-    For categorize, `category` may be a category path OR one of the user's
-    own account paths, which makes the rule declare a transfer.
-    window_days, 0 to 14 (default the household's transfer window), is how
-    many days apart a transfer_link
-    pair's two legs may post and still link. Keep it as narrow as the bank's
-    actual delay: a wider window reaches more history.
-    securities_trade=true (categorize, in place of category) marks matching
-    rows as a securities trade (a buy or sell, never spending or income)
-    and needs `account`: a brokerage account whose holdings come from the
-    feed. Purser never decides by itself which rows are trades; brokers word
-    them differently ("YOU BOUGHT", "Buy", "Reinvestment"), so match on the
-    wording this broker uses. Preview first."""
+    """Create a deterministic rule for new transactions. By default it lands as a
+    DRAFT that never runs until the user activates it. Pass activate=true when
+    the user asked for this rule; leave it false when it is your own idea. A
+    transfer_link rule is always a draft.
+
+    type is one of these, and an argument of another type is refused:
+    - categorize: category (a category path, or an account's path to make a
+      transfer), or securities_trade=true.
+    - rename: payee_name (the friendly name to show), tags (names from list_tags
+      to add) or both. To tag from now on without renaming, send tags alone.
+    - transfer_link: pair_accounts (two accounts), optionally window_days.
+
+    categorize and rename need a row predicate: match_field (payee | description
+    | payee_or_description), match_mode (equals | prefix | contains) and
+    match_text together, and optionally account, amount_exact, direction (debit
+    | credit) and effective_from (YYYY-MM-DD). To pick a payee's rows use
+    match_field='payee': payee_name selects nothing. preview_rule shows what a
+    predicate picks.
+
+    Recorded transactions are not tagged: past_transactions says how many the
+    rule would tag, and set_tags tags those, once the person wants it.
+
+    Details:
+
+    The user activates a transfer_link rule after confirming how many historical
+    pairs it would link. Only amount_exact, effective_from and a payee prefix
+    (match_field='payee', match_mode='prefix', match_text: a leg's payee starts
+    with it) narrow a transfer_link rule. note and priority fit every type.
+    window_days, 0 to 14 (default the household's transfer window), is how many
+    days apart a transfer_link pair's two legs may post and still link. Keep it
+    as narrow as the bank's actual delay: a wider window reaches more history.
+    securities_trade=true (categorize, in place of category) marks matching rows
+    as a securities trade (a buy or sell, never spending or income) and needs
+    `account`: a brokerage account whose holdings come from the feed. Purser
+    never decides by itself which rows are trades; brokers word them differently
+    ("YOU BOUGHT", "Buy", "Reinvestment"), so match on the wording this broker
+    uses. Preview first."""
 
     def op(session: Session) -> dict[str, Any]:
         from datetime import date as date_type
@@ -285,6 +309,7 @@ async def propose_rule(
         sent: dict[str, object] = {
             "category_id": category or securities_trade,
             "payee_name": payee_name,
+            "tags": tags,
             "pair_account_a": pair_accounts,
             "pair_account_b": pair_accounts,
             "account_ids": account,
@@ -315,6 +340,8 @@ async def propose_rule(
             fields["category_id"] = ledger_service.resolve_account(session, category.strip("[]")).id
         if payee_name:
             fields["payee_name"] = payee_name
+        if tags:
+            fields["tags"] = tag_service.resolve(session, tags)
         if pair_accounts:
             if len(pair_accounts) != 2:
                 return {"error": "pair_accounts needs exactly two account references"}
@@ -344,7 +371,7 @@ async def propose_rule(
             return {"error": str(exc)}
         accounts = _Accounts(session)
         window = window_of(rule)
-        return {
+        answer: dict[str, Any] = {
             "id": str(rule.id),
             "state": rule.state,
             "when": _render_predicate(rule, accounts),
@@ -356,5 +383,69 @@ async def propose_rule(
                 else "draft — the user must activate it before it runs"
             ),
         }
+        if rule.tags and can_read(token.scopes):
+            # Committed first: counting holds neither the rule nor its tags.
+            session.commit()
+            count, complete = rules_service.project_tagged(session, rule)
+            answer["past_transactions"] = count if complete else f"at least {count}"
+        return answer
+
+    return await _run(op)
+
+
+@audited_tool(kind="read", entity="payee", scope="read", emits=Emits(payee=True))
+async def find_payees(q: str = "") -> dict[str, Any]:
+    """Find up to 20 existing payees by display name, original name or an alias.
+    Each result gives the surviving payee's id, current display name (`payee`),
+    whether it has a display correction, and the number of aliases. Show the
+    person the name and scope before calling correct_payee_display_name."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from dataclasses import asdict
+
+        from purser import payees
+
+        return {
+            "items": [
+                {**asdict(item), "id": str(item.id)}
+                for item in payees.manage(session, q=q, limit=20)
+            ]
+        }
+
+    return await _run(op)
+
+
+@audited_tool(kind="write", entity="payee", scope="write", emits=Emits(payee=True))
+async def correct_payee_display_name(
+    payee_id: str, expected: str, payee: str | None
+) -> dict[str, Any]:
+    """Explicitly correct an existing payee's display name on past and future
+    transactions and schedules, including aliases. Use find_payees for the id
+    and the current name (expected). Set payee to the new spelling, or null to
+    restore the original. This preserves ledger records and bank matching.
+    Confirm the shared scope with the person before calling."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from dataclasses import asdict
+        from uuid import UUID
+
+        from purser import crypto, ledger, payees, privacy
+
+        try:
+            id_ = UUID(payee_id)
+        except ValueError as exc:
+            raise ledger.LedgerError("Use the payee id returned by find_payees.") from exc
+        token = _token_row(session, _principal())
+        result = payees.correct_display_name(
+            session, payee_id=id_, payee=payee, expected=expected, token=token
+        )
+        if not can_read(token.scopes):
+            return {"id": str(result.id), "corrected": result.corrected}
+        label = result.payee
+        # The wrapper loaded its name dictionary before the correction existed.
+        if privacy.PAYEE in withheld_now():
+            label = crypto.payee_ref(result.id)
+            privacy.note(left_out=(privacy.PAYEE,))
+        return {**asdict(result), "id": str(result.id), "payee": label}
 
     return await _run(op)
