@@ -2,7 +2,8 @@
 name: bills-and-card-statements
 description: >-
   Record bills and card statements in Purser and keep them in step with the
-  bank: turn a bill email into a scheduled or expected transaction, let a bill
+  bank: use an email to update a planned payment, read a schedule's payment
+  history, propose edits, and let a bill
   that varies on purpose (a utility, a paycheck, interest, a card payment)
   confirm itself within a tolerance, update a fixed bill whose price changed,
   set a card payment to a statement balance, and warn when an account will
@@ -30,6 +31,9 @@ Purser never parses email server-side. Read the email yourself and call:
   takes `ends_on` (a date, inclusive); one that happens once on a known day
   takes `once=true` and `dtstart` instead of `rrule`. Never write `UNTIL` or
   `COUNT` into the rule yourself.
+  When the person wants every payment of a bill tagged, give the schedule
+  `tags` (names from `list_tags`), here or with `update_schedule`: each
+  transaction it enters or matches gets them. Never tag its payments one by one.
 - `create_transaction` with `status="expected"` for a one-off bill you expect
   to see at the bank. It matches the bank's transaction of exactly that
   amount on that account, dated within the household's entry match window (5
@@ -40,6 +44,45 @@ Purser never parses email server-side. Read the email yourself and call:
 Write directly when the user asked you to record the bill. When you noticed a
 pattern on your own, pass `propose=true` to `create_schedule` so it lands as a
 suggestion card for the human to decide.
+
+When the person asks to track a recurring purchase whose day varies, set
+`timing_varies=true` on `create_schedule` or `update_schedule`. Purser waits for
+the bank transaction and uses a matching window based on the repeat interval.
+Future dates follow recorded payments and dates the person sets. Read the
+window for the next due date in `list_schedules`. Use `timing_varies=false` to
+return to the schedule's original rule, `match_days` and entry policy.
+Its future dates are estimates until someone sets or confirms one.
+
+## An email changes one planned payment
+
+Find the existing payment before recording another. If the email changes
+only its date, call `reschedule_expected(transaction_id, date="2026-12-14", note="Order confirmed Dec 14")`.
+For a scheduled payment with a new amount or date, use
+`override_instance(transaction_id, amount="-48.00", note="Order confirmation gives the total")`.
+Send only the new values the email gives and a short note explaining the
+change. To confirm a date without moving it, send the current date and a note.
+A later change without a note clears the old one. Use the bank transaction
+to confirm the payment when it arrives. The email changes the plan.
+
+Set one payment's amount only when it is known: a bill, a statement, or the
+user's word. The amount you set then shows as known, with no "≈". For a guess,
+change how the schedule estimates its amounts with `update_schedule`.
+
+## Offer a change to the schedule
+
+Use `list_schedules` to find the schedule and `get_schedule_history(schedule_id)`
+to get the server's figures. It returns the matched payment count, gaps
+between payments, days early or late from the original plan when that
+comparison applies, and the actual amount range. Read the figures before
+suggesting any change to the repeating rule.
+
+If you spot a change the user might want, send
+`update_schedule(schedule_id, propose=true, match_days=5, note="Recent payments have arrived up to 4 days late.")`.
+To offer varying timing, use
+`update_schedule(schedule_id, propose=true, timing_varies=true, note="The order date changes between deliveries.")`.
+Needs attention shows the current and proposed values. The user can apply,
+snooze or reject them. A user request to change the repeating rule can go
+straight to `update_schedule`.
 
 ## A bill that varies on purpose
 
@@ -72,10 +115,27 @@ A schedule with a fixed amount (a subscription, say) matches on its own only
 at that amount (`amount_match="exact"`, its default). A charge at another
 amount waits as a `kind='match'` suggestion with `draft.reason` =
 `price_changed`. Tell the user; when they confirm it,
-`decide_suggestion(suggestion_id, decision="accept")` confirms the match, and
-if the price really changed, `update_schedule(schedule_id, amount=...)` makes
-the new amount the schedule's. A bill whose amount really varies should be
-`estimated` instead (`amount_type`), which matches any amount by default.
+`decide_suggestion(suggestion_id, decision="accept")` confirms the match, and if the price really changed, offer the new amount with
+`update_schedule(schedule_id, amount=..., propose=true)`. Apply it directly
+when the user asks to change the schedule. A bill whose amount really varies should be
+an estimate instead (`amount_from="estimate"`), which matches any amount by default.
+
+## How much a schedule plans
+
+`amount_from` says how much, `estimate_from` where the estimated payments come
+from: `last`, `average` (of the last `estimate_count`), `last_year` for a
+seasonal bill, or `typed` (`amount`). A payment to a credit card takes its
+amount from the card:
+
+- "I pay the statement in full": `amount_from="statement_balance"`. It needs the
+  card's `statement_close_day`; `card_statement_cycle` suggests one to confirm.
+- "I pay the minimum": `amount_from="minimum_due"`, with `amount` when the user
+  knows it. Without one Purser estimates it.
+- "I pay whatever it owes": `amount_from="current_balance"`.
+
+`preview_schedule_payments` shows the payments a choice would plan, with where
+each amount comes from. Use it to answer "what would change if", before
+`update_schedule`.
 
 ## A card statement email
 
@@ -86,9 +146,8 @@ register, use the transaction's Edit or Void action to correct it.
 For "statement balance $8,347.00, payment due Oct 19", call
 `record_statement_balance(statement_balance, account, due_date)` with the
 figure as printed and the card's account (`minimum_due` too when the statement
-shows it). It sets that card payment to the statement balance (card-payment
-schedules otherwise estimate from the card's current balance) and keeps the
-statement on it.
+shows it). It sets that card payment to the statement balance (otherwise Purser
+works it out from the card's transactions) and keeps the statement on it.
 
 ## Low-balance warnings
 

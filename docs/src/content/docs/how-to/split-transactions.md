@@ -17,7 +17,7 @@ spending. A split is never a transfer. For the ledger model behind it see
 
 ## The lines
 
-A line is `{category, amount, memo, backing_ids}`:
+A line is `{category, amount, memo, tags, backing_ids}`:
 
 - `category` is a category path (`expenses.taxes.federal`) or an account in
   brackets (`[assets.retirement_401k]`). It can be any category, the
@@ -28,6 +28,10 @@ A line is `{category, amount, memo, backing_ids}`:
   row's amount exactly; there must be at least two and at most 50, and none
   may be zero.
 - `memo` is optional text for the line, up to 500 characters.
+- `tags` are the line's own [tags](../../how-to/search-transactions/#tag-your-transactions),
+  by name or id, for a tag that belongs to part of the transaction. Each must
+  exist already. Leave `tags` out to keep the ones the line has; `[]` takes
+  them off. The agent's `split_transaction` takes `tags` in the same way, by name.
 - `backing_ids` (account lines only, at most 50 across the split) — see
   [Match an account line](#match-an-account-line).
 
@@ -49,7 +53,7 @@ and `4000.00` of salary.
 In an account register, choose **Split…** from a row's more-actions menu
 (**⋯**); a row that is already split opens from its **Split** button. Pick a category or an
 account for each line (accounts are in the picker's Transfers group), type
-its amount and an optional memo, and add or remove lines. **Left to assign**
+its amount, an optional memo and any tags, and add or remove lines. **Left to assign**
 shows how much of the row is not on a line yet; **Save split** stays switched off until
 it reaches zero (hovering it, or moving to it with Tab, says why), and **Put the rest on Uncategorized** adds what is left as a
 line on the uncategorized placeholder, so you can finish it later. A split
@@ -58,14 +62,16 @@ column, for example **Salary & wages +2** or **To Example Savings +1**: the
 main line is the largest line running the row's way (the largest positive
 line on a deposit, the largest negative one on a payment). Hovering it (or
 moving to it with Tab) shows a card with every line, grouped as **Income**,
-**Expenses** and **Transfers** with each group's subtotal (a split whose lines
+**Expenses** and **Transfers**, each line with its tags, with each group's subtotal (a split whose lines
 are all of one kind shows each line's share instead), and the total, which is
 the bank amount: **Deposited to** or **Paid from** the account. An account line
 whose own bank transaction has not arrived yet says **Waiting for its bank transaction**. In
 the register of an account one of its lines books to, the row reads **Split
 from** the account it splits, and its card marks that account's line. Clicking it opens the editor
 again, where **Remove split** turns it back into an ordinary row after you
-confirm (**Keep split** or Escape leaves it as it is).
+confirm (**Keep split** or Escape leaves it as it is). On a posted
+transaction, a change of tags alone is saved at once; any other change is
+reviewed first.
 
 ## Split over the API or MCP
 
@@ -116,7 +122,9 @@ a securities trade cannot be split.
 
 MCP `get_transaction` lists a split's lines in the shape `split_transaction`
 takes, so an agent can start an edit from it; `search_transactions` rows
-carry `split` (the line count) instead of `category`.
+carry `split` (the line count) instead of `category`. A line can have `tags`,
+the names of tags you have: left out, a line keeps those of the line it
+replaces, and `[]` removes them.
 
 ## Correct a posted deposit or combine imported fragments
 
@@ -165,7 +173,8 @@ and the bank's (Purser counts the money in transit).
   dated from 7 days before to 14 days after the paycheck, no other
   paycheck's line could take it (for identical paychecks from one payer the
   oldest waiting line takes the earliest one), it could not be one side of
-  a transfer, and you never said "not this one". It is listed under
+  a transfer, neither you nor your agent chose its category, and you never
+  said "not this one". It is listed under
   **Done for you** with **Undo** for 7 days. Anything less certain — two
   that fit, a pending one, one another payer's line could take, a
   possible transfer — is a **split_backing** card in
@@ -266,7 +275,8 @@ and the bank's (Purser counts the money in transit).
 
 **Remove split** in the editor, `DELETE /transactions/{id}/split` or MCP
 `unsplit_transaction` turns the row back into one category — the one you
-give, else the uncategorized placeholder. If a bank transaction has matched an
+give, else the uncategorized placeholder. The lines' tags go with the lines;
+the transaction keeps its own. If a bank transaction has matched an
 account line, choose **Undo match** before removing the split. A row that comes back with no category
 [needs review](../../how-to/review-new-transactions/) again, as any bank transaction
 with no category does.

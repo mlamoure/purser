@@ -1,0 +1,3 @@
+# Preserve signed bytes across checkout settings.
+docs/public/updates/** -text
+docs/public/updates/**/*.sig binary

@@ -338,6 +338,7 @@
     "days": null
    }
   },
+  "tags": [],
   "total_transactions": 21,
   "warnings": []
  },
@@ -734,6 +735,7 @@
     "days": null
    }
   },
+  "tags": [],
   "total_transactions": 21,
   "warnings": []
  },
@@ -1085,6 +1087,7 @@
     "days": null
    }
   },
+  "tags": [],
   "total_transactions": 21,
   "warnings": []
  },
@@ -1771,6 +1774,7 @@
     "days": null
    }
   },
+  "tags": [],
   "total_transactions": 21,
   "warnings": []
  },
@@ -2464,6 +2468,7 @@
     "days": null
    }
   },
+  "tags": [],
   "total_transactions": 21,
   "warnings": []
  },
@@ -3006,6 +3011,7 @@
   "skipped_zero_amount": 0,
   "split_remainders": 0,
   "split_transfers": 0,
+  "tags": [],
   "transfers_absorbed": 0,
   "transfers_auto_linked": 0,
   "transfers_created": 4,

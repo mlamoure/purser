@@ -1,18 +1,17 @@
-import { useQuery } from "@tanstack/react-query";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
 import { holdingPinKey } from "./holdingAnchors";
 
 type Schemas = components["schemas"];
-export type Thread = Schemas["RequestOut"];
 export type ThreadEntry = Schemas["Entry"];
+export type Thread = Schemas["RequestOut"];
 export type ThreadItem = Schemas["CompactItem"] | Schemas["PanelItem"];
-export type ThreadChanges = Schemas["ChangesOut"] | Schemas["PanelChangesOut"];
+export type ThreadChanges = Schemas["PanelChangesOut"];
 
 export const threadListKey = ["agent-requests", "threads"] as const;
 export const pinsKey = ["agent-requests", "pins"] as const;
 export const threadKey = (id: string) => ["agent-requests", "thread", id] as const;
-export const changesKey = (id: string, answerId?: string) => ["agent-requests", "changes", id, answerId ?? null] as const;
+export const changesKey = (id: string) => ["agent-requests", "changes", id] as const;
 
 export const THREAD_PAGE_SIZE = 30;
 
@@ -67,7 +66,7 @@ export async function getPins(signal?: AbortSignal): Promise<Pins> {
   return pins;
 }
 
-export async function getThread(id: string, signal?: AbortSignal) {
+export async function getThread(id: string, signal?: AbortSignal): Promise<Thread> {
   const { data, error } = await api.GET("/agent-requests/{id}", { params: { path: { id } }, signal });
   if (!data) throw new Error(errorDetail(error));
   return data;
@@ -102,17 +101,21 @@ export async function resend(id: string) {
   return data;
 }
 
-export function useThread(id: string) {
-  return useQuery({ queryKey: threadKey(id), queryFn: ({ signal }) => getThread(id, signal) });
-}
+export const threadQuery = (id: string, enabled = true) => ({
+  queryKey: threadKey(id),
+  queryFn: ({ signal }: { signal: AbortSignal }) => getThread(id, signal),
+  enabled,
+});
 
-export function useThreadChanges(id: string, enabled: boolean, answerId?: string) {
-  return useQuery({
-    queryKey: changesKey(id, answerId),
-    queryFn: ({ signal }) => getChanges(id, signal),
-    enabled,
-  });
-}
+export const changesQuery = (id: string, enabled: boolean) => ({
+  queryKey: changesKey(id),
+  queryFn: async ({ signal }: { signal: AbortSignal }): Promise<ThreadChanges> => {
+    const changes = await getChanges(id, signal);
+    if (!("answer_changed" in changes)) throw new Error("Could not load the conversation’s changes.");
+    return changes;
+  },
+  enabled,
+});
 
 export function latestEntry(thread: Thread | undefined, matches: (entry: ThreadEntry) => boolean) {
   if (!thread) return;
@@ -123,3 +126,6 @@ export function latestEntry(thread: Thread | undefined, matches: (entry: ThreadE
 }
 
 export const latestAnswer = (thread: Thread | undefined) => latestEntry(thread, (entry) => entry.kind === "answer");
+
+export const hasNewAnswer = (thread: Pick<Thread, "status" | "seen_at">) =>
+  thread.status === "answered" && thread.seen_at === null;

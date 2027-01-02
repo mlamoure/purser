@@ -56,6 +56,8 @@ class Synced:
     payload: dict[str, Any]  # the account set every check reads
     stats: dict[str, Any]
     window_start: date | None
+    complete_account_list: bool = False
+    accounts_outside_scope: frozenset[str] = frozenset()
     audit: dict[str, Any] = field(default_factory=dict)  # provider facts for the audit row
     result: dict[str, Any] = field(default_factory=dict)  # and for the caller
     # An outage repair (SimpleFIN's, #481), given the sync's feed health.
@@ -88,6 +90,12 @@ class Provider(Protocol):
     def credential(self, connection: Connection) -> str:
         """The connection's credential, decrypted for the moment of a call.
         Never logged, echoed or archived."""
+        ...
+
+    def verify_payload(
+        self, connection: Connection, *, client: httpx.Client | None
+    ) -> tuple[dict[str, Any], bool]:
+        """A current account list for this connection, with no historical filters."""
         ...
 
     def account_set(self, payload: dict[str, Any]) -> dict[str, Any]:

@@ -99,7 +99,9 @@ CHECKING = test_merges.CHECKING
 
 def _paid_split_then_plan_deleted(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
     """A settled ledger where three rows no bank row backs share one
-    public ID on checking, two of -2500 and one of 2500."""
+    public ID on checking, two of -2500 and one of 2500: what deleting an
+    account left behind before #1635, so the delete runs here without the
+    steps that take such rows along and keep a transaction's line whole."""
     from purser.admin import account_delete
 
     harness = test_feed.FeedHarness(client, monkeypatch)
@@ -111,18 +113,21 @@ def _paid_split_then_plan_deleted(client: TestClient, monkeypatch: pytest.Monkey
     _settled()
     with db.get_sessionmaker()() as session:
         plan = session.query(Account).filter(Account.path == test_merges.PLAN).one()
-        account_delete.execute_delete(session, plan, actor_token_id=None)
+        nothing = text("SELECT NULL::uuid, NULL::uuid WHERE FALSE")
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(account_delete, "_LEFTOVERS", nothing)
+            patch.setattr(account_delete, "_RELINKS", nothing)
+            account_delete.execute_delete(session, plan, actor_token_id=None)
         session.commit()
     assert sorted(_settled().values()) == [Decimal(-2500), Decimal(-2500), Decimal(2500)]
     assert len(_shared_ids()) == 1
 
 
-def test_deleting_the_account_a_split_paid_leaves_its_reversals_not_cleared(
+def test_leftover_reversals_read_as_rows_no_bank_row_backs(
     clean_db: None, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The replacements go with the deleted account and their reversals head
-    the chains on the other one (tests/test_merges.py, TestPurges): rows like
-    any other, which no bank row backs."""
+    """On a ledger where an earlier deletion left them at the head of their
+    chains. A deletion now leaves none (tests/test_admin_delete_account_others.py)."""
     _paid_split_then_plan_deleted(client, monkeypatch)
 
 

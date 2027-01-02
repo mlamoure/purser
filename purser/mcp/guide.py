@@ -56,7 +56,9 @@ CONVENTIONS = """\
   paid. By default they enter the pending ledger on their due dates. Use
   update_transaction or void_transaction after entry. Renaming a schedule
   relabels its planned rows.
-  A card-payment schedule estimates from the card's current balance; a
+  amount_from says how much a schedule plans and estimate_from where its
+  estimated payments come from; preview_schedule_payments shows the payments
+  a choice would plan. A payment to a card takes its amount from the card; a
   card statement (email or notice) goes to
   record_statement_balance(statement_balance, account, due_date), which
   sets that payment to the statement balance (basis 'statement' in
@@ -69,8 +71,11 @@ CONVENTIONS = """\
   of a category. Purser proposes schedules it detects as SUGGESTIONS —
   list_suggestions / decide_suggestion — and nothing activates without a
   decision; run detect_schedules to scan history now.
-- Scheduled occurrences have independent amount/date certainty. Read evidence,
-  original estimates and actual variance with get_schedule_occurrence(id).
+- The schedule says whether a payment's amount is an estimate (amount_estimated),
+  until someone sets or confirms that payment's own. Set one payment's amount
+  only when it is known: a bill, a statement, the user's word. For a guess,
+  change how the schedule estimates it. Read evidence, original estimates and
+  actual variance with get_schedule_occurrence(id).
   update_occurrence_certainty changes only the dimensions supplied for that one
   occurrence: state, source, as_of, note, optional value. History cannot confirm
   an obligation; a statement confirms only what it establishes. Confirmation
@@ -234,6 +239,16 @@ CONVENTIONS = """\
 - Balance over time: ONE account = balance_history(account, period); the whole
   portfolio = net_worth(period); forward-looking = forecast_balance(account,
   days). A running balance is recorded per row, never derived by summing.
+- A tag is a label for what no category says (a trip, a property, what is to
+  be reimbursed). A transaction has one category and any number of tags; a
+  split line can have its own. Rows carry them as `tags` (and a split
+  `line_tags`, those only its lines have), only when there are any. What a
+  tag adds up to is spending_summary(tag=...), and the tags side by side
+  group_by='tag': never sum the rows search_transactions(tag=...) lists.
+  set_tags puts tags on up to 500 transactions or takes them off. To tag
+  what is still to come, give tags to the schedule (update_schedule) or to a
+  rename rule (propose_rule). A name no tag has is refused with the nearest
+  ones; only create_tag makes one.
 - spending_summary totals are positive-for-spend (category-leg convention);
   search_transactions amounts are negative-for-spend.
 """
@@ -246,7 +261,9 @@ async def build_llms_txt() -> str:
         "Purser stores financial records and performs calculations for your agent.",
         "Day-to-day work uses MCP or REST; the Purser UI covers setup, access and records.",
         "Connect to /mcp",
-        "with a Bearer API token (recommended agent scopes: read + write).",
+        "with a Bearer API token. The person chooses its scopes: a read token sees their",
+        "finances and answers requests from the Purser app; a read + write token also",
+        "makes changes.",
         "",
         CONVENTIONS,
         "## Skills",

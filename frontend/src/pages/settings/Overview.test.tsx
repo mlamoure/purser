@@ -193,11 +193,17 @@ describe("Settings overview (#827)", () => {
     expect(screen.getAllByRole("link").map((l) => l.getAttribute("href"))).toEqual([
       "/settings/connections",
       "/settings/categories",
+      "/settings/payees",
+      "/settings/tags",
       "/settings/rules",
       "/settings/market-data",
       "/settings/agents",
       "/settings/account",
+      "https://github.com/sponsors/mlamoure",
     ]);
+    const sponsor = screen.getByRole("link", { name: "Support Purser on GitHub" });
+    expect(sponsor).toHaveAttribute("target", "_blank");
+    expect(sponsor).toHaveAttribute("rel", "noopener noreferrer");
     // Without the schedule (it lives in GET /config) the counts still show.
     await waitFor(() =>
       expect(row("Connections")).toHaveTextContent("1 bank connection with 4 accounts."),

@@ -165,7 +165,7 @@ function NoLots({ account, symbol }: { account: Account; symbol: string }) {
         )}
         {agent?.canAsk && agent.summary && (
           <Button type="button" variant="outline" size="sm" className="border-agent-border text-agent"
-            onClick={(event) => agent.openPopover([{
+            onClick={(event) => agent.startConversation([{
               anchor: holdingAnchor(symbol, { columns: null }, { account: account.id }),
               label: `Holding · ${symbol} in ${account.name}`,
               element: event.currentTarget,

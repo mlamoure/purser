@@ -21,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from purser import ai_providers, appsettings, clock, network, scheduler
+from purser import ai_providers, appsettings, clock, network, scheduler, updates
 from purser.admin import service as identity
 from purser.admin.auth import AdminToken, ReadToken
 from purser.agent_ui import settings as agent_ui_settings
@@ -62,6 +62,7 @@ AI_DAILY_LIMIT_MAX = 10000
 class ConfigValues(BaseModel):
     # ai_api_key / oidc_client_secret are deliberately absent (write-only secrets).
     sync_schedule: SyncSchedule
+    update_checks_enabled: bool
     # When a bank row arrives for something Purser already recorded (#1047,
     # decision 186): recommend (needs approval) · when_certain (default).
     auto_match: AutoMatch
@@ -84,7 +85,7 @@ class ConfigValues(BaseModel):
     # Bank-sync rows with no category need review (#694, decision 141).
     review_uncategorized: bool
     # Needs attention counts uncategorized rows dated today or in this many
-    # days before it toward its total (#750); every row stays listed.
+    # days before it toward its total (#750). Older rows are in Transactions.
     attention_uncategorized_days: int
     schedule_materialize_days: int
     grafana_url: str | None
@@ -180,6 +181,7 @@ class ConfigUpdate(BaseModel):
     agent_ui_expire_days: int | None = Field(None, strict=True, ge=1, le=90)
 
     sync_schedule: SyncSchedule | None = None
+    update_checks_enabled: bool | None = None
     auto_match: AutoMatch | None = Field(
         None,
         description="When a bank transaction arrives for something Purser already recorded "
@@ -277,8 +279,8 @@ class ConfigUpdate(BaseModel):
         le=3650,
         description="Needs attention counts an uncategorized transaction toward its total "
         "only when its transaction date is today or one of this many days before it "
-        "(in the household time zone): 90 counts today and the 90 days before. Every "
-        "one stays listed and counted in full under Uncategorized transactions.",
+        "(in the household time zone): 90 counts today and the 90 days before. "
+        "Needs attention lists recent rows and links to older ones in Transactions.",
     )
     grafana_url: str | None = None
     session_ttl_days: int | None = Field(None, ge=1, le=365)
@@ -401,19 +403,22 @@ ENCRYPTED_COLUMNS: dict[str, tuple[str, ...]] = {
     "bank feed answers, imported files and captured holdings, as received": (
         "raw_fetches.payload_enc",
     ),
-    "bank connection credentials and waiting Plaid links": (
+    "bank connection credentials, saved bank link verification and update status, "
+    "and waiting Plaid links": (
+        "accounts.bank_link_evidence_enc",
         "connections.credential_enc",
         "plaid_link_sessions.hosted_url_enc",
         "plaid_link_sessions.link_token_enc",
     ),
-    "payee names": ("payees.name_enc",),
-    "transaction descriptions, memos and void notes, and the terms a scheduled one "
+    "payee names": ("payees.name_enc", "payees.display_name_enc"),
+    "transaction descriptions, memos, change and void notes, and the terms a scheduled one "
     "was entered with": (
         "merge_entries.memo_enc",
         "postings.memo_enc",
         "transaction_memos.memo_enc",
         "transaction_voids.note_enc",
         "transactions.description_enc",
+        "transactions.change_note_enc",
         "transactions.entry_terms_enc",
     ),
     "scheduled transactions' names, memos and bank text, and the notes and history "
@@ -527,6 +532,7 @@ def _config_out(session: Session) -> ConfigOut:
     return ConfigOut(
         values=ConfigValues(
             sync_schedule=appsettings.sync_schedule(),
+            update_checks_enabled=updates.checks_enabled(session),
             auto_match=appsettings.auto_match(),
             transfer_window_days=appsettings.transfer_window_days(),
             entry_match_days=appsettings.entry_match_days(),

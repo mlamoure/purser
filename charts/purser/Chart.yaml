@@ -6,10 +6,10 @@ description: >-
   bundled one for evaluation). A supported deployment: every release is
   tested on Kubernetes with this chart.
 type: application
-version: 2027.1.0
+version: 2027.1.1
 # Kept equal to pyproject.toml's version (tests/test_helm_chart.py); the
 # default image tag is "v" + appVersion.
-appVersion: "2027.1.0"
+appVersion: "2027.1.1"
 kubeVersion: ">=1.25.0-0"
 annotations:
   purser/support: supported

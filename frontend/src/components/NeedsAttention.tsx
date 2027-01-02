@@ -45,6 +45,7 @@ import {
   useUnmatchedEntries,
 } from "./AttentionTypes";
 import { listedForAttention, useSplitEntries } from "./register/Merge";
+import { LateTransfers } from "./LateTransfers";
 
 /** How many items a panel shows. */
 const PREVIEW = 3;
@@ -380,6 +381,10 @@ function TypePanel({
         }}
       </BodyState>
     );
+  } else if (body === "late_transfers") {
+    items = <><LateTransfers limit={PREVIEW} preview />
+      {type.count > PREVIEW && <SeeAllLink type={type} text={allOf} />}
+    </>;
   } else if (body === "bank_connections") {
     items = <BankConnectionsPreview type={type} />;
   } else if (body === "rules_to_closed_accounts") {

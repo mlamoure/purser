@@ -69,7 +69,7 @@ import hashlib
 import re
 import uuid
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_value_type
 from decimal import Decimal, InvalidOperation
@@ -80,11 +80,13 @@ from sqlalchemy import String, and_, case, cast, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased, selectinload
 
-from purser import appsettings, audit, clock, events
+from purser import amount_choice, appsettings, audit, clock, events
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser import rules as rules_service
+from purser import tags as tags_service
 from purser.admin import security
+from purser.core import forecasting as core_forecasting
 from purser.core import ledger as core_ledger
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
@@ -98,11 +100,13 @@ from purser.models import (
     Rule,
     Schedule,
     Suggestion,
+    Tag,
     Transaction,
 )
 from purser.privacy import MINUS_SIGN
 
 KIND_SCHEDULE = "schedule"
+KIND_SCHEDULE_UPDATE = "schedule_update"
 KIND_TRANSFER_LINK = "transfer_link"  # decided rows only (decision 241)
 KIND_MATCH = "match"
 KIND_TRANSFER_PAIR = "transfer_pair"
@@ -112,6 +116,7 @@ KIND_SIGN_CHANGE = "sign_change"
 KIND_SPLIT_BACKING = "split_backing"
 KINDS = (
     KIND_SCHEDULE,
+    KIND_SCHEDULE_UPDATE,
     KIND_MATCH,
     KIND_TRANSFER_PAIR,
     KIND_SPLIT,
@@ -182,6 +187,22 @@ class DraftBankText(BaseModel):
     anywhere: bool = False
 
 
+_CHOICE_FIELDS = ("amount_from", "estimate_from", "estimate_count")
+
+
+def draft_amount(
+    choice: amount_choice.Choice, amount: Decimal | None, kind: amount_choice.Kind
+) -> dict[str, Any]:
+    """The amount fields of a draft that proposes ``choice``."""
+    settings = amount_choice.stored(choice, amount, kind)
+    return {
+        "amount_type": settings.amount_type,
+        "amount": amount,
+        "estimate_basis": settings.estimate_basis,
+        **asdict(choice),
+    }
+
+
 class ScheduleDraft(BaseModel):
     """The typed draft a schedule suggestion carries — exactly the arguments
     ``create_schedule`` takes, so accepting is a pure apply. Versioned so a
@@ -198,15 +219,20 @@ class ScheduleDraft(BaseModel):
     date_type: Literal["fixed", "estimated"] = "fixed"
     amount_type: Literal["fixed", "estimated"] = "fixed"
     amount: Decimal | None = None
-    estimate_basis: (
-        Literal["last", "rolling_avg_3", "rolling_avg_12", "counterparty_balance"] | None
-    ) = None
+    estimate_basis: core_forecasting.EstimateBasis | None = None
+    # The amount as a person chooses it (``amount_choice``). When set it is what
+    # accepting applies, and ``amount_type`` and ``estimate_basis`` repeat it
+    # for a client that reads only those.
+    amount_from: str | None = None
+    estimate_from: str | None = None
+    estimate_count: int | None = None
     payee: str | None = None
     # #534: drafts stored before it carry none; the label rules (name split)
     # then apply when the draft is accepted.
     memo: str | None = Field(default=None, max_length=200)
     category: str | None = None
     autopost_policy: Literal["auto_post", "wait_for_match"] = "auto_post"
+    timing_varies: bool = False
     # Decision 197: the option a proposal was sent with; none means the kind's
     # default when the draft is accepted.
     amount_match: Literal["exact", "within", "any"] | None = None
@@ -216,10 +242,21 @@ class ScheduleDraft(BaseModel):
     # automatic.
     payee_match: Literal["equals", "contains"] | None = None
     payee_match_texts: list[DraftBankText] | None = None
+    # The schedule's tags (#1728), by name and by id; absent when it has none.
+    # Accepting puts on those the ids name, unless the names were edited.
+    tags: list[str] | None = None
+    tag_ids: list[uuid.UUID] | None = None
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
         data = self.model_dump()
+        if not self.timing_varies:
+            data.pop("timing_varies")
+        if self.tag_ids is not None:
+            data["tag_ids"] = [str(tag_id) for tag_id in self.tag_ids]
+        for key in (*_CHOICE_FIELDS, "tags", "tag_ids"):
+            if data[key] is None:
+                data.pop(key)
         data["dtstart"] = self.dtstart.isoformat()
         for key in ("amount", "within_amount", "within_percent"):
             value = getattr(self, key)
@@ -293,13 +330,20 @@ class MatchDraft(BaseModel):
     # What the card shows beside the two rows (#705), absent from older
     # drafts: the schedule the occurrence belongs to, the bank's own text for
     # its row, the expected's description when it says more than the label,
-    # whether the scheduled amount is an estimate, and why the matcher asked
+    # whether the scheduled amount is an estimate and where it comes from, and
+    # why the matcher asked
     # (matches.review_reason).
     schedule_id: uuid.UUID | None = None
     posted_description: str | None = None
     note: str | None = None
     amount_estimated: bool = False
+    amount_source: str | None = None
     reason: str | None = None
+    # Which of the schedule's criteria the bank row does not meet now
+    # (decision 491), None on a draft stored before the field; and whether
+    # accepting offers the amount as a fixed bill's new price.
+    failed: list[core_matching.Criterion] | None = None
+    price_changed: bool = False
 
     def stored(self) -> dict[str, Any]:
         """JSON-safe form for the encrypted column (money as strings)."""
@@ -319,7 +363,10 @@ class MatchDraft(BaseModel):
             "posted_description": self.posted_description,
             "note": self.note,
             "amount_estimated": self.amount_estimated,
+            "amount_source": self.amount_source,
             "reason": self.reason,
+            "failed": self.failed,
+            "price_changed": self.price_changed,
         }
 
 
@@ -710,11 +757,12 @@ def _create(
     counterparty_account_id: uuid.UUID | None,
     evidence: dict[str, Any] | None,
     confidence: Decimal | None,
-    detector: str,
-    detector_version: int,
+    detector: str | None,
+    detector_version: int | None,
     actor_token_id: uuid.UUID | None,
     event_payload: dict[str, Any],
     announce: bool = True,
+    subject_schedule_id: uuid.UUID | None = None,
 ) -> Suggestion:
     """A new open row, its audit row and its ``suggestion.created`` event —
     or, when another session created the fingerprint first, that row
@@ -735,6 +783,7 @@ def _create(
         actor_token_id=actor_token_id,
         event_payload=event_payload,
         announce=announce,
+        subject_schedule_id=subject_schedule_id,
     )
     return row
 
@@ -751,11 +800,12 @@ def _create_once(
     counterparty_account_id: uuid.UUID | None,
     evidence: dict[str, Any] | None,
     confidence: Decimal | None,
-    detector: str,
-    detector_version: int,
+    detector: str | None,
+    detector_version: int | None,
     actor_token_id: uuid.UUID | None,
     event_payload: dict[str, Any],
     announce: bool = True,
+    subject_schedule_id: uuid.UUID | None = None,
 ) -> tuple[Suggestion, bool]:
     """``(row, True)`` for a new open row, with its audit row and its
     ``suggestion.created`` event; ``(existing, False)`` when another session
@@ -779,6 +829,7 @@ def _create_once(
             detector_version=detector_version,
             confidence=confidence,
             subject_account_id=subject_account_id,
+            subject_schedule_id=subject_schedule_id,
             subject_payee_id=subject_payee_id,
             counterparty_account_id=counterparty_account_id,
             draft=draft,
@@ -809,6 +860,11 @@ def _create_once(
             "source": source,
             "fingerprint": fingerprint,
             "draft": draft,
+            **(
+                {"note": evidence["note"]}
+                if kind == KIND_SCHEDULE_UPDATE and evidence and "note" in evidence
+                else {}
+            ),
             "confidence": str(confidence) if confidence is not None else None,
         },
     )
@@ -1288,20 +1344,20 @@ def draft_from_create_args(
     account_ref: str,
     rrule: str,
     dtstart: date_value_type | None,
-    amount_type: str,
-    amount: Decimal | None,
-    estimate_basis: str | None,
+    settings: amount_choice.Settings,
     payee_name: str | None,
     category_path: str | None,
     autopost_policy: str,
     counterparty_account_ref: str | None,
     date_mode: str = "fixed",
+    timing_varies: bool = False,
     memo: str | None = None,
     amount_match: str | None = None,
     within_amount: Decimal | None = None,
     within_percent: Decimal | None = None,
     payee_match: str | None = None,
     payee_match_texts: list[dict[str, Any]] | None = None,
+    tags: Sequence[Tag] = (),
 ) -> tuple[ScheduleDraft, Account, Account | None]:
     """The ``propose=True`` path of ``create_schedule``: the same validation
     the direct path runs, captured as a draft instead of a row."""
@@ -1312,6 +1368,11 @@ def draft_from_create_args(
         else None
     )
     category = ledger_service.resolve_account(session, category_path) if category_path else None
+    kind = amount_choice.kind_of(counterparty)
+    choice = amount_choice.shown(settings, kind)
+    # A payment to a card estimated from its own past payments is not offered
+    # for a new schedule, so it keeps only the older names.
+    named = asdict(choice) if amount_choice.is_offered(choice, kind) else {}
     try:
         draft = ScheduleDraft(
             name=name,
@@ -1320,18 +1381,22 @@ def draft_from_create_args(
             rrule=rrule,
             dtstart=dtstart or clock.ledger_today(),
             date_type=date_mode,
-            amount_type=amount_type,
-            amount=amount,
-            estimate_basis=estimate_basis,
+            amount_type=settings.amount_type,
+            amount=settings.amount,
+            estimate_basis=settings.estimate_basis,
+            **named,
             payee=payee_name,
             memo=memo,
             category=category.path if category else None,
             autopost_policy=autopost_policy,
+            timing_varies=timing_varies,
             amount_match=amount_match,
             within_amount=within_amount,
             within_percent=within_percent,
             payee_match=payee_match,
             payee_match_texts=payee_match_texts,
+            tags=[tag.name for tag in tags] or None,
+            tag_ids=[tag.id for tag in tags] or None,
         )
     except ValidationError as exc:
         raise SuggestionError(f"invalid schedule draft: {exc.errors()[0]['msg']}") from exc
@@ -1606,9 +1671,11 @@ def _match_card(
         # compared (decision 405), a transfer schedule's, not its account.
         label = matching._occurrence_payee(session, expected) or label
     description = (expected.description or "").strip() or None
-    amount_estimated = False
+    amount_estimated, amount_source = False, None
     if expected.schedule_id is not None:
-        amount_estimated = occurrences.describe(session, expected)["amount_estimated"]
+        detail = occurrences.describe(session, expected)
+        amount_estimated, amount_source = detail["amount_estimated"], detail["amount_source"]
+    failed, price_changed = matching.failed_criteria(session, expected, posted)
     draft = MatchDraft(
         expected_id=expected.id,
         posted_id=posted.id,
@@ -1627,7 +1694,10 @@ def _match_card(
         or None,
         note=description if description is not None and description != label else None,
         amount_estimated=amount_estimated,
+        amount_source=amount_source,
         reason=match.review_reason,
+        failed=failed,
+        price_changed=price_changed,
     )
     evidence = {
         "occurrences": [
@@ -2421,12 +2491,22 @@ def _apply_draft(
         amount_type=draft.amount_type,
         date_mode=draft.date_type,
         amount=draft.amount,
+        choice=amount_choice.Request(
+            amount_from=draft.amount_from,
+            estimate_from=draft.estimate_from,
+            estimate_count=draft.estimate_count,
+            amount=draft.amount,
+            amount_set=True,
+        )
+        if draft.amount_from is not None
+        else None,
         token=token,
         payee_name=draft.payee,
         memo=draft.memo,
         category_path=draft.category,
         estimate_basis=draft.estimate_basis,
         autopost_policy=draft.autopost_policy,
+        timing_varies=draft.timing_varies,
         source=source,
         dtstart=draft.dtstart,
         counterparty_account_ref=draft.counterparty_account,
@@ -2438,6 +2518,11 @@ def _apply_draft(
             [core_matching.BankText(t.text, anywhere=t.anywhere) for t in draft.payee_match_texts]
             if draft.payee_match_texts is not None
             else None
+        ),
+        tag_list=(
+            tags_service.resolve(session, draft.tags or [])
+            if draft.tag_ids is None
+            else tags_service.by_ids(session, draft.tag_ids, hold=True)
         ),
     )
     assert isinstance(created, Schedule)  # a commit token never yields a suggestion
@@ -2495,6 +2580,27 @@ def _edited_draft(
     return stored
 
 
+def follow_tag(session: Session, tag_id: uuid.UUID, now: Tag | None) -> None:
+    """A tag was renamed (``now`` is the same one), is merged into ``now`` or
+    is deleted (None): the proposed schedules nobody has decided follow it. A
+    merge or a delete calls this before it takes the tag (see
+    ``_accept_schedule``)."""
+    for row in session.scalars(
+        select(Suggestion)
+        .where(Suggestion.kind == KIND_SCHEDULE, Suggestion.status == STATUS_OPEN)
+        .order_by(Suggestion.id)
+        .with_for_update()
+    ):
+        ids = [uuid.UUID(stored) for stored in row.draft.get("tag_ids") or ()]
+        if tag_id not in ids:
+            continue
+        kept = {i for i in ids if i != tag_id} | ({now.id} if now is not None else set())
+        draft = {k: v for k, v in row.draft.items() if k not in ("tags", "tag_ids")}
+        if tags := tags_service.ordered(tags_service.by_ids(session, kept)):
+            draft |= {"tags": [t.name for t in tags], "tag_ids": [str(t.id) for t in tags]}
+        row.draft = draft
+
+
 def _accept_schedule(
     session: Session,
     row: Suggestion,
@@ -2503,11 +2609,22 @@ def _accept_schedule(
     edits: dict[str, Any] | None,
     token: ApiToken,
 ) -> tuple[Schedule, dict[str, Any]]:
+    # The card before its tags, as ``follow_tag`` takes them.
+    session.refresh(row, with_for_update=True)
+    if row.status != STATUS_OPEN:
+        raise SuggestionError(f"suggestion is already {row.status}")
     if not detector_evidence_current(row):
         raise SuggestionError(
             "This recurring pattern is stale. Run schedule detection again before creating it."
         )
     stored = _edited_draft(row, decision, edits, frozenset(ScheduleDraft.model_fields))
+    if "tags" in (edits or {}):
+        stored.pop("tag_ids", None)
+    if not any((edits or {}).get(key) for key in _CHOICE_FIELDS) and any(
+        stored.get(key) != row.draft.get(key) for key in ("amount_type", "estimate_basis")
+    ):
+        # Edited by the older names, which then say what the amount is.
+        stored = {key: value for key, value in stored.items() if key not in _CHOICE_FIELDS}
     try:
         draft = ScheduleDraft.model_validate(stored)
     except ValidationError as exc:
@@ -2531,6 +2648,8 @@ def decide(
     create_rule: bool = False,
     link_earlier: bool = False,
     confirm_links: int | None = None,
+    difference_category: str | None = None,
+    keep_for_schedule: bool = False,
 ) -> tuple[
     Suggestion,
     Schedule | Rule | Match | TransferPairConfirmed | SplitBackingAccepted | None,
@@ -2546,18 +2665,38 @@ def decide(
     row). Write scope for every decision: each one changes what Purser
     expects or links. ``create_rule`` (with ``link_earlier`` and
     ``confirm_links``) is a link's (decision 241): accepting a transfer_pair
-    or a split_backing card only."""
+    or a split_backing card only. ``difference_category`` (with
+    ``keep_for_schedule``) is a match card's (decision 493)."""
     if not security.can_write(token.scopes):
         raise SuggestionError("deciding a suggestion requires write scope")
     if decision not in DECISIONS:
         raise SuggestionError(f"decision must be one of {', '.join(DECISIONS)}")
+    from purser import schedule_changes, schedules
+
     row = get_suggestion(session, suggestion_id)
+    target_schedule = None
+    if row.kind == KIND_SCHEDULE_UPDATE:
+        assert row.subject_schedule_id is not None
+        target_schedule = schedules.get_schedule(session, row.subject_schedule_id, lock=True)
+        session.refresh(row, with_for_update=True)
+        if row.status == STATUS_WITHDRAWN:
+            raise schedule_changes.withdrew(row)
+        if decision == "edit_then_accept" or edits:
+            raise SuggestionError("Accept the proposed values as shown.")
+        if decision == "reject" and reject_scope != "exact":
+            raise SuggestionError("Reject this schedule change with reject_scope=exact.")
     if (create_rule or link_earlier or confirm_links is not None) and not (
         decision == "accept" and row.kind in (KIND_TRANSFER_PAIR, KIND_SPLIT_BACKING)
     ):
         raise SuggestionError(
             "create_rule, link_earlier and confirm_links go with accepting a transfer_pair or a "
             "split_backing card: the link they automate"
+        )
+    if (difference_category is not None or keep_for_schedule) and not (
+        decision == "accept" and row.kind == KIND_MATCH
+    ):
+        raise SuggestionError(
+            "difference_category and keep_for_schedule go with accepting a match card"
         )
     if row.status != STATUS_OPEN:
         raise SuggestionError(f"suggestion is already {row.status}")
@@ -2569,7 +2708,10 @@ def decide(
     created: Schedule | Rule | Match | TransferPairConfirmed | SplitBackingAccepted | None = None
 
     if row.kind == KIND_SPLIT and decision in ("accept", "edit_then_accept"):
-        from purser import splits  # function-local: splits imports this module
+        from purser import (  # function-local: these import this module
+            matching as matching_service,
+        )
+        from purser import schedule_lines, splits
 
         draft = SplitDraft.model_validate(row.draft)
         single_schedule_line = draft.schedule_id is not None and len(draft.lines) == 1
@@ -2582,13 +2724,20 @@ def decide(
             except ValidationError as exc:
                 raise SuggestionError(f"invalid lines: {exc.errors()[0]['msg']}") from exc
         head = bank_lineage.current_rows(session, [draft.transaction_id])[draft.transaction_id]
+        tx = ledger_service.get_transaction(session, head)
+        # The schedule's line tags; lines of a row split before keep theirs.
+        line_tags = schedule_lines.card_tags(
+            session,
+            draft.schedule_id,
+            [(line.target, line.amount, line.memo) for line in draft.lines],
+            tx,
+        )
         if (
             single_schedule_line
             and len(draft.lines) == 1
             and core_ledger.parse_transfer_target(draft.lines[0].target) is None
         ):
             line = draft.lines[0]
-            tx = ledger_service.get_transaction(session, head)
             own = splits.own_leg(tx)
             if (
                 own is None
@@ -2599,9 +2748,21 @@ def decide(
                 raise SuggestionError("give one category for the whole transaction amount")
             # Accepting the category is a person's decision even when the
             # match already assigned the same category.
-            result_id = ledger_service.update_transaction(
+            on_line = matching_service._live_matches_on_lineage(session, [tx]).get(tx.id, [])
+            match_id = next((m.id for m in on_line if m.state == "confirmed"), None)
+            booked = ledger_service.update_transaction(
                 session, tx_id=head, category_ref=line.target, token=token, via_suggestion=row.id
-            ).id
+            )
+            result_id = booked.id
+            assert draft.schedule_id is not None  # a card with one line is a schedule's
+            tags_service.from_only_line(
+                session,
+                booked,
+                line_tags[0],
+                by=match_id or draft.schedule_id,
+                why=tags_service.of_schedule(draft.schedule_id),
+                token_id=token.id,
+            )
         else:
             result = splits.split_transaction(
                 session,
@@ -2612,8 +2773,9 @@ def decide(
                         amount=line.amount,
                         memo=line.memo,
                         backing_ids=tuple(line.backing_ids),
+                        tags=own or None,
                     )
-                    for line in draft.lines
+                    for line, own in zip(draft.lines, line_tags, strict=True)
                 ],
                 token=token,
                 via_suggestion=row.id,
@@ -2752,7 +2914,11 @@ def decide(
 
         if decision == "accept":
             created = matching.confirm_match(
-                session, match_id=proposal.id, token=token, via_suggestion=row.id
+                session,
+                match_id=proposal.id,
+                token=token,
+                via_suggestion=row.id,
+                difference=matching.difference_choice(difference_category, keep_for_schedule),
             )
             row.status = STATUS_ACCEPTED
             row.result_entity_type = "match"
@@ -2763,6 +2929,10 @@ def decide(
             )
             row.status = STATUS_REJECTED
             row.reject_scope = "exact"
+    elif target_schedule is not None and decision == "accept":
+        created = schedule_changes.accept(session, row, target_schedule, token)
+        row.result_entity_type = "schedule"
+        row.result_entity_id = created.id
     elif decision in ("accept", "edit_then_accept"):
         if row.kind == KIND_TRADE_RULE:
             created, applied = _accept_trade_rule(
@@ -3133,8 +3303,14 @@ def list_suggestions(
     if sort not in SORTS:
         raise SuggestionError(f"sort must be one of {', '.join(SORTS)}")
     order = [Suggestion.created_at, Suggestion.id]
-    stmt = select(Suggestion).order_by(
-        *([Suggestion.confidence.desc().nulls_last(), *order] if sort != "oldest" else order)
+    stmt = (
+        select(Suggestion)
+        .options(
+            selectinload(Suggestion.subject_schedule).load_only(Schedule.name, Schedule.currency)
+        )
+        .order_by(
+            *([Suggestion.confidence.desc().nulls_last(), *order] if sort != "oldest" else order)
+        )
     )
     if status != "all":
         stmt = stmt.where(Suggestion.status == status)
@@ -3314,6 +3490,13 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
     scrubber removes when a call withholds amounts (``privacy.amount_forms``);
     an estimated schedule amount is marked as one (:func:`estimate_text`)."""
     draft = row.draft if draft is None else draft
+    if row.kind == KIND_SCHEDULE_UPDATE:
+        schedule = row.subject_schedule
+        return (
+            f"Proposed schedule change for {schedule.name}"
+            if schedule
+            else "Proposed schedule change"
+        )
     if row.kind == KIND_SPLIT_BACKING:
         rows = draft.get("rows") or []
         total = sum((Decimal(str(r.get("amount"))) for r in rows), Decimal(0))
@@ -3358,7 +3541,7 @@ def headline(row: Suggestion, names: AccountNames, *, draft: dict[str, Any] | No
         expected = Decimal(str(draft.get("expected_amount"))).quantize(cents)
         posted = Decimal(str(draft.get("posted_amount"))).quantize(cents)
         scheduled = estimate_text(expected) if draft.get("amount_estimated") else str(expected)
-        # The difference in words (#705): "+587.13" on a payment meant paid less.
+        # The difference in words (#705): "+583.20" on a payment meant paid less.
         more = abs(posted) - abs(expected)
         difference = (
             "same amount"
@@ -3449,6 +3632,10 @@ def serialize(
     transfer pair — so the summary reads the same way for each. A page of
     rows shares one ``names`` (one account query for the page)."""
     draft = row.draft
+    if row.kind == KIND_SCHEDULE_UPDATE:
+        draft = {key: value for key, value in draft.items() if not key.startswith("_")}
+        if row.subject_schedule is not None:
+            draft["currency"] = row.subject_schedule.currency
     evidence = row.evidence or {}
     if row.kind == KIND_MATCH and row.status == STATUS_OPEN:
         match = _live_proposal_for(session, row)

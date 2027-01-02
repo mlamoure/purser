@@ -131,7 +131,7 @@ export function LotDrawer({ selection, accountId, accountName, symbol, currency,
                 onClick={() => {
                   const label = `Lot · ${symbol} · ${lot.data ? formatDate(lot.data.acquired_on) : "lot"}`;
                   onClose();
-                  agent.openPopover([{ anchor: ask, label, element: trigger }], "question", undefined, trigger);
+                  agent.startConversation([{ anchor: ask, label, element: trigger }], "question", undefined, trigger);
                 }}>
                 Ask {agent.summary.agent.name}
               </Button>

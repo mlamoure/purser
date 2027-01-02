@@ -131,13 +131,13 @@ describe("Tooltip (#1114)", () => {
 
   it("keeps a tooltip visual when its trigger already says the words", async () => {
     renderTips();
-    const tag = screen.getByText("Expected");
-    act(() => tag.focus());
+    const badge = screen.getByText("Expected");
+    act(() => badge.focus());
     const tip = await waitFor(() => openTip()!);
     expect(tip).toHaveAttribute("aria-hidden", "true");
-    expect(tag).not.toHaveAttribute("aria-describedby");
-    expect(tag).toHaveAccessibleName("");
-    expect(tag).toHaveTextContent("Expected: Not in the balance yet");
+    expect(badge).not.toHaveAttribute("aria-describedby");
+    expect(badge).toHaveAccessibleName("");
+    expect(badge).toHaveTextContent("Expected: Not in the balance yet");
   });
 
   it("shows a Detail card as the wider card, visual only", async () => {

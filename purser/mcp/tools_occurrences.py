@@ -12,15 +12,17 @@ from purser.mcp._registry import _principal, _run, _token_row, audited_tool
 from purser.privacy import Emits
 
 CERTAINTY_EMITS = Emits(
-    description=("amount.note", "date.note"),
+    description=("amount.note", "date.note", "change_note"),
     amount=(
         "amount.value",
         "amount.evidence_value",
+        "amount_source",
         "original.amount",
         "actual.amount",
         "actual.variance.amount",
         "amount.note",
         "date.note",
+        "change_note",
     ),
 )
 
@@ -44,12 +46,15 @@ async def get_schedule_occurrence(
     schedule_id: str | None = None,
     occurrence_date: str | None = None,
 ) -> dict[str, Any]:
-    """Read one occurrence's independent amount/date certainty, evidence,
+    """Read whether one occurrence's amount and date are estimates, its evidence,
     immutable original estimate and actual link with amount/timing variance.
     Address it by transaction_id (search_transactions), or by schedule_id
     (list_schedules) plus occurrence_date for a projected slot with no
     instance yet (slot.projected). The first evidence write retains its original
-    projection; untouched projections have original null. confirmed means an upcoming
+    projection; untouched projections have original null. An amount is an
+    estimate when its schedule's is, until someone sets or confirms this one;
+    a date is one when its schedule has varying timing, until someone sets or
+    confirms it. status confirmed means an upcoming
     obligation, never posted cash. pending_review means a proposed match,
     not a confirmation. A backfilled original is the first retained snapshot,
     not a reconstructed historical estimate. No bank fetch or writes."""
@@ -59,13 +64,11 @@ async def get_schedule_occurrence(
         if slot is not None:
             return occurrences.describe_slot(session, schedule_id=slot[0], slot=slot[1])
         assert transaction_id is not None
-        return occurrences.describe(
+        tx = ledger.get_transaction(
             session,
-            ledger.get_transaction(
-                session,
-                transaction_identity.resolve(session, uuid.UUID(transaction_id), role="occurrence"),
-            ),
+            transaction_identity.resolve(session, uuid.UUID(transaction_id), role="occurrence"),
         )
+        return {**occurrences.describe(session, tx), "change_note": tx.change_note}
 
     return await _run(op)
 
@@ -85,11 +88,14 @@ async def update_occurrence_certainty(
     date stay, the evidence moves onto the instance when it materializes).
     Each supplied dimension needs state (estimated/confirmed), source, as_of
     and a note; value is optional (omit to keep the current value; a
-    schedule-slot address accepts only its current value). A fixed amount is a
-    model, not proof: mark it estimated without changing it. History is an
-    estimate, never confirmation evidence. Confirm only what the supplied
-    statement, paystub, invoice or user instruction establishes; omit the
-    other dimension. clear returns a dimension to the rule's certainty. This
+    schedule-slot address accepts only its current value). Confirm only what
+    the supplied statement, paystub, invoice or user instruction establishes;
+    omit the other dimension. History is an estimate, never confirmation
+    evidence. state estimated records a note and decides nothing: a fixed
+    amount and an amount someone set stay known. Set one payment's amount only
+    when it is known (a bill, a statement, the user's word); for a guess,
+    change how the schedule estimates it instead (update_schedule). clear
+    removes the evidence; the schedule then says what is an estimate. This
     never posts cash or confirms later occurrences. Link a real posted
     payment with match instead; ambiguous candidates require review. Original
     estimates and superseded confirmations remain available in Purser."""

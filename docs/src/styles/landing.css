@@ -179,91 +179,6 @@
 	color: var(--lp-soft);
 }
 
-/* The example conversation */
-
-.lp-chat {
-	margin: 0;
-}
-
-.lp-chat-thread {
-	display: flex;
-	flex-direction: column;
-	gap: 0.875rem;
-	padding: clamp(1.125rem, 3vw, 1.75rem);
-	background: var(--lp-card);
-	border: 1px solid var(--lp-edge);
-	border-radius: 1.25rem;
-	box-shadow: var(--lp-shadow);
-	font-size: 0.9375rem;
-	line-height: 1.5;
-	color: var(--lp-ink);
-}
-
-.lp-chat-thread p,
-.lp-chat-thread ul,
-.sl-markdown-content .lp-chat-thread > *,
-.sl-markdown-content .lp-chat-thread li {
-	margin: 0;
-}
-
-.lp-ask {
-	align-self: flex-end;
-	max-width: 85%;
-	padding: 0.5rem 0.9375rem;
-	background: var(--lp-tint);
-	color: var(--lp-on-tint);
-	border-radius: 1.125rem 1.125rem 0.25rem 1.125rem;
-}
-
-.lp-answer {
-	display: grid;
-	gap: 0.375rem;
-	max-width: 92%;
-}
-
-.lp-answer strong {
-	font-weight: 700;
-	font-variant-numeric: tabular-nums;
-}
-
-.lp-answer ul {
-	padding-inline-start: 1.125rem;
-}
-
-.lp-receipt {
-	font-family: var(--sl-font-mono);
-	font-size: 0.75rem;
-	color: var(--lp-soft);
-}
-
-.lp-chat figcaption {
-	margin-top: 0.875rem;
-	padding-inline: 0.25rem;
-	font-size: 0.8125rem;
-	line-height: 1.5;
-	color: var(--lp-soft);
-}
-
-/* The page's one piece of motion: the conversation plays in once. */
-@media (prefers-reduced-motion: no-preference) {
-	.lp-chat-thread > * {
-		animation: lp-say 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
-	}
-	.lp-chat-thread > :nth-child(1) { animation-delay: 0.25s; }
-	.lp-chat-thread > :nth-child(2) { animation-delay: 0.85s; }
-	.lp-chat-thread > :nth-child(3) { animation-delay: 1.75s; }
-	.lp-chat-thread > :nth-child(4) { animation-delay: 2.35s; }
-	.lp-chat-thread > :nth-child(5) { animation-delay: 3.25s; }
-	.lp-chat-thread > :nth-child(6) { animation-delay: 3.85s; }
-}
-
-@keyframes lp-say {
-	from {
-		opacity: 0;
-		transform: translateY(0.5rem);
-	}
-}
-
 /* ---------- Sections ---------- */
 
 .lp-section {
@@ -318,8 +233,7 @@
 	color: inherit;
 }
 
-.sl-markdown-content .lp-section > p,
-.sl-markdown-content .lp-split-text > p {
+.sl-markdown-content .lp-section > p {
 	max-width: 42.5rem;
 	margin-top: 0.875rem;
 	font-size: 1.125rem;
@@ -328,8 +242,7 @@
 	text-wrap: pretty;
 }
 
-.sl-markdown-content .lp-band-night > p,
-.sl-markdown-content .lp-band-night .lp-split-text > p {
+.sl-markdown-content .lp-band-night > p {
 	color: var(--lp-night-soft);
 }
 
@@ -337,7 +250,7 @@
 	color: var(--lp-night-green);
 }
 
-.sl-markdown-content .lp-band-night .lp-split-text a {
+.sl-markdown-content .lp-section-agent a {
 	color: var(--lp-night-green);
 }
 
@@ -531,65 +444,103 @@
 	font-size: 0.9375rem;
 }
 
-/* Ask in plain language: text beside the example conversation */
+/* Agent skills: a short guide beside an example exchange. Keep the
+   controls and their focus rings legible on the night band in both themes. */
+.sl-markdown-content .lp-section-agent .lp-tour {
+	--lp-green: var(--lp-night-green);
+	--lp-ink: var(--lp-night-ink);
+	--lp-edge: var(--lp-night-edge);
+	--lp-card: var(--lp-night);
+}
 
-.sl-markdown-content .lp-split {
+.sl-markdown-content .lp-section-agent .lp-tour-tab[aria-selected='true'] {
+	color: var(--lp-night);
+}
+
+.sl-markdown-content .lp-skill .lp-tour-text p {
+	color: var(--lp-night-soft);
+	line-height: 1.55;
+}
+
+.sl-markdown-content .lp-skill .lp-tour-text a,
+.sl-markdown-content .lp-section-agent .lp-more a {
+	font-weight: 600;
+	text-underline-offset: 0.2em;
+}
+
+.sl-markdown-content .lp-chat-thread {
 	display: grid;
-	gap: 2.5rem;
-	align-items: start;
+	gap: 1.25rem;
+	padding: clamp(1.125rem, 3vw, 1.75rem);
+	background: rgb(255 255 255 / 0.05);
+	border: 1px solid var(--lp-night-edge);
+	border-radius: 1.25rem;
+	line-height: 1.55;
+	font-variant-numeric: tabular-nums;
 }
 
-.sl-markdown-content .lp-split > * {
+.sl-markdown-content .lp-chat-thread p {
 	margin: 0;
-	min-width: 0;
+	text-wrap: pretty;
 }
 
-.sl-markdown-content .lp-split-text > .lp-eyebrow {
-	margin: 0;
+.sl-markdown-content .lp-chat-thread p:nth-child(odd) {
+	justify-self: end;
+	max-width: 90%;
+	padding: 0.75rem 1rem;
+	background: #dcefe4;
+	color: #0b3d25;
+	border-radius: 1.125rem 1.125rem 0.25rem 1.125rem;
 }
 
-@media (min-width: 60rem) {
-	.sl-markdown-content .lp-split {
-		grid-template-columns: minmax(0, 10fr) minmax(0, 11fr);
-		gap: 3.5rem;
+.sl-markdown-content .lp-chat-thread strong:first-child {
+	display: block;
+	margin-bottom: 0.25rem;
+	font-size: 0.8125rem;
+	letter-spacing: 0.04em;
+	text-transform: uppercase;
+	color: inherit;
+}
+
+.sl-markdown-content .lp-chat-thread p:nth-child(even) strong {
+	color: var(--lp-night-green);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+	.lp-chat-thread[data-play] > * {
+		animation: lp-say 0.45s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+	}
+	.lp-chat-thread[data-play] > :nth-child(1) { animation-delay: 0.25s; }
+	.lp-chat-thread[data-play] > :nth-child(2) { animation-delay: 0.85s; }
+	.lp-chat-thread[data-play] > :nth-child(3) { animation-delay: 1.75s; }
+	.lp-chat-thread[data-play] > :nth-child(4) { animation-delay: 2.35s; }
+	.lp-chat-thread[data-play] > :nth-child(5) { animation-delay: 3.25s; }
+	.lp-chat-thread[data-play] > :nth-child(6) { animation-delay: 3.85s; }
+}
+
+@keyframes lp-say {
+	from {
+		opacity: 0;
+		transform: translateY(0.5rem);
 	}
 }
 
-.sl-markdown-content .lp-asks ul {
-	display: flex;
-	flex-direction: column;
-	gap: 0.625rem;
-	margin: 1.5rem 0 0;
-	padding: 0;
-	list-style: none;
-}
-
-.sl-markdown-content .lp-asks li {
-	margin: 0;
-	font-size: 1rem;
-	line-height: 1.5;
-	color: #e4e9e6;
-}
-
 .sl-markdown-content .lp-fine p {
+	max-width: 55rem;
 	margin-top: 1.5rem;
-	font-size: 0.90625rem;
+	font-size: 0.9375rem;
 	line-height: 1.55;
-	color: #aab4ae;
-}
-
-.sl-markdown-content .lp-band-night .lp-chat figcaption {
 	color: var(--lp-night-soft);
 }
 
-/* The feature tour. Stacked sections until Tour.astro's script has run;
+/* Both tours. Stacked sections until Tour.astro's script has run;
    then tabs, one panel at a time. */
 
 .sl-markdown-content .lp-tour {
 	margin-top: 2rem;
 }
 
-.lp-tour-tabs {
+.lp-tour-tabs:not([hidden]) {
 	display: flex;
 	flex-wrap: wrap;
 	gap: 0.5rem;
@@ -620,6 +571,7 @@
 	color: var(--sl-color-bg);
 }
 
+.sl-markdown-content .lp-tour-panel:focus-visible,
 .sl-markdown-content .lp-tour-tab:focus-visible {
 	outline: 2px solid var(--lp-green);
 	outline-offset: 2px;

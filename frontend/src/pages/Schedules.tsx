@@ -4,8 +4,9 @@ import { AgentLiveTag, PreviousValue } from "../agent-ui/LiveRow";
 import { useLiveHighlight } from "../agent-ui/useLiveHighlight";
 /** Bills & income page (#236, #535; #1144): the rules behind each account's
  * forecast, which the account's own page draws. Every scheduled transaction is
- * listed under its account (a transfer under both of its accounts), each
- * account linking to its forecast, with
+ * listed once, under its own account (a transfer under the account the money
+ * leaves, #1899), the accounts in the sidebar's order (#1897), each linking to
+ * its forecast, with
  * pause / resume / end, "Detect now" into the suggestions inbox, a
  * per-schedule instance panel (skip / override / reset, a card payment's
  * statement balance) and the create/edit form (payee + memo, #534). A row is
@@ -18,20 +19,22 @@ import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../lib/api";
 import { overrideBody } from "../lib/utils";
-import { formatEstimate, formatMoney, negateMoney } from "../lib/money";
-import { formatDate } from "../lib/dates";
+import { formatEstimate, formatMoney, moneySign, negateMoney } from "../lib/money";
+import { formatDate, formatDueDate } from "../lib/dates";
 import { ATTENTION_PAGE } from "../lib/attention";
-import { amountBasisLabel } from "../lib/labels";
 import { useCategoryNames, type PathName } from "../lib/names";
 import type { components } from "../api/schema";
-import { EstimatedAmount } from "../components/EstimatedAmount";
+import { groupAccounts } from "../components/AccountsTable";
+import { EstimatedAmount, EstimatedDate } from "../components/EstimatedAmount";
 import { EvidenceForm, OccurrenceCertainty } from "../components/OccurrenceCertainty";
 import { RowMenu, focusSoon, useFocusOnClose, type RowAction } from "../components/RowMenu";
+import { TagLabels } from "../components/TagLabels";
 import { Hint } from "../components/Tooltip";
 import { Badge, Button, Card, ErrorText, Input, Table, Td, Th } from "../components/ui";
 import { QueryState } from "../components/QueryState";
 import { PageHeader } from "../components/PageHeader";
 import { cadenceLabel, selectClass } from "./schedules/cadence";
+import { timingWindowText } from "./schedules/MatchCriteria";
 import ScheduleForm from "./schedules/ScheduleForm";
 
 export { cadenceLabel };
@@ -46,9 +49,9 @@ type AccountOut = components["schemas"]["AccountOut"];
 
 type InstanceOut = ScheduleDetail["instances"][number];
 
-/** Where an instance's amount comes from (decision 80), when it is worth a
- * badge: a recorded card statement, a user's override, or the card's current
- * balance a card payment estimates from. */
+/** A known amount's badge (decision 80): a recorded card statement, a closed
+ * one, or an amount someone set. An estimate has none: the amount itself says
+ * where it comes from (decision 508). */
 function BasisBadge({ instance, currency }: { instance: InstanceOut; currency?: string | null }) {
   if (instance.basis === "statement") {
     return (
@@ -60,13 +63,7 @@ function BasisBadge({ instance, currency }: { instance: InstanceOut; currency?: 
     );
   }
   if (instance.pinned) return <Badge variant="amber">pinned</Badge>;
-  if (instance.basis === "counterparty_balance") return <Badge>current balance</Badge>;
-  // Statement cycle (#674): a closed statement is known, the rest projected.
   if (instance.basis === "statement_close") return <Badge variant="green">closed statement</Badge>;
-  if (instance.basis === "cycle_to_date") return <Badge>spending so far</Badge>;
-  if (instance.basis === "cycle_projection") return <Badge>projected statement</Badge>;
-  if (instance.basis === "statement_average" || instance.basis === "same_cycle_last_year")
-    return <Badge>{amountBasisLabel(instance.basis)}</Badge>;
   return null;
 }
 
@@ -207,9 +204,14 @@ export function InstancesPanel({
             >
             {(tag, previous) => <>
               <Td className="grow whitespace-nowrap">
-                {formatDate(i.date)}
-                <PreviousValue previous={previous?.("date")} current={formatDate(i.date)} />
+                {occurrenceDate(i)}
+                <PreviousValue previous={previous?.("date")} current={occurrenceDate(i)} />
                 {tag && <div>{tag}</div>}
+                {i.change_note && (
+                  <p className="max-w-xs whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                    {i.change_note}
+                  </p>
+                )}
                 {i.occurrence_date && i.occurrence_date !== i.date && (
                   <span className="block text-xs text-muted-foreground sm:hidden">Slot {formatDate(i.occurrence_date)}</span>
                 )}
@@ -219,8 +221,12 @@ export function InstancesPanel({
                 <PreviousValue previous={previous?.("slot")} current={formatDate(i.occurrence_date)} />
               </Td>
               <Td className="whitespace-nowrap text-right font-semibold tabular-nums">
-                {formatMoney(i.amount, { currency })}
-                <PreviousValue previous={previous?.("amount")} current={formatMoney(i.amount, { currency })} />
+                {i.certainty?.amount_estimated ? (
+                  <EstimatedAmount value={i.amount} source={i.certainty.amount_source} currency={currency} />
+                ) : (
+                  formatMoney(i.amount, { currency })
+                )}
+                <PreviousValue previous={previous?.("amount")} current={occurrenceAmount(i, currency)} />
               </Td>
               <Td className="w-full sm:w-auto">
                 <span className="flex gap-1">
@@ -228,6 +234,7 @@ export function InstancesPanel({
                   <BasisBadge instance={i} currency={currency} />
                   <OccurrenceCertainty value={i.certainty} />
                 </span>
+                <TagLabels tags={i.tags ?? []} />
                 <PreviousValue previous={previous?.("status")} current={occurrenceStatus(i)} />
               </Td>
               <Td className="w-full sm:w-auto">{i.status === "expected" && <>
@@ -392,6 +399,7 @@ export function InstancesPanel({
         {matched.map(i => <div key={i.transaction_id} className="mt-2">
           <span>{formatDate(i.date)} · {formatMoney(i.amount, { currency })}</span>
           <OccurrenceCertainty value={i.certainty} />
+          {i.change_note && <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">{i.change_note}</p>}
         </div>)}
       </details>}
       {error && <ErrorText>{error}</ErrorText>}
@@ -407,7 +415,7 @@ function LiveScheduleOccurrenceRow({ instance, scheduleId, scheduleName, currenc
   children: (tag: ReactNode, previous?: (field: "date" | "amount" | "slot" | "status") => string | null | undefined) => ReactNode;
 }) {
   const {
-    transaction_id, date, occurrence_date, amount,
+    transaction_id, date, occurrence_date,
   } = instance;
   const pickable = usePickable<HTMLTableRowElement>(
     { kind: "schedule_item", schedule_id: scheduleId, ...(occurrence_date ? { occurrence_date } : {}) },
@@ -416,8 +424,8 @@ function LiveScheduleOccurrenceRow({ instance, scheduleId, scheduleName, currenc
   const highlight = useLiveHighlight(
     "transaction", transaction_id,
     {
-      date: formatDate(date),
-      amount: formatMoney(amount, { currency }),
+      date: occurrenceDate(instance),
+      amount: occurrenceAmount(instance, currency),
       slot: formatDate(occurrence_date),
       status: occurrenceStatus(instance),
     },
@@ -428,6 +436,11 @@ function LiveScheduleOccurrenceRow({ instance, scheduleId, scheduleName, currenc
   </tr>;
 }
 
+const occurrenceDate = (i: InstanceOut) => formatDueDate(i.date, i.certainty?.date_estimated);
+
+const occurrenceAmount = (i: InstanceOut, currency?: string | null) =>
+  (i.certainty?.amount_estimated ? formatEstimate : formatMoney)(i.amount, { currency });
+
 function occurrenceStatus(instance: InstanceOut) {
   return instance.status === "pending" ? "Entered" : instance.overdue ? "overdue" : null;
 }
@@ -436,42 +449,48 @@ function occurrenceStatus(instance: InstanceOut) {
  * Page: scheduled transactions grouped by account
  * ------------------------------------------------------------------------ */
 
-/** A schedule as one account sees it: a transfer is listed under both of
- * its accounts (#535), the counterparty's copy marked `mirror`, with the
- * amount in that account's sign. */
-type Row = { schedule: ScheduleOut; mirror: boolean; other?: AccountOut };
+/** A schedule on the page, listed once (#1899): `account` is where it is
+ * listed and `amount` is in that account's sign: the next payment's, or the
+ * schedule's own when none is to come (paused or ended). A transfer is listed under
+ * the account the money leaves, with `other` the account it pays: its own
+ * account, or the other one when its amount is positive (money into its own
+ * account), the amount then negated. */
+type Row = { schedule: ScheduleOut; account?: AccountOut; other?: AccountOut; amount: string | null };
 
-/** The other side's leg: flip the sign of a decimal string (no floats). */
-export function negateAmount(value: string | null | undefined): string | null {
-  return value == null ? null : negateMoney(value);
+function rowOf(s: ScheduleOut, byId: Map<string, AccountOut>): Row {
+  const own = byId.get(s.account_id);
+  const counterparty = s.counterparty_account_id ? byId.get(s.counterparty_account_id) : undefined;
+  const amount = (s.next_due ? s.next_amount : s.amount) ?? null;
+  return counterparty && amount != null && moneySign(amount) > 0
+    ? { schedule: s, account: counterparty, other: own, amount: negateMoney(amount) }
+    : { schedule: s, account: own, other: counterparty, amount };
 }
 
+/** The page's sections: one per account with a scheduled transaction of its
+ * own, in the order the sidebar lists accounts (by group, favorites first;
+ * #1897), each section's rows by next due and then by name. */
 export function groupByAccount(
   schedules: ScheduleOut[],
   accounts: AccountOut[],
 ): { account: AccountOut; rows: Row[] }[] {
   const byId = new Map(accounts.map((a) => [a.id, a]));
   const groups = new Map<string, Row[]>();
-  const push = (accountId: string, row: Row) => {
-    const rows = groups.get(accountId) ?? [];
-    rows.push(row);
-    groups.set(accountId, rows);
-  };
   for (const s of schedules) {
-    const other = s.counterparty_account_id ? byId.get(s.counterparty_account_id) : undefined;
-    push(s.account_id, { schedule: s, mirror: false, other });
-    if (s.counterparty_account_id) {
-      push(s.counterparty_account_id, { schedule: s, mirror: true, other: byId.get(s.account_id) });
-    }
+    const row = rowOf(s, byId);
+    if (!row.account) continue;
+    const rows = groups.get(row.account.id) ?? [];
+    rows.push(row);
+    groups.set(row.account.id, rows);
   }
   const due = (r: Row) => r.schedule.next_due ?? "9999-12-31";
-  return [...groups.entries()]
-    .filter(([id]) => byId.has(id))
-    .map(([id, rows]) => ({
-      account: byId.get(id)!,
-      rows: rows.sort((a, b) => due(a).localeCompare(due(b)) || a.schedule.name.localeCompare(b.schedule.name)),
-    }))
-    .sort((a, b) => a.account.name.localeCompare(b.account.name));
+  return groupAccounts(accounts)
+    .flatMap((g) => g.rows)
+    .flatMap((account) => {
+      const rows = groups.get(account.id);
+      if (!rows) return [];
+      rows.sort((a, b) => due(a).localeCompare(due(b)) || a.schedule.name.localeCompare(b.schedule.name));
+      return [{ account, rows }];
+    });
 }
 
 export default function Schedules() {
@@ -482,21 +501,20 @@ export default function Schedules() {
   const [params, setParams] = useSearchParams();
   const editParam = params.get("edit");
   const linkedSchedule = params.get("schedule");
-  const linkedOccurrence = params.get("occurrence");
   const [statusFilter, setStatusFilter] = useState<"active" | "paused" | "ended" | "all">(
     editParam || linkedSchedule ? "all" : "active",
   );
   useAgentPageFilters({ status: statusFilter });
   const [creating, setCreating] = useState(false);
-  const [editing, setEditing] = useState<Pick<Row, "schedule" | "mirror"> | null>(null);
+  const [editing, setEditing] = useState<ScheduleOut | null>(null);
   const [expanded, setExpanded] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   useEffect(() => {
     if (!linkedSchedule) return;
     setStatusFilter("all");
-    if (linkedOccurrence) setExpanded(linkedSchedule);
-  }, [linkedOccurrence, linkedSchedule]);
+    setExpanded(linkedSchedule);
+  }, [linkedSchedule]);
 
   const accounts = useQuery({
     queryKey: ["accounts", "schedules-page"],
@@ -533,7 +551,7 @@ export default function Schedules() {
     const found = schedules.data.find((s) => s.id === editParam);
     if (found && found.status !== "ended") {
       setCreating(false);
-      setEditing({ schedule: found, mirror: false });
+      setEditing(found);
     }
     setParams(
       (p) => {
@@ -548,18 +566,14 @@ export default function Schedules() {
   const allAccounts = accounts.data ?? [];
   const realAccounts = allAccounts.filter((a) => !a.is_virtual);
   const accountById = new Map(allAccounts.map((a) => [a.id, a]));
+  const realById = new Map(realAccounts.map((a) => [a.id, a]));
   const groups = groupByAccount(schedules.data ?? [], realAccounts);
   // The form is named as the row it opened from, never by the memo (#1609).
   const editingName =
     editing &&
     rowLabels(
-      {
-        ...editing,
-        other: accountById.get(
-          (editing.mirror ? editing.schedule.account_id : editing.schedule.counterparty_account_id) ?? "",
-        ),
-      },
-      accountById.get(editing.schedule.account_id)?.name ?? "scheduled transaction",
+      rowOf(editing, realById),
+      accountById.get(editing.account_id)?.name ?? "scheduled transaction",
       categoryName,
     ).who;
   // A new scheduled transaction starts on the first open account listed.
@@ -659,9 +673,9 @@ export default function Schedules() {
       )}
       {editing && accounts.data && (
         <ScheduleForm
-          key={editing.schedule.id}
+          key={editing.id}
           accounts={accounts.data}
-          existing={editing.schedule}
+          existing={editing}
           name={editingName}
           onDone={() => {
             setEditing(null);
@@ -684,14 +698,17 @@ export default function Schedules() {
         }
       />
       {groups.map(({ account, rows }) => {
-        const next = rows.map((r) => r.schedule.next_due).filter(Boolean).sort()[0];
+        const next = rows
+          .map((r) => r.schedule)
+          .filter((s) => s.next_due)
+          .sort((a, b) => a.next_due!.localeCompare(b.next_due!))[0];
         return (
           <section key={account.id} aria-label={account.name}>
             <Card>
               <div className="mb-2 flex flex-wrap items-baseline gap-x-3 gap-y-1">
                 <h2 className="text-lg font-semibold">{account.name}</h2>
                 <span className="text-sm text-muted-foreground">
-                  {rows.length} scheduled{next ? ` · next due ${formatDate(next)}` : ""}
+                  {rows.length} scheduled{next ? ` · next due ${nextDue(next)}` : ""}
                 </span>
                 <span className="grow" />
                 {/* The forecast lives on the account's page (#1144); the link
@@ -706,7 +723,8 @@ export default function Schedules() {
               </div>
               <ul className="divide-y divide-border lg:hidden">
                 {rows.map((row) => {
-                  const key = `${account.id}:${row.schedule.id}`;
+                  const key = row.schedule.id;
+                  const isExpanded = expanded === key;
                   return (
                     <ScheduleItem
                       categoryName={categoryName}
@@ -717,11 +735,11 @@ export default function Schedules() {
                         !!row.schedule.counterparty_account_id &&
                         accountById.get(row.schedule.counterparty_account_id)?.type === "credit_card"
                       }
-                      expanded={expanded === key}
-                      onToggle={() => setExpanded(expanded === key ? null : key)}
+                      expanded={isExpanded}
+                      onToggle={() => setExpanded(isExpanded ? null : key)}
                       onEdit={() => {
                         setCreating(false);
-                        setEditing(row);
+                        setEditing(row.schedule);
                         window.scrollTo?.({ top: 0, behavior: "smooth" });
                       }}
                       onAction={(verb) => action.mutate({ id: row.schedule.id, verb })}
@@ -730,7 +748,7 @@ export default function Schedules() {
                 })}
               </ul>
               <div className="hidden lg:block">
-                {/* The last four columns never wrap, so each has the width its
+                {/* The last four columns do not wrap a plain value, so each has the width its
                     text needs. Tight cells fit them all beside the sidebar at
                     lg; with less room the table scrolls in its card, like the
                     register, instead of overlapping (#1558). */}
@@ -759,7 +777,8 @@ export default function Schedules() {
                   </thead>
                   <tbody>
                     {rows.map((row) => {
-                      const key = `${account.id}:${row.schedule.id}`;
+                      const key = row.schedule.id;
+                      const isExpanded = expanded === key;
                       return (
                         <ScheduleRow
                           categoryName={categoryName}
@@ -770,11 +789,11 @@ export default function Schedules() {
                             !!row.schedule.counterparty_account_id &&
                             accountById.get(row.schedule.counterparty_account_id)?.type === "credit_card"
                           }
-                          expanded={expanded === key}
-                          onToggle={() => setExpanded(expanded === key ? null : key)}
+                          expanded={isExpanded}
+                          onToggle={() => setExpanded(isExpanded ? null : key)}
                           onEdit={() => {
                             setCreating(false);
-                            setEditing(row);
+                            setEditing(row.schedule);
                             window.scrollTo?.({ top: 0, behavior: "smooth" });
                           }}
                           onAction={(verb) => action.mutate({ id: row.schedule.id, verb })}
@@ -805,41 +824,33 @@ type RowProps = {
   onAction: (verb: "pause" | "resume" | "end") => void;
 };
 
-/** What a row is called (#1186): a transfer by its other account, anything
+const tagNames = (s: ScheduleOut) => (s.tags ?? []).map((tag) => tag.name).join(", ");
+
+const nextDue = (s: ScheduleOut) => formatDueDate(s.next_due, s.next_due_estimated);
+
+/** What a row is called (#1186): a transfer by the account it pays, anything
  * else by its payee; with no payee by its category, else by its account.
  * Never the memo, so never the server's `name`, which is the memo when the
  * schedule has one. */
-function rowLabels({ schedule: s, mirror, other }: Row, accountName: string, categoryName: PathName) {
+function rowLabels({ schedule: s, other, amount }: Row, accountName: string, categoryName: PathName) {
   const isTransfer = !!s.counterparty_account_id;
-  const otherName = other?.name ?? "another account";
   const who = isTransfer
-    ? mirror
-      ? `Transfer from ${otherName}`
-      : `Transfer to ${otherName}`
+    ? `Transfer to ${other?.name ?? "another account"}`
     : s.payee || (s.category_path ? categoryName(s.category_path) : accountName);
-  const amount = mirror ? negateAmount(s.amount) : s.amount;
-  const estimated = s.amount_type === "estimated";
-  // An estimate reads "≈ −$95.00", heard as "estimated −$95.00" (#556).
-  const amountText: ReactNode = estimated ? (
-    s.estimate_basis === "counterparty_balance" ? (
-      "pays balance"
-    ) : amount != null ? (
-      <EstimatedAmount value={amount} currency={s.currency} />
-    ) : (
-      "from history"
-    )
+  const estimated = s.next_due ? s.next_amount_estimated : s.amount_type === "estimated";
+  const options = { currency: s.currency };
+  // An estimate reads "≈ −$95.00", heard as "estimated −$95.00" (#556), and
+  // says where it comes from; with no amount to show, the "—" says why.
+  const amountText = estimated ? (
+    <EstimatedAmount value={amount} source={s.next_amount_source} {...options} />
   ) : (
-    formatMoney(amount, { currency: s.currency })
+    <Hint focusable clickToOpen text={amount == null ? s.next_amount_source : null}>
+      <span>{formatMoney(amount, options)}</span>
+    </Hint>
   );
-  const amountLabel = typeof amountText === "string" ? amountText : formatEstimate(amount, { currency: s.currency });
-  // Muted, with where the estimate comes from as a Hint: table and phone list.
+  const amountLabel = (estimated ? formatEstimate : formatMoney)(amount, options);
   const amountClass = `whitespace-nowrap font-semibold tabular-nums${estimated ? " text-muted-foreground" : ""}`;
-  const amountTitle = estimated
-    ? s.estimate_basis
-      ? `Estimated from the ${amountBasisLabel(s.estimate_basis)}`
-      : "Estimated from history"
-    : undefined;
-  return { isTransfer, who, amountText, amountLabel, amountClass, amountTitle };
+  return { isTransfer, who, amountText, amountLabel, amountClass };
 }
 
 /** A scheduled transaction's own actions in one ⋯ menu (#1498, decision
@@ -918,10 +929,11 @@ function RowName({ s, who, onEdit }: { s: ScheduleOut; who: string; onEdit: () =
 /** Phone layout: one stacked item per scheduled transaction. */
 function ScheduleItem({ row, accountName, categoryName, cardPayment, expanded, onToggle, onEdit, onAction }: RowProps) {
   const s = row.schedule;
-  const { who, amountText, amountLabel, amountClass, amountTitle } = rowLabels(row, accountName, categoryName);
+  const { who, amountText, amountLabel, amountClass } = rowLabels(row, accountName, categoryName);
   const pickable = usePickable<HTMLLIElement>({ kind: "schedule_item", schedule_id: s.id }, `Scheduled item · ${who}`);
-  const cadence = [cadenceLabel(s.rrule, s.dtstart), s.next_due ? `next ${formatDate(s.next_due)}` : null].filter(Boolean).join(" · ");
-  const highlight = useLiveHighlight("schedule", s.id, { who, amountLabel, cadence, status: s.status }, pickable.element);
+  const tags = tagNames(s);
+  const cadence = [cadenceLabel(s.rrule, s.dtstart), s.next_due ? `next ${nextDue(s)}` : null].filter(Boolean).join(" · ");
+  const highlight = useLiveHighlight("schedule", s.id, { who, amountLabel, cadence, tags, status: s.status }, pickable.element);
   return (
     <li {...pickable.props} {...highlight?.props} className="py-3 text-sm">
       <div className="flex flex-wrap items-baseline justify-between gap-3">
@@ -931,16 +943,17 @@ function ScheduleItem({ row, accountName, categoryName, cardPayment, expanded, o
           {highlight?.agent && <div><AgentLiveTag /></div>}
         </div>
         <div className="text-right">
-          <Hint focusable text={amountTitle}>
-            <span className={amountClass}>{amountText}</span>
-          </Hint>
+          <span className={amountClass}>{amountText}</span>
           <PreviousValue previous={highlight?.previous("amountLabel")} current={amountLabel} />
         </div>
       </div>
       <p className="mt-1 text-muted-foreground">
         {cadence}
+        {s.timing_window && <span className="block tabular-nums">{timingWindowText(s.timing_window)}</span>}
         <PreviousValue previous={highlight?.previous("cadence")} current={cadence} />
       </p>
+      <TagLabels tags={s.tags ?? []} className="mt-1" />
+      <PreviousValue previous={highlight?.previous("tags")} current={tags} />
       <div className="mt-2 flex flex-wrap items-center gap-2">
         <StatusBadge status={s.status} />
         <PreviousValue previous={highlight?.previous("status")} current={s.status} />
@@ -957,15 +970,16 @@ function ScheduleItem({ row, accountName, categoryName, cardPayment, expanded, o
 
 function ScheduleRow({ row, accountName, categoryName, cardPayment, expanded, onToggle, onEdit, onAction }: RowProps) {
   const s = row.schedule;
-  const { isTransfer, who, amountText, amountLabel, amountClass, amountTitle } = rowLabels(row, accountName, categoryName);
+  const { isTransfer, who, amountText, amountLabel, amountClass } = rowLabels(row, accountName, categoryName);
   const pickable = usePickable<HTMLTableRowElement>({ kind: "schedule_item", schedule_id: s.id }, `Scheduled item · ${who}`);
   const fields = {
     who,
     amountLabel,
     cadence: cadenceLabel(s.rrule, s.dtstart),
-    due: formatDate(s.next_due),
+    due: nextDue(s),
     status: s.status,
     category: isTransfer ? "Transfer" : categoryName(s.category_path),
+    tags: tagNames(s),
   };
   const highlight = useLiveHighlight("schedule", s.id, fields, pickable.element);
   return (
@@ -976,21 +990,30 @@ function ScheduleRow({ row, accountName, categoryName, cardPayment, expanded, on
           <PreviousValue previous={highlight?.previous("who")} current={who} />
           {highlight?.agent && <div><AgentLiveTag /></div>}
         </Td>
-        {/* Cut off when long: the Hint shows it whole; the cell's text is whole for a screen reader. */}
-        <Hint announced text={isTransfer || !s.category_path ? null : categoryName(s.category_path)}>
-          <Td className="truncate text-muted-foreground">
-            {fields.category}
-            <PreviousValue previous={highlight?.previous("category")} current={fields.category} />
-          </Td>
-        </Hint>
+        <Td className="text-muted-foreground">
+          {/* Cut off when long: the Hint shows it whole; its text is whole for a screen reader. */}
+          <Hint announced text={isTransfer || !s.category_path ? null : categoryName(s.category_path)}>
+            <div className="truncate">{fields.category}</div>
+          </Hint>
+          <PreviousValue previous={highlight?.previous("category")} current={fields.category} />
+          <TagLabels tags={s.tags ?? []} className="mt-1" />
+          <PreviousValue previous={highlight?.previous("tags")} current={fields.tags} />
+        </Td>
         <Td>{fields.cadence}<PreviousValue previous={highlight?.previous("cadence")} current={fields.cadence} /></Td>
         <Td className={`${amountClass} text-right`}>
-          <Hint focusable text={amountTitle}>
-            <span>{amountText}</span>
-          </Hint>
+          {amountText}
           <PreviousValue previous={highlight?.previous("amountLabel")} current={amountLabel} />
         </Td>
-        <Td className="whitespace-nowrap">{fields.due}<PreviousValue previous={highlight?.previous("due")} current={fields.due} /></Td>
+        {/* A plain date fits the column; "around" and the window take lines of their own. */}
+        <Td>
+          {s.next_due_estimated
+            ? <EstimatedDate text={formatDate(s.next_due)} />
+            : <span className="whitespace-nowrap">{fields.due}</span>}
+          <PreviousValue previous={highlight?.previous("due")} current={fields.due} />
+          {s.timing_window && (
+            <div className="text-xs text-muted-foreground tabular-nums">{timingWindowText(s.timing_window)}</div>
+          )}
+        </Td>
         <Td>
           <StatusBadge status={s.status} />
           <PreviousValue previous={highlight?.previous("status")} current={fields.status} />

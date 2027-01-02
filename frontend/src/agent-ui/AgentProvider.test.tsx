@@ -174,13 +174,13 @@ describe("picking and sending", () => {
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
-  it("selects with Enter, retains a draft on Esc and outside click, and sends a question", async () => {
+  it("selects with Enter, retains a draft on Esc and while navigating, and sends a question", async () => {
     const { user, send } = demo({ state: "connected" });
     const ask = await screen.findByRole("button", { name: "Ask Agent" });
     await user.click(ask);
     await user.tab();
     await user.keyboard("{Enter}");
-    let composer = await screen.findByRole("dialog", { name: "Ask Agent" });
+    let composer = await screen.findByRole("dialog", { name: "Agent" });
     const text = within(composer).getByRole("textbox", { name: "Your message" });
     expect(text).toHaveFocus();
     await user.type(text, "Where did this go?");
@@ -189,10 +189,10 @@ describe("picking and sending", () => {
     const page = screen.getByRole("button", { name: "Ask about this page" });
     await user.click(page);
     expect(screen.getByRole("textbox")).toHaveValue("Where did this go?");
-    await user.click(screen.getByRole("heading", { name: "Sample ledger" }));
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: "Go to Spending" }));
+    expect(screen.getByRole("textbox")).toHaveValue("Where did this go?");
     await user.click(page);
-    composer = screen.getByRole("dialog", { name: "Ask Agent" });
+    composer = screen.getByRole("dialog", { name: "Agent" });
     const submit = within(composer).getAllByRole("button", { name: /^Ask$/ })
       .find((button) => button.getAttribute("type") === "submit")!;
     await user.click(submit);
@@ -200,8 +200,8 @@ describe("picking and sending", () => {
     expect(send.mock.calls[0][0]).toMatchObject({
       mode: "question",
       text: "Where did this go?",
-      view: { route: "/accounts/checking", filters: { q: "groceries" } },
-      anchors: [{ kind: "page", route: "/accounts/checking", filters: { q: "groceries" } }],
+      view: { route: "/spending", filters: { q: "groceries" } },
+      anchors: [{ kind: "page", route: "/spending", filters: { q: "groceries" } }],
     });
     expect(send.mock.calls[0][0].view.filters).toEqual({ q: "groceries" });
     expect(await screen.findByLabelText("Open thread")).not.toBeEmptyDOMElement();
@@ -216,14 +216,14 @@ describe("picking and sending", () => {
     fireEvent.click(screen.getByRole("button", { name: "Grove Market" }), { shiftKey: true });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     await user.click(screen.getByText("Food", { exact: true }));
-    const composer = await screen.findByRole("dialog", { name: "Have Agent change something" });
+    const composer = await screen.findByRole("dialog", { name: "Agent" });
     expect(within(composer).getByText("Budget line · Food · 2026")).toBeInTheDocument();
     expect(within(composer).getByText("Not connected. This waits in the queue.")).toBeInTheDocument();
     expect(within(composer).getByText(/may change what its access allows/)).toBeInTheDocument();
     await user.type(within(composer).getByRole("textbox"), "Adjust the target.");
-    await user.click(within(screen.getByRole("group", { name: "Request mode" })).getByRole("button", { name: "Ask" }));
+    await user.click(within(screen.getByRole("group", { name: "Message mode" })).getByRole("button", { name: "Ask Agent" }));
     expect(screen.getByText(/asked to answer only and change nothing/)).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Have it change something" }));
+    await user.click(screen.getByRole("button", { name: "Have Agent change something" }));
     expect(screen.getByRole("textbox")).toHaveValue("Adjust the target.");
     await user.click(screen.getByRole("button", { name: "Remove Account · Checking" }));
     await user.click(screen.getByRole("textbox"));
@@ -247,12 +247,12 @@ describe("picking and sending", () => {
 
     await user.keyboard("{Escape}");
     await user.click(page);
-    await user.click(screen.getByRole("button", { name: "Have it change something" }));
+    await user.click(screen.getByRole("button", { name: "Have Agent change something" }));
     await act(async () => finishSend({ id: "earlier-request" }));
 
-    const dialog = screen.getByRole("dialog", { name: "Have Agent change something" });
+    const dialog = screen.getByRole("dialog", { name: "Agent" });
     expect(within(dialog).getByRole("textbox")).toHaveValue("Review these rows.");
-    expect(screen.queryByLabelText("Open thread")).not.toBeInTheDocument();
+    expect(screen.getByLabelText("Open thread")).toBeEmptyDOMElement();
   });
 
   it("tracks the accepted change independently of edits to the pending draft", async () => {
@@ -260,7 +260,7 @@ describe("picking and sending", () => {
     let finishSend!: (result: { id: string }) => void;
     send.mockImplementationOnce(() => new Promise((resolve) => { finishSend = resolve; }));
     await user.click(await screen.findByRole("button", { name: "Ask about this page" }));
-    await user.click(screen.getByRole("button", { name: "Have it change something" }));
+    await user.click(screen.getByRole("button", { name: "Have Agent change something" }));
     const message = screen.getByRole("textbox", { name: "Your message" });
     await user.type(message, "Update the target.");
     await user.keyboard("{Control>}{Enter}{/Control}");
@@ -317,7 +317,7 @@ describe("picking and sending", () => {
     expect(request.anchors[0]).not.toHaveProperty("filters.request_id");
   });
 
-  it("drops the draft when navigating away", async () => {
+  it("keeps the draft when navigating away", async () => {
     const { user } = demo({ state: "connected" });
     const page = await screen.findByRole("button", { name: "Ask about this page" });
     await user.click(page);
@@ -325,7 +325,7 @@ describe("picking and sending", () => {
     await user.keyboard("{Escape}");
     await user.click(screen.getByRole("link", { name: "Go to Spending" }));
     await user.click(page);
-    expect(screen.getByRole("textbox")).toHaveValue("");
+    expect(screen.getByRole("textbox")).toHaveValue("Old draft");
   });
 });
 
@@ -352,7 +352,7 @@ describe("starting questions (#1344 E, decision 331)", () => {
     );
     await user.click(await screen.findByRole("button", { name: "Ask Agent" }));
     await user.click(screen.getByText("Your gain"));
-    const composer = await screen.findByRole("dialog", { name: "Ask Agent" });
+    const composer = await screen.findByRole("dialog", { name: "Agent" });
     const offered = await within(composer).findByRole("list", { name: "Starting questions" });
     expect(within(offered).getAllByRole("button").map((b) => b.textContent)).toEqual([
       "How is this figure worked out?", "Which holdings helped most and which hurt?",
@@ -362,9 +362,9 @@ describe("starting questions (#1344 E, decision 331)", () => {
     expect(text).toHaveValue("How is this figure worked out?");
     expect(text).toHaveFocus();
     // The figure kind has none for a change.
-    await user.click(within(composer).getByRole("button", { name: "Have it change something" }));
+    await user.click(within(composer).getByRole("button", { name: "Have Agent change something" }));
     expect(within(composer).queryByRole("list", { name: "Starting questions" })).not.toBeInTheDocument();
-    await user.click(within(screen.getByRole("group", { name: "Request mode" })).getByRole("button", { name: "Ask" }));
+    await user.click(within(screen.getByRole("group", { name: "Message mode" })).getByRole("button", { name: "Ask Agent" }));
     await user.type(text, " Briefly.");
     await user.keyboard("{Control>}{Enter}{/Control}");
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
@@ -389,29 +389,29 @@ describe("starting questions (#1344 E, decision 331)", () => {
 });
 
 describe("several items in one request (#1341 2c)", () => {
-  it("adds another item from the popover, keeping the mode and the words, and sends them together", async () => {
+  it("adds another item from the panel, keeping the mode and the words, and sends them together", async () => {
     const { user, send } = demo({ state: "connected" });
     await user.click(await screen.findByRole("button", { name: "Have Agent change…" }));
     await user.click(screen.getByText("Grove Market"));
-    let composer = await screen.findByRole("dialog", { name: "Have Agent change something" });
+    let composer = await screen.findByRole("dialog", { name: "Agent" });
     await user.type(within(composer).getByRole("textbox", { name: "Your message" }), "Compare these two.");
-    await user.click(within(composer).getByRole("button", { name: "+ add another item" }));
+    await user.click(within(composer).getByRole("button", { name: "+ Add" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("Click another item to add it to your request.");
+    expect(screen.getByText("Click another item to add it to your request.")).toBeVisible();
     await user.click(screen.getByText("Checking"));
-    composer = await screen.findByRole("dialog", { name: "Have Agent change something" });
-    const picked = within(composer).getByRole("list", { name: "Picked items" });
-    expect(within(picked).getAllByRole("listitem").map((item) => item.textContent))
-      .toEqual(["Transaction · Grove Market", "Account · Checking"]);
+    composer = await screen.findByRole("dialog", { name: "Agent" });
+    const picked = within(composer).getByRole("region", { name: "About" });
+    expect(within(picked).getByRole("button", { name: "Transaction · Grove Market" })).toBeVisible();
+    expect(within(picked).getByRole("button", { name: "Account · Checking" })).toBeVisible();
     expect(within(composer).getByRole("textbox", { name: "Your message" })).toHaveValue("Compare these two.");
     // Two items: the questions for several, in the request's mode (none for a change).
     expect(within(composer).queryByRole("list", { name: "Starting questions" })).not.toBeInTheDocument();
-    await user.click(within(composer).getByRole("button", { name: "Ask" }));
+    await user.click(within(composer).getByRole("button", { name: "Ask Agent" }));
     const offered = await within(composer).findByRole("list", { name: "Starting questions" });
     expect(within(offered).getAllByRole("button").map((b) => b.textContent))
       .toEqual(["Compare these.", "Which did better over the period, and why?"]);
-    await user.click(within(composer).getByRole("button", { name: "Have it change something" }));
-    await user.click(within(composer).getByRole("button", { name: /^Send to Agent/ }));
+    await user.click(within(composer).getByRole("button", { name: "Have Agent change something" }));
+    await user.click(within(composer).getByRole("button", { name: "Send" }));
     await waitFor(() => expect(send).toHaveBeenCalledOnce());
     expect(send.mock.calls[0][0]).toMatchObject({ mode: "change", text: "Compare these two.", anchors: [transaction, checking] });
   });
@@ -420,10 +420,10 @@ describe("several items in one request (#1341 2c)", () => {
     const { user } = demo({ state: "connected" });
     await user.click(await screen.findByRole("button", { name: "Ask Agent" }));
     await user.click(screen.getByText("Food"));
-    await user.click(within(await screen.findByRole("dialog", { name: "Ask Agent" })).getByRole("button", { name: "+ add another item" }));
+    await user.click(within(await screen.findByRole("dialog", { name: "Agent" })).getByRole("button", { name: "+ Add" }));
     await user.keyboard("{Escape}");
-    const composer = await screen.findByRole("dialog", { name: "Ask Agent" });
-    expect(within(within(composer).getByRole("list", { name: "Picked items" })).getAllByRole("listitem")).toHaveLength(1);
+    const composer = await screen.findByRole("dialog", { name: "Agent" });
+    expect(within(within(composer).getByRole("region", { name: "About" })).getAllByRole("button", { name: /^Remove / })).toHaveLength(1);
   });
 });
 

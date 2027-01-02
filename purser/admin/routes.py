@@ -9,6 +9,7 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 from sqlalchemy import func, or_, select, text
 
+import purser
 from purser import appsettings, audit, crypto, network
 from purser.admin import disabling, grants, oauth, password, security, service, setup_code
 from purser.admin.auth import (
@@ -89,6 +90,16 @@ class UserOut(BaseModel):
             created_at=u.created_at,
             disabled_at=u.disabled_at,
         )
+
+
+class SessionOut(BaseModel):
+    user: UserOut
+    token_name: str
+    scopes: list[str]
+    role_access: bool
+    redacted_reads: bool
+    inert: bool
+    purser_version: str
 
 
 class UserCreate(BaseModel):
@@ -206,7 +217,7 @@ class TokenOut(BaseModel):
 
 class TokenCreate(BaseModel):
     name: str
-    # Recommended default for agents: read + write (DESIGN §9, #436).
+    # Read + write unless the caller chooses otherwise (DESIGN §9.1, #436).
     scopes: list[str] = Field(default=[security.SCOPE_READ, security.SCOPE_WRITE])
     expires_at: datetime | None = None
     replaces_token_id: uuid.UUID | None = Field(
@@ -644,7 +655,7 @@ def acknowledge_encryption_key(token: AdminToken, session: DbSession) -> dict[st
 
 @auth_router.get("/me")
 @live(TOKENS, SETTINGS)
-def me(token: CurrentToken, session: DbSession) -> dict[str, object]:
+def me(token: CurrentToken, session: DbSession) -> SessionOut:
     """Who the credential belongs to and what it may do.
 
     `role_access` says whether this credential may use the person's role.
@@ -655,15 +666,15 @@ def me(token: CurrentToken, session: DbSession) -> dict[str, object]:
     browser's sign-in and for an API token, which its `scopes` alone limit."""
     user = session.get(User, token.user_id)
     assert user is not None
-    return {
-        "user": UserOut.from_model(user),
-        "token_name": token.name,
-        "scopes": token.scopes,
-        "role_access": grants.has_role_access(session, token),
-        "redacted_reads": security.withholds_external_ids(token.kind, token.scopes),
-        # A copy started inert (#813, decision 200): the web app's banner.
-        "inert": get_settings().inert,
-    }
+    return SessionOut(
+        user=UserOut.from_model(user),
+        token_name=token.name,
+        scopes=token.scopes,
+        role_access=grants.has_role_access(session, token),
+        redacted_reads=security.withholds_external_ids(token.kind, token.scopes),
+        inert=get_settings().inert,
+        purser_version=purser.__version__,
+    )
 
 
 # --------------------------------------------------------------------------
@@ -671,13 +682,29 @@ def me(token: CurrentToken, session: DbSession) -> dict[str, object]:
 # --------------------------------------------------------------------------
 
 
+def _oidc_resume(request: Request) -> str:
+    # Keep a native client's pending consent request through a retry (#1330).
+    return oauth.CONSENT_PAGE if oauth.pending_request(request) is not None else "/"
+
+
+def _oidc_failure(request: Request, reason: str, error: HTTPException) -> RedirectResponse:
+    # Direct API calls keep their status and JSON. Only fixed reason codes
+    # travel back to the sign-in page, never the provider's text.
+    if "text/html" not in request.headers.get("accept", ""):
+        raise error
+    return RedirectResponse(f"{_oidc_resume(request)}?sso={reason}", status_code=303)
+
+
 @auth_router.get("/oidc/login")
 @not_live("sign-in step, not a read")
-def oidc_login() -> RedirectResponse:
+def oidc_login(request: Request) -> RedirectResponse:
     """Start an SSO sign-in: redirect to the provider with a fresh state,
     nonce and PKCE challenge, kept for the callback in a short-lived cookie."""
     attempt = LoginAttempt.new()
-    url = OidcClient(appsettings.effective()).authorize_url(attempt)
+    try:
+        url = OidcClient(appsettings.effective()).authorize_url(attempt)
+    except HTTPException as exc:
+        return _oidc_failure(request, "provider", exc)
     response = RedirectResponse(url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
     cookie = state_cookie(get_settings().cookie_secure)
     response.set_cookie(
@@ -706,19 +733,26 @@ def oidc_callback(
     if error is not None:
         # The provider refused or the user cancelled. Its error text is not
         # echoed back: it is attacker-controllable in a crafted link.
-        raise HTTPException(
-            status.HTTP_400_BAD_REQUEST, "the identity provider did not complete the sign-in"
+        return _oidc_failure(
+            request,
+            "cancelled",
+            HTTPException(400, "the identity provider did not complete the sign-in"),
         )
     cookie = state_cookie(get_settings().cookie_secure)
     attempt = LoginAttempt.from_cookie(request.cookies.get(cookie.name))
     if not code or not state or attempt is None or not attempt.state_matches(state):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "OIDC state mismatch")
+        return _oidc_failure(request, "expired", HTTPException(400, "OIDC state mismatch"))
     eff = appsettings.effective()
-    claims = OidcClient(eff).exchange_code(code, attempt)
+    try:
+        claims = OidcClient(eff).exchange_code(code, attempt)
+    except HTTPException as exc:
+        return _oidc_failure(request, "provider", exc)
     subject = claims["sub"]  # validated: a non-empty string
     email = claims.get("email")
     if not isinstance(email, str) or not email:
-        raise HTTPException(status.HTTP_502_BAD_GATEWAY, "OIDC id_token missing email claim")
+        return _oidc_failure(
+            request, "provider", HTTPException(502, "OIDC id_token missing email claim")
+        )
     name = claims.get("name")
     try:
         _user, raw = service.login_with_oidc(
@@ -732,16 +766,16 @@ def oidc_callback(
             device_name=_device(request),
         )
     except service.OidcLoginError as exc:
-        if isinstance(exc, service.OidcAccountDisabled):
+        disabled = isinstance(exc, service.OidcAccountDisabled)
+        if disabled:
             ip = request.client.host if request.client else None
             service.record_refused_login(session, email=email, ip=ip, sso_disabled=True)
         session.commit()  # a refused relink leaves its audit row (#429, D2)
-        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+        return _oidc_failure(
+            request, "disabled" if disabled else "account", HTTPException(403, str(exc))
+        )
     session.commit()
-    # A native client's sign-in that chose SSO resumes at its consent line
-    # (#1330): the authorize request is still waiting in this browser.
-    resume = oauth.CONSENT_PAGE if oauth.pending_request(request) is not None else "/"
-    response = RedirectResponse(resume, status_code=status.HTTP_303_SEE_OTHER)
+    response = RedirectResponse(_oidc_resume(request), status_code=status.HTTP_303_SEE_OTHER)
     _set_session_cookie(response, raw)
     response.delete_cookie(
         cookie.name, path=cookie.path, secure=cookie.secure, httponly=True, samesite="lax"

@@ -12,24 +12,24 @@ const selectClass = "mt-1 block h-9 w-full rounded-md border border-border bg-ca
 
 type Certainty = components["schemas"]["CertaintyOut"];
 type Evidence = components["schemas"]["AmountEvidence"];
-const labels: Record<Certainty["status"], string> = {
-  estimated: "Estimate", confirmed: "Confirmed upcoming", pending_review: "Match awaiting review",
-  matched: "Matched actual", matched_pending: "Matched pending bank entry",
+const matchLabels: Partial<Record<Certainty["status"], string>> = {
+  pending_review: "Match awaiting review", matched: "Matched actual", matched_pending: "Matched pending bank entry",
 };
 
+/** An occurrence's match with the bank, or the note someone left on its
+ * amount or date. Whether the amount is an estimate shows on the amount
+ * itself (decision 504). */
 export function OccurrenceCertainty({ value }: { value?: Certainty | null }) {
   const timeZone = useClock().data?.timezone;
   if (!value) return null;
+  const match = matchLabels[value.status];
+  if (!match && !value.amount.note && !value.date.note) return null;
   return <details className="text-xs">
     <summary className="cursor-pointer">
-      <Badge variant={value.status === "estimated" ? "amber" : value.status === "matched" ? "green" : undefined}>
-        {labels[value.status]}
-      </Badge>
-      {value.amount_estimated && " · amount estimated"}
-      {value.date_estimated && " · date estimated"}
+      {match ? <Badge variant={value.status === "matched" ? "green" : undefined}>{match}</Badge> : "Evidence"}
     </summary>
     <div className="mt-1 space-y-1 text-muted-foreground">
-      <p>Amount: {value.amount.state} · {value.amount.source} · as of {value.amount.as_of ? formatDate(value.amount.as_of) : "not recorded"}. {value.amount.note}{value.amount.evidence_value && ` Evidence was recorded against ${formatMoney(value.amount.evidence_value)}; the current value is estimated.`}</p>
+      <p>Amount: {value.amount.state} · {value.amount.source} · as of {value.amount.as_of ? formatDate(value.amount.as_of) : "not recorded"}. {value.amount.note}{value.amount.evidence_value && ` Evidence was recorded against ${formatMoney(value.amount.evidence_value)}, not the current amount.`}</p>
       <p>Date: {value.date.state} · {value.date.source} · as of {value.date.as_of ? formatDate(value.date.as_of) : "not recorded"}. {value.date.note}</p>
       {value.original && <p>
         {value.original.backfilled ? "First retained snapshot" : "Original estimate"}: {formatMoney(value.original.amount)} on {formatDate(value.original.date)}
@@ -46,8 +46,7 @@ export function OccurrenceCertainty({ value }: { value?: Certainty | null }) {
 
 /** The evidence form for one occurrence's amount or date certainty. Bills &
  * income opens it from an occurrence's ⋯ menu, under the row (#1498), with
- * `onCancel` and `firstRef`; the forecast's details list keeps it behind its
- * "Update evidence" disclosure (`OccurrenceEvidence`). */
+ * `onCancel` and `firstRef`. */
 export function EvidenceForm({ transactionId, slot, onSaved, onCancel, firstRef }: {
   transactionId?: string;
   slot?: components["schemas"]["SlotOut"];
@@ -81,7 +80,7 @@ export function EvidenceForm({ transactionId, slot, onSaved, onCancel, firstRef 
       <option value="amount">Amount</option><option value="date">Date</option>
     </select></Label>
     <Label>Certainty<select className={selectClass} aria-label="Evidence certainty" value={state} onChange={e => setState(e.target.value as Evidence["state"])}>
-      <option value="estimated">Estimated</option><option value="confirmed">Confirmed by evidence</option>
+      <option value="estimated">As the schedule says</option><option value="confirmed">Known</option>
     </select></Label>
     <Label>Source<select className={selectClass} aria-label="Evidence source" value={source} onChange={e => setSource(e.target.value as Evidence["source"])}>
       {["history", "statement", "payroll", "invoice", "approval", "user", "agent", "other"].map(s => <option key={s} value={s}>{s}</option>)}
@@ -97,18 +96,4 @@ export function EvidenceForm({ transactionId, slot, onSaved, onCancel, firstRef 
     {save.error && <ErrorText>{save.error.message}</ErrorText>}
     {save.isSuccess && <p role="status">Evidence saved.</p>}
   </div>;
-}
-
-/** The evidence form behind an "Update evidence" disclosure (the forecast's
- * upcoming details on an account page). */
-export function OccurrenceEvidence({ transactionId, slot, onSaved }: {
-  transactionId?: string;
-  slot?: components["schemas"]["SlotOut"];
-  onSaved: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  return <details className="mt-1 text-xs" onToggle={e => setOpen(e.currentTarget.open)}>
-    <summary className="cursor-pointer underline">Update evidence</summary>
-    {open && <EvidenceForm transactionId={transactionId} slot={slot} onSaved={onSaved} />}
-  </details>;
 }

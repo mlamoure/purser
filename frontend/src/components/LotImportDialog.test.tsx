@@ -87,7 +87,8 @@ describe("Import lots (#625, #1324 E2)", () => {
     expect(within(dialog).getByRole("status")).toHaveTextContent("Lots as of Nov 17, 2026");
     expect(within(dialog).getByText("SYNTH: shares set to 17.5")).toBeVisible();
     const row = within(table).getByRole("row", { name: /SYNTH/ });
-    expect(within(row).getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["SYNTH", "2", "1", "1", "3", "0"]);
+    expect(within(row).getByRole("rowheader", { name: "SYNTH" })).toBeInTheDocument();
+    expect(within(row).getAllByRole("cell").map((cell) => cell.textContent)).toEqual(["2", "1", "1", "3", "0"]);
     expect(bodies()).toEqual([{
       content: KNOWN, basis_policy: "keep", dry_run: true, skip_conflicts: false,
     }]);
@@ -214,6 +215,27 @@ describe("Import lots (#625, #1324 E2)", () => {
     expect(bodies().at(-1)).toMatchObject({ symbol: "FUNDX" });
   });
 
+  it("offers that symbol when a one-holding file also needs its columns mapped", async () => {
+    mockApi({
+      "POST /accounts/{account_id}/lot-imports": (init) => (init.body as { column_map?: unknown }).column_map
+        ? ok(capture())
+        : fail(422, {
+          code: "columns_not_found", missing: ["symbol", "acquired_on", "quantity"],
+          columns: ["Bought", "Held", "Total Cost"], detected: { cost_basis: "Total Cost" },
+        }),
+    });
+    const { user } = renderWithProviders(<LotImportDialog accountId="a-1" symbol="FUNDX" onClose={vi.fn()} />);
+    await pick(user, "Bought,Held,Total Cost\n2025-01-02,10,100.00\n");
+    expect(await screen.findByLabelText("One symbol")).toHaveValue("FUNDX");
+    await user.selectOptions(screen.getByLabelText("Acquired"), "Bought");
+    await user.selectOptions(screen.getByLabelText("Shares"), "Held");
+    await user.click(screen.getByRole("button", { name: "Preview" }));
+    await screen.findByRole("table", { name: "Preview" });
+    expect(bodies().at(-1)).toMatchObject({
+      symbol: "FUNDX", column_map: { acquired_on: "Bought", quantity: "Held" },
+    });
+  });
+
   it("names the row and column of a cell it could not read, and offers no import", async () => {
     mockApi({
       "POST /accounts/{account_id}/lot-imports": fail(422, {
@@ -230,22 +252,35 @@ describe("Import lots (#625, #1324 E2)", () => {
   });
 
   it("shows what it refuses, and imports the rest on request", async () => {
-    const refused = plan("FUNDX", {
-      conflicts: [{ kind: "basis_differs", row: 0, lot_id: "l-9", quantity: null, message: "the lot of 2025-01-02 has another cost" }],
+    const fundX = plan("FUNDX", {
+      conflicts: [
+        { kind: "basis_differs", row: 0, lot_id: "l-9", quantity: null, message: "the lot of 2025-01-02 has another cost" },
+        { kind: "ambiguous_identity", row: 1, lot_id: null, quantity: null, message: null },
+      ],
+    });
+    const fundY = plan("FUNDY", {
+      conflicts: [
+        { kind: "insufficient_unallocated", row: 0, lot_id: null, quantity: null, message: "more shares than the feed holds" },
+      ],
     });
     mockApi({
       "POST /accounts/{account_id}/lot-imports": (init) => (init.body as { dry_run: boolean }).dry_run
-        ? ok(capture({ conflicts: 1, symbols: [...capture().symbols, refused] }))
-        : ok(capture({ dry_run: false, applied: true, capture_id: "c-1", created_lots: ["l-2"], skipped_symbols: ["FUNDX"] })),
+        ? ok(capture({ conflicts: 3, symbols: [...capture().symbols, fundX, fundY] }))
+        : ok(capture({ dry_run: false, applied: true, capture_id: "c-1", created_lots: ["l-2"], skipped_symbols: ["FUNDX", "FUNDY"] })),
     });
     const { user } = open();
     await pick(user, KNOWN);
     const table = await screen.findByRole("table", { name: "Preview" });
-    expect(within(table).getByRole("row", { name: /FUNDX/ })).toHaveTextContent(/FUNDX0000\s*1$/);
-    expect(screen.getByRole("list", { name: "Refused" })).toHaveTextContent("FUNDX: the lot of 2025-01-02 has another cost");
+    const fundXHeader = within(table).getByRole("rowheader", { name: "FUNDX" });
+    expect(fundXHeader.closest("tr")).toHaveTextContent(/FUNDX0000\s*2$/);
+    expect(fundXHeader).toHaveAccessibleDescription("the lot of 2025-01-02 has another cost ambiguous_identity");
+    expect(fundXHeader.closest("tr")?.nextElementSibling).toHaveTextContent("the lot of 2025-01-02 has another cost");
+    expect(within(table).getByRole("rowheader", { name: "FUNDY" }))
+      .toHaveAccessibleDescription("more shares than the feed holds");
+    expect(within(table).getByRole("rowheader", { name: "SYNTH" })).not.toHaveAccessibleDescription();
     expect(screen.queryByRole("button", { name: "Import" })).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Import the rest" }));
-    expect(await screen.findByRole("status")).toHaveTextContent("Imported: 1 new lot and 1 closed lot, as of Nov 17, 2026. Skipped FUNDX.");
+    expect(await screen.findByRole("status")).toHaveTextContent("Imported: 1 new lot and 1 closed lot, as of Nov 17, 2026. Skipped FUNDX, FUNDY.");
     expect(bodies().at(-1)).toMatchObject({ dry_run: false, expect_hash: "h1", skip_conflicts: true });
   });
 

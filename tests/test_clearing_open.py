@@ -423,7 +423,7 @@ def _forgotten(world: World, count: int) -> list[uuid.UUID]:
 
 
 def test_the_recheck_puts_back_a_reversal_that_heads_its_chain(world: World) -> None:
-    """Deleting an account can leave one with no replacement."""
+    """Deleting an account could leave one with no replacement (#1635)."""
     reversal = world.row([(world.a, 25)], fetch=False, origin="system", is_reversal=True)
     world.sql("DELETE FROM clearing_open")
     world.session.commit()

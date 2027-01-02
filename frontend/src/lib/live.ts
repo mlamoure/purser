@@ -46,6 +46,8 @@ type Entry = {
 };
 
 const ASK_TIMEOUT_MS = 15_000;
+const QUIET_MS = 30_000;
+const REPLY_TIMEOUT_MS = 10_000;
 const BATCH_QUIET_MS = 40;
 const BATCH_MAX_MS = 250;
 const SWEEP_MS = 5_000;
@@ -114,6 +116,7 @@ export class LiveBridge {
   private batchStarted = 0;
   private sweepTimer: ReturnType<typeof setInterval> | undefined;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private watchdog: ReturnType<typeof setTimeout> | undefined;
   private retryMs = 1_000;
   private stopped = true;
   private evicted = false;
@@ -143,6 +146,7 @@ export class LiveBridge {
     this.stopped = true;
     document.removeEventListener("visibilitychange", this.seen);
     window.removeEventListener("focus", this.seen);
+    clearTimeout(this.watchdog);
     clearTimeout(this.retryTimer);
     clearTimeout(this.batchTimer);
     clearInterval(this.sweepTimer);
@@ -194,11 +198,9 @@ export class LiveBridge {
       return;
     }
     this.socket = socket;
-    socket.onmessage = ({ data }) => {
-      if (this.socket === socket) this.receive(data);
-    };
-    socket.onclose = (event?: { code?: number }) => {
+    const disconnected = (event?: { code?: number }) => {
       if (this.socket !== socket) return;
+      clearTimeout(this.watchdog);
       this.socket = undefined;
       this.setConnected(false);
       clearInterval(this.sweepTimer);
@@ -215,6 +217,26 @@ export class LiveBridge {
         return;
       }
       this.retry();
+    };
+    socket.onclose = disconnected;
+    // A broken path can swallow the close handshake too. Start retrying
+    // immediately and ignore any late events from the old socket.
+    const expire = () => {
+      disconnected();
+      socket.close();
+    };
+    this.watchdog = setTimeout(expire, REPLY_TIMEOUT_MS);
+    socket.onmessage = ({ data }) => {
+      if (this.socket !== socket) return;
+      this.receive(data);
+      if (!this.connected || this.socket !== socket) return;
+      clearTimeout(this.watchdog);
+      this.watchdog = setTimeout(() => {
+        // Browsers hide protocol pings. An unknown path gets a not_found
+        // reply without running a read or holding a subscription.
+        this.send({ type: "subscribe", id: "probe", path: "/_live_probe", query: {} });
+        this.watchdog = setTimeout(expire, REPLY_TIMEOUT_MS);
+      }, QUIET_MS);
     };
   }
 
@@ -419,6 +441,10 @@ export class LiveBridge {
     return Promise.resolve(result).finally(settle);
   }
 
+  isQueryRead() {
+    return this.current !== null || this.collecting.size > 0;
+  }
+
   /** The fetch layer: answer a GET from its subscription, or null for HTTP. */
   read(url: URL): Promise<Response | null> | null {
     if (!this.connected || url.origin !== window.location.origin) return null;
@@ -514,11 +540,13 @@ export function livePersister<T>(
 export function liveFetch(network: typeof fetch): typeof fetch {
   return (input, init) => {
     const request = input instanceof Request ? input : new Request(input, init);
-    if (request.method === "GET") {
+    if (request.method === "GET" && liveBridge.isQueryRead()) {
+      const http = () => network(input, {
+        ...init,
+        signal: AbortSignal.any([init?.signal ?? request.signal, AbortSignal.timeout(ASK_TIMEOUT_MS)]),
+      });
       const answered = liveBridge.read(new URL(request.url));
-      if (answered) {
-        return answered.then((response) => response ?? network(input, init));
-      }
+      return answered ? answered.then((response) => response ?? http()) : http();
     }
     return network(input, init);
   };

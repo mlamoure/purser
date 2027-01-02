@@ -386,59 +386,64 @@ async def budget_status(
     end: str | None = None,
     category: str | None = None,
 ) -> Annotated[CallToolResult, BudgetStatusResult]:
-    """Budget against actual, computed server-side: never add rows yourself.
-    budget is an id or exact name (list_budgets); omitted, the active
-    budget. period: 'YYYY-MM' (default this month) or 'YYYY'; or start and
-    end (YYYY-MM-DD) for any range, every target prorated by days
-    (prorated: true), no pacing. A month before the budget's starts_on has
-    no lines. category keeps one subtree; a line above it that covers it is
+    """Budget against actual, computed server-side: never add rows yourself. budget
+    is an id or exact name (list_budgets); omitted, the active budget. period is
+    'YYYY-MM' (default this month) or 'YYYY'; or start and end (YYYY-MM-DD) for
+    any range. category keeps one subtree.
+
+    Amounts are positive: spending for expense lines, money received for income
+    lines (kind 'income'). In a month view, lines are the monthly lines and
+    totals count them only; yearly_lines (yearly_totals) are judged on the year
+    to date, against the whole year's target.
+
+    Each row has budget, actual, left and state. left is budget less actual less
+    scheduled_remaining, what schedules still expect this period. state is over
+    (actual above budget), projected_over (actual plus scheduled_remaining above
+    it) or on_track; for income, above_plan (never an overage) or on_track. A
+    line with parent is a sub-allocation already inside its parent. unbudgeted
+    is spending no line counts. A month before the budget's starts_on has no
+    lines.
+
+    Rows come over first, then projected_over, then the largest; truncated is
+    true when some were left out (counts has them all): status_uri, through
+    read_series, is the complete table.
+
+    Details:
+
+    With start and end every target is prorated by days (prorated: true), with
+    no pacing. With category, a line above the subtree that covers it is
     covering_line (its activity inside the subtree against the whole line's
     budget: not a target for the subtree; never unbudgeted).
 
-    Amounts are positive: spending for expense lines (kind omitted), money
-    received for income lines (kind 'income'); refunds reduce their
-    category, transfers never count. Month view: monthly lines (lines) are
-    judged on the month, and totals count them only; yearly lines
-    (yearly_lines, totalled in yearly_totals) on the year to date: the
-    whole year's target against the actual from January 1. Year view: every
-    line over the year. A line counts actuals only on days it has a target:
-    when that is less than the view, covered_from/covered_to name the span
-    ("since November"; budget.starts_on instead when the budget started
-    inside the view and the line covers all of it since) and the rest is
-    unbudgeted. A line with parent is a
-    sub-allocation (same period), already inside its parent; a line whose
-    period differs from its nearest budgeted ancestor's is carved out
-    (carved_from) and counts beside it. Totals count top-most lines only,
-    as sums of the rounded rows.
+    Refunds reduce their category, transfers never count. Year view: every line
+    over the year. A line counts actuals only on days it has a target: when that
+    is less than the view, covered_from/covered_to name the span ("since
+    November"; budget.starts_on instead when the budget started inside the view
+    and the line covers all of it since) and the rest is unbudgeted. A line with
+    parent has its parent's period; a line whose period differs from its nearest
+    budgeted ancestor's is carved out (carved_from) and counts beside it. Totals
+    count top-most lines only, as sums of the rounded rows.
 
-    Each row: category, name (what to call the line, present when the
-    category's last part does not say it: two lines called Insurance carry
-    their parents' names), budget, actual, left (budget less actual less
-    scheduled_remaining, what schedules still expect this period; absent
-    means none), state. Expense: over (actual above budget), projected_over
-    (actual plus scheduled_remaining above it) or on_track. Income:
-    above_plan (more received than planned; never an overage) or on_track,
-    as it stays while nothing has arrived until the period ends. Over and
-    projected_over rows add, as far as the response allows: vs_expected
-    (actual less an even pace's share of the budget by today; positive is
-    ahead of pace: spent more, or for income received more; it never
-    changes state), per_day (left per remaining day, month view),
-    ytd_variance (year-to-date budget less actual), ytd_covered_from,
-    carved_out and everything_else (a parent's budget and actual less its
-    sub-allocations'; informational, no state). totals.expense adds
-    scheduled_remaining, per_day and actual_with_unbudgeted when they apply;
-    unbudgeted is expense activity no line counts (total, largest
-    categories, category_count). warnings (up to 3 over_allocated parents,
-    warning_count all) appear only when there are any.
+    Each row: category, name (what to call the line, present when the category's
+    last part does not say it: two lines called Insurance carry their parents'
+    names), budget, actual, left, state; an absent scheduled_remaining means
+    none. Income stays on_track while nothing has arrived until the period ends.
+    Over and projected_over rows add, as far as the response allows: vs_expected
+    (actual less an even pace's share of the budget by today; positive is ahead
+    of pace: spent more, or for income received more; it never changes state),
+    per_day (left per remaining day, month view), ytd_variance (year-to-date
+    budget less actual), ytd_covered_from, carved_out and everything_else (a
+    parent's budget and actual less its sub-allocations'; informational, no
+    state). totals.expense adds scheduled_remaining, per_day and
+    actual_with_unbudgeted when they apply; unbudgeted is expense activity no
+    line counts (total, largest categories, category_count). warnings (up to 3
+    over_allocated parents, warning_count all) appear only when there are any.
 
-    Rows: over first, then projected_over, then the largest, as many as
-    fit (about twenty lines); truncated is true when rows were left out
-    (counts has them all).
-    status_uri is the complete table, every field of every row; history_uri
-    the last 12 months, whose monthly targets prorate yearly lines by days
-    (so they differ from totals and from list_budgets' monthly_equivalent):
-    resources/read or read_series(uri). Renders as the budget widget in MCP
-    Apps hosts."""
+    About twenty rows fit. status_uri has every field of every row; history_uri
+    the last 12 months, whose monthly targets prorate yearly lines by days (so
+    they differ from totals and from list_budgets' monthly_equivalent):
+    resources/read or read_series(uri). Renders as the budget widget in MCP Apps
+    hosts."""
 
     def op(session: Session) -> CallToolResult:
         from purser import budgets, charts
@@ -643,34 +648,40 @@ def _compact_suggestion(row: dict[str, Any]) -> dict[str, Any]:
     emits=Emits(amount=("rows[].scheduled_monthly", "rows[].suggested.amount")),
 )
 async def suggest_budget(lookback_months: int = 12, category: str | None = None) -> dict[str, Any]:
-    """The facts from history for proposing a budget, one row per category:
-    Purser computes, you interpret. lookback_months is 3 to 36 (default 12)
-    complete calendar months (the current month is excluded, and the window
-    starts with the first month that begins on or after the ledger's first
-    activity: months is how many were read, and note says so plainly when
-    none is complete yet); category keeps one subtree.
+    """The facts from history for proposing a budget, one row per category: Purser
+    computes, you interpret, and save_budget saves a proposal. lookback_months
+    is 3 to 36 (default 12) complete calendar months; category keeps one
+    subtree. months is how many were read.
 
-    A row covers its category's whole subtree (rollup: true means its
-    children are rows too, so never add a parent to its children). Amounts
-    are positive: spending for expense rows, money received for income rows
-    (kind 'income'). months_active counts months with activity; median is
-    over every month of the window, a month without activity counting as
-    zero; scheduled_monthly is what active schedules in the subtree cost a
-    month (as list_recurring counts them; absent means none). suggested
-    {period, amount, basis} is Purser's rule: a category active in more
-    than half of the months is monthly at its median month (one large
-    purchase does not skew it), any other yearly at the last twelve
-    complete months' total (annualized from fewer months of history: basis
-    annualized_from_N_months); never below the scheduled monthly figure,
-    and never 0 for a category with activity. You may propose other amounts
-    from the facts.
+    Amounts are positive: spending for expense rows, money received for income
+    rows (kind 'income'). A row covers its category's whole subtree: rollup:
+    true means its children are rows too, so never add a parent to its children.
+    suggested {period, amount, basis} is Purser's rule for the row; you may
+    propose other amounts from the facts. median counts a month without activity
+    as zero. scheduled_monthly is what active schedules in the subtree cost a
+    month (absent means none).
 
-    rows lists spending before income, each largest first, as many as fit;
-    a rollup whose figures equal one child's is not listed (the child
-    stands for it). omitted is how many categories were left out for space
-    (count has them all): tell the user. table_uri is the complete table
-    with total, mean, low, high and trailing figures (resources/read or
-    read_series). Save a proposal with save_budget."""
+    omitted is how many categories were left out for space (count has them all):
+    tell the user. table_uri, through read_series, is the complete table.
+
+    Details:
+
+    The current month is excluded, and the window starts with the first month
+    that begins on or after the ledger's first activity; note says so plainly
+    when none is complete yet.
+
+    months_active counts months with activity; median is over every month of the
+    window; scheduled_monthly counts schedules as list_recurring does. Purser's
+    rule for suggested: a category active in more than half of the months is
+    monthly at its median month (one large purchase does not skew it), any other
+    yearly at the last twelve complete months' total (annualized from fewer
+    months of history: basis annualized_from_N_months); never below the
+    scheduled monthly figure, and never 0 for a category with activity.
+
+    rows lists spending before income, each largest first, as many as fit; a
+    rollup whose figures equal one child's is not listed (the child stands for
+    it). table_uri is the complete table with total, mean, low, high and
+    trailing figures (resources/read or read_series)."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import budgets
@@ -871,60 +882,67 @@ async def save_budget(
     activate: bool = False,
     archive: bool | None = None,
 ) -> dict[str, Any]:
-    """Create or edit a budget: targets on existing categories, measured
-    against the ledger (it never moves money or creates categories).
+    """Create or edit a budget: targets on existing categories, measured against
+    the ledger (it never moves money or creates categories).
 
-    Create (budget omitted): name is required (an existing name is refused:
-    pass budget='<name>' to edit that one; an archived budget's name may be
-    reused). starts_on is YYYY-MM-01, default this month, and NEVER CHANGES
-    later: monthly lines have no target before it, so budget_status for an
-    earlier month reports nothing. To see how earlier months would have
-    gone, pass an earlier starts_on now. copy_from (an id, exact name or
-    'active') starts it as a copy of that budget's lines, starting when the
-    source does unless starts_on is given, so the two compare month for
-    month. A NEW BUDGET IS A SCENARIO until activated: pass activate=true
-    only when the user asked for it to be the budget they track. Edit
-    (budget is an id, exact name or 'active'): name renames, notes replaces
-    the notes ('' clears them), activate=true makes it the active budget
-    (the previous one stays a scenario; activate=false never deactivates),
-    archive=true archives it (never active; archiving the active budget
-    leaves none active), archive=false restores it, refused while another
-    budget has its name: pass a new name with it. No delete tool.
+    Create: leave budget out and give name. starts_on (YYYY-MM-01, default this
+    month) NEVER CHANGES later. A NEW BUDGET IS A SCENARIO until activated: pass
+    activate=true only when the user asked for it to be the budget they track.
+    Edit: budget is an id, exact name or 'active'.
 
     lines is a batch of {category, period, amount, month_amounts,
-    effective_from, remove}; only the listed lines change. category is a
-    category path or id at any level (a parent's line covers its subtree; a
-    child's line of the same period is a sub-allocation of it, one of
-    another period is carved out of it and judged on its own). amount is
-    the target per period, a positive decimal string: spending for an
-    expense category, money received for an income category. period is
-    monthly or yearly (default the line's current period, monthly for a new
-    one); a yearly line is judged on the calendar year, year to date.
-    month_amounts (monthly only) is twelve seasonal amounts, January first,
-    null meaning amount; left out, an edit keeps them; null clears them.
+    effective_from, remove}; only the listed lines change. category is an
+    existing path or id, period monthly or yearly, and amount the target per
+    period, a positive decimal string for spending and for income. An edit
+    applies FROM THE CURRENT MONTH (a yearly line from January 1 of this year),
+    so past months keep their targets; effective_from (the first of a month)
+    dates it otherwise. remove=true ends a line; on a yearly line THIS YEAR'S
+    target goes too, so to keep it pass effective_from=<next year>-01-01.
 
-    When an undated line takes effect: lines given WHEN CREATING take
-    effect from starts_on (a yearly line from January 1 of that year); a
-    LATER EDIT applies FROM THE CURRENT MONTH (a yearly line from January 1
-    of this year), so past months keep their targets; a line that has not
-    started yet is edited where it starts. Pass effective_from (the first of
-    a month, never before starts_on's month; January 1 for a yearly line,
-    never before starts_on's year) to date it otherwise, earlier only to
-    restate history on purpose. A change between monthly and yearly takes
-    effect on a January 1 only. remove=true ends the line from
-    effective_from; undated, a yearly line ends from January 1 of this
-    year, so THIS YEAR'S target goes too (removing it at or before its
-    first version erases it): to keep this year's target and stop after it,
-    pass effective_from=<next year>-01-01. The call is atomic: one invalid
-    line refuses all of it and names the line.
+    One invalid line refuses the whole call and names the line. Confirm to the
+    user from changes in the answer. There is no delete tool: archive=true.
 
-    Returns the budget's summary (monthly_equivalent of its current
-    top-most lines), state (active, scenario or archived), lines_changed,
-    changes (per line: category, period, the amount now set, effective_from
-    and action: added, changed, ended or removed; changes_omitted counts
-    any left out: confirm them to the user from this), upcoming (lines that
-    start later) and warnings (up to 3 over_allocated sub-allocations, saved
-    anyway; warning_count has them all)."""
+    Details:
+
+    Create (budget omitted): name is required (an existing name is refused: pass
+    budget='<name>' to edit that one; an archived budget's name may be reused).
+    starts_on cannot change later: monthly lines have no target before it, so
+    budget_status for an earlier month reports nothing. To see how earlier
+    months would have gone, pass an earlier starts_on now. copy_from (an id,
+    exact name or 'active') starts it as a copy of that budget's lines, starting
+    when the source does unless starts_on is given, so the two compare month for
+    month. When editing, name renames, notes replaces the notes ('' clears
+    them), activate=true makes it the active budget (the previous one stays a
+    scenario; activate=false never deactivates), archive=true archives it (never
+    active; archiving the active budget leaves none active), archive=false
+    restores it, refused while another budget has its name: pass a new name with
+    it.
+
+    category can be at any level (a parent's line covers its subtree; a child's
+    line of the same period is a sub-allocation of it, one of another period is
+    carved out of it and judged on its own). amount is spending for an expense
+    category, money received for an income category. period defaults to the
+    line's current period, monthly for a new one; a yearly line is judged on the
+    calendar year, year to date. month_amounts (monthly only) is twelve seasonal
+    amounts, January first, null meaning amount; left out, an edit keeps them;
+    null clears them.
+
+    When an undated line takes effect: lines given WHEN CREATING take effect
+    from starts_on (a yearly line from January 1 of that year); a line that has
+    not started yet is edited where it starts. Pass effective_from (the first of
+    a month, never before starts_on's month; January 1 for a yearly line, never
+    before starts_on's year) to date it otherwise, earlier only to restate
+    history on purpose. A change between monthly and yearly takes effect on a
+    January 1 only. remove=true ends the line from effective_from; undated, a
+    yearly line ends from January 1 of this year (removing it at or before its
+    first version erases it).
+
+    Returns the budget's summary (monthly_equivalent of its current top-most
+    lines), state (active, scenario or archived), lines_changed, changes (per
+    line: category, period, the amount now set, effective_from and action:
+    added, changed, ended or removed; changes_omitted counts any left out),
+    upcoming (lines that start later) and warnings (up to 3 over_allocated
+    sub-allocations, saved anyway; warning_count has them all)."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import budgets

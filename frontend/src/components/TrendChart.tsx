@@ -12,7 +12,6 @@ import {
   nearestIndex,
   scheduledStep,
   snapIndex,
-  stepBandPath,
   stepPath,
   type ChartPoint,
 } from "../lib/balanceChart";
@@ -26,12 +25,18 @@ const PAD = { t: 20, r: 12, b: 26, l: 12 };
 /** Below this width the range switch always sits on a row of its own. */
 const NARROW = 520;
 
-/** The row of scheduled days under the date axis (#1442): its height, the
- * width of each day's target (the pointer snaps within half of it,
- * SNAP_PX) and how far below the plot's baseline it starts. */
-const ROW_H = 18;
+/** The row of scheduled days directly under the plot, above the dates
+ * (#1442, #1902): its height, the width of each day's target (the pointer
+ * snaps within half of it, SNAP_PX) and the tick drawn in its middle, the
+ * size Purser for Mac draws. */
+const ROW_H = 16;
 const ROW_TARGET = 24;
-const ROW_TOP = 24;
+const ROW_TICK = { width: 4, height: 10 };
+
+/** How far the pointer moves with the button down before it drags, and the
+ * least width of the chosen days' band (#1902). */
+const DRAG_PX = 4;
+const CHOSEN_MIN = 6;
 
 /** About how wide one character of the axis' 10 px labels is, for telling
  * whether two labels would touch. */
@@ -55,8 +60,9 @@ export type TrendMark = { index: number; label: string; direct?: boolean; above?
  * chart of what is owed, below the line is good news (#1144). */
 export type TrendReference = { id: string; value: string; label: string; valueLabel?: string; shade?: boolean };
 
-/** A point's range, pessimistic to optimistic (a forecast's estimate band). */
-export type TrendBand = { low: string; high: string };
+/** The days a chart's page is filtered to, first and last (#1902); an empty
+ * end is open. */
+export type ChartDays = { start: string; end: string };
 
 /** A line with its own dates, plotted on the same axes as the main series. */
 export type TrendLine = {
@@ -90,15 +96,15 @@ function axisDate(iso: string, spanDays: number): string {
 /** The balance chart's drawing, reusable (#594, #818): one line over a soft
  * gradient fill in the primary token, gridlines at the window's high and low
  * (and, with `valueSteps`, fainter ones at round values between them), zero
- * when the series crosses it, optional reference lines, marks and an
- * estimate band, today's dot, month ticks on the date axis, a row of marks
- * under it for the scheduled days, and a crosshair that follows the pointer
+ * when the series crosses it, optional reference lines and marks,
+ * today's dot, month ticks on the date axis, a tick directly
+ * under the plot for each scheduled day, and a crosshair that follows the pointer
  * or the arrow keys. From `dashFrom` on the line is dashed steps with no fill
  * (#1143): not happened yet, and a balance moves only on the day something
  * lands.
  *
  * The draw-in (#594, #1152) is one left-to-right reveal at one pace: the
- * line, its fill, the dashed part, the band, the shortfall shade, the Today
+ * line, its fill, the dashed part, the shortfall shade, the Today
  * divider and a mark's words all sit behind one clip that widens across the
  * plot, so the line runs through Today without a gap or a wait and nothing
  * shows right of the reveal's edge. The dots and rings pop when it ends;
@@ -126,7 +132,13 @@ function axisDate(iso: string, spanDays: number): string {
  *
  * Values stay decimal strings end to end; only pixel positions become numbers
  * (lib/balanceChart.ts). Clicking a day, or Enter on it, hands its date to
- * `onPick`. */
+ * `onPick`.
+ *
+ * With `onChoose` the chart chooses the days its page is filtered to (#1902)
+ * and draws `chosen`, the page's own filter, as a band: a click chooses one
+ * day, a drag or Shift with the arrow keys a range, applied when the button
+ * or Shift is released. A click on the only chosen day clears it, as does Esc
+ * once no day is kept. A finger's drag scrolls, so a tap chooses one day. */
 export function TrendChart<R extends string = string>({
   points,
   currency,
@@ -140,7 +152,6 @@ export function TrendChart<R extends string = string>({
   references = NO_REFERENCES,
   scheduled,
   dayWords,
-  band = null,
   additionalLines = NO_LINES,
   additionalDrawKey,
   lineColor = "var(--color-primary)",
@@ -155,6 +166,8 @@ export function TrendChart<R extends string = string>({
   dayCard,
   range,
   onPick,
+  chosen = null,
+  onChoose,
   height: fixedHeight,
   valueSteps = false,
   formatValue,
@@ -179,8 +192,8 @@ export function TrendChart<R extends string = string>({
   references?: TrendReference[];
   /** Indexes of the scheduled days (a forecast's days with scheduled
    * transactions, #1442). Given, even empty, the chart marks scheduled days
-   * once, under the plot and never on the line (decision 425): a row under
-   * the date axis with a target at least 24 px wide per day, the pointer
+   * once, under the plot and never on the line (decision 425): a tick
+   * directly under it with a target at least 24 px wide per day, the pointer
    * snapping to a day within 12 px, `[` and `]` jumping to the previous or
    * next one, and a click (or Enter) on a day with a card pinning it until
    * Esc or a click elsewhere (never a tap: the card already stays after a
@@ -189,12 +202,6 @@ export function TrendChart<R extends string = string>({
   /** The active day's card as words for a screen reader, spoken by the
    * live row (the card itself is visual only). */
   dayWords?: (point: ChartPoint, index: number) => string | null;
-  /** One range per point, shaded behind the line (`data-testid="chart-band"`);
-   * ignored unless it has an entry per point. A point's entry may be null
-   * up to the first one that has a range: the band then covers only the
-   * points from there on (a forecast after its history, #1144), in steps
-   * when they are all in the dashed part. */
-  band?: (TrendBand | null)[] | null;
   /** Extra lines share the axes and initial reveal. Later dates are also
    * reachable with the pointer and keyboard. */
   additionalLines?: readonly TrendLine[];
@@ -224,6 +231,11 @@ export function TrendChart<R extends string = string>({
   dayCard?: (point: ChartPoint, index: number) => ReactNode;
   range?: { value: R; options: readonly SegmentedOption<R>[]; onChange: (value: R) => void };
   onPick?: (date: string) => void;
+  /** The days the page is filtered to, drawn as a band
+   * (`data-testid="chart-chosen"`), and what choosing days hands over (null:
+   * none). The page holds them; see above. */
+  chosen?: ChartDays | null;
+  onChoose?: (days: ChartDays | null) => void;
   /** The plot's height in pixels at full width (default 220); below 520 px
    * wide it is always 180. */
   height?: number;
@@ -252,13 +264,8 @@ export function TrendChart<R extends string = string>({
   const view = useMemo(() => {
     const otherPoints = additionalLines.flatMap((line) => line.points);
     if (!points?.length || points.length + otherPoints.length < 2) return null;
-    // The band's points: every one from the first with a range (none
-    // missing after it), else no band.
-    const bandFrom = band && band.length === points.length ? band.findIndex((b) => b != null) : -1;
-    const banded =
-      band && bandFrom >= 0 && band.slice(bandFrom).every((b) => b != null) ? (band.slice(bandFrom) as TrendBand[]) : null;
-    // The row of scheduled days, when there are any, adds its height under
-    // the axis: the plot keeps its own.
+    // The row of scheduled days, when there are any, adds its height between
+    // the plot and the dates: the plot keeps its own.
     const scheduledDays = (scheduled ?? []).filter((i) => i >= 0 && i < points.length);
     const row = scheduledDays.length > 0 ? ROW_H : 0;
     const pad = { ...PAD, b: PAD.b + row };
@@ -266,25 +273,13 @@ export function TrendChart<R extends string = string>({
     const geometry = chartGeometry(
       points,
       { width, height: svgHeight, pad },
-      [...references.map((r) => r.value), ...(banded ?? []).flatMap((b) => [b.low, b.high])],
+      references.map((r) => r.value),
       otherPoints,
     );
     const { xy, baseline } = geometry;
     // What has happened is the smooth line over its fill; from dashFrom on,
     // dashed steps without fill.
     const dash = dashFrom != null && dashFrom >= 0 && dashFrom < points.length - 1 ? dashFrom : null;
-    // The band: along the highs left to right, back along the lows; in
-    // steps, like the line, when it lies in the dashed part.
-    let bandPath: string | null = null;
-    if (banded && banded.length > 1) {
-      const span = xy.slice(bandFrom);
-      const top = span.map(([x], i): [number, number] => [x, geometry.y(banded[i].high)]);
-      const bottom = span.map(([x], i): [number, number] => [x, geometry.y(banded[i].low)]);
-      bandPath =
-        dash != null && bandFrom >= dash
-          ? stepBandPath(top, bottom)
-          : `${monotonePath(top)}${monotonePath([...bottom].reverse()).replace(/^M/, "L")}Z`;
-    }
     const knownXY = dash == null ? xy : xy.slice(0, dash + 1);
     const line = dash == null ? geometry.line : knownXY.length > 1 ? monotonePath(knownXY) : "";
     const area = dash == null ? geometry.area : areaPath(line, knownXY, baseline);
@@ -342,12 +337,12 @@ export function TrendChart<R extends string = string>({
     const targets = [...points, ...future];
     const targetXY = [...xy, ...future.map((p): [number, number] => [geometry.x(p.date), geometry.y(p.balance)])];
     const steps = valueSteps ? axisSteps(geometry.lo, geometry.hi, geometry.y(geometry.lo) - geometry.y(geometry.hi)) : [];
-    // The date labels sit where they always did under the plot; the row
-    // of scheduled days below them.
-    const axisY = geometry.baseline + PAD.b - 8;
-    const rowY = geometry.baseline + ROW_TOP;
-    return { points, geometry, line, lines, area, projected, shortfall, below, crossesZero, first, last, span, bandPath, now, ticks, startLabel, scheduledDays, svgHeight, axisY, rowY, row: row > 0, targets, targetXY, steps };
-  }, [points, references, band, dashFrom, nowIndex, spanDays, scheduled, width, height, additionalLines, valueSteps]);
+    const axisTop = geometry.baseline + row;
+    const axisY = axisTop + PAD.b - 8;
+    // How low a mark's words may sit: clear of the scheduled days' ticks.
+    const wordsY = geometry.baseline + (row ? -1 : PAD.b - 20);
+    return { points, geometry, line, lines, area, projected, shortfall, below, crossesZero, first, last, span, now, ticks, startLabel, scheduledDays, svgHeight, axisTop, axisY, wordsY, row: row > 0, targets, targetXY, steps };
+  }, [points, references, dashFrom, nowIndex, spanDays, scheduled, width, height, additionalLines, valueSteps]);
 
   // A click (or Enter) pins the active day's card on a chart that marks
   // scheduled days (#1442): it stays until Esc or a click elsewhere.
@@ -355,10 +350,27 @@ export function TrendChart<R extends string = string>({
   const [pinned, setPinned] = useState(false);
   const svgRef = useRef<SVGSVGElement>(null);
   const rangeValue = range?.value;
+  // The days being chosen, from the first pressed (or held) to the one
+  // reached; the page hears of them on release (#1902).
+  const [draft, setDraft] = useState<{ from: string; to: string } | null>(null);
+  const press = useRef<{ clientX: number; date: string; dragging: boolean } | null>(null);
+  // The click a browser sends after a drag's release chooses nothing.
+  const skipClick = useRef(false);
   useEffect(() => {
     setActive(null);
     setPinned(false);
+    setDraft(null);
+    press.current = null;
   }, [rangeValue, drawKey]);
+  // Dates cleared elsewhere (the page's own control) let go of a kept day.
+  const cleared = onChoose != null && chosen == null;
+  useEffect(() => {
+    if (!cleared || !pinned) return;
+    setPinned(false);
+    setActive(null);
+    // Only when the dates are cleared, not when a day is kept.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cleared]);
   useEffect(() => {
     if (!pinned) return;
     const away = (event: globalThis.PointerEvent) => {
@@ -375,16 +387,40 @@ export function TrendChart<R extends string = string>({
     : active ?? -1;
   const select = (index: number) => setActive(additionalLines.length ? view?.targets[index]?.date ?? null : index);
   // The point under the pointer: a scheduled day within SNAP_PX wins.
+  const pixel = (event: { clientX: number; currentTarget: Element }): number => {
+    const box = event.currentTarget.getBoundingClientRect();
+    return ((event.clientX - box.left) / (box.width || width)) * width;
+  };
   const pointAt = (event: { clientX: number; currentTarget: Element }): number | null => {
     if (!view) return null;
-    const box = event.currentTarget.getBoundingClientRect();
-    const px = ((event.clientX - box.left) / (box.width || width)) * width;
+    const px = pixel(event);
     const xy = view.targetXY;
     if (additionalLines.length && (px < xy[0][0] || px > xy[xy.length - 1][0])) return null;
     return view.scheduledDays.length ? snapIndex(xy, px, view.scheduledDays) : nearestIndex(xy, px);
   };
+  const choose = (from: string, to: string) => {
+    setDraft(null);
+    onChoose?.(from <= to ? { start: from, end: to } : { start: to, end: from });
+  };
   const move = (event: PointerEvent<SVGSVGElement>) => {
-    if (!view || stale || pinned) return;
+    if (!view || stale) return;
+    const pressed = press.current;
+    if (pressed) {
+      // A drag reads the nearest day without the snap, so a day beside a
+      // scheduled one can be an end, and holds at the chart's ends.
+      const at = nearestIndex(view.targetXY, pixel(event));
+      const date = view.targets[at].date;
+      if (!pressed.dragging && Math.abs(event.clientX - pressed.clientX) >= DRAG_PX && date !== pressed.date) {
+        pressed.dragging = true;
+        setPinned(false);
+      }
+      if (pressed.dragging) {
+        select(at);
+        setDraft({ from: pressed.date, to: date });
+        return;
+      }
+    }
+    if (pinned) return;
     const at = pointAt(event);
     if (at == null) setActive(null);
     else select(at);
@@ -404,15 +440,30 @@ export function TrendChart<R extends string = string>({
   const pick = (index: number, touch = false) => {
     const date = view?.targets[index]?.date;
     if (date == null) return;
+    if (onChoose && chosen?.start === date && chosen.end === date) {
+      // The only chosen day again: it lets go.
+      setPinned(false);
+      if (touch) setActive(null);
+      onChoose(null);
+      return;
+    }
     if (marksScheduled) {
       select(index);
       // Only a day with a card pins; any other day frees the pointer again.
       setPinned(!touch && hasCard(index));
     }
     onPick?.(date);
+    if (onChoose) choose(date, date);
   };
   const down = (event: PointerEvent<SVGSVGElement>) => {
     pointerKind.current = event.pointerType;
+    skipClick.current = false;
+    if (onChoose && view && !stale && event.button === 0 && event.pointerType !== "touch") {
+      // Captured, so the release is heard wherever it happens.
+      event.currentTarget.setPointerCapture(event.pointerId);
+      const at = nearestIndex(view.targetXY, pixel(event));
+      press.current = { clientX: event.clientX, date: view.targets[at].date, dragging: false };
+    }
     if (event.pointerType === "touch" && pinned && view && !stale) {
       // A finger moves the pin's day and lets it go, so scrubbing works.
       setPinned(false);
@@ -423,12 +474,69 @@ export function TrendChart<R extends string = string>({
     }
     move(event);
   };
+  const up = (event: PointerEvent<SVGSVGElement>) => {
+    const pressed = press.current;
+    press.current = null;
+    if (!pressed?.dragging || !view) return;
+    skipClick.current = true;
+    choose(pressed.date, view.targets[nearestIndex(view.targetXY, pixel(event))].date);
+  };
+  // Shift with an arrow key (or Home or End): one end of the chosen days
+  // moves, or of the day being read. False for any other key.
+  const extend = (key: string): boolean => {
+    const step = key === "ArrowLeft" ? -1 : key === "ArrowRight" ? 1 : 0;
+    if (!view || (!step && key !== "Home" && key !== "End")) return false;
+    const { targets } = view;
+    const last = targets.length - 1;
+    const reading = targets[activeIndex]?.date;
+    const days = chosen?.start && chosen.end ? chosen : null;
+    let from = draft?.from;
+    let at = activeIndex;
+    if (from == null) {
+      if (days && reading === days.start && days.end !== days.start) from = days.end;
+      else if (days && (reading == null || reading === days.end)) {
+        from = days.start;
+        at = targets.reduce((found, target, i) => (target.date <= days.end ? i : found), 0);
+      } else {
+        at = reading == null ? last : activeIndex;
+        from = targets[at].date;
+      }
+    }
+    const was = targets[at].date;
+    if (step) {
+      // Today is two points: one press moves off both.
+      do at += step;
+      while (targets[at]?.date === was);
+      at = Math.min(Math.max(at, 0), last);
+    } else at = key === "Home" ? 0 : last;
+    setPinned(false);
+    select(at);
+    setDraft({ from, to: targets[at].date });
+    return true;
+  };
   const keys = (event: KeyboardEvent<SVGSVGElement>) => {
     if (!view || stale) return;
+    if (press.current?.dragging) {
+      if (event.key !== "Escape") return;
+      press.current = null;
+      skipClick.current = true;
+      setDraft(null);
+      event.preventDefault();
+      return;
+    }
+    if (onChoose && event.shiftKey && extend(event.key)) {
+      event.preventDefault();
+      return;
+    }
     const last = view.targets.length - 1;
     const current = activeIndex >= 0 ? activeIndex : last;
+    // Shift moves a week where it does not choose; Page Up and Page Down do
+    // where it does.
     const step = event.shiftKey ? 7 : 1;
-    if (event.key === "ArrowLeft") select(Math.max(0, current - step));
+    if (draft && event.key === "Enter") choose(draft.from, draft.to);
+    else if (onChoose && event.key === "PageUp") select(Math.max(0, current - 7));
+    else if (onChoose && event.key === "PageDown") select(Math.min(last, current + 7));
+    else if (event.key === "ArrowLeft") select(Math.max(0, current - step));
     else if (event.key === "ArrowRight") select(Math.min(last, current + step));
     else if (event.key === "Home") select(0);
     else if (event.key === "End") select(last);
@@ -437,8 +545,10 @@ export function TrendChart<R extends string = string>({
       if (next >= 0) select(next);
     } else if (event.key === "Enter" && view.targets[activeIndex]) pick(activeIndex);
     else if (event.key === "Escape") {
+      if (onChoose && chosen && !draft && activeIndex < 0) onChoose(null);
       setPinned(false);
       setActive(null);
+      setDraft(null);
     } else return;
     event.preventDefault();
   };
@@ -448,14 +558,34 @@ export function TrendChart<R extends string = string>({
   const hoveredXY = !stale ? view?.targetXY[activeIndex] ?? null : null;
   // The active day's card: the caller's figures, then the day's mark words.
   const markWords = (m: TrendMark, p: ChartPoint, date: string) => `${m.label} ${money(p.balance)} · ${date}`;
+  // While days are being chosen the live row reads them, and no card opens.
+  const choosing = draft && [draft.from, draft.to].sort();
   const cardMarks =
-    view && hovered
+    view && hovered && !choosing
       ? marks.filter((m) => !m.quiet && m.index === activeIndex && (m.direct || m.index !== view.now)).map((m) => markWords(m, hovered, formatDate(hovered.date)))
       : [];
-  const cardBody = hovered ? (dayCard?.(hovered, activeIndex) ?? null) : null;
-  const cardWords = hovered && dayWords ? dayWords(hovered, activeIndex) : null;
+  const cardBody = hovered && !choosing ? (dayCard?.(hovered, activeIndex) ?? null) : null;
+  const cardWords = hovered && !choosing && dayWords ? dayWords(hovered, activeIndex) : null;
   const cardWidth = Math.min(DAY_CARD_WIDTH, width);
   const cardLeft = hoveredXY ? Math.round(Math.min(Math.max(hoveredXY[0] - cardWidth / 2, 0), width - cardWidth)) : 0;
+
+  // The chosen days' band: from half a day before the first to half a day
+  // after the last, never too narrow to see, clipped to the plot.
+  const chosenBand = (() => {
+    const days = choosing ? { start: choosing[0], end: choosing[1] } : chosen;
+    if (!view || !days || (!days.start && !days.end)) return null;
+    const start = days.start || view.first;
+    const end = days.end || view.last;
+    if (start > end || end < view.first || start > view.last) return null;
+    const plot = width - PAD.l - PAD.r;
+    const half = plot / Math.max(1, dayNumber(view.last) - dayNumber(view.first)) / 2;
+    let left = Math.max(PAD.l, view.geometry.x(start) - half);
+    let right = Math.min(width - PAD.r, view.geometry.x(end) + half);
+    const more = Math.max(0, CHOSEN_MIN - (right - left)) / 2;
+    left -= more;
+    right += more;
+    return { left, right };
+  })();
 
   const rangeSwitch = range && (
     <Segmented label="Range" options={range.options} value={range.value} onChange={range.onChange} />
@@ -479,7 +609,13 @@ export function TrendChart<R extends string = string>({
             data-testid="chart-header"
             className={`@container flex h-7 min-w-0 flex-1 items-center gap-x-2 overflow-hidden whitespace-nowrap transition-opacity${stale ? " opacity-50" : ""}`}
           >
-            {header(hovered)}
+            {choosing ? (
+              <span className="text-sm font-semibold">
+                {[...new Set(choosing)].map(formatDate).join(" to ")}
+              </span>
+            ) : (
+              header(hovered)
+            )}
             {cardWords && <span className="sr-only">{cardWords}</span>}
           </div>
           {!rangeOnTop && <div className="shrink-0">{rangeSwitch}</div>}
@@ -508,24 +644,39 @@ export function TrendChart<R extends string = string>({
             aria-label={label}
             tabIndex={0}
             data-stale={stale || undefined}
-            className={`block cursor-crosshair touch-pan-y rounded-lg outline-none transition-opacity focus-visible:ring-2 focus-visible:ring-ring${stale ? " opacity-50" : ""}`}
+            className={`block cursor-crosshair touch-pan-y select-none rounded-lg outline-none transition-opacity focus-visible:ring-2 focus-visible:ring-ring${stale ? " opacity-50" : ""}`}
             onPointerMove={move}
             onPointerDown={down}
+            onPointerUp={up}
             onPointerLeave={(event) => {
               // A released touch leaves the SVG before its click. Keep that
               // date selected so the card remains visible and can be picked.
               // A pinned card stays.
               if (event.pointerType !== "touch" && !pinned) setActive(null);
             }}
-            onPointerCancel={() => !pinned && setActive(null)}
+            onPointerCancel={() => {
+              press.current = null;
+              setDraft(null);
+              if (!pinned) setActive(null);
+            }}
             onClick={(event) => {
               if (stale) return;
+              if (skipClick.current) {
+                skipClick.current = false;
+                return;
+              }
               // The day under the pointer, even while another is pinned.
               const at = marksScheduled ? pointAt(event) : activeIndex >= 0 ? activeIndex : null;
               if (at != null) pick(at, pointerKind.current === "touch");
             }}
             onKeyDown={keys}
-            onBlur={() => !pinned && setActive(null)}
+            onKeyUp={(event) => {
+              if (event.key === "Shift" && draft && !press.current) choose(draft.from, draft.to);
+            }}
+            onBlur={() => {
+              if (!press.current) setDraft(null);
+              if (!pinned) setActive(null);
+            }}
           >
             <defs>
               <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
@@ -608,11 +759,33 @@ export function TrendChart<R extends string = string>({
               />
             )}
 
-            {/* Under the reference lines: the band and the shortfall shade. */}
+            {/* The days the page is filtered to, or being chosen. */}
+            {chosenBand && (
+              <g data-testid="chart-chosen" pointerEvents="none">
+                <rect
+                  x={chosenBand.left}
+                  y={PAD.t - 8}
+                  width={chosenBand.right - chosenBand.left}
+                  height={view.geometry.baseline - PAD.t + 8}
+                  fill="var(--color-primary)"
+                  fillOpacity={0.12}
+                />
+                {[chosenBand.left, chosenBand.right].map((x, i) => (
+                  <line
+                    key={i}
+                    x1={x}
+                    x2={x}
+                    y1={PAD.t - 8}
+                    y2={view.geometry.baseline}
+                    stroke="var(--color-primary)"
+                    strokeOpacity={0.6}
+                  />
+                ))}
+              </g>
+            )}
+
+            {/* Under the reference lines: the shortfall shade. */}
             <g clipPath={revealUrl} data-testid="chart-reveal-under">
-              {view.bandPath && (
-                <path data-testid="chart-band" d={view.bandPath} fill="var(--chart-band)" stroke="none" />
-              )}
               {view.shortfall && (
                 <path
                   data-testid="chart-shortfall"
@@ -724,7 +897,7 @@ export function TrendChart<R extends string = string>({
                     key={mark.label}
                     data-testid="chart-mark-label"
                     x={right ? cx + 8 : cx - 8}
-                    y={mark.above ? Math.max(cy - 8, 12) : Math.min(cy + 16, view.axisY - 12)}
+                    y={mark.above ? Math.max(cy - 8, 12) : Math.min(cy + 16, view.wordsY)}
                     textAnchor={right ? "start" : "end"}
                     fontSize={11}
                     fontWeight={600}
@@ -816,9 +989,9 @@ export function TrendChart<R extends string = string>({
               );
             })()}
 
-            {/* The row of scheduled days under the axis (#1442): a target at
-                least 24 px wide per day around a small mark, the active one
-                grown and filled. */}
+            {/* The scheduled days directly under the plot (#1442, #1902): a
+                target at least 24 px wide per day around a thin tick, the
+                active one in the text colour. */}
             {view.row && (
               <g data-testid="chart-scheduled-row">
                 {view.scheduledDays.map((index) => {
@@ -826,15 +999,16 @@ export function TrendChart<R extends string = string>({
                   const on = index === activeIndex;
                   return (
                     <g key={index} data-testid="chart-scheduled-target" data-date={view.points[index].date} data-active={on || undefined}>
-                      <rect x={cx - ROW_TARGET / 2} y={view.rowY} width={ROW_TARGET} height={ROW_H - 2} fill="transparent" />
-                      <circle
+                      <rect x={cx - ROW_TARGET / 2} y={view.geometry.baseline} width={ROW_TARGET} height={ROW_H} fill="transparent" />
+                      <rect
+                        data-testid="chart-scheduled-tick"
                         className="chart-pop"
-                        cx={cx}
-                        cy={view.rowY + (ROW_H - 2) / 2}
-                        r={on ? 5 : 3.5}
-                        fill={on ? "var(--color-primary)" : "var(--color-card)"}
-                        stroke="var(--color-primary)"
-                        strokeWidth={1.5}
+                        x={cx - ROW_TICK.width / 2}
+                        y={view.geometry.baseline + (ROW_H - ROW_TICK.height) / 2}
+                        width={ROW_TICK.width}
+                        height={ROW_TICK.height}
+                        rx={ROW_TICK.width / 2}
+                        fill={on ? "var(--color-foreground)" : "var(--color-primary)"}
                       />
                     </g>
                   );
@@ -843,7 +1017,7 @@ export function TrendChart<R extends string = string>({
             )}
 
             {/* The guide line follows the pointer across the whole plot and
-                the row of scheduled days; the active point grows. */}
+                the scheduled days' ticks; the active point grows. */}
             {hoveredXY && (
               <g pointerEvents="none" data-testid="chart-crosshair" data-pinned={pinned || undefined}>
                 <line
@@ -851,7 +1025,7 @@ export function TrendChart<R extends string = string>({
                   x1={hoveredXY[0]}
                   x2={hoveredXY[0]}
                   y1={PAD.t - 8}
-                  y2={view.row ? view.rowY + ROW_H - 2 : view.geometry.baseline}
+                  y2={view.axisTop}
                   stroke="var(--color-muted-foreground)"
                   strokeOpacity={pinned ? 0.9 : 0.6}
                   strokeDasharray={pinned ? undefined : "3 3"}
@@ -885,8 +1059,8 @@ export function TrendChart<R extends string = string>({
                     <line
                       x1={t.x}
                       x2={t.x}
-                      y1={view.geometry.baseline}
-                      y2={view.geometry.baseline + 4}
+                      y1={view.axisTop}
+                      y2={view.axisTop + 4}
                       stroke="currentColor"
                       strokeOpacity={0.6}
                     />

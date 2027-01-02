@@ -299,6 +299,16 @@ export default function SettingsOverview() {
           </section>
         );
       })}
+      <p className="text-sm text-muted-foreground">
+        <a
+          className="underline underline-offset-2 hover:text-foreground"
+          href="https://github.com/sponsors/mlamoure"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Support Purser on GitHub
+        </a>
+      </p>
     </div>
   );
 }

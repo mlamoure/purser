@@ -1,7 +1,7 @@
 import { cleanup, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
-import { accountOut } from "../../test/fixtures";
+import { sessionOut, accountOut } from "../../test/fixtures";
 import { connectionOut, syncEntry } from "../../test/overview";
 import { fields } from "../../test/fields";
 import { hoverTip } from "../../test/tooltip";
@@ -114,7 +114,7 @@ describe("AccountHeader (#824)", () => {
         account={accountOut({ type: "brokerage", connection_id: "conn-1", feed_provider: "plaid", holdings_source: "feed" })}
       />,
     );
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     view.queryClient.setQueryData(meQuery.queryKey, session);
     await choose(view.user, "Holdings…");
     const source = await screen.findByLabelText("Holdings source");
@@ -213,9 +213,11 @@ describe("AccountHeader (#824)", () => {
     const { user } = renderWithProviders(<AccountHeader account={accountOut()} />);
     await user.click(screen.getByRole("button", { name: "Account options" }));
     expect((await screen.findAllByRole("menuitem")).map((i) => i.textContent)).toEqual([
+      "Account settings…",
       "Rename…",
       "Account type…",
       "Set minimum balance…",
+      "Bank feed settings…",
       "Reconcile…",
       "Hide",
       "Close…",
@@ -372,7 +374,7 @@ describe("AccountHeader (#824)", () => {
     cleanup();
 
     // An admin's manual-holdings account: the cash switch, explained the same way.
-    const session: Record<string, unknown> = { scopes: ["admin"] };
+    const session = sessionOut({ scopes: ["admin"] });
     const admin = renderWithProviders(
       <AccountHeader account={accountOut({ type: "brokerage", holdings_source: "manual" })} />,
     );

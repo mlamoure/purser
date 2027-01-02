@@ -13,16 +13,18 @@ from typing import Annotated, Any, Literal
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from purser import rules as rules_service
+from purser import tags
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
+from purser.api.tags import TAG_REFS_HELP, TagBrief
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
 from purser.db import DbSession
 from purser.decimals import PlainDecimal
-from purser.ledger import SECURITIES_PATH
+from purser.ledger import SECURITIES_PATH, LedgerError
 from purser.live.topics import LEDGER, live
 from purser.models import Rule
 
@@ -82,7 +84,7 @@ class _Accounts:
 router = APIRouter(prefix="/rules", tags=["rules"])
 
 
-def _handle(exc: rules_service.RuleError) -> HTTPException:
+def _handle(exc: rules_service.RuleError | LedgerError) -> HTTPException:
     return HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc))
 
 
@@ -109,12 +111,23 @@ _SECURITIES_TRADE_DOC = (
 )
 
 
+_PAYEE_NAME_DOC = (
+    "rename rules: the name to show. The first matching rule that has one names the payee. "
+    "Optional when the rule has tags"
+)
+_TAGS_DOC = (
+    "rename rules: tags to add to each transaction the rule matches, beside its name or without "
+    "one. Every matching rule adds its tags; a tag somebody took off a transaction stays off it."
+)
+
+
 class RuleCreate(RulePredicate):
     type: Literal["categorize", "rename", "transfer_link"]
     priority: int = 100
     category_id: uuid.UUID | None = None
     securities_trade: bool = Field(default=False, description=_SECURITIES_TRADE_DOC)
-    payee_name: str | None = None
+    payee_name: str | None = Field(default=None, description=_PAYEE_NAME_DOC)
+    tags: list[str] = Field(default_factory=list, description=f"{_TAGS_DOC} {TAG_REFS_HELP}")
     pair_account_a: uuid.UUID | None = None
     pair_account_b: uuid.UUID | None = None
     payee_scope_id: uuid.UUID | None = Field(
@@ -147,7 +160,12 @@ class RuleUpdate(RulePredicate):
         description=_SECURITIES_TRADE_DOC + " true sets that target; to change it back, send a "
         "category_id instead.",
     )
-    payee_name: str | None = None
+    payee_name: str | None = Field(default=None, description=_PAYEE_NAME_DOC)
+    tags: list[str] | None = Field(
+        default=None,
+        description=f"{_TAGS_DOC} The rule's tags from now on; an empty list or null removes "
+        f"them, left out they stay. {TAG_REFS_HELP}",
+    )
     pair_account_a: uuid.UUID | None = None
     pair_account_b: uuid.UUID | None = None
     note: str | None = None
@@ -188,6 +206,10 @@ class RuleOut(BaseModel):
     sentence: str | None = Field(
         default=None, description="transfer_link rules: what the rule links, in one sentence"
     )
+    payee_name: str | None = Field(default=None, description="rename rules: the name it shows")
+    tags: list[TagBrief] = Field(
+        default_factory=list, description="rename rules: the tags it adds, by name"
+    )
     last_applied_at: datetime | None = Field(
         default=None, description="when the rule last acted (a link, for a transfer_link rule)"
     )
@@ -222,6 +244,8 @@ class RuleOut(BaseModel):
             target_closed=rule.type == rules_service.TYPE_CATEGORIZE
             and rule.category_id in paths.closed,
             sentence=paths.sentence(rule),
+            payee_name=rule.payee_name,
+            tags=TagBrief.many(tags.ordered(rule.tags)),
             last_applied_at=rule.last_applied_at,
             pair_account_a=rule.pair_account_a,
             pair_account_b=rule.pair_account_b,
@@ -306,7 +330,10 @@ def _render_action(rule: Rule, paths: _Accounts) -> str:
             return f"-> Securities trade ({path})"
         return f"-> {path}"
     if rule.type == rules_service.TYPE_RENAME:
-        return f'-> payee "{rule.payee_name}"'
+        does = [f'payee "{rule.payee_name}"'] if rule.payee_name else []
+        if rule.tags:
+            does.append("tags " + ", ".join(f'"{t.name}"' for t in tags.ordered(rule.tags)))
+        return f"-> {', '.join(does) or 'a deleted tag'}"
     a = paths.get(rule.pair_account_a)
     b = paths.get(rule.pair_account_b)
     return f"link {a} <-> {b}"
@@ -324,7 +351,11 @@ def list_rules(
     type: str | None = None,
 ) -> list[RuleOut]:
     """Rules in EVALUATION order, so resolution is visible before it fires."""
-    stmt = select(Rule).order_by(Rule.priority, Rule.created_at, Rule.id)
+    stmt = (
+        select(Rule)
+        .options(selectinload(Rule.tags))
+        .order_by(Rule.priority, Rule.created_at, Rule.id)
+    )
     if state:
         stmt = stmt.where(Rule.state == state)
     if type:
@@ -338,13 +369,15 @@ def list_rules(
 def create_rule(body: RuleCreate, token: WriteToken, session: DbSession) -> RuleOut:
     """Create a rule, a draft unless `activate`. `securities_trade` makes a
     categorize rule mark its rows as a securities trade (decision 119)."""
-    fields = body.model_dump(exclude_none=True, exclude={"activate", "securities_trade"})
+    fields = body.model_dump(exclude_none=True, exclude={"activate", "securities_trade", "tags"})
     activate = body.activate
     try:
+        if body.tags:
+            fields["tags"] = tags.resolve(session, body.tags)
         if body.securities_trade:
             fields["category_id"] = _securities_target(session, body.type, body.category_id)
         rule = rules_service.create(session, fields=fields, token=token, activate=activate)
-    except rules_service.RuleError as exc:
+    except (rules_service.RuleError, LedgerError) as exc:
         raise _handle(exc) from exc
     session.commit()
     return RuleOut.from_model(rule, _Accounts(session))
@@ -356,6 +389,8 @@ def update_rule(
 ) -> RuleOut:
     changes = body.model_dump(exclude_unset=True, exclude={"securities_trade", "confirm_links"})
     try:
+        if "tags" in changes:
+            changes["tags"] = tags.resolve(session, body.tags or [])
         if body.securities_trade:
             changes["category_id"] = _securities_target(session, None, body.category_id)
         elif body.securities_trade is False and "category_id" not in changes:
@@ -369,7 +404,7 @@ def update_rule(
             token=token,
             confirmed_links=body.confirm_links,
         )
-    except rules_service.RuleError as exc:
+    except (rules_service.RuleError, LedgerError) as exc:
         raise _handle(exc) from exc
     session.commit()
     return RuleOut.from_model(rule, _Accounts(session))
@@ -418,8 +453,8 @@ def set_rule_state(
 
 @router.delete("/{rule_id}")
 def delete_rule(rule_id: uuid.UUID, token: WriteToken, session: DbSession) -> RuleOut:
-    """DELETE maps to ARCHIVED, never a hard delete — audit rows reference the
-    id and must stay resolvable."""
+    """DELETE maps to ARCHIVED, not a hard delete, so a change the rule made can
+    still name it. Only deleting an account removes the rules that name it."""
     try:
         rule = rules_service.set_state(
             session, rule_id=rule_id, state=rules_service.STATE_ARCHIVED, token=token
@@ -521,6 +556,9 @@ class ApplyHistory(BaseModel):
 def apply_history(
     rule_id: uuid.UUID, body: ApplyHistory, token: WriteToken, session: DbSession
 ) -> dict[str, Any]:
+    """Run one rule over the transactions already recorded; a dry run unless
+    `dry_run=false`. A rename rule with tags answers `tagged`: how many
+    transactions get a tag they do not have and nobody took off them."""
     try:
         result = rules_service.apply_history(
             session,

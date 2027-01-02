@@ -2,6 +2,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
 import { ATTENTION_KEY } from "../../lib/attention";
 import { CATEGORIZE_STATUS_KEY } from "../../lib/categorize";
+import { updatesQuery } from "../../lib/updates";
 import type { components } from "../../api/schema";
 
 /* What the Settings sections that edit GET/PUT /config share (#542): each
@@ -20,7 +21,7 @@ export function useSaveConfig(onError: (message: string) => void) {
       if (err) throw new Error(errorDetail(err));
     },
     onSuccess: (_data, body) => {
-      qc.invalidateQueries({ queryKey: ["config"] });
+      const config = qc.invalidateQueries({ queryKey: ["config"] });
       // The household time zone decides the ledger day and how every
       // timestamp is shown (GET /clock).
       if (body.timezone !== undefined) qc.invalidateQueries({ queryKey: ["clock"] });
@@ -43,6 +44,9 @@ export function useSaveConfig(onError: (message: string) => void) {
         qc.invalidateQueries({ queryKey: ATTENTION_KEY });
       // Scheduled transactions came or went on every account (#1674).
       if (body.schedule_materialize_days !== undefined) qc.invalidateQueries();
+      if (body.update_checks_enabled !== undefined) {
+        return Promise.all([config, qc.invalidateQueries({ queryKey: updatesQuery.queryKey })]);
+      }
     },
     onError: (e) => onError(e.message),
   });

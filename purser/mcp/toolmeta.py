@@ -90,7 +90,9 @@ TOOLS: dict[str, ToolMeta] = {
     "get_transaction": read("Get a transaction", open_world=False),
     "get_transaction_history": read("Get a transaction's history", open_world=False),
     "list_categories": read("List categories", open_world=False),
+    "get_schedule_history": read("Schedule payment history", open_world=False),
     "list_schedules": read("List schedules", open_world=False),
+    "preview_schedule_payments": read("Preview a schedule's payments", open_world=False),
     "list_unmatched": read("Unmatched transactions", open_world=False),
     "search_docs": read("Search the documentation", open_world=False),
     "present": read("Show transactions to the user", open_world=False),
@@ -257,8 +259,21 @@ TOOLS: dict[str, ToolMeta] = {
     "categorize_transactions": write(
         "Categorize many transactions", destructive=True, idempotent=True, open_world=False
     ),
+    # tools_tags.py
+    "list_tags": read("List tags", open_world=False),
+    # idempotent: a repeat is refused, the name being taken.
+    "create_tag": write("Create a tag", destructive=False, idempotent=True, open_world=False),
+    # destructive: it takes tags off. idempotent: storage-based; a repeat
+    # changes nothing and writes no audit row.
+    "set_tags": write(
+        "Put tags on transactions", destructive=True, idempotent=True, open_world=False
+    ),
     # tools_rules.py
     "list_rules": read("List rules", open_world=False),
+    "find_payees": read("Find payees", open_world=False),
+    "correct_payee_display_name": write(
+        "Correct payee display name", destructive=False, idempotent=True, open_world=False
+    ),
     "preview_rule": read("Preview a rule", open_world=False),
     "preview_link_rule": read("Preview a link's rule", open_world=False),
     "propose_rule": write("Propose a rule", destructive=False, idempotent=False, open_world=False),
@@ -389,7 +404,10 @@ TOOLS: dict[str, ToolMeta] = {
     # another bank's rows into it. idempotent: a mapped account is no longer waiting,
     # so a repeat is refused.
     "map_feed_accounts": write(
-        "Map bank feed accounts", destructive=True, idempotent=True, open_world=False
+        "Map bank feed accounts", destructive=True, idempotent=True, open_world=True
+    ),
+    "disconnect_bank_feed": write(
+        "Disconnect this account", destructive=True, idempotent=True, open_world=False
     ),
     # destructive: the import voids pending rows the bank dropped or posted. open_world:
     # fetches from SimpleFIN.

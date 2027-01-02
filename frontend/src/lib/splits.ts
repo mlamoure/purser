@@ -7,9 +7,13 @@
 import type { components } from "../api/schema";
 import { absMoney, compareMoney, formatMoney, moneySign, percentOf, sumMoney } from "./money";
 import type { PathName } from "./names";
+import type { TagBrief } from "./tags";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 export type SplitBriefLine = components["schemas"]["SplitBriefLine"];
+export type SplitPresentationLine = SplitBriefLine & {
+  confirmation?: "Cleared" | "Waiting" | "Not tracked";
+};
 
 /** A line's name: a category's name, or "To <account>" for an account line
  * the money leaves the row for ("From <account>" for one it comes from). */
@@ -44,7 +48,7 @@ const WAITING = "waiting for its bank transaction";
  * for its bank row says so). A row whose lines did not come with it reads
  * "Split (n)". */
 export function splitSummary(
-  t: Pick<TransactionOut, "amount" | "split_lines" | "split_brief">,
+  t: Pick<TransactionOut, "amount" | "split_lines"> & { split_brief?: SplitPresentationLine[] },
   name: PathName,
   currency?: string | null,
 ): { label: string; lines: string } {
@@ -57,7 +61,7 @@ export function splitSummary(
     lines: lines
       .map(
         (line) =>
-          `${splitLineName(line, name)} ${formatMoney(line.amount, { currency })}${line.unbacked ? ` (${WAITING})` : ""}`,
+          `${splitLineName(line, name)} ${formatMoney(line.amount, { currency })}${line.confirmation ? ` (${line.confirmation})` : line.unbacked ? ` (${WAITING})` : ""}`,
       )
       .join("; "),
   };
@@ -81,10 +85,6 @@ export function splitLineGroup(target: string): SplitGroupKey {
   return root === "income" ? "income" : root === "expenses" ? "expenses" : "other";
 }
 
-/** What a recommended match changes on a line (#1573): the `difference` it
- * takes and the amount scheduled before it, null on a line added for it. */
-export type LineChange = { difference: string; scheduled: string | null };
-
 export type SplitCardLine = {
   name: string;
   /** The line's amount in the row's own sign (money in is positive). */
@@ -94,9 +94,11 @@ export type SplitCardLine = {
   share: number | null;
   /** An account line no bank row settles yet. */
   waiting: boolean;
+  confirmation?: SplitPresentationLine["confirmation"];
   /** The line books to the account the row is seen from. */
   thisAccount: boolean;
-  change?: LineChange;
+  /** The line's own tags (#1728). */
+  tags: TagBrief[];
 };
 
 export type SplitCardGroup = { key: SplitGroupKey; title: string; subtotal: string; lines: SplitCardLine[] };
@@ -118,7 +120,7 @@ export type SplitCardData = {
  * that account. Null for a row whose lines did not come with it. */
 export function splitCard(
   t: {
-    split_brief?: (SplitBriefLine & { change?: LineChange })[] | null;
+    split_brief?: SplitPresentationLine[] | null;
     split_account_path?: string | null;
   },
   name: PathName,
@@ -148,8 +150,9 @@ export function splitCard(
           amount: line.amount,
           share: shares ? percentOf(line.amount, total) : null,
           waiting: !!line.unbacked,
+          confirmation: line.confirmation,
           thisAccount: !!seenFrom && line.target === `[${seenFrom}]`,
-          change: line.change,
+          tags: line.tags ?? [],
         })),
       };
     });

@@ -205,6 +205,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/accounts/{account_id}/bank-feed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Bank Feed
+         * @description The account's bank link, settings and server-calculated examples.
+         */
+        get: operations["get_bank_feed_accounts__account_id__bank_feed_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/accounts/{account_id}/bank-feed/disconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Disconnect Bank Feed
+         * @description Disconnect one ledger account while keeping its register.
+         */
+        post: operations["disconnect_bank_feed_accounts__account_id__bank_feed_disconnect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/accounts/{account_id}/captures": {
         parameters: {
             query?: never;
@@ -605,7 +645,8 @@ export interface paths {
          *     unmark one with ``PUT /transactions/{tx_id}/cleared``. On a checking,
          *     savings, cash or credit-card account no bank feeds, the figure is compared
          *     with the whole balance whatever ``basis`` says, and pending rows are
-         *     marked too (decision 461).
+         *     marked too (decision 461). Loans and property also compare the whole
+         *     balance, with or without a feed.
          *
          *     With ``included_ids`` the caller chooses instead: the figure is compared
          *     with the account's cleared balance plus the transactions named, and only
@@ -1014,6 +1055,26 @@ export interface paths {
          *     are not dismissed.
          */
         post: operations["dismiss_attention_dismiss_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/attention/late-transfers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Late Transfers
+         * @description Transfers waiting past their account's reminder setting, oldest first.
+         */
+        get: operations["late_transfers_attention_late_transfers_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1871,7 +1932,7 @@ export interface paths {
          * @description Spending by top-level category for a period in one read: the
          *     largest categories as bars with their shares, everything else as one
          *     bar, income and what is left over, and each change from the previous
-         *     period when one is given.
+         *     period when one is given. With `tag` all of it is that tag's report.
          */
         get: operations["spending_chart_charts_spending_get"];
         put?: never;
@@ -2089,8 +2150,9 @@ export interface paths {
          * @description Every account SimpleFIN delivers, connected or not, grouped by bank
          *     login: the login's issue, and per account whether it feeds a ledger
          *     account, how old its bank balance is, whether holdings and transactions
-         *     arrive, and any account-level issue. Read scope; account numbers and
-         *     SimpleFIN ids are withheld from non-admin API tokens (#482).
+         *     arrive, and any account-level issue. In attention mode only the login
+         *     problems counted in Needs attention and sync timestamps are returned.
+         *     Read scope; account numbers and SimpleFIN ids are withheld from non-admin API tokens (#482).
          */
         get: operations["feed_inventory_connections_inventory_get"];
         put?: never;
@@ -2488,9 +2550,13 @@ export interface paths {
          * @description The posted bank transactions that could match an open expected row, best
          *     first, for a person to compare and pick from: on one of its accounts, in
          *     the same direction and currency, that nothing else has matched (the
-         *     matcher's own pool), dated at most `days` from it. A row of exactly the amount comes
-         *     first, then the rows whose payee, amount and date agree best. Each says
-         *     how far it is from the expected row. A pure read; POST
+         *     matcher's own pool), dated at most `days` from it. Exact amounts come
+         *     first, with agreeing payees before others. Then come agreeing payees
+         *     with different amounts, then the rest. Each group is ordered by
+         *     closest amount and then nearest date. A payee's first word can affect
+         *     the order when both payees start with it and it consists of five or
+         *     more letters. Each row says how far it is from
+         *     the expected row. A pure read; POST
          *     /expected/{transaction_id}/link matches it to the one picked, at any
          *     distance in date or amount. What matches on its own does not change.
          */
@@ -2584,7 +2650,8 @@ export interface paths {
          * @description Change the expected date of this one row (write scope). A schedule's
          *     occurrence keeps its slot and is pinned, so the series is unchanged and
          *     the rule does not move it back; the forecast and the dates the matcher
-         *     checks follow the new date. 409 when the row is no longer open.
+         *     checks follow the new date. Send the current date with a note to keep the
+         *     date and add the note. 409 when the row is no longer open.
          */
         post: operations["reschedule_expected_expected__transaction_id__reschedule_post"];
         delete?: never;
@@ -2658,11 +2725,8 @@ export interface paths {
          *     'checking goes negative on the 19th' is answerable in this one call.
          *     Instances beyond the materialized horizon are expanded from the rules
          *     (`projected`), so `days` is honoured up to 365; `coverage` says what the
-         *     line is made of. Every event names its `basis`; an estimated one carries
-         *     a `range` band (min/max of its schedule's newest matched amounts and its
-         *     own), and then each day carries `low`/`high` — the balance with every
-         *     ranged event at its worst / best — and `pessimistic_low`/`optimistic_low`
-         *     their minimums. `first_shortfall` stays on the point series.
+         *     line is made of. Every event names its `basis`, and an estimated one
+         *     counts at its estimate.
          */
         get: operations["forecast_forecast_get"];
         put?: never;
@@ -3625,6 +3689,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/matching/{match_id}/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Preview Match
+         * @description What confirming an open proposal makes of its bank transaction, with the difference in
+         *     another category when one is named. A pure read: confirm with the same difference_category
+         *     to record it.
+         */
+        get: operations["preview_match_matching__match_id__preview_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/matching/{match_id}/reject": {
         parameters: {
             query?: never;
@@ -4059,6 +4145,46 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/payees/manage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Manage Payees
+         * @description Find existing payees by their display name, original name or an alias.
+         */
+        get: operations["manage_payees_payees_manage_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/payees/{payee_id}/display-name": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /**
+         * Correct Payee Display Name
+         * @description Correct the name shown on this payee's past and future transactions and schedules.
+         */
+        patch: operations["correct_payee_display_name_payees__payee_id__display_name_patch"];
         trace?: never;
     };
     "/plaid": {
@@ -4658,8 +4784,8 @@ export interface paths {
         post?: never;
         /**
          * Delete Rule
-         * @description DELETE maps to ARCHIVED, never a hard delete — audit rows reference the
-         *     id and must stay resolvable.
+         * @description DELETE maps to ARCHIVED, not a hard delete, so a change the rule made can
+         *     still name it. Only deleting an account removes the rules that name it.
          */
         delete: operations["delete_rule_rules__rule_id__delete"];
         options?: never;
@@ -4677,7 +4803,12 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Apply History */
+        /**
+         * Apply History
+         * @description Run one rule over the transactions already recorded; a dry run unless
+         *     `dry_run=false`. A rename rule with tags answers `tagged`: how many
+         *     transactions get a tag they do not have and nobody took off them.
+         */
         post: operations["apply_history_rules__rule_id__apply_history_post"];
         delete?: never;
         options?: never;
@@ -4743,6 +4874,30 @@ export interface paths {
          *     `on_difference` what a differing bank amount does with them.
          */
         post: operations["create_schedule_schedules_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/schedules/amount-form": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Amount Form
+         * @description The amount fields of a scheduled-transaction form (read scope): the
+         *     choices a bill, a transfer or a payment to a credit card offers, the
+         *     fields each shows with their labels, and the values to start from. Read it
+         *     when the form opens and when the other account changes; it carries every
+         *     branch, so changing a choice needs no request.
+         */
+        get: operations["amount_form_schedules_amount_form_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4840,6 +4995,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/schedules/next-payments": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Next Payments
+         * @description The next three payments a scheduled transaction would plan, before it
+         *     is saved (read scope; nothing is stored): each one's date, its amount,
+         *     whether that is an estimate, and where it comes from. A payment whose
+         *     amount a person set or a statement recorded shows that amount, since
+         *     saving does not change it.
+         */
+        post: operations["next_payments_schedules_next_payments_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/schedules/statement-balance": {
         parameters: {
             query?: never;
@@ -4891,6 +5070,7 @@ export interface paths {
          *     `payee` or `memo` relabels every live instance — pinned ones too — whose
          *     description or payee still equals the old one; labels you changed stay.
          *     `lines` (or `lines_from`) replaces the split lines, `[]` clears them.
+         *     Send `propose=true` and an optional `note` to offer the edit in Needs attention.
          */
         patch: operations["update_schedule_schedules__schedule_id__patch"];
         trace?: never;
@@ -5017,12 +5197,14 @@ export interface paths {
         };
         /**
          * Spending Summary
-         * @description Spending grouped by category, payee or month: the MCP
+         * @description Spending grouped by category, payee, month or tag: the MCP
          *     ``spending_summary`` tool's answer (its classic mode) over REST, with
          *     the grand total over every matching row however many groups are listed.
          *     Each group carries its share of that total and, with a previous period,
          *     its change from it, as the spending chart read gives its categories.
          *     Income for the same dates is the same call with ``category=income``.
+         *     Grouped by tag, an amount with two tags counts in each group: `no_tag`
+         *     has the rest and `overlap` what was counted again.
          */
         get: operations["spending_summary_spending_summary_get"];
         put?: never;
@@ -5142,7 +5324,7 @@ export interface paths {
          *     dry run first). reject is
          *     durable and scoped; snooze hides it until a date. Nothing ever
          *     auto-accepts, and nothing here activates a rule. A match suggestion's
-         *     accept confirms the proposal and reject
+         *     accept confirms the proposal (with `difference_category`, its difference goes there) and reject
          *     rejects it for good; it has nothing to edit. If its proposal is already
          *     gone the suggestion is withdrawn and the call answers 422. A
          *     transfer_pair suggestion's accept confirms the transfer (as POST
@@ -5190,6 +5372,79 @@ export interface paths {
          *     kind or status.
          */
         post: operations["undo_suggestions__suggestion_id__undo_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Tags
+         * @description Every tag with what it is on, the most used on transactions first.
+         */
+        get: operations["list_tags_tags_get"];
+        put?: never;
+        /**
+         * Create Tag
+         * @description Create a tag. 409 when another tag has the name.
+         */
+        post: operations["create_tag_tags_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/tags/{tag_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Delete Tag
+         * @description Delete a tag and take it off every transaction, scheduled transaction
+         *     and rule. They stay, and each transaction's History says so; a rule that
+         *     only added this tag is deleted with it.
+         */
+        delete: operations["delete_tag_tags__tag_id__delete"];
+        options?: never;
+        head?: never;
+        /**
+         * Update Tag
+         * @description Rename, recolor or describe a tag. It keeps its transactions. 409 when
+         *     another tag has the name.
+         */
+        patch: operations["update_tag_tags__tag_id__patch"];
+        trace?: never;
+    };
+    "/tags/{tag_id}/merge": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Merge Tag
+         * @description Merge a tag into another: every transaction, scheduled transaction and
+         *     rule it is on takes the other, once, and it is deleted. Each
+         *     transaction's History says so.
+         */
+        post: operations["merge_tag_tags__tag_id__merge_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5264,8 +5519,9 @@ export interface paths {
         put?: never;
         /**
          * Create Transaction
-         * @description Create from the flat form, with the requested status (#436). The
-         *     answer lists the row's transfer candidates (`transfer_candidates`,
+         * @description Create from the flat form, with the requested status (#436).
+         *     On a loan or property with a bank feed, posted is recorded as pending,
+         *     or expected if dated ahead. The response lists transfer candidates (`transfer_candidates`,
          *     decision 242).
          */
         post: operations["create_transaction_transactions_post"];
@@ -5428,6 +5684,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/transactions/selection/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tag Selection
+         * @description Put tags on, and take tags off, many transactions at once: the rows
+         *     `transaction_ids` names, or with the filters of `GET /transactions` as
+         *     query parameters every row they list but `excluded_ids`. `add` puts a
+         *     tag on the transaction itself, and leaves the tags of its lines alone;
+         *     `remove` takes it off the lines too. One voided while pending is
+         *     passed over. One History entry per transaction changed, and no
+         *     correction. The answer carries the selection's tags afterwards.
+         */
+        post: operations["tag_selection_transactions_selection_tags_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transactions/selection/tags/state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Selection Tags
+         * @description Which tags a selection of transactions has: all, some or none of them.
+         *     The selection is the one `POST /transactions/selection/totals` takes. A
+         *     read: nothing changes.
+         */
+        post: operations["selection_tags_transactions_selection_tags_state_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/transactions/selection/totals": {
         parameters: {
             query?: never;
@@ -5579,9 +5883,10 @@ export interface paths {
          *     check, like the bank's, dated the day it was marked. Any row the
          *     account's Not cleared view lists can be marked (decision 457): a manual
          *     transaction, a transfer's side and a split's account line waiting for
-         *     their bank transactions included. The mark changes what is cleared and nothing
-         *     else: such an entry still waits for its bank transaction (`unmatched`, late rows,
-         *     matching), and once the two match the money counts once. On an account no
+         *     their bank transactions included. A recorded waiting transfer side on an investment
+         *     account can also be marked. A marked side leaves the transfer clearing label.
+         *     It still waits for its bank transaction for matching, and once the two match the
+         *     money counts once. On an account no
          *     bank feeds nothing waits, and the mark is the only evidence (decision
          *     461). A transfer still `expected` is entered (`pending`) first, and a row
          *     a file left uncleared is posted. 422 for one the bank lists as pending,
@@ -5758,7 +6063,8 @@ export interface paths {
          *     A request whose lines equal the split's current lines and differ only in
          *     `backing_ids` attaches and detaches those rows without a correction pair
          *     (`replaces_id` null, the split keeps its id; decision 180); a detach is
-         *     remembered, so the row is never attached again automatically.
+         *     remembered, so the row is never attached again automatically. So does one
+         *     that differs only in the lines' `tags`.
          *     `dry_run` validates and writes nothing.
          */
         put: operations["split_transaction_transactions__tx_id__split_put"];
@@ -5790,6 +6096,29 @@ export interface paths {
          */
         get: operations["split_backing_candidates_transactions__tx_id__split_candidates_get"];
         put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/transactions/{tx_id}/tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Set Tags
+         * @description Set the tags of a live row (decision 510), whatever its status: an
+         *     annotation, so a posted row gets no correction. A split's lines keep
+         *     their own tags (`PUT /transactions/{id}/split` sets those). A call that
+         *     changes nothing writes nothing; a change is audited `transaction.tags`.
+         */
+        put: operations["set_tags_transactions__tx_id__tags_put"];
         post?: never;
         delete?: never;
         options?: never;
@@ -5852,6 +6181,26 @@ export interface paths {
          *     Undo with `POST /transactions/{id}/restore`.
          */
         post: operations["void_transaction_transactions__tx_id__void_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/updates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Updates
+         * @description Report the server version and any newer stable release (admin only).
+         */
+        get: operations["get_updates_updates_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -6333,6 +6682,8 @@ export interface components {
             credit_limit: string | null;
             /** Currency */
             currency: string;
+            /** Default Forecast Days */
+            default_forecast_days: number;
             /** Description */
             description: string | null;
             /** Drift Basis Override */
@@ -6435,6 +6786,7 @@ export interface components {
             tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
             /** Today Balance */
             today_balance?: string | null;
+            transfer_alert?: components["schemas"]["TransferAlert"] | null;
             /** Type */
             type: string;
         };
@@ -6583,6 +6935,7 @@ export interface components {
              * @description A brokerage account's tax type (taxable, tax_deferred, tax_free); null on other accounts.
              */
             tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
+            transfer_alert?: components["schemas"]["TransferAlert"] | null;
             /** Type */
             type: string;
         };
@@ -6713,7 +7066,7 @@ export interface components {
             secured_by_id?: string | null;
             /**
              * Statement Close Day
-             * @description A credit card only (422 otherwise): the day of the month its statement closes, 1..31 (a day past a month's end means that month's last day). Payments to the card whose schedule sets payment_amount are then sized from the statement cycle (decision 136) and resized at once. GET /accounts/{id}/statement-cycle suggests a day from the card's history. An explicit null clears it; absent leaves it unchanged. Write scope.
+             * @description A credit card only (422 otherwise): the day of the month its statement closes, 1..31 (a day past a month's end means that month's last day). Payments to the card whose schedule follows its statement are then sized from the statement cycle (decision 136) and resized at once. GET /accounts/{id}/statement-cycle suggests a day from the card's history. An explicit null clears it; absent leaves it unchanged. Write scope.
              */
             statement_close_day?: number | null;
             /**
@@ -6721,6 +7074,11 @@ export interface components {
              * @description A brokerage account only: taxable, tax_deferred or tax_free. The kind fills it; set another where the kind's own does not apply. Display and scoping only. Absent leaves it unchanged. Write scope.
              */
             tax_treatment?: ("taxable" | "tax_deferred" | "tax_free") | null;
+            /**
+             * Transfer Alert Days
+             * @description Days to wait for a recorded transfer. 0 means Never; the current default value or 'default' follows the account's connection. Omitted leaves it unchanged.
+             */
+            transfer_alert_days?: (0 | 3 | 7 | 14 | 30) | "default";
             /**
              * Type
              * @description Change the account's type among `checking`, `savings` and `cash`, which behave alike: it changes the account's icon and nothing in its register, balances or forecast. Only a checking, savings or cash account takes it (422 otherwise): a credit card, loan, property or brokerage account keeps the type it was created with. Absent leaves it unchanged. Write scope.
@@ -7040,6 +7398,18 @@ export interface components {
             /** Warning */
             warning: string | null;
         };
+        /** AlertChoice */
+        AlertChoice: {
+            /**
+             * Days
+             * @enum {integer}
+             */
+            days: 0 | 3 | 7 | 14 | 30;
+            /** Is Default */
+            is_default: boolean;
+            /** Label */
+            label: string;
+        };
         /**
          * AllocationAnchor
          * @description The Allocation tab (#1345): the asset mix of a scope (every open
@@ -7114,6 +7484,56 @@ export interface components {
             total: string;
             unclassified: components["schemas"]["UnclassifiedOut"];
         };
+        /** AmountChoiceOut */
+        AmountChoiceOut: {
+            /**
+             * Amount Help
+             * @description a line to show under the field
+             */
+            amount_help?: string | null;
+            /** Amount Label */
+            amount_label?: string | null;
+            /**
+             * Amount Match
+             * @description the amount option this choice starts at
+             * @enum {string}
+             */
+            amount_match: "exact" | "within" | "any";
+            /** Amount Required */
+            amount_required?: boolean | null;
+            /**
+             * Amount Sign
+             * @description how the amount is typed: signed = negative is money out; positive = the size of the payment, which Purser stores as money out
+             */
+            amount_sign?: ("signed" | "positive") | null;
+            /**
+             * Estimate Choices
+             * @description what Estimate from lists; empty where it does not apply
+             */
+            estimate_choices: components["schemas"]["EstimateChoiceOut"][];
+            /**
+             * Estimate Choices Without Close Day
+             * @description a payment to a credit card: what Estimate from lists while the card has no closing day, saved or typed in this form. The estimate then reads this schedule's past payments, not the card's statements
+             */
+            estimate_choices_without_close_day?: components["schemas"]["EstimateChoiceOut"][] | null;
+            /**
+             * Estimate From When Amount Empty
+             * @description true: estimate_from shows only while the amount is empty
+             */
+            estimate_from_when_amount_empty?: boolean | null;
+            /**
+             * Fields
+             * @description the fields shown with this choice, in order
+             */
+            fields: ("amount" | "estimate_from" | "estimate_count" | "first_amount" | "statement_close_day")[];
+            /** Label */
+            label: string;
+            /**
+             * Value
+             * @enum {string}
+             */
+            value: "fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due";
+        };
         /** AmountEvidence */
         AmountEvidence: {
             /**
@@ -7135,6 +7555,47 @@ export interface components {
             state: "estimated" | "confirmed";
             /** Value */
             value?: number | string | null;
+        };
+        /** AmountForm */
+        AmountForm: {
+            amount_from: components["schemas"]["AmountFromOut"];
+            estimate_from: components["schemas"]["FormLabel"];
+            /** @description where amount is typed when an estimate has nothing to go on yet */
+            first_amount: components["schemas"]["FirstAmountOut"];
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "bill" | "transfer" | "loan_payment" | "card_payment";
+            /** @description a payment to a credit card only */
+            statement_close_day?: components["schemas"]["CloseDayFormOut"] | null;
+            values: components["schemas"]["AmountFormValues"];
+        };
+        /** AmountFormValues */
+        AmountFormValues: {
+            /**
+             * Amount
+             * @description positive on a payment to a credit card
+             */
+            amount: string | null;
+            /**
+             * Amount From
+             * @enum {string}
+             */
+            amount_from: "fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due";
+            /** Estimate Count */
+            estimate_count: number | null;
+            /** Estimate From */
+            estimate_from: ("last" | "average" | "last_year" | "typed" | "none") | null;
+            /** Statement Close Day */
+            statement_close_day: number | null;
+        };
+        /** AmountFromOut */
+        AmountFromOut: {
+            /** Choices */
+            choices: components["schemas"]["AmountChoiceOut"][];
+            /** Label */
+            label: string;
         };
         /**
          * AmountMatchOfferOut
@@ -7441,6 +7902,34 @@ export interface components {
              */
             suggestion_id: string;
         };
+        /** AttentionChargeOut */
+        AttentionChargeOut: {
+            /** Account */
+            account: string | null;
+            /** Amount */
+            amount: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /** Transaction Id */
+            transaction_id?: string | null;
+        };
+        /** AttentionDifferenceOut */
+        AttentionDifferenceOut: {
+            /** Amount */
+            amount: string;
+            /** Days */
+            days: number;
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "same" | "more" | "less";
+            /** Percent */
+            percent: number | null;
+        };
         /** AttentionKindOut */
         AttentionKindOut: {
             /**
@@ -7519,12 +8008,12 @@ export interface components {
             counted: number;
             /**
              * Help
-             * @description one short line: what the type holds
+             * @description the type's explanation
              */
             help: string;
             /**
              * Key
-             * @description late_bills · unmatched_entries · reconciliation_adjustments · sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · possible_transfers · split_entries · uncategorized · recommended_schedules · category_rules · uncategorized_other · stale_prices · confirmed_automatically, or a suggestion kind added later (its own type at level decide, titled from the kind)
+             * @description late_bills · unmatched_entries · late_transfers · reconciliation_adjustments · sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · possible_transfers · split_entries · uncategorized · recommended_schedules · schedule_changes · category_rules · uncategorized_other · stale_prices · confirmed_automatically, or a suggestion kind added later (its own type at level decide, titled from the kind)
              */
             key: string;
             /**
@@ -7542,6 +8031,11 @@ export interface components {
              * @enum {string}
              */
             level: "problem" | "decide" | "recommended" | "done";
+            /**
+             * Short Help
+             * @description the words beside the type's heading
+             */
+            short_help?: string | null;
             /** Title */
             title: string;
         };
@@ -7709,6 +8203,13 @@ export interface components {
             request_id?: string | null;
             /** User Email */
             user_email: string;
+        };
+        /** AvailableUpdate */
+        AvailableUpdate: {
+            /** Url */
+            url: string;
+            /** Version */
+            version: string;
         };
         /** AwardCaptureBody */
         AwardCaptureBody: {
@@ -8084,11 +8585,12 @@ export interface components {
         BalanceChartFootnoteOut: {
             /**
              * Banded
-             * @description An estimate band is drawn
+             * @description Retired, always false: the forecast has no estimate range. Kept for apps up to 2027.1.0
+             * @default false
              */
             banded: boolean;
-            /** @description A cash account whose estimates at the edge of their range would take it under its minimum (or zero) though the point forecast stays above: the pessimistic low */
-            could_dip: components["schemas"]["ChartDateValue"] | null;
+            /** @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0 */
+            could_dip?: components["schemas"]["ChartDateValue"] | null;
             /**
              * Flat
              * @description No schedules and no events: the forecast is flat
@@ -8203,6 +8705,12 @@ export interface components {
              * @description The history windows the account covers
              */
             ranges: ("1m" | "3m" | "6m" | "ytd" | "1y" | "5y" | "10y" | "all")[];
+            /**
+             * Schedules Ending
+             * @description the account's active schedules whose last occurrence falls inside the forecast, by that day then name, those that share a name as one entry; a one-time schedule is not listed
+             * @default []
+             */
+            schedules_ending: components["schemas"]["ScheduleEndingOut"][];
             tiles: components["schemas"]["BalanceChartTilesOut"];
             /**
              * Today
@@ -8234,12 +8742,12 @@ export interface components {
             gain?: string | null;
             /**
              * High
-             * @description The band's high
+             * @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0
              */
             high?: string | null;
             /**
              * Low
-             * @description Forecast days: the estimate band's low; null without a band
+             * @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0
              */
             low?: string | null;
             /**
@@ -8451,6 +8959,19 @@ export interface components {
              */
             date: string;
         };
+        /** BankAmountPreview */
+        BankAmountPreview: {
+            /** Bank Amount */
+            bank_amount: string;
+            /** Currency */
+            currency: string;
+            /** Illustration */
+            illustration: boolean;
+            /** Keep Amount */
+            keep_amount: string;
+            /** Reverse Amount */
+            reverse_amount: string;
+        };
         /**
          * BankComparison
          * @description Today in the ledger compared with the latest online balance.
@@ -8530,6 +9051,91 @@ export interface components {
              * @description The part of the difference no transaction explains.
              */
             unexplained_difference: string;
+        };
+        /** BankCostBasisPreview */
+        BankCostBasisPreview: {
+            /** Currency */
+            currency: string;
+            /** Illustration */
+            illustration: boolean;
+            /** Market Value */
+            market_value: string;
+            /** Per Share Cost */
+            per_share_cost: string;
+            /** Per Share Gain */
+            per_share_gain: string | null;
+            /** Reported Cost */
+            reported_cost: string;
+            /** Shares */
+            shares: string;
+            /** Total Cost */
+            total_cost: string;
+            /** Total Gain */
+            total_gain: string | null;
+        };
+        /** BankFeedCandidate */
+        BankFeedCandidate: {
+            /**
+             * Connection Id
+             * Format: uuid
+             */
+            connection_id: string;
+            /** External Id */
+            external_id: string;
+            /** Institution */
+            institution: string | null;
+            /** Mask */
+            mask: string | null;
+            /** Name */
+            name: string | null;
+            /** Provider */
+            provider: string;
+        };
+        /** BankFeedDisconnect */
+        BankFeedDisconnect: {
+            /**
+             * Confirm
+             * @constant
+             */
+            confirm: true;
+        };
+        /** BankFeedOut */
+        BankFeedOut: {
+            /** Account Name */
+            account_name: string | null;
+            amount_preview: components["schemas"]["BankAmountPreview"];
+            /** Can Manage */
+            can_manage: boolean;
+            /** Cause */
+            cause: ("account_missing" | "unverified" | "provider_failure") | null;
+            /** Connection Id */
+            connection_id: string | null;
+            cost_basis_preview: components["schemas"]["BankCostBasisPreview"] | null;
+            /** Eligible Accounts */
+            eligible_accounts: components["schemas"]["BankFeedCandidate"][];
+            /** Feed Cost Basis */
+            feed_cost_basis: ("total" | "per_share" | "ignore") | null;
+            /** Feed Invert */
+            feed_invert: boolean;
+            /** Feed Start */
+            feed_start: string | null;
+            /** Institution */
+            institution: string | null;
+            /** Last Success At */
+            last_success_at: string | null;
+            /** Message */
+            message: string | null;
+            /** Proposed Feed Start */
+            proposed_feed_start: string | null;
+            /** Provider */
+            provider: string | null;
+            /** Recovery */
+            recovery: ("relink" | "simplefin_bridge" | "repair" | "link_again" | "retry") | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "connected" | "sync_problem" | "manual";
         };
         /**
          * BankSnapshot
@@ -10415,6 +11021,11 @@ export interface components {
             amount: components["schemas"]["DimensionOut"];
             /** Amount Estimated */
             amount_estimated: boolean;
+            /**
+             * Amount Source
+             * @description Where the amount comes from, in words to show as they are ("Average of the last 6 statements"); null when there is nothing to say.
+             */
+            amount_source?: string | null;
             date: components["schemas"]["DimensionOut"];
             /** Date Estimated */
             date_estimated: boolean;
@@ -10448,7 +11059,8 @@ export interface components {
              * Format: uuid
              */
             id: string;
-            kind: components["schemas"]["EntityKind"];
+            /** Kind */
+            kind: components["schemas"]["EntityKind"] | "payee";
             /** Note */
             note: string;
         };
@@ -10580,6 +11192,26 @@ export interface components {
              */
             as_of?: string | null;
         };
+        /** CloseDayFormOut */
+        CloseDayFormOut: {
+            /** Label */
+            label: string;
+            /**
+             * Suggested
+             * @description a day worked out from the card's payments
+             */
+            suggested: number | null;
+            /**
+             * Suggestion
+             * @description the suggested day with what supports it
+             */
+            suggestion: string | null;
+            /**
+             * Without
+             * @description what happens while no day is set
+             */
+            without: string;
+        };
         /** CloseResult */
         CloseResult: {
             /** Adjustment Tx Id */
@@ -10670,6 +11302,26 @@ export interface components {
             id: string;
             /** Kinds */
             kinds: components["schemas"]["AnchorKind"][];
+            /**
+             * Last At
+             * Format: date-time
+             */
+            last_at: string;
+            /**
+             * Last From
+             * @enum {string}
+             */
+            last_from: "person" | "agent";
+            /**
+             * Last Own
+             * @description Whether the reader wrote the latest message.
+             */
+            last_own: boolean;
+            /**
+             * Last Text
+             * @description First 120 characters of the latest message.
+             */
+            last_text: string | null;
             mode: components["schemas"]["Mode"];
             /**
              * Queued At
@@ -10677,6 +11329,16 @@ export interface components {
              */
             queued_at: string;
             status: components["schemas"]["RequestStatus"];
+            /**
+             * Subject
+             * @description The first anchor's label, as in the conversation.
+             */
+            subject: string | null;
+            /**
+             * Subject More
+             * @description Number of additional anchors.
+             */
+            subject_more: number;
             /** Text Preview */
             text_preview: string | null;
         };
@@ -10792,7 +11454,7 @@ export interface components {
             ask_before?: ("never" | "when_supported" | "always") | null;
             /**
              * Attention Uncategorized Days
-             * @description Needs attention counts an uncategorized transaction toward its total only when its transaction date is today or one of this many days before it (in the household time zone): 90 counts today and the 90 days before. Every one stays listed and counted in full under Uncategorized transactions.
+             * @description Needs attention counts an uncategorized transaction toward its total only when its transaction date is today or one of this many days before it (in the household time zone): 90 counts today and the 90 days before. Needs attention lists recent rows and links to older ones in Transactions.
              */
             attention_uncategorized_days?: number | null;
             /** Audit Retention Days */
@@ -10881,6 +11543,8 @@ export interface components {
              * @description How many days apart two bank transactions of exactly opposite amounts on two accounts may be and still be paired as a transfer: linked on their own when certain (a transfer word, a rule, a transfer schedule), otherwise recommended. Pairs farther apart, up to 7 days, are recommended, not linked on their own, unless a transfer_link rule's own window covers the pair. 0 to 7; DELETE /config/transfer_window_days returns to 5.
              */
             transfer_window_days?: number | null;
+            /** Update Checks Enabled */
+            update_checks_enabled?: boolean | null;
         };
         /** ConfigValues */
         ConfigValues: {
@@ -10977,6 +11641,21 @@ export interface components {
             timezone: string;
             /** Transfer Window Days */
             transfer_window_days: number;
+            /** Update Checks Enabled */
+            update_checks_enabled: boolean;
+        };
+        /** ConfirmMatchRequest */
+        ConfirmMatchRequest: {
+            /**
+             * Difference Category
+             * @description where this match's difference goes, a category id or path, whatever the schedule's rule: on the split line that already has the category, else on one added line. Only where the proposal's difference_placement says can_change; refused otherwise
+             */
+            difference_category?: string | null;
+            /**
+             * Keep For Schedule
+             * @description with difference_category: also make it where the schedule's difference goes from now on (can_keep). Occurrences already entered keep the rule they were entered with
+             */
+            keep_for_schedule?: boolean | null;
         };
         /** ConfirmProposalsRequest */
         ConfirmProposalsRequest: {
@@ -11467,6 +12146,15 @@ export interface components {
             /** Value */
             value?: string | null;
         };
+        /** DaySummary */
+        DaySummary: {
+            /** Max */
+            max: number;
+            /** Median */
+            median: number;
+            /** Min */
+            min: number;
+        };
         /** DecisionOut */
         DecisionOut: {
             /** @description match accepts: the schedule may now confirm its occurrences on its own (decision 142); null when it already does, or has fewer than two confirmed matches */
@@ -11513,12 +12201,22 @@ export interface components {
              */
             decision: "accept" | "reject" | "snooze" | "edit_then_accept";
             /**
+             * Difference Category
+             * @description accepting a match card only: where this match's difference goes, a category id or path, whatever the schedule's rule: on the split line that already has the category, else on one added line. Only where the proposal's difference_placement says can_change; refused otherwise
+             */
+            difference_category?: string | null;
+            /**
              * Edits
              * @description draft fields to change before applying (edit_then_accept). A schedule takes any draft field. A split takes lines (the draft's line shape); a trade_rule takes match_field, match_mode, match_text and direction (debit, credit or null) — its account is what it proposes.
              */
             edits?: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Keep For Schedule
+             * @description with difference_category: also make it where the schedule's difference goes from now on (can_keep). Occurrences already entered keep the rule they were entered with
+             */
+            keep_for_schedule?: boolean | null;
             /**
              * Link Earlier
              * @description with create_rule: start the rule with no date and link every pair it covers now, later ones included (N = link-preview's `earlier`, sent as confirm_links)
@@ -11583,6 +12281,60 @@ export interface components {
             refreshed: number;
             /** Suggestions */
             suggestions: components["schemas"]["SuggestionRef"][];
+        };
+        /**
+         * DifferencePlacementOut
+         * @description Where the difference goes if the match is confirmed now (decision 493),
+         *     so no app works it out.
+         */
+        DifferencePlacementOut: {
+            /**
+             * Against
+             * @description what it is a difference from: the scheduled amount, or the total of the schedule's lines where that is another figure
+             * @enum {string}
+             */
+            against: "scheduled" | "lines";
+            /**
+             * Amount
+             * @description the difference, in the bank transaction's sign
+             */
+            amount: string;
+            /**
+             * Can Change
+             * @description confirming takes difference_category to put it somewhere else
+             */
+            can_change: boolean;
+            /**
+             * Can Keep
+             * @description confirming also takes keep_for_schedule, to keep that choice for the schedule
+             */
+            can_keep: boolean;
+            /**
+             * Goes
+             * @description line = onto the line target; added = onto a line added for it, to target; ask = nothing is split until a person says so, and the split card proposes target; left = no line takes it, so that amount is left to place; category = the whole transaction is in target, which includes it
+             * @enum {string}
+             */
+            goes: "line" | "added" | "ask" | "left" | "category";
+            /**
+             * More
+             * @description true: more money than expected; false: less
+             */
+            more: boolean;
+            /**
+             * New Amount
+             * @description that line's amount with it. Zero: the line is not written, so recorded_lines leaves it out
+             */
+            new_amount?: string | null;
+            /**
+             * Scheduled Amount
+             * @description that line's amount before the difference; null when added
+             */
+            scheduled_amount?: string | null;
+            /**
+             * Target
+             * @description category path, or [account path]; null for left. income.uncategorized and expenses.uncategorized are lines that ask for a category
+             */
+            target: string | null;
         };
         /** DimensionOut */
         DimensionOut: {
@@ -11663,6 +12415,8 @@ export interface components {
             /** Org */
             org: string | null;
             proposal?: components["schemas"]["ProposalOut"] | null;
+            /** Verifies Mapping */
+            verifies_mapping?: boolean | null;
         };
         /** DismissIn */
         DismissIn: {
@@ -11708,6 +12462,19 @@ export interface components {
              * @description uncategorized_other snooze: the day it shows again; null otherwise
              */
             until?: string | null;
+        };
+        /** DisplayNameIn */
+        DisplayNameIn: {
+            /**
+             * Expected
+             * @description The current display name shown before confirming.
+             */
+            expected: string;
+            /**
+             * Payee
+             * @description The new display name, or null to restore the original.
+             */
+            payee: string | null;
         };
         /** DisposalOut */
         DisposalOut: {
@@ -11837,6 +12604,11 @@ export interface components {
             category: string;
             /** Memo */
             memo?: string | null;
+            /**
+             * Tags
+             * @description the line's tags, each an id or a name. Left out, the line keeps the tags of the one it replaces; an empty list removes them
+             */
+            tags?: string[] | null;
             /** Takes Difference */
             takes_difference?: boolean | null;
         };
@@ -11924,9 +12696,19 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * In Reply To
+             * @description The message this answer's claim worked on.
+             */
+            in_reply_to: string | null;
             kind: components["schemas"]["EntryKind"];
             mode: components["schemas"]["Mode"] | null;
             outcome: components["schemas"]["Outcome"] | null;
+            /**
+             * Own
+             * @description Whether the reader wrote this question or reply.
+             */
+            own: boolean | null;
             /** Refs */
             refs: components["schemas"]["ResolvedRef"][];
             /** Seq */
@@ -11935,6 +12717,11 @@ export interface components {
             suggested_change: string | null;
             /** Text */
             text: string | null;
+            /**
+             * Worked Seconds
+             * @description Seconds from the producing claim to the answer.
+             */
+            worked_seconds: number | null;
         };
         /**
          * EntryIn
@@ -12030,6 +12817,37 @@ export interface components {
             owed: string;
             /** Value */
             value: string;
+        };
+        /** EstimateChoiceOut */
+        EstimateChoiceOut: {
+            /** Amount Help */
+            amount_help?: string | null;
+            /** Amount Label */
+            amount_label?: string | null;
+            /**
+             * Amount Sign
+             * @description how the amount is typed: signed = negative is money out; positive = the size of the payment, which Purser stores as money out
+             */
+            amount_sign?: ("signed" | "positive") | null;
+            /** Count Default */
+            count_default?: number | null;
+            /**
+             * Fields
+             * @description the fields shown with this choice, in order
+             */
+            fields: ("amount" | "estimate_from" | "estimate_count" | "first_amount" | "statement_close_day")[];
+            /** Label */
+            label: string;
+            /**
+             * Unit
+             * @description what estimate_count counts
+             */
+            unit?: string | null;
+            /**
+             * Value
+             * @enum {string}
+             */
+            value: "last" | "average" | "last_year" | "typed" | "none";
         };
         /** EventOut */
         EventOut: {
@@ -12204,6 +13022,8 @@ export interface components {
              * @description eligible for Find payment and matching
              */
             can_match: boolean;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Connected
              * @description one of the row's accounts has a bank feed: a bank transaction can come for it (find it with GET /expected/{transaction_id}/candidates). false: nothing will arrive, so POST /expected/{transaction_id}/settle records what was paid. On a loan or property with a feed that transaction need not come, and settle enters a planned payment as pending
@@ -12380,6 +13200,19 @@ export interface components {
             /** Message */
             message: string;
         };
+        /** FirstAmountOut */
+        FirstAmountOut: {
+            /** Help */
+            help?: string | null;
+            /** Label */
+            label: string;
+            /**
+             * Sign
+             * @description how the amount is typed: signed = negative is money out; positive = the size of the payment, which Purser stores as money out
+             * @enum {string}
+             */
+            sign: "signed" | "positive";
+        };
         /**
          * ForecastCoverage
          * @description What the projection is made of (#235) — zero active schedules means a
@@ -12419,12 +13252,12 @@ export interface components {
             events: components["schemas"]["ForecastEventOut"][];
             /**
              * High
-             * @description optimistic balance: every ranged event at its best; null without a band
+             * @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0
              */
             high?: string | null;
             /**
              * Low
-             * @description pessimistic balance: every ranged event at its worst; null without a band
+             * @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0
              */
             low?: string | null;
         };
@@ -12434,9 +13267,9 @@ export interface components {
             amount: string;
             /**
              * Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, rolling_avg, same_time_last_year, typed, none, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average, same_cycle_last_year or last_statement (later payments), minimum_due (an estimated minimum payment)
              */
-            basis?: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year") | null;
+            basis?: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year" | "last_statement" | "minimum_due") | null;
             certainty?: components["schemas"]["CertaintyOut"] | null;
             /** Label */
             label: string;
@@ -12462,7 +13295,7 @@ export interface components {
              * @default false
              */
             projected: boolean;
-            /** @description an estimated amount's band; null when fixed, overridden or stated */
+            /** @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0 */
             range?: components["schemas"]["ForecastRangeOut"] | null;
             /**
              * Schedule Id
@@ -12494,14 +13327,23 @@ export interface components {
              * @default false
              */
             opening_shortfall: boolean;
-            /** @description the minimum of the optimistic series; null without a band */
+            /** @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0 */
             optimistic_low?: components["schemas"]["ForecastPointOut"] | null;
-            /** @description the minimum of the pessimistic series (decision 85); null without a band. first_shortfall stays on the point series */
+            /** @description Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0 */
             pessimistic_low?: components["schemas"]["ForecastPointOut"] | null;
+            /**
+             * Schedules Ending
+             * @description the account's active schedules whose last occurrence falls inside the forecast, by that day then name, those that share a name as one entry; a one-time schedule is not listed
+             * @default []
+             */
+            schedules_ending: components["schemas"]["ScheduleEndingOut"][];
             /** Start Balance */
             start_balance: string;
         };
-        /** ForecastPointOut */
+        /**
+         * ForecastPointOut
+         * @description Retired: the type of ``pessimistic_low`` and ``optimistic_low``, always null.
+         */
         ForecastPointOut: {
             /** Balance */
             balance: string;
@@ -12513,14 +13355,18 @@ export interface components {
         };
         /**
          * ForecastRangeOut
-         * @description An estimated amount's band (#247, decision 85), in this account's
-         *     sign: min/max of the schedule's newest matched amounts and this one.
+         * @description Retired: the type of ``range``, which is always null.
          */
         ForecastRangeOut: {
             /** High */
             high: string;
             /** Low */
             low: string;
+        };
+        /** FormLabel */
+        FormLabel: {
+            /** Label */
+            label: string;
         };
         /**
          * FreshnessOut
@@ -12795,6 +13641,15 @@ export interface components {
             token: components["schemas"]["HistoryToken"] | null;
             /** @description the person, or the token's owner; null for Purser itself */
             user: components["schemas"]["HistoryUser"] | null;
+        };
+        /** HistoryAmount */
+        HistoryAmount: {
+            /** Currency */
+            currency: string;
+            /** Max */
+            max: string;
+            /** Min */
+            min: string;
         };
         /** HistoryChange */
         HistoryChange: {
@@ -13424,8 +14279,20 @@ export interface components {
             new_transactions: number;
             /** @description The request to start from (decision 204): the request this preview ran, with what it does not say filled in, less its `category_overrides` (they name payees, which a preview never echoes: send them with it). Each file account it does not name goes to the account `existing_account` finds (unless that match needs `review`), else is set to be created at its suggested type and path; each category it does not map goes to its `existing_category`. Send it back, edited or not; nothing is created before the commit. */
             suggested_request?: components["schemas"]["SuggestedRequest"] | null;
+            /**
+             * Tags
+             * @description The tags the commit puts on the transactions it adds, by name. Transactions an earlier import brought get none. Always empty for a CSV.
+             * @default []
+             */
+            tags: components["schemas"]["ImportTag"][];
             /** Total Transactions */
             total_transactions: number;
+            /**
+             * Warnings
+             * @description What a person should know before trusting the import; it goes ahead. `category_map_unmatched`: entries of `category_map` that match no category in the file.
+             * @default []
+             */
+            warnings: components["schemas"]["FileWarning"][];
         };
         /** ImportResult */
         ImportResult: {
@@ -13520,6 +14387,12 @@ export interface components {
             split_remainders: number;
             /** Split Transfers */
             split_transfers: number;
+            /**
+             * Tags
+             * @description The tags on the transactions it added, as the preview lists them.
+             * @default []
+             */
+            tags: components["schemas"]["ImportTag"][];
             /** Transfers Absorbed */
             transfers_absorbed: number;
             /** Transfers Auto Linked */
@@ -13555,6 +14428,31 @@ export interface components {
             uncategorized: number;
             /** Uncleared */
             uncleared: number;
+            /**
+             * Warnings
+             * @description What a person should know before trusting the import; it goes ahead. `category_map_unmatched`: entries of `category_map` that match no category in the file.
+             * @default []
+             */
+            warnings: components["schemas"]["FileWarning"][];
+        };
+        /**
+         * ImportTag
+         * @description A tag the file names (a QIF class, a Quicken for Mac tag) on what the
+         *     request adds to the ledger.
+         */
+        ImportTag: {
+            /**
+             * Created
+             * @description The import creates it. False: Purser has a tag of that name, in any case.
+             */
+            created: boolean;
+            /** Name */
+            name: string;
+            /**
+             * Transactions
+             * @description The new transactions with it, on the transaction or on a line of its split.
+             */
+            transactions: number;
         };
         /** InstanceOut */
         InstanceOut: {
@@ -13562,11 +14460,13 @@ export interface components {
             amount: string | null;
             /**
              * Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, rolling_avg, same_time_last_year, typed, none, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average, same_cycle_last_year or last_statement (later payments), minimum_due (an estimated minimum payment)
              * @enum {string}
              */
-            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year";
+            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year" | "last_statement" | "minimum_due";
             certainty?: components["schemas"]["CertaintyOut"] | null;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Date
              * Format: date
@@ -13606,6 +14506,11 @@ export interface components {
             statement_source?: ("human" | "agent") | null;
             /** Status */
             status: string;
+            /**
+             * Tags
+             * @description the payment's own tags, by name: the schedule's, and what somebody added or took off. In `matched_instances`, the tags its bank transaction has now
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /**
              * Transaction Id
              * Format: uuid
@@ -13677,6 +14582,8 @@ export interface components {
             stale_days: number;
             /** Status */
             status: string;
+            /** Verifies Mapping */
+            verifies_mapping?: boolean | null;
         };
         /** InventoryIssueOut */
         InventoryIssueOut: {
@@ -13687,10 +14594,16 @@ export interface components {
         };
         /** InventoryLoginOut */
         InventoryLoginOut: {
+            /** Account Id */
+            account_id?: string | null;
             /** Accounts */
             accounts: components["schemas"]["InventoryAccountOut"][];
             /** Action */
-            action?: ("simplefin_bridge" | "repair" | "link_again") | null;
+            action?: ("simplefin_bridge" | "repair" | "link_again" | "relink" | "retry") | null;
+            /** Attention Id */
+            attention_id?: string | null;
+            /** Cause */
+            cause?: ("account_missing" | "provider_failure") | null;
             /** Conn Id */
             conn_id?: string | null;
             /** Institution */
@@ -13701,6 +14614,8 @@ export interface components {
              * @default 0
              */
             other_accounts: number;
+            /** Settings Url */
+            settings_url?: string | null;
             /** Url */
             url?: string | null;
         };
@@ -14657,6 +15572,61 @@ export interface components {
             /** Entries */
             entries: components["schemas"]["EntryIn"][];
         };
+        /** LateTransfer */
+        LateTransfer: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /** Amount */
+            amount: string;
+            /** Context Prefix */
+            context_prefix: ("From" | "To") | null;
+            /** Currency */
+            currency: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "in" | "out";
+            /**
+             * Due On
+             * Format: date
+             */
+            due_on: string;
+            /** Find Transaction */
+            find_transaction: ("split_entry" | "expected" | "transfer_side") | null;
+            /** Headline */
+            headline: string;
+            /** Id */
+            id: string;
+            /** Line */
+            line: number | null;
+            /** Other Account Name */
+            other_account_name: string | null;
+            /** Payee */
+            payee: string | null;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
+        };
+        /** LateTransfersOut */
+        LateTransfersOut: {
+            /** Items */
+            items: components["schemas"]["LateTransfer"][];
+            /** Total */
+            total: number;
+        };
         /** LeftOpenAccount */
         LeftOpenAccount: {
             /** Account */
@@ -15506,13 +16476,37 @@ export interface components {
             /** Unrealized Gain */
             unrealized_gain: string | null;
         };
+        /** ManagedPayeeOut */
+        ManagedPayeeOut: {
+            /** Aliases */
+            aliases: number;
+            /** Corrected */
+            corrected: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Payee */
+            payee: string;
+        };
         /** ManualMatchRequest */
         ManualMatchRequest: {
+            /**
+             * Difference Category
+             * @description where this match's difference goes, a category id or path, whatever the schedule's rule: on the split line that already has the category, else on one added line. Only where the proposal's difference_placement says can_change; refused otherwise
+             */
+            difference_category?: string | null;
             /**
              * Expected Id
              * Format: uuid
              */
             expected_id: string;
+            /**
+             * Keep For Schedule
+             * @description with difference_category: also make it where the schedule's difference goes from now on (can_keep). Occurrences already entered keep the rule they were entered with
+             */
+            keep_for_schedule?: boolean | null;
             /**
              * Posted Id
              * Format: uuid
@@ -15569,6 +16563,11 @@ export interface components {
              * @description checking, savings, credit_card, cash, brokerage, loan or property. After mapping it can change only among checking, savings and cash.
              */
             type?: string | null;
+            /**
+             * Use Available History
+             * @description Clear the start date to import available history. Omit feed_start when set.
+             */
+            use_available_history?: boolean | null;
         };
         /** MapAccountsOut */
         MapAccountsOut: {
@@ -15617,6 +16616,8 @@ export interface components {
              * @default false
              */
             starting_balance: boolean;
+            /** Use Available History */
+            use_available_history?: boolean | null;
         };
         /** MappedAccount */
         MappedAccount: {
@@ -15670,6 +16671,8 @@ export interface components {
              * @default false
              */
             amount_estimated: boolean;
+            /** Amount Source */
+            amount_source?: string | null;
             /** Expected Amount */
             expected_amount: string;
             /**
@@ -15682,6 +16685,8 @@ export interface components {
              * Format: uuid
              */
             expected_id: string;
+            /** Failed */
+            failed?: ("bank_text" | "amount" | "date")[] | null;
             /** Label */
             label: string;
             /** Note */
@@ -15700,6 +16705,11 @@ export interface components {
              * Format: uuid
              */
             posted_id: string;
+            /**
+             * Price Changed
+             * @default false
+             */
+            price_changed: boolean;
             /** Reason */
             reason?: string | null;
             /** Schedule Id */
@@ -15741,6 +16751,8 @@ export interface components {
             asks_first: boolean;
             /** @description on the answer to a match a person just made or confirmed; null when no schedule made the entry, and on every other read */
             bank_text?: components["schemas"]["MatchBankTextOut"] | null;
+            /** @description proposed only: where the difference between the amounts goes; null when there is none, and when the match changes no category (a transfer, a row already split) */
+            difference_placement?: components["schemas"]["DifferencePlacementOut"] | null;
             /** Expected Amount */
             expected_amount?: string | null;
             /**
@@ -15822,9 +16834,9 @@ export interface components {
             expected_amount: string | null;
             /**
              * Expected Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, rolling_avg, same_time_last_year, typed, none, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average, same_cycle_last_year or last_statement (later payments), minimum_due (an estimated minimum payment)
              */
-            expected_basis: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year") | null;
+            expected_basis: ("fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year" | "last_statement" | "minimum_due") | null;
             /**
              * Matched
              * @description how many of them match, listed or not
@@ -15840,6 +16852,7 @@ export interface components {
              * @description the bank transactions compared: the account's last 180 days, at most the newest 500
              */
             scanned: number;
+            timing_window?: components["schemas"]["TimingWindowOut"] | null;
             /** @description a transfer with no payee: what payee_match=automatic looks for; else null */
             transfer_text: components["schemas"]["TransferTextOut"] | null;
         };
@@ -15858,9 +16871,14 @@ export interface components {
             account: string;
             /**
              * Amount
-             * @description the amount, or an estimate's fallback; negative = money out
+             * @description the amount, or an estimate's fallback; negative = money out, with the same exception as on a save for a payment to a credit card
              */
             amount?: number | string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             */
+            amount_from?: ("fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due") | null;
             /**
              * Amount Match
              * @description omitted: the amount kind's default
@@ -15868,6 +16886,7 @@ export interface components {
             amount_match?: ("exact" | "within" | "any") | null;
             /**
              * Amount Type
+             * @description an older name; send amount_from and estimate_from instead, never both
              * @default fixed
              * @enum {string}
              */
@@ -15884,11 +16903,30 @@ export interface components {
             dtstart?: string | null;
             /** Ends On */
             ends_on?: string | null;
-            /** Estimate Basis */
-            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance") | null;
-            /** Later Estimate */
-            later_estimate?: ("statement_average" | "same_cycle_last_year" | "fixed" | "none") | null;
-            /** Later Window */
+            /**
+             * Estimate Basis
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
+            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none") | null;
+            /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6)
+             */
+            estimate_count?: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from?: ("last" | "average" | "last_year" | "typed" | "none") | null;
+            /**
+             * Later Estimate
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "last_statement" | "fixed" | "none") | null;
+            /**
+             * Later Window
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
             later_window?: number | null;
             /**
              * Match Days
@@ -15915,7 +16953,10 @@ export interface components {
             payee_match: "automatic" | "equals" | "contains";
             /** Payee Match Texts */
             payee_match_texts?: components["schemas"]["BankTextIn"][];
-            /** Payment Amount */
+            /**
+             * Payment Amount
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
             payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /**
              * Rrule
@@ -15927,6 +16968,17 @@ export interface components {
              * @description the schedule being edited: its matched history is what an estimate reads
              */
             schedule_id?: string | null;
+            /**
+             * Statement Close Day
+             * @description the closing day the card would be saved with; null = none, not sent = the card's own
+             */
+            statement_close_day?: number | null;
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             * @default false
+             */
+            timing_varies: boolean;
             /** Within Amount */
             within_amount?: number | string | null;
             /** Within Percent */
@@ -16464,6 +17516,37 @@ export interface components {
              */
             via_proxy: boolean;
         };
+        /** NextPaymentOut */
+        NextPaymentOut: {
+            /**
+             * Amount
+             * @description on this account, negative = money out; null when the schedule plans none
+             */
+            amount: string | null;
+            /**
+             * Amount Estimated
+             * @description the amount is an estimate, not a known amount
+             */
+            amount_estimated: boolean;
+            /**
+             * Amount Source
+             * @description where the amount comes from, with its figures
+             */
+            amount_source: string;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+        };
+        /** NextPayments */
+        NextPayments: {
+            /**
+             * Payments
+             * @description late payments first; empty while an amount the choice needs is not typed
+             */
+            payments: components["schemas"]["NextPaymentOut"][];
+        };
         /** NotClearedItemOut */
         NotClearedItemOut: {
             /**
@@ -16546,6 +17629,16 @@ export interface components {
             error: string;
             /** Error Description */
             error_description: string;
+        };
+        /** OlderReviewRows */
+        OlderReviewRows: {
+            /** Count */
+            count: number;
+            /**
+             * Q
+             * @description the Transactions search for uncategorized review rows before the window
+             */
+            q: string;
         };
         /**
          * OnlineBalanceOut
@@ -16756,14 +17849,31 @@ export interface components {
         };
         /** PanelChangesOut */
         PanelChangesOut: {
+            /**
+             * Active Changed
+             * @description Distinct changed entities still awaiting an answer.
+             */
+            active_changed: number;
             /** Active Record Count */
             active_record_count: number;
+            /**
+             * Answer Changed
+             * @description Distinct changed entities per answer.
+             */
+            answer_changed: {
+                [key: string]: number;
+            };
             /** Answer Record Counts */
             answer_record_counts: {
                 [key: string]: number;
             };
             /** Overlap */
             overlap: boolean;
+            /**
+             * Overlap Answers
+             * @description Answers whose claims overlapped another request.
+             */
+            overlap_answers: string[];
             /** Record */
             record: components["schemas"]["Record"][];
             /** Reported */
@@ -16794,6 +17904,26 @@ export interface components {
             id: string;
             /** Kinds */
             kinds: components["schemas"]["AnchorKind"][];
+            /**
+             * Last At
+             * Format: date-time
+             */
+            last_at: string;
+            /**
+             * Last From
+             * @enum {string}
+             */
+            last_from: "person" | "agent";
+            /**
+             * Last Own
+             * @description Whether the reader wrote the latest message.
+             */
+            last_own: boolean;
+            /**
+             * Last Text
+             * @description First 120 characters of the latest message.
+             */
+            last_text: string | null;
             mode: components["schemas"]["Mode"];
             /**
              * Queued At
@@ -16803,6 +17933,16 @@ export interface components {
             /** Seen At */
             seen_at: string | null;
             status: components["schemas"]["RequestStatus"];
+            /**
+             * Subject
+             * @description The first anchor's label, as in the conversation.
+             */
+            subject: string | null;
+            /**
+             * Subject More
+             * @description Number of additional anchors.
+             */
+            subject_more: number;
             /** Text Preview */
             text_preview: string | null;
             /** Transaction Ids */
@@ -18942,6 +20082,12 @@ export interface components {
             split_remainders: number;
             /** Split Transfers */
             split_transfers: number;
+            /**
+             * Tags
+             * @description The tags on the transactions it added, as the preview lists them.
+             * @default []
+             */
+            tags: components["schemas"]["ImportTag"][];
             /** Transfers Absorbed */
             transfers_absorbed: number;
             /** Transfers Auto Linked */
@@ -19130,6 +20276,12 @@ export interface components {
             reconciliation: components["schemas"]["AccountReconciliation"][];
             /** @description The request to start from (decision 204): the request this preview ran, with what it does not say filled in, less its `category_overrides` (they name payees, which a preview never echoes: send them with it). Each file account it does not name goes to the account `existing_account` finds (unless that match needs `review`), else is set to be created at its suggested type and path; each category it does not map goes to its `existing_category`. Send it back, edited or not; nothing is created before the commit. */
             suggested_request: components["schemas"]["QuickenImportRequest"];
+            /**
+             * Tags
+             * @description The tags the commit puts on the transactions it adds, by name. Transactions an earlier import brought get none. Always empty for a CSV.
+             * @default []
+             */
+            tags: components["schemas"]["ImportTag"][];
             /** Total Transactions */
             total_transactions: number;
             /** Warnings */
@@ -19200,7 +20352,7 @@ export interface components {
             as_of: string;
             /**
              * Basis
-             * @description Which balance the statement reports: `posted` (cleared rows only, the usual statement balance) or `pending_inclusive` (posted plus pending, the 'current balance' many banks show). With `included_ids` the list says which pending transactions count, and an account no bank feeds is compared with its whole balance: this then changes no figure and is only recorded.
+             * @description Which balance the statement reports: `posted` (cleared rows only, the usual statement balance) or `pending_inclusive` (posted plus pending, the 'current balance' many banks show). With `included_ids` the list says which pending transactions count. A checking, savings, cash or credit-card account without a feed and a loan or property with or without a feed use the whole balance regardless of basis.
              * @default posted
              * @enum {string}
              */
@@ -19296,7 +20448,7 @@ export interface components {
             last_reconciled_on: string;
             /**
              * Ledger Balance
-             * @description The balance on as_of the figure is compared with, before the adjustment: the one in `basis` (the whole balance on an account no bank feeds), or with `included_ids` cleared_balance plus included_total.
+             * @description The balance on as_of the figure is compared with, before the adjustment: the one in `basis` (the whole balance for a loan or property or a checking, savings, cash or credit-card account without a feed), or with `included_ids` cleared_balance plus included_total.
              */
             ledger_balance: string;
             /** Reconciliation Id */
@@ -19352,7 +20504,11 @@ export interface components {
             /** Unexplained */
             unexplained: string | null;
         };
-        /** Record */
+        /**
+         * Record
+         * @description Audited change. The before and after values can include a transaction's
+         *     cleared mark and a schedule's estimate_basis and payment_amount modes.
+         */
         Record: {
             /** Action */
             action: string;
@@ -19360,6 +20516,11 @@ export interface components {
             after: {
                 [key: string]: components["schemas"]["JsonValue"];
             } | null;
+            /**
+             * Answer Id
+             * @description The answer this change belongs to, if any yet.
+             */
+            answer_id: string | null;
             /**
              * At
              * Format: date-time
@@ -19378,6 +20539,11 @@ export interface components {
             entity_id: string | null;
             /** Entity Type */
             entity_type: string;
+            /**
+             * Label
+             * @description The entity's reference label, when it can be resolved.
+             */
+            label: string | null;
             /** Seq */
             seq: number | null;
             undo: components["schemas"]["Undo"] | null;
@@ -19530,6 +20696,27 @@ export interface components {
             /** Uncleared Total */
             uncleared_total: string;
         };
+        /** RegisterOut */
+        RegisterOut: {
+            /** Forecast Days */
+            forecast_days: number;
+            /** Forecast Only Count */
+            forecast_only_count: number | null;
+            /** Forecast State */
+            forecast_state: ("off" | "updating" | "ready") | null;
+            /**
+             * Today
+             * Format: date
+             */
+            today: string;
+            /** Today Balance */
+            today_balance: string | null;
+            /**
+             * Today Index
+             * @description on an unsectioned date page, insert Today before this item; the item count places it after the last row; null when the seam is elsewhere
+             */
+            today_index: number | null;
+        };
         /** RejectTransferCandidateOut */
         RejectTransferCandidateOut: {
             /**
@@ -19611,7 +20798,8 @@ export interface components {
              * Format: uuid
              */
             id: string;
-            kind: components["schemas"]["EntityKind"];
+            /** Kind */
+            kind: components["schemas"]["EntityKind"] | "payee";
             /** Label */
             label: string | null;
             /** Not Found */
@@ -19677,6 +20865,11 @@ export interface components {
             /** Text Preview */
             text_preview: string | null;
             view: components["schemas"]["View"] | null;
+            /**
+             * Working On
+             * @description The message the current claim is working on.
+             */
+            working_on: string | null;
         };
         /**
          * RequestRefusedOut
@@ -19696,6 +20889,42 @@ export interface components {
              * @description the new expected date, for this row only
              */
             date: string;
+            /** Note */
+            note?: string | null;
+        };
+        /** RescheduleOut */
+        RescheduleOut: {
+            /** @description link: whether the schedule looks for the bank's text, as POST /matching/match answers it; null when no schedule made the entry */
+            bank_text?: components["schemas"]["MatchBankTextOut"] | null;
+            /** Change Note */
+            change_note?: string | null;
+            /**
+             * Date
+             * Format: date
+             */
+            date: string;
+            /**
+             * Match Id
+             * @description link: the confirmed match
+             */
+            match_id?: string | null;
+            /**
+             * Posted Id
+             * @description link: the bank transaction
+             */
+            posted_id?: string | null;
+            /** Remind On */
+            remind_on?: string | null;
+            /**
+             * Status
+             * @description the expected row's status after the action
+             */
+            status: string;
+            /**
+             * Transaction Id
+             * Format: uuid
+             */
+            transaction_id: string;
         };
         /**
          * ResolutionOut
@@ -19755,6 +20984,16 @@ export interface components {
              * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
              */
             amount: string | null;
+            /**
+             * Amount Estimated
+             * @description Whether the amount is an estimate, shown with an approximately-equal sign (decision 504): true or false on a payment a schedule still waits for (planned, or entered and waiting for the bank); null on every other row.
+             */
+            amount_estimated?: boolean | null;
+            /**
+             * Amount Source
+             * @description Where that payment's amount comes from, in words to show as they are; null on every other row.
+             */
+            amount_source?: string | null;
             /** Balance */
             balance?: string | null;
             /**
@@ -19767,6 +21006,8 @@ export interface components {
             category_path: string | null;
             /** Category Source */
             category_source?: string | null;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Clearing Date
              * @description The date explained by the clearing mark.
@@ -19815,6 +21056,11 @@ export interface components {
             /** Is Transfer */
             is_transfer: boolean;
             /**
+             * Line Tags
+             * @description The tags on a split's lines that the transaction itself does not have, once each, by name: a row lists `tags`, then these.
+             */
+            line_tags?: components["schemas"]["TagBrief"][];
+            /**
              * Memo
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
@@ -19847,6 +21093,15 @@ export interface components {
             payee: string | null;
             /** Postings */
             postings: components["schemas"]["PostingOut"][];
+            /** Projected Balance */
+            projected_balance?: string | null;
+            /** Projected Balance Date */
+            projected_balance_date?: string | null;
+            /**
+             * Register State
+             * @enum {string}
+             */
+            register_state?: "recorded" | "future_recorded" | "waiting" | "planned" | "late" | "void";
             /** Remainder Amount */
             remainder_amount?: string | null;
             /**
@@ -19930,10 +21185,17 @@ export interface components {
              * @description PATCH with securities_trade=true: the trade_rule suggestion the mark proposed (or refreshed) in the inbox — a rule that marks rows like this one. Null when it proposed none (no payee or description, or a rule or rejection covers it).
              */
             suggestion_id?: string | null;
+            /**
+             * Tags
+             * @description The tags on the transaction itself, by name; on a split they cover every line. `PUT /transactions/{id}/tags` sets them.
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
             transfer_card?: components["schemas"]["RowTransferCard"] | null;
+            /** @description Confirmation on each account side, the server's overdue transfer count and label, and its summary. Null for a row with no recorded transfer. */
+            transfer_clearing?: components["schemas"]["TransferClearing"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank transaction backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank transactions and not a bank transaction converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -20017,6 +21279,8 @@ export interface components {
         };
         /** ReviewBatch */
         ReviewBatch: {
+            /** @description older uncategorized review rows in attention mode */
+            older?: components["schemas"]["OlderReviewRows"] | null;
             /**
              * Remaining
              * @description rows after this page
@@ -20034,6 +21298,10 @@ export interface components {
         ReviewBatchRow: {
             /** Account */
             account: string | null;
+            /** Account Id */
+            account_id?: string | null;
+            /** Account Name */
+            account_name?: string | null;
             /**
              * Amount
              * @description the account leg (negative = money out)
@@ -20041,9 +21309,11 @@ export interface components {
             amount: string | null;
             /**
              * Category
-             * @description the category path; null for a split
+             * @description the category path when there is one
              */
             category: string | null;
+            /** Currency */
+            currency?: string | null;
             /**
              * Date
              * Format: date
@@ -20056,6 +21326,11 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /**
+             * Is Split
+             * @description true if the row has no single editable category
+             */
+            is_split?: boolean | null;
             /** Payee */
             payee: string | null;
             /**
@@ -20068,6 +21343,8 @@ export interface components {
         };
         /** ReviewSummary */
         ReviewSummary: {
+            /** Account Id */
+            account_id?: string | null;
             /**
              * Accounts
              * @description per real account; a transfer counts on both, so these must not be summed
@@ -20195,6 +21472,7 @@ export interface components {
             account_id: string;
             /** Account Name */
             account_name: string;
+            attention_difference?: components["schemas"]["AttentionDifferenceOut"] | null;
             /**
              * Decided At
              * Format: date-time
@@ -20278,7 +21556,10 @@ export interface components {
             pair_account_a?: string | null;
             /** Pair Account B */
             pair_account_b?: string | null;
-            /** Payee Name */
+            /**
+             * Payee Name
+             * @description rename rules: the name to show. The first matching rule that has one names the payee. Optional when the rule has tags
+             */
             payee_name?: string | null;
             /**
              * Payee Scope Id
@@ -20296,6 +21577,11 @@ export interface components {
              * @default false
              */
             securities_trade: boolean;
+            /**
+             * Tags
+             * @description rename rules: tags to add to each transaction the rule matches, beside its name or without one. Every matching rule adds its tags; a tag somebody took off a transaction stays off it. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[];
             /**
              * Type
              * @enum {string}
@@ -20367,6 +21653,11 @@ export interface components {
             /** Pair Account B */
             pair_account_b?: string | null;
             /**
+             * Payee Name
+             * @description rename rules: the name it shows
+             */
+            payee_name?: string | null;
+            /**
              * Payee Prefix
              * @description transfer_link rules: the payee prefix a side's payee starts with
              */
@@ -20395,6 +21686,11 @@ export interface components {
             sentence?: string | null;
             /** State */
             state: string;
+            /**
+             * Tags
+             * @description rename rules: the tags it adds, by name
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /**
              * Target Closed
              * @description a categorize rule whose target account is closed: it files nothing until the account is reopened or the rule changed (Needs attention warns, decision 201).
@@ -20479,7 +21775,10 @@ export interface components {
             pair_account_a?: string | null;
             /** Pair Account B */
             pair_account_b?: string | null;
-            /** Payee Name */
+            /**
+             * Payee Name
+             * @description rename rules: the name to show. The first matching rule that has one names the payee. Optional when the rule has tags
+             */
             payee_name?: string | null;
             /**
              * Payee Scope Id
@@ -20493,6 +21792,11 @@ export interface components {
              * @description categorize rules only, in place of category_id: mark matching rows as a securities trade (the system account equity.securities, never spending or income). The rule must name account_ids, every one a brokerage account whose holdings come from the feed (422 otherwise): Purser never decides on its own which rows are trades. true sets that target; to change it back, send a category_id instead.
              */
             securities_trade?: boolean | null;
+            /**
+             * Tags
+             * @description rename rules: tags to add to each transaction the rule matches, beside its name or without one. Every matching rule adds its tags; a tag somebody took off a transaction stays off it. The rule's tags from now on; an empty list or null removes them, left out they stay. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[] | null;
             /**
              * Window Days
              * @description transfer_link rules only: the most days apart the declared pair's two legs may post and still link, 0 to 14. Omit for the household's transfer window (Settings, 5 days unless changed); 0 means same-day legs only. Widening it puts more history in scope at activation, which the activation confirm counts.
@@ -20539,6 +21843,16 @@ export interface components {
              * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
              */
             amount: string | null;
+            /**
+             * Amount Estimated
+             * @description Whether the amount is an estimate, shown with an approximately-equal sign (decision 504): true or false on a payment a schedule still waits for (planned, or entered and waiting for the bank); null on every other row.
+             */
+            amount_estimated?: boolean | null;
+            /**
+             * Amount Source
+             * @description Where that payment's amount comes from, in words to show as they are; null on every other row.
+             */
+            amount_source?: string | null;
             /** Balance */
             balance?: string | null;
             /**
@@ -20551,6 +21865,8 @@ export interface components {
             category_path: string | null;
             /** Category Source */
             category_source?: string | null;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Clearing Date
              * @description The date explained by the clearing mark.
@@ -20599,6 +21915,11 @@ export interface components {
             /** Is Transfer */
             is_transfer: boolean;
             /**
+             * Line Tags
+             * @description The tags on a split's lines that the transaction itself does not have, once each, by name: a row lists `tags`, then these.
+             */
+            line_tags?: components["schemas"]["TagBrief"][];
+            /**
              * Memo
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
@@ -20626,6 +21947,15 @@ export interface components {
             payee: string | null;
             /** Postings */
             postings: components["schemas"]["PostingOut"][];
+            /** Projected Balance */
+            projected_balance?: string | null;
+            /** Projected Balance Date */
+            projected_balance_date?: string | null;
+            /**
+             * Register State
+             * @enum {string}
+             */
+            register_state?: "recorded" | "future_recorded" | "waiting" | "planned" | "late" | "void";
             /** Remainder Amount */
             remainder_amount?: string | null;
             /**
@@ -20703,6 +22033,11 @@ export interface components {
              * @description PATCH with securities_trade=true: the trade_rule suggestion the mark proposed (or refreshed) in the inbox — a rule that marks rows like this one. Null when it proposed none (no payee or description, or a rule or rejection covers it).
              */
             suggestion_id?: string | null;
+            /**
+             * Tags
+             * @description The tags on the transaction itself, by name; on a split they cover every line. `PUT /transactions/{id}/tags` sets them.
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /**
@@ -20712,6 +22047,8 @@ export interface components {
             transfer_candidates?: components["schemas"]["SavedTransferCandidateOut"][];
             /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
             transfer_card?: components["schemas"]["RowTransferCard"] | null;
+            /** @description Confirmation on each account side, the server's overdue transfer count and label, and its summary. Null for a row with no recorded transfer. */
+            transfer_clearing?: components["schemas"]["TransferClearing"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank transaction backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank transactions and not a bank transaction converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -20818,8 +22155,16 @@ export interface components {
              * @description account id or path
              */
             account: string;
-            /** Amount */
+            /**
+             * Amount
+             * @description the fixed amount, the typed estimate or minimum due, or, under any other estimate, the amount until there are past payments; negative = money out. Sent beside amount_from, estimate_from or estimate_count, a payment to a credit card is money out whichever sign it has; sent without them, every amount is stored as it is sent
+             */
             amount?: number | string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             */
+            amount_from?: ("fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due") | null;
             /**
              * Amount Match
              * @description how far a bank transaction's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Omitted: the kind's default
@@ -20827,6 +22172,7 @@ export interface components {
             amount_match?: ("exact" | "within" | "any") | null;
             /**
              * Amount Type
+             * @description an older name; send amount_from and estimate_from instead, never both
              * @default fixed
              * @enum {string}
              */
@@ -20869,13 +22215,26 @@ export interface components {
              * @description the last day an occurrence can fall on, inclusive (stored as the rule's UNTIL, replacing a COUNT; the rest of the rule stays): expected occurrences after it are dropped, earlier ones stay
              */
             ends_on?: string | null;
-            /** Estimate Basis */
-            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance") | null;
+            /**
+             * Estimate Basis
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
+            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none") | null;
+            /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6)
+             */
+            estimate_count?: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from?: ("last" | "average" | "last_year" | "typed" | "none") | null;
             /**
              * Later Estimate
-             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), fixed (the schedule's amount) or none (not planned until their statement is the next one)
+             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), last_statement, fixed (the schedule's amount) or none (not planned until their statement is the next one)
              */
-            later_estimate?: ("statement_average" | "same_cycle_last_year" | "fixed" | "none") | null;
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "last_statement" | "fixed" | "none") | null;
             /**
              * Later Window
              * @description default 6
@@ -20913,9 +22272,9 @@ export interface components {
             note?: string | null;
             /**
              * On Difference
-             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would; default line
+             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, uncategorized = one extra line with no category, so the transaction asks for review, ask = split nothing on its own and offer a split card with the difference placed as line would. Default with lines: uncategorized; line when a line is marked, a target is named or a line pays a loan
              */
-            on_difference?: ("line" | "category" | "ask") | null;
+            on_difference?: ("line" | "category" | "uncategorized" | "ask") | null;
             /**
              * Once
              * @description a one-time schedule: one occurrence on dtstart, no rrule, no ends_on
@@ -20939,7 +22298,7 @@ export interface components {
             payee_match_texts?: components["schemas"]["BankTextIn"][] | null;
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount; saved and read back as amount_type fixed) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Omitted on an estimated payment to a card with a closing day: statement_balance
              */
             payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /**
@@ -20953,6 +22312,22 @@ export interface components {
              * @description RFC 5545 RRULE, e.g. FREQ=MONTHLY;BYMONTHDAY=19; omitted with once=true
              */
             rrule?: string | null;
+            /**
+             * Statement Close Day
+             * @description a payment to a credit card: the day of the month its statement closes, saved on the card account itself, so it changes every schedule that pays the card. Null clears it; not sent leaves it. Refused with propose=true
+             */
+            statement_close_day?: number | null;
+            /**
+             * Tags
+             * @description Put on each transaction the schedule enters or is matched to, beside the tags it has. A tag somebody takes off one of them stays off. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[];
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             * @default false
+             */
+            timing_varies: boolean;
             /**
              * Within Amount
              * @description within only
@@ -20973,6 +22348,12 @@ export interface components {
             account_id: string;
             /** Amount */
             amount: string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             * @enum {string}
+             */
+            amount_from: "fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due";
             /**
              * Amount Match
              * @description how far a bank transaction's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
@@ -21024,6 +22405,21 @@ export interface components {
             /** Estimate Basis */
             estimate_basis: string | null;
             /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6); else null
+             */
+            estimate_count: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from: ("last" | "average" | "last_year" | "typed" | "none") | null;
+            /**
+             * Estimate Window
+             * @description payments estimate_basis=rolling_avg averages; else null
+             */
+            estimate_window?: number | null;
+            /**
              * Id
              * Format: uuid
              */
@@ -21032,9 +22428,9 @@ export interface components {
             instances: components["schemas"]["InstanceOut"][];
             /**
              * Later Estimate
-             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), fixed (the schedule's amount) or none (not planned until their statement is the next one)
+             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), last_statement, fixed (the schedule's amount) or none (not planned until their statement is the next one)
              */
-            later_estimate?: ("statement_average" | "same_cycle_last_year" | "fixed" | "none") | null;
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "last_statement" | "fixed" | "none") | null;
             /**
              * Later Window
              * @description statements later_estimate averages; null = 6
@@ -21066,15 +22462,37 @@ export interface components {
              * @description the label, derived: the memo, else the payee, else the transfer counterparty account's name; written as each instance's description
              */
             name: string;
+            /**
+             * Next Amount
+             * @description The amount of the payment on next_due, signed like amount; null when no payment is planned or it has no figure.
+             */
+            next_amount?: string | null;
+            /**
+             * Next Amount Estimated
+             * @description next_amount is an estimate, shown with the ≈ sign.
+             * @default false
+             */
+            next_amount_estimated: boolean;
+            /**
+             * Next Amount Source
+             * @description Where next_amount comes from, in words to show as they are; with no next_amount, why there is none.
+             */
+            next_amount_source?: string | null;
             /** Next Due */
             next_due: string | null;
             /**
+             * Next Due Estimated
+             * @description next_due is an estimate, shown as 'around' it (decision 504): the timing varies and nobody set or confirmed that payment's date
+             * @default false
+             */
+            next_due_estimated: boolean;
+            /**
              * On Difference
-             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, uncategorized = one extra line with no category, so the transaction asks for review, ask = split nothing on its own and offer a split card with the difference placed as line would
              * @default line
              * @enum {string}
              */
-            on_difference: "line" | "category" | "ask";
+            on_difference: "line" | "category" | "uncategorized" | "ask";
             /**
              * Once
              * @description a one-time schedule: one occurrence, on dtstart (COUNT=1)
@@ -21100,15 +22518,32 @@ export interface components {
             payee_match_texts?: components["schemas"]["BankTextOut"][];
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount; saved and read back as amount_type fixed) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
              */
             payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /** Rrule */
             rrule: string;
             /** Source */
             source: string;
+            /**
+             * Statement Close Day
+             * @description the closing day of the credit card it pays; null for none and for any other schedule
+             */
+            statement_close_day: number | null;
             /** Status */
             status: string;
+            /**
+             * Tags
+             * @description by name. Put on each transaction the schedule enters or is matched to, beside the tags it has. A tag somebody takes off one of them stays off
+             */
+            tags?: components["schemas"]["TagBrief"][];
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             * @default false
+             */
+            timing_varies: boolean;
+            timing_window?: components["schemas"]["TimingWindowOut"] | null;
             /**
              * Within Amount
              * @description within: the largest difference confirmed, in money
@@ -21119,6 +22554,109 @@ export interface components {
              * @description within: the largest difference confirmed, in percent
              */
             within_percent?: string | null;
+        };
+        /**
+         * ScheduleEndingOut
+         * @description A schedule whose last occurrence is inside the forecast (#1903); those
+         *     that share a name are one entry (#1924).
+         */
+        ScheduleEndingOut: {
+            /**
+             * Last Date
+             * Format: date
+             * @description the day its last occurrence lands, the latest of several
+             */
+            last_date: string;
+            /**
+             * Name
+             * @description its occurrence's payee, or its label when it has none; for several schedules of one name, with how many: "Example Corp (3 schedules)"
+             */
+            name: string;
+            /**
+             * Schedule Id
+             * Format: uuid
+             */
+            schedule_id: string;
+        };
+        /**
+         * ScheduleFormRequest
+         * @description What a scheduled-transaction form says about when it happens and how
+         *     much, saved or not.
+         */
+        ScheduleFormRequest: {
+            /**
+             * Account
+             * @description account id or path
+             */
+            account: string;
+            /**
+             * Amount
+             * @description the amount, or an estimate's fallback; negative = money out, with the same exception as on a save for a payment to a credit card
+             */
+            amount?: number | string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             */
+            amount_from?: ("fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due") | null;
+            /**
+             * Counterparty Account
+             * @description a transfer's other account
+             */
+            counterparty_account?: string | null;
+            /**
+             * Dtstart
+             * @description default today
+             */
+            dtstart?: string | null;
+            /** Ends On */
+            ends_on?: string | null;
+            /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6)
+             */
+            estimate_count?: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from?: ("last" | "average" | "last_year" | "typed" | "none") | null;
+            /**
+             * Once
+             * @default false
+             */
+            once: boolean;
+            /**
+             * Rrule
+             * @description omitted with once=true
+             */
+            rrule?: string | null;
+            /**
+             * Schedule Id
+             * @description the schedule being edited: its matched history is what an estimate reads
+             */
+            schedule_id?: string | null;
+            /**
+             * Statement Close Day
+             * @description the closing day the card would be saved with; null = none, not sent = the card's own
+             */
+            statement_close_day?: number | null;
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             * @default false
+             */
+            timing_varies: boolean;
+        };
+        /** ScheduleHistory */
+        ScheduleHistory: {
+            amount: components["schemas"]["HistoryAmount"] | null;
+            from_planned_days: components["schemas"]["DaySummary"] | null;
+            gap_days: components["schemas"]["DaySummary"] | null;
+            /** Matched Count */
+            matched_count: number;
+            /** Planned Count */
+            planned_count: number | null;
         };
         /**
          * ScheduleLineIn
@@ -21142,6 +22680,11 @@ export interface components {
             from_loan_terms?: boolean | null;
             /** Memo */
             memo?: string | null;
+            /**
+             * Tags
+             * @description put on the split line written from this one; an empty list removes them. Left out, the line keeps the tags of the one it replaces. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[] | null;
             /** Takes Difference */
             takes_difference?: boolean | null;
         };
@@ -21162,6 +22705,11 @@ export interface components {
             /** Memo */
             memo?: string | null;
             /**
+             * Tags
+             * @description the line's own tags, by name
+             */
+            tags?: components["schemas"]["TagBrief"][];
+            /**
              * Takes Difference
              * @default false
              */
@@ -21176,6 +22724,12 @@ export interface components {
             account_id: string;
             /** Amount */
             amount: string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             * @enum {string}
+             */
+            amount_from: "fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due";
             /**
              * Amount Match
              * @description how far a bank transaction's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
@@ -21227,15 +22781,30 @@ export interface components {
             /** Estimate Basis */
             estimate_basis: string | null;
             /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6); else null
+             */
+            estimate_count: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from: ("last" | "average" | "last_year" | "typed" | "none") | null;
+            /**
+             * Estimate Window
+             * @description payments estimate_basis=rolling_avg averages; else null
+             */
+            estimate_window?: number | null;
+            /**
              * Id
              * Format: uuid
              */
             id: string;
             /**
              * Later Estimate
-             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), fixed (the schedule's amount) or none (not planned until their statement is the next one)
+             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), last_statement, fixed (the schedule's amount) or none (not planned until their statement is the next one)
              */
-            later_estimate?: ("statement_average" | "same_cycle_last_year" | "fixed" | "none") | null;
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "last_statement" | "fixed" | "none") | null;
             /**
              * Later Window
              * @description statements later_estimate averages; null = 6
@@ -21262,15 +22831,37 @@ export interface components {
              * @description the label, derived: the memo, else the payee, else the transfer counterparty account's name; written as each instance's description
              */
             name: string;
+            /**
+             * Next Amount
+             * @description The amount of the payment on next_due, signed like amount; null when no payment is planned or it has no figure.
+             */
+            next_amount?: string | null;
+            /**
+             * Next Amount Estimated
+             * @description next_amount is an estimate, shown with the ≈ sign.
+             * @default false
+             */
+            next_amount_estimated: boolean;
+            /**
+             * Next Amount Source
+             * @description Where next_amount comes from, in words to show as they are; with no next_amount, why there is none.
+             */
+            next_amount_source?: string | null;
             /** Next Due */
             next_due: string | null;
             /**
+             * Next Due Estimated
+             * @description next_due is an estimate, shown as 'around' it (decision 504): the timing varies and nobody set or confirmed that payment's date
+             * @default false
+             */
+            next_due_estimated: boolean;
+            /**
              * On Difference
-             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, uncategorized = one extra line with no category, so the transaction asks for review, ask = split nothing on its own and offer a split card with the difference placed as line would
              * @default line
              * @enum {string}
              */
-            on_difference: "line" | "category" | "ask";
+            on_difference: "line" | "category" | "uncategorized" | "ask";
             /**
              * Once
              * @description a one-time schedule: one occurrence, on dtstart (COUNT=1)
@@ -21296,15 +22887,249 @@ export interface components {
             payee_match_texts?: components["schemas"]["BankTextOut"][];
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount; saved and read back as amount_type fixed) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
              */
             payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
             /** Rrule */
             rrule: string;
             /** Source */
             source: string;
+            /**
+             * Statement Close Day
+             * @description the closing day of the credit card it pays; null for none and for any other schedule
+             */
+            statement_close_day: number | null;
             /** Status */
             status: string;
+            /**
+             * Tags
+             * @description by name. Put on each transaction the schedule enters or is matched to, beside the tags it has. A tag somebody takes off one of them stays off
+             */
+            tags?: components["schemas"]["TagBrief"][];
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             * @default false
+             */
+            timing_varies: boolean;
+            timing_window?: components["schemas"]["TimingWindowOut"] | null;
+            /**
+             * Within Amount
+             * @description within: the largest difference confirmed, in money
+             */
+            within_amount?: string | null;
+            /**
+             * Within Percent
+             * @description within: the largest difference confirmed, in percent
+             */
+            within_percent?: string | null;
+        };
+        /** ScheduleRead */
+        ScheduleRead: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Amount */
+            amount: string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             * @enum {string}
+             */
+            amount_from: "fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due";
+            /**
+             * Amount Match
+             * @description how far a bank transaction's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated)
+             * @enum {string}
+             */
+            amount_match: "exact" | "within" | "any";
+            /** Amount Type */
+            amount_type: string;
+            /**
+             * Autopost Policy
+             * @description auto_post enters an occurrence on its due date; wait_for_match leaves it planned until you enter it or its bank transaction matches it
+             */
+            autopost_policy: string;
+            /**
+             * Category Path
+             * @description posting template (flat schedules)
+             */
+            category_path?: string | null;
+            /**
+             * Counterparty Account Id
+             * @description set = transfer schedule (two-leg instances); null = flat
+             */
+            counterparty_account_id?: string | null;
+            /** Currency */
+            currency: string;
+            /**
+             * Date Type
+             * @default fixed
+             * @enum {string}
+             */
+            date_type: "fixed" | "estimated";
+            /**
+             * Difference Target
+             * @description line: the target of the line that takes the difference (null = the largest line in the row's direction); category: the category of its own line
+             */
+            difference_target?: string | null;
+            /**
+             * Dtstart
+             * Format: date
+             */
+            dtstart: string;
+            /** Ended At */
+            ended_at: string | null;
+            /**
+             * Ends On
+             * @description the last day an occurrence can fall on (the rule's UNTIL); null = no end
+             */
+            ends_on?: string | null;
+            /** Estimate Basis */
+            estimate_basis: string | null;
+            /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6); else null
+             */
+            estimate_count: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from: ("last" | "average" | "last_year" | "typed" | "none") | null;
+            /**
+             * Estimate Window
+             * @description payments estimate_basis=rolling_avg averages; else null
+             */
+            estimate_window?: number | null;
+            history: components["schemas"]["ScheduleHistory"];
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Instances */
+            instances: components["schemas"]["InstanceOut"][];
+            /**
+             * Later Estimate
+             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), last_statement, fixed (the schedule's amount) or none (not planned until their statement is the next one)
+             */
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "last_statement" | "fixed" | "none") | null;
+            /**
+             * Later Window
+             * @description statements later_estimate averages; null = 6
+             */
+            later_window?: number | null;
+            /**
+             * Lines
+             * @description split lines (#1079): the bank transaction a matched occurrence is split into; empty = none
+             */
+            lines?: components["schemas"]["ScheduleLineOut"][];
+            /**
+             * Match Days
+             * @description the largest date difference a rule confirms (0 to 5)
+             * @default 3
+             */
+            match_days: number;
+            /**
+             * Matched Instances
+             * @description Most recent 50 matched occurrences
+             */
+            matched_instances?: components["schemas"]["InstanceOut"][];
+            /**
+             * Memo
+             * @description free-text note (#534)
+             */
+            memo?: string | null;
+            /**
+             * Name
+             * @description the label, derived: the memo, else the payee, else the transfer counterparty account's name; written as each instance's description
+             */
+            name: string;
+            /**
+             * Next Amount
+             * @description The amount of the payment on next_due, signed like amount; null when no payment is planned or it has no figure.
+             */
+            next_amount?: string | null;
+            /**
+             * Next Amount Estimated
+             * @description next_amount is an estimate, shown with the ≈ sign.
+             * @default false
+             */
+            next_amount_estimated: boolean;
+            /**
+             * Next Amount Source
+             * @description Where next_amount comes from, in words to show as they are; with no next_amount, why there is none.
+             */
+            next_amount_source?: string | null;
+            /** Next Due */
+            next_due: string | null;
+            /**
+             * Next Due Estimated
+             * @description next_due is an estimate, shown as 'around' it (decision 504): the timing varies and nobody set or confirmed that payment's date
+             * @default false
+             */
+            next_due_estimated: boolean;
+            /**
+             * On Difference
+             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, uncategorized = one extra line with no category, so the transaction asks for review, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @default line
+             * @enum {string}
+             */
+            on_difference: "line" | "category" | "uncategorized" | "ask";
+            /**
+             * Once
+             * @description a one-time schedule: one occurrence, on dtstart (COUNT=1)
+             * @default false
+             */
+            once: boolean;
+            /**
+             * Payee
+             * @description who is paid or pays (#534)
+             */
+            payee?: string | null;
+            /**
+             * Payee Match
+             * @description how a bank transaction agrees on who (decision 224): automatic = the schedule's payee as whole words, or on a transfer without a payee the other account's name; equals = the one text of payee_match_texts is the bank transaction's payee or its description; contains = any of payee_match_texts is in either, as a run of whole words. Both sides are compared normalized (case, accents and punctuation ignored). A bank transaction that does not agree never matches on its own; at the scheduled amount and date it is suggested. A linked transfer can match through the text of an original bank transaction
+             * @default automatic
+             * @enum {string}
+             */
+            payee_match: "automatic" | "equals" | "contains";
+            /**
+             * Payee Match Texts
+             * @description the bank's texts for payee_match: one for equals, 1 to 10 for contains, where any of them is enough; at most 200 characters each; empty for automatic
+             */
+            payee_match_texts?: components["schemas"]["BankTextOut"][];
+            /**
+             * Payment Amount
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount; saved and read back as amount_type fixed) or current_balance (the card's balance now). Null: the estimate basis sizes every payment
+             */
+            payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
+            /** Rrule */
+            rrule: string;
+            /** Source */
+            source: string;
+            /**
+             * Statement Close Day
+             * @description the closing day of the credit card it pays; null for none and for any other schedule
+             */
+            statement_close_day: number | null;
+            /** Status */
+            status: string;
+            /**
+             * Tags
+             * @description by name. Put on each transaction the schedule enters or is matched to, beside the tags it has. A tag somebody takes off one of them stays off
+             */
+            tags?: components["schemas"]["TagBrief"][];
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             * @default false
+             */
+            timing_varies: boolean;
+            timing_window?: components["schemas"]["TimingWindowOut"] | null;
             /**
              * Within Amount
              * @description within: the largest difference confirmed, in money
@@ -21329,14 +23154,25 @@ export interface components {
              * @description one more bank text the schedule accepts, as whole words: what a match answer's bank_text.offer names. The rule becomes contains with it added; automatic keeps the payee (on a transfer without one, the other account's name) as the first text and equals keeps its text. Not sent together with the other bank-text fields
              */
             add_payee_match_text?: string | null;
-            /** Amount */
+            /**
+             * Amount
+             * @description the fixed amount, the typed estimate or minimum due, or, under any other estimate, the amount until there are past payments; negative = money out. Sent beside amount_from, estimate_from or estimate_count, a payment to a credit card is money out whichever sign it has; sent without them, every amount is stored as it is sent. Null clears it when amount_from, estimate_from or estimate_count is sent too, and otherwise means not sent
+             */
             amount?: number | string | null;
+            /**
+             * Amount From
+             * @description how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a transfer to a loan also current_balance (what it owes). A payment to a credit card: statement_balance (a closed statement; the open one is what is charged so far plus the usual daily spending), current_balance (the next payment is what the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when that is more, never more than the statement) or fixed; one already saved as estimate (from its own past payments) keeps it until it is changed. GET /schedules/amount-form lists what a schedule offers
+             */
+            amount_from?: ("fixed" | "estimate" | "statement_balance" | "current_balance" | "minimum_due") | null;
             /**
              * Amount Match
              * @description how far a bank transaction's amount may differ from an occurrence's for the match to be certain (decisions 186, 197): exact = the same amount; within = at most within_amount or within_percent of the scheduled amount; any = any amount. The bank's text must agree too, the dates be within match_days, and nothing else meet the same criteria. A certain match is automatic unless the household's auto_match is recommend; a differing amount the option does not allow is a card saying the amount changed. Default: exact for a fixed amount, any for an estimated one (a card payment sized from its statement is estimated). Sending it replaces the rule with the tolerance sent beside it; setting within or any confirms the schedule's waiting proposals the rule covers at once. An edit that switches the amount kind and sends none takes the new kind's default
              */
             amount_match?: ("exact" | "within" | "any") | null;
-            /** Amount Type */
+            /**
+             * Amount Type
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
             amount_type?: ("fixed" | "estimated") | null;
             /**
              * Autopost Policy
@@ -21361,13 +23197,26 @@ export interface components {
              * @description the last day an occurrence can fall on, inclusive (stored as the rule's UNTIL, replacing a COUNT; the rest of the rule stays): expected occurrences after it are dropped, earlier ones stay; null removes the end. Not sent: the end stays
              */
             ends_on?: string | null;
-            /** Estimate Basis */
-            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance") | null;
+            /**
+             * Estimate Basis
+             * @description an older name; send amount_from and estimate_from instead, never both
+             */
+            estimate_basis?: ("last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none") | null;
+            /**
+             * Estimate Count
+             * @description with estimate_from=average: how many payments (default 3) or statements (default 6)
+             */
+            estimate_count?: number | null;
+            /**
+             * Estimate From
+             * @description where an estimate comes from, for estimate, statement_balance, current_balance and a minimum_due without an amount: last (the last payment, or the card's last statement), average (of the last estimate_count of them), last_year (the payment or statement a year earlier, else an average), typed (amount) or none (a card payment is planned only from what the card says; not for minimum_due). Null where it does not apply
+             */
+            estimate_from?: ("last" | "average" | "last_year" | "typed" | "none") | null;
             /**
              * Later Estimate
-             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), fixed (the schedule's amount) or none (not planned until their statement is the next one)
+             * @description with payment_amount: how payments after the next are estimated — statement_average (the average of the last later_window statements), same_cycle_last_year (the statement a year earlier, else the average), last_statement, fixed (the schedule's amount) or none (not planned until their statement is the next one)
              */
-            later_estimate?: ("statement_average" | "same_cycle_last_year" | "fixed" | "none") | null;
+            later_estimate?: ("statement_average" | "same_cycle_last_year" | "last_statement" | "fixed" | "none") | null;
             /**
              * Later Window
              * @description default 6
@@ -21398,11 +23247,13 @@ export interface components {
              * @description deprecated (#534): send payee and memo
              */
             name?: string | null;
+            /** Note */
+            note?: string | null;
             /**
              * On Difference
-             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, ask = split nothing on its own and offer a split card with the difference placed as line would
+             * @description when a matched bank transaction's amount differs from the lines' total: line = add the difference to one line (difference_target, else the largest line in the row's direction), category = one extra line to the category difference_target names, uncategorized = one extra line with no category, so the transaction asks for review, ask = split nothing on its own and offer a split card with the difference placed as line would. Unsent, a schedule keeps its rule; one given its first lines gets the default of a create
              */
-            on_difference?: ("line" | "category" | "ask") | null;
+            on_difference?: ("line" | "category" | "uncategorized" | "ask") | null;
             /**
              * Once
              * @description true makes it a one-time schedule on dtstart (required; no rrule, no ends_on); send rrule to make it repeat
@@ -21425,14 +23276,31 @@ export interface components {
             payee_match_texts?: components["schemas"]["BankTextIn"][] | null;
             /**
              * Payment Amount
-             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount, never more than the statement) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off
+             * @description a payment to a credit card with a statement closing day (decision 136): how much is paid — statement_balance (what the statement showed, less credits since), cycle_to_date (the same, but the next statement is what is owed so far, with no projected spending, and nothing is planned while nothing is owed), minimum_due (a recorded statement's minimum; else the schedule's amount), fixed (the schedule's amount; saved and read back as amount_type fixed) or current_balance (the card's balance now). Null: the estimate basis sizes every payment. Sending payment_amount, later_estimate and later_window all null turns statement-cycle sizing off
              */
             payment_amount?: ("statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance") | null;
+            /** Propose */
+            propose?: boolean | null;
             /**
              * Rrule
              * @description replaces the whole rule, its UNTIL, EXDATE and RDATE included
              */
             rrule?: string | null;
+            /**
+             * Statement Close Day
+             * @description a payment to a credit card: the day of the month its statement closes, saved on the card account itself, so it changes every schedule that pays the card. Null clears it; not sent leaves it. Refused with propose=true
+             */
+            statement_close_day?: number | null;
+            /**
+             * Tags
+             * @description Put on each transaction the schedule enters or is matched to, beside the tags it has. A tag somebody takes off one of them stays off. The schedule's tags from now on, its upcoming payments included, not the transactions already entered; an empty list removes them, absent or null leaves them. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[] | null;
+            /**
+             * Timing Varies
+             * @description For purchases whose day can move. Wait for the bank transaction and count future dates from the last payment or date someone set. Off unless chosen.
+             */
+            timing_varies?: boolean | null;
             /**
              * Within Amount
              * @description within only
@@ -21467,6 +23335,7 @@ export interface components {
             next_cursor: string | null;
             /** Offset */
             offset: number;
+            register?: components["schemas"]["RegisterOut"];
             /**
              * Total
              * @description every row the filters select; null with include_total=false or after
@@ -21490,6 +23359,60 @@ export interface components {
              * Format: uuid
              */
             answer_id: string;
+        };
+        /** SelectionTagged */
+        SelectionTagged: {
+            /**
+             * Changed
+             * @description how many of them the call changed
+             */
+            changed: number;
+            /**
+             * Count
+             * @description the selected transactions that take tags: every one but those voided while pending
+             */
+            count: number;
+            /**
+             * Tags
+             * @description each tag any of them has, by name. Its `count` is the transactions with it on the transaction itself: all when that is the selection's `count`, some when it is less (0 when it is only on lines of splits), and a tag not listed is on none
+             */
+            tags: components["schemas"]["TagShare"][];
+        };
+        /** SelectionTagsIn */
+        SelectionTagsIn: {
+            /**
+             * Add
+             * @description tags to put on. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            add?: string[];
+            /**
+             * Excluded Ids
+             * @description rows taken out of what the filters select (Select All, then some rows cleared); one the filters do not select changes nothing
+             */
+            excluded_ids?: string[];
+            /**
+             * Remove
+             * @description tags to take off, from the transaction and from its lines; named as in `add`. One in both is taken off first, then put on the transaction
+             */
+            remove?: string[];
+            /**
+             * Transaction Ids
+             * @description the selected rows, any number of them; the whole selection, so no filter but `account` goes with it
+             */
+            transaction_ids?: string[] | null;
+        };
+        /** SelectionTagsOut */
+        SelectionTagsOut: {
+            /**
+             * Count
+             * @description the selected transactions that take tags: every one but those voided while pending
+             */
+            count: number;
+            /**
+             * Tags
+             * @description each tag any of them has, by name. Its `count` is the transactions with it on the transaction itself: all when that is the selection's `count`, some when it is less (0 when it is only on lines of splits), and a tag not listed is on none
+             */
+            tags: components["schemas"]["TagShare"][];
         };
         /**
          * SelectionTotalsIn
@@ -21803,6 +23726,22 @@ export interface components {
             /** Token Endpoint Auth Methods Supported */
             token_endpoint_auth_methods_supported: string[];
         };
+        /** SessionOut */
+        SessionOut: {
+            /** Inert */
+            inert: boolean;
+            /** Purser Version */
+            purser_version: string;
+            /** Redacted Reads */
+            redacted_reads: boolean;
+            /** Role Access */
+            role_access: boolean;
+            /** Scopes */
+            scopes: string[];
+            /** Token Name */
+            token_name: string;
+            user: components["schemas"]["UserOut"];
+        };
         /** SettleIn */
         SettleIn: {
             /**
@@ -21993,6 +23932,8 @@ export interface components {
              * Format: date
              */
             start: string;
+            /** @description The tag every figure is limited to, when one is */
+            tag: components["schemas"]["TagBrief"] | null;
             tiles: components["schemas"]["SpendingChartTilesOut"];
             /** Total */
             total: string;
@@ -22054,12 +23995,12 @@ export interface components {
             has_children: boolean;
             /**
              * Key
-             * @description The group: a category path, a payee's name ('(none)' for rows without a payee) or a month 'YYYY-MM'.
+             * @description The group: a category path, a payee's name ('(none)' for rows without a payee), a month 'YYYY-MM' or a tag's id.
              */
             key: string;
             /**
              * Name
-             * @description What to show: the category's name, the payee's name or the month.
+             * @description What to show: the name of the category, the payee or the tag, or the month.
              */
             name: string;
             /**
@@ -22077,12 +24018,55 @@ export interface components {
              * @description Whole percent of `grand_total`, half up (0 for a negative total); null when `grand_total` is not positive.
              */
             share_pct: number | null;
+            /** @description The tag (tag grouping only). */
+            tag: components["schemas"]["TagBrief"] | null;
             /**
              * Total
              * @description Positive for spending in expense categories; income categories read negative for money received.
              */
             total: string;
             /** Transaction Count */
+            transaction_count: number;
+        };
+        /** SpendingNoTagOut */
+        SpendingNoTagOut: {
+            /** Change */
+            change: string | null;
+            /**
+             * Previous
+             * @description Its total in the previous period.
+             */
+            previous: string | null;
+            /**
+             * Share Pct
+             * @description Whole percent of `grand_total`, as a group's.
+             */
+            share_pct: number | null;
+            /**
+             * Total
+             * @description What no tag covers.
+             */
+            total: string;
+        };
+        /**
+         * SpendingOverlapOut
+         * @description Why the tags and `no_tag` add up to more than `grand_total`.
+         */
+        SpendingOverlapOut: {
+            /**
+             * Most Tags
+             * @description The most groups one of those amounts is in, 2 or more.
+             */
+            most_tags: number;
+            /**
+             * Total
+             * @description What they add beyond `grand_total`: every group's total and `no_tag`'s, less this, is `grand_total`.
+             */
+            total: string;
+            /**
+             * Transaction Count
+             * @description Transactions with an amount that more than one tag covers, so it counts in the group of each.
+             */
             transaction_count: number;
         };
         /** SpendingSummaryOut */
@@ -22102,7 +24086,7 @@ export interface components {
              * Group By
              * @enum {string}
              */
-            group_by: "category" | "payee" | "month";
+            group_by: "category" | "payee" | "month" | "tag";
             /**
              * Group Count
              * @description How many groups match, before `limit`.
@@ -22113,10 +24097,16 @@ export interface components {
              * @description The largest groups first (months in date order), at most `limit`.
              */
             groups: components["schemas"]["SpendingGroupOut"][];
+            /** @description Tag grouping only, and null with `tag`: the rest, which is in no group. */
+            no_tag: components["schemas"]["SpendingNoTagOut"] | null;
+            /** @description Tag grouping only; null when no amount is under two tags. */
+            overlap: components["schemas"]["SpendingOverlapOut"] | null;
             /** Rollup */
             rollup: boolean;
             /** Start */
             start: string | null;
+            /** @description The tag every figure is limited to, when one is. */
+            tag: components["schemas"]["TagBrief"] | null;
             /** Truncated */
             truncated: boolean;
         };
@@ -22164,6 +24154,11 @@ export interface components {
              * @description the line's share of the row's amount, in the row's own sign: a line running the row's way (a paycheck's gross pay) has the bank amount's sign
              */
             amount: string;
+            /**
+             * Tags
+             * @description the line's own tags, by name
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /**
              * Target
              * @description category path, or [account path] for an account line
@@ -22299,6 +24294,11 @@ export interface components {
             /** Memo */
             memo?: string | null;
             /**
+             * Tags
+             * @description the line's own tags; an empty list removes them. Left out, the line keeps the tags of the one it replaces. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[] | null;
+            /**
              * Takes Difference
              * @description category line that takes any difference when the bank transaction replaces this split
              */
@@ -22342,6 +24342,11 @@ export interface components {
              * @description an open split_backing suggestion waiting for this line: a bank transaction that may be its other side
              */
             suggestion_id?: string | null;
+            /**
+             * Tags
+             * @description the line's own tags, by name
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /**
              * Takes Difference
              * @default false
@@ -22526,11 +24531,13 @@ export interface components {
             amount: string | null;
             /**
              * Basis
-             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average or same_cycle_last_year (later payments)
+             * @description where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, rolling_avg_12, rolling_avg, same_time_last_year, typed, none, counterparty_balance = the card's current balance), override (a pinned instance: the amount is yours), statement (a recorded card statement, decision 80), or a card payment sized from its statement cycle (decision 136): statement_close (the statement has closed; what remains of it), cycle_to_date (what is owed so far, less closed statements still to be paid), cycle_projection (the next statement, projected to its close), statement_average, same_cycle_last_year or last_statement (later payments), minimum_due (an estimated minimum payment)
              * @enum {string}
              */
-            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year";
+            basis: "fixed" | "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance" | "rolling_avg" | "same_time_last_year" | "typed" | "none" | "override" | "statement" | "statement_close" | "cycle_to_date" | "cycle_projection" | "statement_average" | "same_cycle_last_year" | "last_statement" | "minimum_due";
             certainty?: components["schemas"]["CertaintyOut"] | null;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Close Day Hint
              * @description set when the statement_date disagrees with the card's statement_close_day: what to set it to. Nothing is changed for you
@@ -22585,6 +24592,11 @@ export interface components {
             statement_source?: ("human" | "agent") | null;
             /** Status */
             status: string;
+            /**
+             * Tags
+             * @description the payment's own tags, by name: the schedule's, and what somebody added or took off. In `matched_instances`, the tags its bank transaction has now
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /**
              * Transaction Id
              * Format: uuid
@@ -22768,6 +24780,11 @@ export interface components {
             /** Schedule */
             schedule: number;
             /**
+             * Schedule Update
+             * @default 0
+             */
+            schedule_update: number;
+            /**
              * Sign Change
              * @default 0
              */
@@ -22791,6 +24808,14 @@ export interface components {
         };
         /** SuggestionOut */
         SuggestionOut: {
+            /** Attention Cadence */
+            attention_cadence?: string | null;
+            /** Attention Charges */
+            attention_charges?: components["schemas"]["AttentionChargeOut"][] | null;
+            attention_competitor?: components["schemas"]["CompetingProposalOut"] | null;
+            attention_difference?: components["schemas"]["AttentionDifferenceOut"] | null;
+            /** Attention Next Date */
+            attention_next_date?: string | null;
             /** Confidence */
             confidence: string | null;
             /** Created At */
@@ -22799,7 +24824,7 @@ export interface components {
             decided_at: string | null;
             /**
              * Draft
-             * @description The typed draft accept applies unchanged. schedule: name, account, counterparty_account, rrule, dtstart, amount_type, amount, estimate_basis, payee, category, autopost_policy. match: expected_id, posted_id, account, label, expected_date, expected_amount, posted_date, posted_amount, variance (posted - expected). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount (moved, positive), outgoing_date, incoming_date, date_gap_days, outgoing_description, incoming_description. split: transaction_id, template_id, account, date, amount, template_amount, payee, lines ({target, amount, memo, backing_ids}); for a schedule's lines (decision 189) schedule_id, schedule and difference instead of the template. trade_rule: account, account_id, match_field, match_mode, match_text, direction. sign_change: account, account_id, feed_invert (the account's setting when last seen), count, skipped, imported, first_date, last_date, pairs ({date, was, now, original_id, outcome, voided when the line was one a person voided}: what the bank sent before and now, raw, before feed_invert; at most 20). split_backing: split_transaction_id, split_account, split_date, payee, line_target, line_amount (flat-form sign; the leg on account is its negation), account, rows ({id, date, amount, status}), automatic.
+             * @description The typed draft accept applies unchanged. schedule: name, account, counterparty_account, rrule, dtstart, amount_from, estimate_from, estimate_count, amount, payee, category, autopost_policy, tags (names). match: expected_id, posted_id, account, label, expected_date, expected_amount, posted_date, posted_amount, variance (posted - expected), reason, failed (each criterion the bank transaction does not meet now: bank_text, amount, date; empty when it meets all) and price_changed (the amount failed on a fixed bill, whose new price accepting offers). transfer_pair: outgoing_id, incoming_id, from_account, to_account, amount (moved, positive), outgoing_date, incoming_date, date_gap_days, outgoing_description, incoming_description. split: transaction_id, template_id, account, date, amount, template_amount, payee, lines ({target, amount, memo, backing_ids}); for a schedule's lines (decision 189) schedule_id, schedule and difference instead of the template. trade_rule: account, account_id, match_field, match_mode, match_text, direction. sign_change: account, account_id, feed_invert (the account's setting when last seen), count, skipped, imported, first_date, last_date, pairs ({date, was, now, original_id, outcome, voided when the line was one a person voided}: what the bank sent before and now, raw, before feed_invert; at most 20). split_backing: split_transaction_id, split_account, split_date, payee, line_target, line_amount (flat-form sign; the leg on account is its negation), account, rows ({id, date, amount, status}), automatic.
              */
             draft: {
                 [key: string]: unknown;
@@ -22827,10 +24852,10 @@ export interface components {
             id: string;
             /**
              * Kind
-             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). match: an open match proposal pairing an expected row with a bank transaction (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank transactions of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank transaction from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank transaction (or one day's from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the bank transactions; accept matches the entry to them, reject remembers they are not its own). A certain one is matched on its own, recorded already accepted, source automatic. transfer_link: a decided card from an earlier release, history only.
+             * @description schedule: a recurring bill or transfer to expect (draft = a schedule). schedule_update: a proposed change to an existing schedule, with its currency and the current and proposed values. match: an open match proposal pairing an expected row with a bank transaction (draft = the pair; accept confirms it, reject rejects it for good). transfer_pair: a transfer candidate, two bank transactions of exactly opposite amounts on two accounts that nothing links automatically (draft = the pair; accept confirms the transfer, reject remembers it is not one). split: a recommended split. A new bank transaction from a payee with a split a person or an agent made for a close amount (draft = the row and the lines to apply; accept splits it). trade_rule: proposed by marking a row a securities trade (draft = a categorize rule that marks rows like it on that brokerage account as a securities trade). sign_change: a problem, not an offer — the bank re-sent transactions the ledger holds with the opposite sign, so it may have changed how it signs amounts on that account (draft = account, count, skipped, imported, pairs; accept acknowledges it, and only a newly re-sent transaction opens it again). split_backing: a bank transaction (or one day's from one fetch) that may be the other side of a split's unbacked [Account] line (draft = the split, the line and the bank transactions; accept matches the entry to them, reject remembers they are not its own). A certain one is matched on its own, recorded already accepted, source automatic. transfer_link: a decided card from an earlier release, history only.
              * @enum {string}
              */
-            kind: "schedule" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing" | "transfer_link";
+            kind: "schedule" | "schedule_update" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing" | "transfer_link";
             /** Reject Scope */
             reject_scope: string | null;
             /** Result Entity Id */
@@ -22869,9 +24894,9 @@ export interface components {
             /**
              * Kind
              * @default schedule
-             * @constant
+             * @enum {string}
              */
-            kind: "schedule";
+            kind: "schedule" | "schedule_update";
             /** Source */
             source: string;
             /**
@@ -23162,6 +25187,144 @@ export interface components {
              * @enum {string}
              */
             preset: "daily" | "every_12h" | "every_6h" | "hourly";
+        };
+        /**
+         * TagBrief
+         * @description A tag as a transaction or a split line carries it.
+         */
+        TagBrief: {
+            /**
+             * Color
+             * @description one of eight names; each app has its own light and dark shade of it
+             * @enum {string}
+             */
+            color: "grey" | "blue" | "teal" | "green" | "olive" | "amber" | "rust" | "pink";
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /** TagCreate */
+        TagCreate: {
+            /**
+             * Color
+             * @description one of eight names; each app has its own light and dark shade of it; left out, the next one in order
+             */
+            color?: ("grey" | "blue" | "teal" | "green" | "olive" | "amber" | "rust" | "pink") | null;
+            /** Description */
+            description?: string | null;
+            /**
+             * Name
+             * @description unique without regard to case; a run of spaces becomes one
+             */
+            name: string;
+        };
+        /** TagMerge */
+        TagMerge: {
+            /**
+             * Into
+             * Format: uuid
+             * @description the tag that stays
+             */
+            into: string;
+        };
+        /** TagOut */
+        TagOut: {
+            /**
+             * Color
+             * @description one of eight names; each app has its own light and dark shade of it
+             * @enum {string}
+             */
+            color: "grey" | "blue" | "teal" | "green" | "olive" | "amber" | "rust" | "pink";
+            /**
+             * Count
+             * @description Transactions with this tag, on the transaction or on a line of it. Voided ones and scheduled ones that have not happened are not counted.
+             */
+            count: number;
+            /** Description */
+            description: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /**
+             * Rules
+             * @description rules that add this tag; deleted ones are not counted
+             */
+            rules: number;
+            /**
+             * Schedules
+             * @description scheduled transactions with this tag, on the schedule or on a split line of it; ended ones are not counted
+             */
+            schedules: number;
+        };
+        /** TagRemoved */
+        TagRemoved: {
+            /**
+             * Rules
+             * @description how many rules added it; on a delete, one that did nothing else went with it
+             */
+            rules: number;
+            /**
+             * Schedules
+             * @description how many scheduled transactions had it
+             */
+            schedules: number;
+            /**
+             * Transactions
+             * @description how many transactions the tag was on
+             */
+            transactions: number;
+        };
+        /** TagShare */
+        TagShare: {
+            /**
+             * Color
+             * @description one of eight names; each app has its own light and dark shade of it
+             * @enum {string}
+             */
+            color: "grey" | "blue" | "teal" | "green" | "olive" | "amber" | "rust" | "pink";
+            /**
+             * Count
+             * @description how many of the selected transactions have it on the transaction itself
+             */
+            count: number;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+        };
+        /**
+         * TagUpdate
+         * @description Only the fields sent change.
+         */
+        TagUpdate: {
+            /** Color */
+            color?: ("grey" | "blue" | "teal" | "green" | "olive" | "amber" | "rust" | "pink") | null;
+            /**
+             * Description
+             * @description null or empty removes it
+             */
+            description?: string | null;
+            /** Name */
+            name?: string | null;
+        };
+        /** TagsIn */
+        TagsIn: {
+            /**
+             * Tags
+             * @description every tag the transaction itself has from now on; an empty list removes them. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags: string[];
         };
         /**
          * TargetMixIn
@@ -23738,6 +25901,18 @@ export interface components {
             /** Term Months */
             term_months: number;
         };
+        /** TimingWindowOut */
+        TimingWindowOut: {
+            /**
+             * Due Date
+             * Format: date
+             */
+            due_date: string;
+            /** Early Days */
+            early_days: number;
+            /** Late Days */
+            late_days: number;
+        };
         /** TokenCreate */
         TokenCreate: {
             /** Expires At */
@@ -23888,11 +26063,16 @@ export interface components {
             payee?: string | null;
             /**
              * Status
-             * @description A manual transaction is pending through today and expected if dated ahead.
+             * @description A manual transaction is pending through today and expected if dated ahead. On a loan or property with a bank feed, posted is recorded as pending, or expected if dated ahead.
              * @default pending
              * @enum {string}
              */
             status: "expected" | "pending" | "posted";
+            /**
+             * Tags
+             * @description its tags. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[];
         };
         /**
          * TransactionDetail
@@ -23907,6 +26087,16 @@ export interface components {
              * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
              */
             amount: string | null;
+            /**
+             * Amount Estimated
+             * @description Whether the amount is an estimate, shown with an approximately-equal sign (decision 504): true or false on a payment a schedule still waits for (planned, or entered and waiting for the bank); null on every other row.
+             */
+            amount_estimated?: boolean | null;
+            /**
+             * Amount Source
+             * @description Where that payment's amount comes from, in words to show as they are; null on every other row.
+             */
+            amount_source?: string | null;
             /** Balance */
             balance?: string | null;
             /**
@@ -23919,6 +26109,8 @@ export interface components {
             category_path: string | null;
             /** Category Source */
             category_source?: string | null;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Clearing Date
              * @description The date explained by the clearing mark.
@@ -23967,6 +26159,11 @@ export interface components {
             /** Is Transfer */
             is_transfer: boolean;
             /**
+             * Line Tags
+             * @description The tags on a split's lines that the transaction itself does not have, once each, by name: a row lists `tags`, then these.
+             */
+            line_tags?: components["schemas"]["TagBrief"][];
+            /**
              * Memo
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
@@ -23994,6 +26191,15 @@ export interface components {
             payee: string | null;
             /** Postings */
             postings: components["schemas"]["PostingOut"][];
+            /** Projected Balance */
+            projected_balance?: string | null;
+            /** Projected Balance Date */
+            projected_balance_date?: string | null;
+            /**
+             * Register State
+             * @enum {string}
+             */
+            register_state?: "recorded" | "future_recorded" | "waiting" | "planned" | "late" | "void";
             /** Remainder Amount */
             remainder_amount?: string | null;
             /**
@@ -24071,10 +26277,17 @@ export interface components {
              * @description PATCH with securities_trade=true: the trade_rule suggestion the mark proposed (or refreshed) in the inbox — a rule that marks rows like this one. Null when it proposed none (no payee or description, or a rule or rejection covers it).
              */
             suggestion_id?: string | null;
+            /**
+             * Tags
+             * @description The tags on the transaction itself, by name; on a split they cover every line. `PUT /transactions/{id}/tags` sets them.
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
             transfer_card?: components["schemas"]["RowTransferCard"] | null;
+            /** @description Confirmation on each account side, the server's overdue transfer count and label, and its summary. Null for a row with no recorded transfer. */
+            transfer_clearing?: components["schemas"]["TransferClearing"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank transaction backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank transactions and not a bank transaction converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -24163,6 +26376,16 @@ export interface components {
              * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
              */
             amount: string | null;
+            /**
+             * Amount Estimated
+             * @description Whether the amount is an estimate, shown with an approximately-equal sign (decision 504): true or false on a payment a schedule still waits for (planned, or entered and waiting for the bank); null on every other row.
+             */
+            amount_estimated?: boolean | null;
+            /**
+             * Amount Source
+             * @description Where that payment's amount comes from, in words to show as they are; null on every other row.
+             */
+            amount_source?: string | null;
             /** Balance */
             balance?: string | null;
             /**
@@ -24219,6 +26442,11 @@ export interface components {
             /** Is Transfer */
             is_transfer: boolean;
             /**
+             * Line Tags
+             * @description The tags on a split's lines that the transaction itself does not have, once each, by name: a row lists `tags`, then these.
+             */
+            line_tags?: components["schemas"]["TagBrief"][];
+            /**
              * Memo
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
@@ -24244,6 +26472,15 @@ export interface components {
             origin: string;
             /** Payee */
             payee: string | null;
+            /** Projected Balance */
+            projected_balance?: string | null;
+            /** Projected Balance Date */
+            projected_balance_date?: string | null;
+            /**
+             * Register State
+             * @enum {string}
+             */
+            register_state?: "recorded" | "future_recorded" | "waiting" | "planned" | "late" | "void";
             /** Remainder Amount */
             remainder_amount?: string | null;
             /**
@@ -24313,10 +26550,17 @@ export interface components {
             starting_balance: boolean;
             /** Status */
             status: string;
+            /**
+             * Tags
+             * @description The tags on the transaction itself, by name; on a split they cover every line. `PUT /transactions/{id}/tags` sets them.
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
             transfer_card?: components["schemas"]["RowTransferCard"] | null;
+            /** @description Confirmation on each account side, the server's overdue transfer count and label, and its summary. Null for a row with no recorded transfer. */
+            transfer_clearing?: components["schemas"]["TransferClearing"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank transaction backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank transactions and not a bank transaction converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -24363,6 +26607,11 @@ export interface components {
              */
             memo?: string | null;
             /**
+             * Note
+             * @description reason for a planned payment, with or without an edit
+             */
+            note?: string | null;
+            /**
              * Payee
              * @description who was paid or paid you; null or empty takes the payee off, absent leaves it
              */
@@ -24372,6 +26621,23 @@ export interface components {
              * @description true marks a row on a brokerage account whose holdings come from the feed as a securities trade (a buy or sell: booked to the system account equity.securities, never spending or income), in place of `category`; the response's suggestion_id names the rule it proposes in the inbox. To change a marked row back, send the category it should have (false needs that category). Refused (422) on any other account, a transfer, a split, an expected row and a recorded trade's cash.
              */
             securities_trade?: boolean | null;
+            /**
+             * Tags
+             * @description the tags the transaction itself has from now on; an empty list removes them, absent or null leaves them. As the memo, tags alone write no correction. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[] | null;
+        };
+        /** TransferAlert */
+        TransferAlert: {
+            /** Choices */
+            choices: components["schemas"]["AlertChoice"][];
+            /**
+             * Days
+             * @enum {integer}
+             */
+            days: 0 | 3 | 7 | 14 | 30;
+            /** Is Default */
+            is_default: boolean;
         };
         /** TransferCandidateOut */
         TransferCandidateOut: {
@@ -24410,6 +26676,17 @@ export interface components {
              */
             suggestion_id?: string | null;
         };
+        /** TransferClearing */
+        TransferClearing: {
+            /** Label */
+            label: string | null;
+            /** Overdue Count */
+            overdue_count: number;
+            /** Sides */
+            sides: components["schemas"]["TransferSide"][];
+            /** Summary */
+            summary: string;
+        };
         /** TransferCreate */
         TransferCreate: {
             /** Amount */
@@ -24435,6 +26712,11 @@ export interface components {
              * @enum {string}
              */
             status: "expected" | "pending" | "posted";
+            /**
+             * Tags
+             * @description its tags. Each is a tag's id or its name in any case. A name no tag has is a 422 that names the nearest tags: create the tag first (POST /tags).
+             */
+            tags?: string[];
             /** To Account */
             to_account: string;
         };
@@ -24500,6 +26782,42 @@ export interface components {
              * @description the household's transfer window (Settings): a row within it is the one 'Transfer to' links on its own
              */
             window_days: number;
+        };
+        /** TransferSide */
+        TransferSide: {
+            /**
+             * Account Id
+             * Format: uuid
+             */
+            account_id: string;
+            /** Account Name */
+            account_name: string;
+            /** Action */
+            action: ("mark_cleared" | "undo_mark_cleared") | null;
+            /** Amount */
+            amount: string;
+            /** Cleared By */
+            cleared_by: ("bank" | "marked" | "kept") | null;
+            /** Cleared On */
+            cleared_on: string | null;
+            /** Currency */
+            currency: string;
+            /**
+             * Direction
+             * @enum {string}
+             */
+            direction: "in" | "out";
+            /** Line */
+            line: number | null;
+            /** Overdue */
+            overdue: boolean;
+            /** Reason */
+            reason: ("no_bank_connection" | "loan" | "property" | "before_feed" | "imported_history" | "closed_account") | null;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "cleared" | "waiting" | "not_tracked";
         };
         /**
          * TransferTextOut
@@ -24679,6 +26997,8 @@ export interface components {
             amount: string | null;
             /** Amount Estimated */
             amount_estimated?: boolean | null;
+            /** Amount Source */
+            amount_source?: string | null;
             /**
              * Attention
              * @description the Needs attention type that lists the row today (#1188): `unmatched_entry` for a late entry a person or an agent recorded after the fact (dated on or before the day it was entered), for a transfer recorded as pending from the day after its date (#1609), or for an occurrence its schedule entered that still waits for its bank transaction past the same wait (#1453), `late_bill` for every other late row; null when it is not late, a proposal holds it (its review card lists it) or it waits for `remind_on`; always null for posted
@@ -24879,6 +27199,16 @@ export interface components {
             unscheduled: string;
             /** Value */
             value: string | null;
+        };
+        /** UpdatesOut */
+        UpdatesOut: {
+            available: components["schemas"]["AvailableUpdate"] | null;
+            /** Checks Enabled */
+            checks_enabled: boolean;
+            /** Installed Version */
+            installed_version: string;
+            /** Last Checked At */
+            last_checked_at: string | null;
         };
         /** UserCreate */
         UserCreate: {
@@ -25299,6 +27629,16 @@ export interface components {
              * @description With an explicit real account, the signed sum of the row's postings to that account. Zero means the postings net to zero. Null means no flat amount is available.
              */
             amount: string | null;
+            /**
+             * Amount Estimated
+             * @description Whether the amount is an estimate, shown with an approximately-equal sign (decision 504): true or false on a payment a schedule still waits for (planned, or entered and waiting for the bank); null on every other row.
+             */
+            amount_estimated?: boolean | null;
+            /**
+             * Amount Source
+             * @description Where that payment's amount comes from, in words to show as they are; null on every other row.
+             */
+            amount_source?: string | null;
             /** Balance */
             balance?: string | null;
             /**
@@ -25311,6 +27651,8 @@ export interface components {
             category_path: string | null;
             /** Category Source */
             category_source?: string | null;
+            /** Change Note */
+            change_note?: string | null;
             /**
              * Clearing Date
              * @description The date explained by the clearing mark.
@@ -25364,6 +27706,11 @@ export interface components {
             /** Is Transfer */
             is_transfer: boolean;
             /**
+             * Line Tags
+             * @description The tags on a split's lines that the transaction itself does not have, once each, by name: a row lists `tags`, then these.
+             */
+            line_tags?: components["schemas"]["TagBrief"][];
+            /**
              * Memo
              * @description The person's or the agent's own note on the row (decision 413): the register's second line. `PUT /transactions/{id}/memo` sets it.
              */
@@ -25391,6 +27738,15 @@ export interface components {
             payee: string | null;
             /** Postings */
             postings: components["schemas"]["PostingOut"][];
+            /** Projected Balance */
+            projected_balance?: string | null;
+            /** Projected Balance Date */
+            projected_balance_date?: string | null;
+            /**
+             * Register State
+             * @enum {string}
+             */
+            register_state?: "recorded" | "future_recorded" | "waiting" | "planned" | "late" | "void";
             /** Remainder Amount */
             remainder_amount?: string | null;
             /**
@@ -25468,10 +27824,17 @@ export interface components {
              * @description PATCH with securities_trade=true: the trade_rule suggestion the mark proposed (or refreshed) in the inbox — a rule that marks rows like this one. Null when it proposed none (no payee or description, or a rule or rejection covers it).
              */
             suggestion_id?: string | null;
+            /**
+             * Tags
+             * @description The tags on the transaction itself, by name; on a split they cover every line. `PUT /transactions/{id}/tags` sets them.
+             */
+            tags?: components["schemas"]["TagBrief"][];
             /** Transfer Account Path */
             transfer_account_path: string | null;
             /** @description The row's transfer recommendation (decision 417): its open, unsnoozed kind=transfer_pair card, the pair it names (this row and the other side's row now), in GET /matching/transfer-candidates' shape. POST /suggestions/{suggestion_id}/decide decides it; POST /matching/confirm-transfer links the two ids. Only stored cards are read: pairs whose newer row is within the card window (60 days, decision 102) that a matching pass has seen; GET /matching/transfer-candidates still lists every pair. Filled by the list (GET /transactions); null elsewhere. */
             transfer_card?: components["schemas"]["RowTransferCard"] | null;
+            /** @description Confirmation on each account side, the server's overdue transfer count and label, and its summary. Null for a row with no recorded transfer. */
+            transfer_clearing?: components["schemas"]["TransferClearing"] | null;
             /**
              * Transfer Editable
              * @description A transfer a person or an agent made by hand that no bank transaction backs on either side (decision 230): expected, pending or posted, two real legs, no linked bank transactions and not a bank transaction converted to a transfer. Its amount, date, payee and description are edited from either account and both legs move together: PATCH /transactions/{id} while it is expected or pending (`account` names the side an amount is for), POST /transactions/{id}/edit-preview then /edit-apply once it is posted. false on every other row. Filled by the list and the detail.
@@ -26078,6 +28441,73 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["BalanceSeries"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_bank_feed_accounts__account_id__bank_feed_get: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BankFeedOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    disconnect_bank_feed_accounts__account_id__bank_feed_disconnect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                account_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BankFeedDisconnect"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -27451,6 +29881,41 @@ export interface operations {
             };
         };
     };
+    late_transfers_attention_late_transfers_get: {
+        parameters: {
+            query?: {
+                account?: string | null;
+                limit?: number;
+                offset?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LateTransfersOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     attention_summary_attention_summary_get: {
         parameters: {
             query?: {
@@ -27791,9 +30256,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": {
-                        [key: string]: unknown;
-                    };
+                    "application/json": components["schemas"]["SessionOut"];
                 };
             };
         };
@@ -28840,6 +31303,8 @@ export interface operations {
                 /** @description With previous_end: the period each change is from. */
                 previous_start?: string | null;
                 previous_end?: string | null;
+                /** @description A tag's id, or its name in any case: every figure is that tag's alone. A tag on a transaction covers all of it, and one on a split's line covers that line. 422 when no tag has the name. */
+                tag?: string | null;
                 /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
                 include_accounts?: string[] | null;
                 /** @description Repeated owning account UUIDs to exclude. */
@@ -29160,7 +31625,9 @@ export interface operations {
     };
     feed_inventory_connections_inventory_get: {
         parameters: {
-            query?: never;
+            query?: {
+                attention?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -29174,6 +31641,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["InventoryConnectionOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -29702,7 +32178,9 @@ export interface operations {
     list_candidates_expected__transaction_id__candidates_get: {
         parameters: {
             query?: {
-                /** @description how far from the expected date to search; omit for the window the matcher checks on its own. The response's `wider_days` is the value that searches more dates */
+                /** @description Only search this account, by id or path */
+                account?: string | null;
+                /** @description how far from the expected date to search; omit to start with the automatic window and widen to 30 days if no bank transaction has the exact amount or meets the bank text rule. The response's `wider_days` is the value that searches more dates */
                 days?: number | null;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
@@ -29861,7 +32339,10 @@ export interface operations {
     };
     reschedule_expected_expected__transaction_id__reschedule_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
             header?: never;
             path: {
                 transaction_id: string;
@@ -29880,7 +32361,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ActionOut"];
+                    "application/json": components["schemas"]["RescheduleOut"];
                 };
             };
             /** @description The expected row is no longer open (matched, recorded as paid, skipped or cancelled since it was listed). Nothing was changed; `detail.resolution` says what happened to it. */
@@ -31339,6 +33820,46 @@ export interface operations {
             };
             cookie?: never;
         };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ConfirmMatchRequest"] | null;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MatchOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    preview_match_matching__match_id__preview_get: {
+        parameters: {
+            query?: {
+                /** @description where this match's difference goes, a category id or path, whatever the schedule's rule: on the split line that already has the category, else on one added line. Only where the proposal's difference_placement says can_change; refused otherwise. Omit for the proposal as it is */
+                difference_category?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                match_id: string;
+            };
+            cookie?: never;
+        };
         requestBody?: never;
         responses: {
             /** @description Successful Response */
@@ -32103,6 +34624,85 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["PayeesOut"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    manage_payees_payees_manage_get: {
+        parameters: {
+            query?: {
+                q?: string;
+                limit?: number;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedPayeeOut"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    correct_payee_display_name_payees__payee_id__display_name_patch: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path: {
+                payee_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DisplayNameIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ManagedPayeeOut"];
+                };
+            };
+            /** @description Display name changed by a write-only token. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -33265,6 +35865,42 @@ export interface operations {
             };
         };
     };
+    amount_form_schedules_amount_form_get: {
+        parameters: {
+            query?: {
+                /** @description a transfer's other account, id or path; none = a bill */
+                counterparty_account?: string | null;
+                /** @description the schedule being edited: its values are the start */
+                schedule_id?: string | null;
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AmountForm"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     detect_schedules_detect_post: {
         parameters: {
             query?: never;
@@ -33412,6 +36048,42 @@ export interface operations {
             };
         };
     };
+    next_payments_schedules_next_payments_post: {
+        parameters: {
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScheduleFormRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NextPayments"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     record_statement_balance_schedules_statement_balance_post: {
         parameters: {
             query?: never;
@@ -33465,7 +36137,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ScheduleDetail"];
+                    "application/json": components["schemas"]["ScheduleRead"];
                 };
             };
             /** @description Validation Error */
@@ -33500,7 +36172,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ScheduleDetail"];
+                    "application/json": components["schemas"]["ScheduleDetail"] | components["schemas"]["SuggestionRef"];
                 };
             };
             /** @description Validation Error */
@@ -33699,7 +36371,7 @@ export interface operations {
     spending_summary_spending_summary_get: {
         parameters: {
             query?: {
-                group_by?: "category" | "payee" | "month";
+                group_by?: "category" | "payee" | "month" | "tag";
                 /** @description First day counted. */
                 start?: string | null;
                 /** @description Last day counted. */
@@ -33712,6 +36384,8 @@ export interface operations {
                 /** @description With previous_end: the earlier period each category or payee's `previous` and `change` are from. */
                 previous_start?: string | null;
                 previous_end?: string | null;
+                /** @description A tag's id, or its name in any case: every figure is that tag's alone. A tag on a transaction covers all of it, and one on a split's line covers that line. 422 when no tag has the name. */
+                tag?: string | null;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
                 /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
@@ -33753,7 +36427,7 @@ export interface operations {
         parameters: {
             query?: {
                 status?: "open" | "accepted" | "rejected" | "withdrawn" | "all";
-                kind?: ("schedule" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing") | null;
+                kind?: ("schedule" | "schedule_update" | "match" | "transfer_pair" | "split" | "trade_rule" | "sign_change" | "split_backing") | null;
                 /** @description account id or path (either side) */
                 account?: string | null;
                 include_snoozed?: boolean;
@@ -33762,6 +36436,8 @@ export interface operations {
                 limit?: number;
                 /** @description rows of earlier pages to skip, for the next page */
                 offset?: number;
+                /** @description include the evidence and comparisons for Needs attention */
+                attention?: boolean;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
             };
@@ -33894,7 +36570,10 @@ export interface operations {
     };
     decide_suggestions__suggestion_id__decide_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
             header?: never;
             path: {
                 suggestion_id: string;
@@ -33955,6 +36634,181 @@ export interface operations {
                 };
             };
             /** @description Decision undone by a write-only token. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    list_tags_tags_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagOut"][];
+                };
+            };
+        };
+    };
+    create_tag_tags_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TagCreate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_tag_tags__tag_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tag_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagRemoved"];
+                };
+            };
+            /** @description Tag change saved by a write-only token. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_tag_tags__tag_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tag_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TagUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagOut"];
+                };
+            };
+            /** @description Tag change saved by a write-only token. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    merge_tag_tags__tag_id__merge_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tag_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TagMerge"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TagRemoved"];
+                };
+            };
+            /** @description Tag change saved by a write-only token. */
             204: {
                 headers: {
                     [name: string]: unknown;
@@ -34084,13 +36938,23 @@ export interface operations {
                 direction?: "asc" | "desc";
                 /** @description a page's `next_cursor`: only the rows that follow that page. Reads as fast far down a long history as at its top, where a large offset does not, and rows added meanwhile neither repeat nor skip one. Keep the other filters the same. `offset` counts from there and `total` is null. The default order only: refused with any other `sort` or `direction` */
                 after?: string | null;
+                /** @description activity for one account's All activity, or annotated for row states */
+                register_view?: ("annotated" | "activity") | null;
+                /** @description All activity look-ahead; 0 is Off */
+                forecast_days?: number | null;
+                /** @description for newest first, ahead gives the full block above Today and history gives the paged rows below; omit for one paged list */
+                register_section?: ("ahead" | "history") | null;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
                 account?: string | null;
                 /** @description category subtree, e.g. expenses.dining */
                 category?: string | null;
                 payee?: string | null;
-                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
+                /** @description a tag's id, or its name in any case: the rows with it on the transaction or on a line of it; with `category`, those where it covers a posting of that category. 422 when no tag has the name */
+                tag?: string | null;
+                /** @description only the rows no tag covers: none on the transaction, nor on at least one of a split's lines (with `category`, one of that category's lines). On its own that includes income and transfers: the rows behind *No tag* in spending by tag are those with the report's `category`, or `category=expenses` when it has none, and its dates and account filters */
+                untagged?: boolean;
+                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, tag: (tag:maine, tag:"work expense", -tag:maine), amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
                 q?: string | null;
                 start?: string | null;
                 end?: string | null;
@@ -34274,6 +37138,8 @@ export interface operations {
                 reason?: ("uncategorized" | "reconciliation_adjustment") | null;
                 /** @description skip the rows of earlier pages (same order) */
                 offset?: number;
+                /** @description page recent uncategorized rows and count the older ones */
+                attention?: boolean;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
             };
@@ -34305,7 +37171,9 @@ export interface operations {
     };
     review_summary_transactions_review_summary_get: {
         parameters: {
-            query?: never;
+            query?: {
+                account?: string | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -34321,12 +37189,22 @@ export interface operations {
                     "application/json": components["schemas"]["ReviewSummary"];
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
         };
     };
     selection_transactions_selection_get: {
         parameters: {
             query: {
                 id: string[];
+                register_view?: "annotated" | null;
             };
             header?: never;
             path?: never;
@@ -34354,14 +37232,157 @@ export interface operations {
             };
         };
     };
-    selection_totals_transactions_selection_totals_post: {
+    tag_selection_transactions_selection_tags_post: {
         parameters: {
             query?: {
+                /** @description activity for one account's All activity, or annotated for row states */
+                register_view?: ("annotated" | "activity") | null;
+                /** @description All activity look-ahead; 0 is Off */
+                forecast_days?: number | null;
                 account?: string | null;
                 /** @description category subtree, e.g. expenses.dining */
                 category?: string | null;
                 payee?: string | null;
-                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
+                /** @description a tag's id, or its name in any case: the rows with it on the transaction or on a line of it; with `category`, those where it covers a posting of that category. 422 when no tag has the name */
+                tag?: string | null;
+                /** @description only the rows no tag covers: none on the transaction, nor on at least one of a split's lines (with `category`, one of that category's lines). On its own that includes income and transfers: the rows behind *No tag* in spending by tag are those with the report's `category`, or `category=expenses` when it has none, and its dates and account filters */
+                untagged?: boolean;
+                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, tag: (tag:maine, tag:"work expense", -tag:maine), amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
+                q?: string | null;
+                start?: string | null;
+                end?: string | null;
+                /** @description statuses to return (default pending and posted): pending, posted, expected, void, and three values that are views, not stored statuses. hand_entered: the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's transaction to match them (a manual import's uncleared rows are not among them). unmatched: the Not cleared view through today, including entries waiting for the bank and rows pending at the bank on an account whose online balance excludes them. With account naming a real account, only its side is considered. upcoming: plans and transactions dated after today. status=pending&status=posted&status=unmatched is All activity through today, status=unmatched is Not cleared and status=upcoming is Upcoming view. expected already includes every expected row. */
+                status?: string[] | null;
+                /** @description also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing */
+                include_voided?: boolean;
+                /** @description true = the rows that need review (decision 141: a bank transaction with no category, an unaccepted reconciliation adjustment); false = every other row */
+                needs_review?: boolean | null;
+                /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
+                include_accounts?: string[] | null;
+                /** @description Repeated owning account UUIDs to exclude. */
+                exclude_accounts?: string[] | null;
+                /** @description Repeated real account types. Omit for all or send one blank for none. */
+                include_account_types?: string[] | null;
+                /** @description Repeated real account types to exclude. */
+                exclude_account_types?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectionTagsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectionTagged"];
+                };
+            };
+            /** @description Tag change saved by a write-only token. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    selection_tags_transactions_selection_tags_state_post: {
+        parameters: {
+            query?: {
+                /** @description activity for one account's All activity, or annotated for row states */
+                register_view?: ("annotated" | "activity") | null;
+                /** @description All activity look-ahead; 0 is Off */
+                forecast_days?: number | null;
+                account?: string | null;
+                /** @description category subtree, e.g. expenses.dining */
+                category?: string | null;
+                payee?: string | null;
+                /** @description a tag's id, or its name in any case: the rows with it on the transaction or on a line of it; with `category`, those where it covers a posting of that category. 422 when no tag has the name */
+                tag?: string | null;
+                /** @description only the rows no tag covers: none on the transaction, nor on at least one of a split's lines (with `category`, one of that category's lines). On its own that includes income and transfers: the rows behind *No tag* in spending by tag are those with the report's `category`, or `category=expenses` when it has none, and its dates and account filters */
+                untagged?: boolean;
+                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, tag: (tag:maine, tag:"work expense", -tag:maine), amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
+                q?: string | null;
+                start?: string | null;
+                end?: string | null;
+                /** @description statuses to return (default pending and posted): pending, posted, expected, void, and three values that are views, not stored statuses. hand_entered: the open expected rows no schedule made that a person or an agent entered (origin human or agent), waiting for the bank's transaction to match them (a manual import's uncleared rows are not among them). unmatched: the Not cleared view through today, including entries waiting for the bank and rows pending at the bank on an account whose online balance excludes them. With account naming a real account, only its side is considered. upcoming: plans and transactions dated after today. status=pending&status=posted&status=unmatched is All activity through today, status=unmatched is Not cleared and status=upcoming is Upcoming view. expected already includes every expected row. */
+                status?: string[] | null;
+                /** @description also list the zero rows voids left (the register's VOID rows, decision 174); hidden by default because they move nothing */
+                include_voided?: boolean;
+                /** @description true = the rows that need review (decision 141: a bank transaction with no category, an unaccepted reconciliation adjustment); false = every other row */
+                needs_review?: boolean | null;
+                /** @description Repeated account UUIDs. Omit for all or send one blank for none. */
+                include_accounts?: string[] | null;
+                /** @description Repeated owning account UUIDs to exclude. */
+                exclude_accounts?: string[] | null;
+                /** @description Repeated real account types. Omit for all or send one blank for none. */
+                include_account_types?: string[] | null;
+                /** @description Repeated real account types to exclude. */
+                exclude_account_types?: string[] | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SelectionTotalsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SelectionTagsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    selection_totals_transactions_selection_totals_post: {
+        parameters: {
+            query?: {
+                /** @description activity for one account's All activity, or annotated for row states */
+                register_view?: ("annotated" | "activity") | null;
+                /** @description All activity look-ahead; 0 is Off */
+                forecast_days?: number | null;
+                account?: string | null;
+                /** @description category subtree, e.g. expenses.dining */
+                category?: string | null;
+                payee?: string | null;
+                /** @description a tag's id, or its name in any case: the rows with it on the transaction or on a line of it; with `category`, those where it covers a posting of that category. 422 when no tag has the name */
+                tag?: string | null;
+                /** @description only the rows no tag covers: none on the transaction, nor on at least one of a split's lines (with `category`, one of that category's lines). On its own that includes income and transfers: the rows behind *No tag* in spending by tag are those with the report's `category`, or `category=expenses` when it has none, and its dates and account filters */
+                untagged?: boolean;
+                /** @description search: words all found in payee, description or memo ("a phrase", -word excludes, word~ allows one typo; payee:, desc:, memo: scope one; payee:py_... is that payee), plus account:, category:, tag: (tag:maine, tag:"work expense", -tag:maine), amount:>100 (magnitude; is:debit or is:credit for direction), amount:10..20, date:2026-10, date:2026-01..2026-03, status:pending,posted, is:needs-review (-is:needs-review: every other row). A malformed clause is a 422. */
                 q?: string | null;
                 start?: string | null;
                 end?: string | null;
@@ -34486,6 +37507,7 @@ export interface operations {
             query?: {
                 /** @description show the signed leg on this account */
                 account?: string | null;
+                register_view?: "annotated" | null;
                 /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
                 withhold?: string[] | null;
             };
@@ -34519,7 +37541,10 @@ export interface operations {
     };
     update_transaction_transactions__tx_id__patch: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Fields to leave out of this response: any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals and balances stay exact). Repeat the parameter or comma-separate. Nothing is withheld otherwise; the response names what it withheld in `withheld`. */
+                withhold?: string[] | null;
+            };
             header?: never;
             path: {
                 tx_id: string;
@@ -34938,6 +37963,48 @@ export interface operations {
             };
         };
     };
+    set_tags_transactions__tx_id__tags_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tx_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TagsIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TransactionDetail"];
+                };
+            };
+            /** @description Tag change saved by a write-only token. */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     unlink_transfer_transactions__tx_id__unlink_transfer_post: {
         parameters: {
             query?: never;
@@ -35003,6 +38070,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_updates_updates_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdatesOut"];
                 };
             };
         };

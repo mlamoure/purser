@@ -5,13 +5,14 @@ import { describe, expect, it, vi } from "vitest";
 import { AgentProvider } from "../../agent-ui/AgentProvider";
 import { createMockAgentUi } from "../../agent-ui/testClient";
 import type { components } from "../../api/schema";
-import { apiMock, fail, mockApi, ok } from "../../test/api";
-import { accountOut, linkPreview, splitSuggestion } from "../../test/fixtures";
+import { apiMock, fail, mockApi, ok, type Reply } from "../../test/api";
+import { accountOut, brief, linkPreview, splitSuggestion, tagOut } from "../../test/fixtures";
 import { candidateOut, candidatesOut } from "../../test/attention";
-import { shownText } from "../../test/a11y";
+import { shownText, spokenText } from "../../test/a11y";
 import { FakeLive } from "../../test/live";
 import { renderWithProviders } from "../../test/render";
 import { RegisterRow, isHandEntry } from "./RegisterRow";
+import { closeTip, focusTip, hoverTip, openTip as shownTip } from "../../test/tooltip";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 type MatchOut = components["schemas"]["MatchOut"];
@@ -64,7 +65,55 @@ function renderRow(t: TransactionOut, { proposed = [] as MatchOut[], fifth = nul
   );
 }
 
-const tagsOf = () => within(screen.getByRole("row")).queryAllByText(/./, { selector: "span.rounded-full" });
+it("marks an estimated amount ≈, a known one plain (#1901)", () => {
+  const { unmount } = renderRow(row({ status: "expected", amount_estimated: true, schedule_id: "s-1" }));
+  expect(shownText(screen.getByRole("row"))).toContain("≈ −$54.00");
+  expect(spokenText(screen.getByRole("row"))).toContain("estimated −$54.00");
+  unmount();
+  const credit = renderRow(row({ status: "pending", amount: "54.0000", amount_estimated: true }));
+  expect(shownText(screen.getByRole("row"))).toContain("≈ +$54.00");
+  credit.unmount();
+  renderRow(row({ status: "expected", amount_estimated: false, schedule_id: "s-1" }));
+  expect(screen.getByRole("row").textContent).not.toContain("≈");
+});
+
+it("says where an estimate comes from on a tap, without opening the row (#1901)", async () => {
+  const { user } = renderRow(
+    row({
+      status: "expected",
+      amount_estimated: true,
+      amount_source: "Average of the last 6 statements",
+      schedule_id: "s-1",
+    }),
+  );
+  const before = screen.getAllByRole("row").length;
+  const amount = screen.getByText("estimated").closest<HTMLElement>('[tabindex="0"]')!;
+  await user.pointer([{ keys: "[TouchA]", target: amount }]);
+  expect(shownTip()).toHaveTextContent("Average of the last 6 statements");
+  expect(screen.getAllByRole("row")).toHaveLength(before);
+});
+
+it.each(["pointing", "focus"] as const)("shows an estimate's words alone, not beside the planned row's, on %s (#1901)", async (how) => {
+  renderRow(
+    row({
+      status: "expected",
+      amount_estimated: true,
+      amount_source: "Average of the last 6 statements",
+      schedule_id: "s-1",
+      register_state: "planned",
+    }),
+  );
+  const tips = () => [...document.querySelectorAll("[data-radix-popper-content-wrapper]")].map((tip) => tip.textContent);
+  const amount = screen.getByText("estimated").closest<HTMLElement>('[tabindex="0"]')!;
+  await (how === "focus" ? focusTip(amount) : hoverTip(amount));
+  expect(tips()).toHaveLength(1);
+  expect(tips()[0]).toContain("Average of the last 6 statements");
+  // The rest of the row still says its own.
+  await closeTip();
+  expect(await hoverTip(screen.getByRole("row"))).toHaveTextContent("Planned. Not in the balance yet.");
+});
+
+const badgesOf = () => within(screen.getByRole("row")).queryAllByText(/./, { selector: "span.rounded-full" });
 
 it.each([false, true])("highlights a live transaction and shows its previous value (reduced motion: %s)", async (reducedMotion) => {
   const live = new FakeLive();
@@ -189,25 +238,25 @@ describe("RegisterRow history (#981)", () => {
   });
 });
 
-describe("RegisterRow tags (#824)", () => {
+describe("RegisterRow badges (#824)", () => {
   it("shows nothing for a posted row, and the payee with its memo, not its bank text, under it", () => {
     const view = renderRow(row());
     expect(screen.getByText("Corner Grocer")).toBeInTheDocument();
     // The bank's text is in the row's History, not on the row (decision 413).
     expect(screen.queryByText("CHECKCARD 1112 CORNER GROCER")).not.toBeInTheDocument();
-    expect(tagsOf()).toHaveLength(0);
+    expect(badgesOf()).toHaveLength(0);
     expect(screen.queryByText("posted")).not.toBeInTheDocument();
     view.unmount();
     renderRow(row({ memo: "Snacks for the trip" }));
     expect(screen.getByText("Snacks for the trip")).toBeInTheDocument();
   });
 
-  it("tags a void row", () => {
+  it("gives a void row its badge", () => {
     renderRow(row({ status: "void" }));
     expect(screen.getByText("Void", { selector: "span" })).toBeInTheDocument();
   });
 
-  it("tags a voided row VOID under the payee, a voided pending once (#637)", () => {
+  it("gives a voided row the badge VOID under the payee, a voided pending once (#637)", () => {
     const voidOf = (prior: "posted" | "pending") => ({
       void_id: "v-1",
       original_id: "tx-0",
@@ -222,7 +271,7 @@ describe("RegisterRow tags (#824)", () => {
       row({ status: "void", void: voidOf("pending") }),
     ]) {
       const view = renderRow(t);
-      expect(tagsOf().map((tag) => tag.firstChild?.textContent)).toEqual(["VOID"]);
+      expect(badgesOf().map((badge) => badge.firstChild?.textContent)).toEqual(["VOID"]);
       expect(screen.getByText("VOID").closest("td")).toHaveTextContent(/^Corner Grocer/);
       expect(screen.getByText("Voided")).toBeInTheDocument();
       expect(screen.getByRole("row")).toHaveClass("opacity-50");
@@ -256,7 +305,7 @@ describe("RegisterRow tags (#824)", () => {
     renderRow(row(over));
     const icon = screen.getByRole("link", { name: "Scheduled: Cleaning Service" });
     expect(icon).toHaveAttribute("href", "/schedules?edit=s-1");
-    // Before the payee, in the payee's line; no "scheduled" link or "pinned" tag.
+    // Before the payee, in the payee's line; no "scheduled" link or "pinned" badge.
     expect(icon.closest("span")).toHaveTextContent(/^Corner Grocer$/);
     expect(screen.queryByRole("link", { name: "scheduled" })).not.toBeInTheDocument();
     expect(screen.queryByText("pinned")).not.toBeInTheDocument();
@@ -270,23 +319,23 @@ describe("RegisterRow tags (#824)", () => {
     expect(screen.queryByRole("link", { name: /^Scheduled:/ })).not.toBeInTheDocument();
   });
 
-  it("tags a row that needs review, its reason an Explainer (#1114) and part of its name", async () => {
+  it("gives a row that needs review a badge, its reason an Explainer (#1114) and part of its name", async () => {
     renderRow(row({ needs_review: true, review_reason: "uncategorized", category_path: "expenses.uncategorized" }));
-    const tag = screen.getByText(/^Needs review/);
-    expect(tag).not.toHaveAttribute("title");
-    expect(tag).toHaveTextContent(
+    const badge = screen.getByText(/^Needs review/);
+    expect(badge).not.toHaveAttribute("title");
+    expect(badge).toHaveTextContent(
       "Needs review: no category. A bank transaction with no category. Give it one and it no longer needs review.",
     );
-    expect(tag).toHaveAttribute("tabindex", "0");
-    const tip = await openTip(tag);
+    expect(badge).toHaveAttribute("tabindex", "0");
+    const tip = await openTip(badge);
     expect(shown(tip)).toEqual([
       "Needs review: no category",
       "A bank transaction with no category.",
       "Give it one and it no longer needs review.",
     ]);
-    // The tag already says it: the card is not read a second time.
+    // The badge already says it: the card is not read a second time.
     expect(tip).toHaveAttribute("aria-hidden", "true");
-    expect(tag).not.toHaveAttribute("aria-describedby");
+    expect(badge).not.toHaveAttribute("aria-describedby");
     // An uncategorized row keeps a visible outline on its picker.
     expect(screen.getByRole("combobox", { name: "Category for Corner Grocer" })).toHaveClass("border-border");
   });
@@ -317,19 +366,19 @@ describe("RegisterRow tags (#824)", () => {
   });
 
   it.each(["rule", "ai", "deterministic", "hand_entry", "person", "schedule"])(
-    "tags no category source %s: how a category was chosen is in the row's history (#1484)",
+    "gives no badge for category source %s: how a category was chosen is in the row's history (#1484)",
     (source) => {
       renderRow(row({ category_source: source }));
-      expect(tagsOf()).toHaveLength(0);
+      expect(badgesOf()).toHaveLength(0);
       expect(screen.queryByText(/^(by a rule|by AI|automatic|manual|schedule)$/)).not.toBeInTheDocument();
     },
   );
 
-  it("tags no auto-linked transfer: its history says Purser linked it (#1484)", () => {
+  it("gives no badge to an auto-linked transfer: its history says Purser linked it (#1484)", () => {
     renderRow(
       row({ is_transfer: true, origin: "system", category_path: null, transfer_account_path: "assets.savings" }),
     );
-    expect(tagsOf()).toHaveLength(0);
+    expect(badgesOf()).toHaveLength(0);
     expect(screen.queryByText("auto-linked")).not.toBeInTheDocument();
   });
 
@@ -347,15 +396,15 @@ describe("RegisterRow tags (#824)", () => {
     expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Edit", "Mark paid", "Delete"]);
   });
 
-  it("takes an API token's entry for a manual transaction too, with no tag naming an agent (#981)", () => {
+  it("takes an API token's entry for a manual transaction too, with no badge naming an agent (#981)", () => {
     const entry = row({ status: "expected", origin: "agent", balance: null });
     expect(isHandEntry(entry)).toBe(true);
     renderRow(entry);
-    expect(tagsOf()).toHaveLength(0);
+    expect(badgesOf()).toHaveLength(0);
     expect(screen.getByRole("row")).not.toHaveTextContent(/agent/i);
   });
 
-  it("tags no row of any origin \"by your agent\" (#981)", () => {
+  it("gives no row of any origin the badge \"by your agent\" (#981)", () => {
     for (const status of ["posted", "pending", "expected"] as const) {
       const view = renderRow(row({ origin: "agent", status }));
       expect(screen.queryByText(/by your agent/)).not.toBeInTheDocument();
@@ -366,22 +415,22 @@ describe("RegisterRow tags (#824)", () => {
   it.each([
     ["import", "a manual import's uncleared row"],
     ["system", "an older copy an undone match left"],
-  ])("tags an expected row of origin %s (%s) plain Expected, not Manual transaction", async (origin) => {
-    const t = row({ status: "expected", origin, balance: null });
+  ])("announces a planned row of origin %s (%s)", async (origin) => {
+    const t = row({ status: "expected", register_state: "planned", origin, balance: null });
     expect(isHandEntry(t)).toBe(false);
     const { user } = renderRow(t);
     expect(screen.queryByText("Manual transaction")).not.toBeInTheDocument();
-    const tag = screen.getByText("Expected", { selector: "span" });
-    expect(tag).toHaveTextContent("Expected: Not in the balance until the bank's transaction matches it");
+    expect(screen.getByText(/Planned. Not in the balance yet/).closest("tr")).toHaveClass("bg-muted/35");
+    expect(screen.queryByText("Expected", { selector: "span" })).not.toBeInTheDocument();
     // It waits for a bank row too: Mark paid and Delete, but no Edit.
     await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
     expect(screen.getAllByRole("menuitem").map((i) => i.textContent)).toEqual(["Mark paid", "Delete"]);
   });
 
   it("does not take a schedule's occurrence for a manual transaction", () => {
-    renderRow(row({ status: "expected", schedule_id: "s-1" }));
+    renderRow(row({ status: "expected", register_state: "late", schedule_id: "s-1" }));
     expect(screen.queryByText("Manual transaction")).not.toBeInTheDocument();
-    expect(screen.getByText("Expected", { selector: "span" })).toBeInTheDocument();
+    expect(screen.getByText("Late")).toBeInTheDocument();
   });
 });
 
@@ -438,6 +487,78 @@ describe("RegisterRow decisions in the category cell (#824)", () => {
     expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/confirm", { params: { path: { match_id: "m-1" } } });
     await user.click(screen.getByRole("button", { name: "Not this one" }));
     expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/reject", { params: { path: { match_id: "m-1" } } });
+  });
+
+  it("opens the match with Change, and matches with the category chosen (#1836)", async () => {
+    const split = {
+      ...match,
+      recorded_category: null,
+      recorded_lines: [
+        { target: "expenses.utilities", amount: "-86.4000", difference: "-6.4000", scheduled_amount: "-80.0000" },
+        { target: "expenses.fees", amount: "-10.0000" },
+      ],
+      difference_placement: {
+        amount: "-6.4000", more: true, against: "scheduled", goes: "line", target: "expenses.utilities",
+        scheduled_amount: "-80.0000", new_amount: "-86.4000", can_change: true, can_keep: false,
+      },
+    } as MatchOut;
+    let answer: (reply: Reply) => void = () => {};
+    const { user } = renderRow(row({ amount: "-96.4000" }), { proposed: [split] });
+    mockApi({
+      "GET /categories": ok([{ path: "expenses.utilities", name: "Utilities" }, { path: "expenses.fees", name: "Fees" }]),
+      "GET /accounts": ok([]),
+      "GET /matching/{match_id}/preview": () => new Promise<Reply>((resolve) => { answer = resolve; }),
+      "POST /matching/{match_id}/confirm": ok({}),
+    });
+    await user.click(screen.getByRole("button", { name: /^Recommended match/ }));
+    const group = screen.getByRole("group", { name: "What the match records" });
+    expect(group).toHaveTextContent("$6.40 more than scheduled. Goes to: Utilities");
+    await user.click(within(group).getByRole("button", { name: "Change" }));
+    // An occurrence of its own has no schedule to keep it for.
+    expect(within(group).queryByRole("checkbox")).not.toBeInTheDocument();
+    await user.selectOptions(
+      await within(group).findByRole("combobox", { name: "Category for the difference" }),
+      "expenses.fees",
+    );
+    // Not before the server has said what that makes of it.
+    const confirm = screen.getByRole("button", { name: "Match" });
+    expect(confirm).toBeDisabled();
+    expect(group).not.toHaveTextContent("Goes to");
+    await act(async () => answer(ok(split)));
+    await waitFor(() => expect(confirm).toBeEnabled());
+    await user.click(confirm);
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/confirm", {
+      params: { path: { match_id: "m-1" } },
+      body: { difference_category: "expenses.fees" },
+    });
+  });
+
+  it("sends no category once the match's panel is closed or another one is open (#1836)", async () => {
+    const split = {
+      ...match,
+      recorded_category: null,
+      recorded_lines: [{ target: "expenses.utilities", amount: "-96.4000", difference: "-6.4000", scheduled_amount: "-90.0000" }],
+      difference_placement: {
+        amount: "-6.4000", more: true, against: "scheduled", goes: "line", target: "expenses.utilities",
+        scheduled_amount: "-90.0000", new_amount: "-96.4000", can_change: true, can_keep: true,
+      },
+    } as MatchOut;
+    const { user } = renderRow(row({ amount: "-96.4000" }), { proposed: [split] });
+    mockApi({
+      "GET /categories": ok([{ path: "expenses.utilities", name: "Utilities" }, { path: "expenses.fees", name: "Fees" }]),
+      "GET /accounts": ok([]),
+      "GET /matching/{match_id}/preview": ok(split),
+      "POST /matching/{match_id}/confirm": ok({}),
+    });
+    await user.click(screen.getByRole("button", { name: /^Recommended match/ }));
+    await user.click(screen.getByRole("button", { name: "Change" }));
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Category for the difference" }), "expenses.fees");
+    await user.click(screen.getByRole("checkbox", { name: "Use this category from now on" }));
+    await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
+    await user.click(screen.getByRole("menuitem", { name: "Void…" }));
+    expect(screen.queryByRole("group", { name: "What the match records" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Match" }));
+    expect(apiMock.POST).toHaveBeenCalledWith("/matching/{match_id}/confirm", { params: { path: { match_id: "m-1" } } });
   });
 
   it.each(["human", "agent"])(
@@ -550,7 +671,7 @@ describe("RegisterRow: a transfer is named by its account (#1186)", () => {
     expect(payeeLines()).toEqual(["Transfer to Reserve Savings"]);
   });
 
-  it("keeps the schedule icon and the tags around a transfer's name", async () => {
+  it("keeps the schedule icon and the badges around a transfer's name", async () => {
     renderTransfer(
       transfer({
         status: "expected",
@@ -562,7 +683,7 @@ describe("RegisterRow: a transfer is named by its account (#1186)", () => {
     );
     await screen.findByText("Transfer to Reserve Savings", { selector: "span" });
     expect(screen.getByRole("link", { name: "Scheduled: Monthly saving" })).toBeInTheDocument();
-    expect(payeeLines()).toEqual(["Transfer to Reserve Savings", "Monthly saving", "Expected: Expected from a scheduled transaction; not in the balance yet"]);
+    expect(payeeLines()).toEqual(["Transfer to Reserve Savings", "Monthly saving"]);
   });
 
   it("leaves a split that moves money between accounts named by its payee", () => {
@@ -789,7 +910,7 @@ describe("RegisterRow split entries and merges (#1042)", () => {
         category_path: null,
       }),
     );
-    expect(tagsOf().map((t) => t.firstChild?.textContent)).toContain(label);
+    expect(badgesOf().map((t) => t.firstChild?.textContent)).toContain(label);
     // The source register's "no bank transaction yet" is not repeated here.
     expect(screen.queryByText("no bank transaction yet")).not.toBeInTheDocument();
   });
@@ -814,7 +935,7 @@ describe("RegisterRow split rows say what they are (#1080)", () => {
       ],
       ...over,
     });
-  const renderPay = (t: TransactionOut, routes: Parameters<typeof mockApi>[0] = {}, accountPath = "assets.checking") => {
+  const renderPay = (t: TransactionOut, routes: Parameters<typeof mockApi>[0] = {}, accountPath = "assets.checking", registerAccountId?: string) => {
     mockApi({
       "GET /categories": ok(PAY_NAMES),
       "GET /accounts": ok([
@@ -826,11 +947,112 @@ describe("RegisterRow split rows say what they are (#1080)", () => {
     return renderWithProviders(
       <table>
         <tbody>
-          <RegisterRow t={t} accountPath={accountPath} proposed={[]} />
+          <RegisterRow t={t} accountPath={accountPath} registerAccountId={registerAccountId} proposed={[]} />
         </tbody>
       </table>,
     );
   };
+
+  const clearedSplit = {
+    overdue_count: 0, label: null, summary: "All transfers confirmed",
+    sides: [
+      { account_id: "a-1", account_name: "Checking", line: null, direction: "in",
+        amount: "2500.00", currency: "USD", state: "cleared", cleared_on: "2026-11-12",
+        cleared_by: "bank", reason: null, overdue: false, action: null },
+      { account_id: "a-2", account_name: "Example 401(k)", line: 3, direction: "in",
+        amount: "600.00", currency: "USD", state: "cleared", cleared_on: "2026-11-19",
+        cleared_by: "kept", reason: null, overdue: false, action: null },
+    ],
+  } satisfies components["schemas"]["TransferClearing"];
+
+  it.each([
+    ["kept", "kept"],
+    ["covered_by_starting_balance", "covered by the starting balance"],
+    ["before_feed", "before the bank feed"],
+    ["no_feed", "no bank feed"],
+    ["follows_balance", "follows the balance"],
+    ["imported", "imported"],
+  ])("preserves the %s register badge with a null projection or a zero count", (state, label) => {
+    for (const projection of [null, clearedSplit]) {
+      const view = renderPay(paycheck({ split_entry: state, transfer_clearing: projection }));
+      expect(badgesOf().map((badge) => badge.firstChild?.textContent)).toContain(label);
+      view.unmount();
+    }
+  });
+
+  it("replaces only the waiting badge when the new field is present", () => {
+    for (const projection of [null, clearedSplit]) {
+      const view = renderPay(paycheck({ split_entry: "waiting", transfer_clearing: projection }));
+      expect(badgesOf().map((badge) => badge.firstChild?.textContent)).not.toContain("waiting for its bank transaction");
+      view.unmount();
+    }
+  });
+
+  it("keeps the split editor on its button and shows clearing states on hover", async () => {
+    const t = paycheck({ transfer_clearing: clearedSplit });
+    const { user } = renderPay(t, { "GET /transactions/{tx_id}": ok({ ...t, split: null, postings: [] }) });
+    const button = await screen.findByRole("button", { name: /^Salary & wages \+2/ });
+    const tooltip = await openTip(button);
+    expect(shownText(tooltip)).toContain("Cleared");
+    expect(shownText(tooltip)).toContain("Click to edit the lines");
+    await user.click(button);
+    expect(await screen.findByRole("button", { name: "Review split edit" })).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Transfer clearing" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["a-1", "This account"],
+    ["a-2", "Account"],
+    [undefined, "Account"],
+  ])("opens quiet split details from the menu and names the primary account for %s", async (accountId, heading) => {
+    const t = paycheck({ transfer_clearing: clearedSplit });
+    const { user } = renderPay(t, { "GET /transactions/{tx_id}": ok(t) },
+      accountId === "a-2" ? "assets.retirement" : "assets.checking", accountId);
+    await user.click(screen.getByRole("button", { name: "More actions for Example Payroll" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Transfer details…" }));
+    expect(within(screen.getByRole("region", { name: "Transfer clearing" })).getByText(heading, { exact: true })).toBeInTheDocument();
+  });
+
+  it("shows the server's overdue label and marks only the waiting account", async () => {
+    const own: components["schemas"]["TransferSide"] = {
+      account_id: "a-1", account_name: "Checking", line: null, direction: "in",
+      amount: "2500.00", currency: "USD", state: "cleared", cleared_on: "2026-11-12",
+      cleared_by: "bank", reason: null, overdue: false, action: null,
+    };
+    const waiting: components["schemas"]["TransferSide"] = {
+      ...own, account_id: "a-2", account_name: "Example 401(k)", line: 3,
+      amount: "600.00", state: "waiting", cleared_on: null, cleared_by: null,
+      overdue: true, action: "mark_cleared",
+    };
+    const t = paycheck({
+      split_unbacked: true, split_entry: "waiting",
+      transfer_clearing: {
+        overdue_count: 1, label: "Waiting on 1 transfer to clear",
+        summary: "Not all transfers confirmed", sides: [own, waiting],
+      },
+    });
+    let detail = t;
+    const { user } = renderPay(t, {
+      "GET /transactions/{tx_id}": () => ok(detail),
+      "PUT /transactions/{tx_id}/cleared": () => {
+        detail = { ...t, transfer_clearing: {
+          overdue_count: 0, label: null, summary: "All transfers confirmed",
+          sides: [own, { ...waiting, state: "cleared", cleared_on: "2026-11-19",
+            cleared_by: "marked", overdue: false, action: "undo_mark_cleared" }],
+        } };
+        return ok(detail);
+      },
+    }, "assets.retirement");
+    await user.click(await screen.findByRole("button", { name: "Waiting on 1 transfer to clear" }));
+    const panel = screen.getByRole("region", { name: "Transfer clearing" });
+    expect(within(panel).getByText("To Example 401(k)")).toBeInTheDocument();
+    await user.click(within(panel).getByRole("button", { name: "Mark cleared" }));
+    expect(apiMock.PUT).toHaveBeenCalledWith("/transactions/{tx_id}/cleared", {
+      params: { path: { tx_id: "tx-1" } }, body: { account: "a-2", cleared: true },
+    });
+    expect(await within(panel).findByText("All transfers confirmed")).toBeInTheDocument();
+    expect(within(panel).getByRole("button", { name: "Undo" })).toBeInTheDocument();
+  });
 
   it("names a split by its main line and the count of the others; the name lists every line", async () => {
     const { user } = renderPay(paycheck());
@@ -990,7 +1212,7 @@ describe("RegisterRow split rows say what they are (#1080)", () => {
     await waitFor(() => expect(screen.queryByRole("button", { name: "Split like this" })).not.toBeInTheDocument());
   });
 
-  it("shows no card tag on a row without one", () => {
+  it("shows no card badge on a row without one", () => {
     renderPay(row());
     expect(screen.queryByRole("button", { name: /^Recommended split/ })).not.toBeInTheDocument();
   });
@@ -1210,12 +1432,57 @@ describe("editing posted transactions", () => {
     await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
     await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
     await user.type(screen.getByLabelText("Memo"), "Weekly shopping");
-    await user.click(screen.getByRole("button", { name: "Save memo" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
     expect(apiMock.PUT).toHaveBeenLastCalledWith("/transactions/{tx_id}/memo", {
       params: { path: { tx_id: "tx-1" } },
       body: { memo: "Weekly shopping" },
     });
     expect(apiMock.POST).not.toHaveBeenCalledWith("/transactions/{tx_id}/edit-preview", expect.anything());
+  });
+});
+
+describe("tags (#1728)", () => {
+  const MAINE = tagOut("Maine 2026", { description: "The summer trip", count: 24 });
+  const GIFT = tagOut("Gift", { color: "pink", count: 6 });
+  const WORK = tagOut("Work expense", { color: "blue" });
+  const LIST = { "GET /tags": ok([MAINE, GIFT, WORK]) };
+
+  it("shows the row's tags, then its lines', each a link to everything with that tag", async () => {
+    mockApi(LIST);
+    renderRow(row({ tags: [brief(MAINE)], line_tags: [brief(GIFT)] }));
+    const list = screen.getByRole("list", { name: "Tags" });
+    expect(within(list).getAllByRole("listitem").map((li) => li.textContent)).toEqual(["Maine 2026", "Gift"]);
+    const link = within(list).getByRole("link", { name: "Maine 2026" });
+    expect(link).toHaveAttribute("href", "/transactions?tag=id-maine-2026");
+    expect(link.querySelector("[data-color]")).toHaveAttribute("data-color", "teal");
+    // Its description comes with the tag list.
+    const described = () => within(list).getByRole("link", { name: "Maine 2026" });
+    await waitFor(() => expect(described()).toHaveAttribute("data-state", "closed"));
+    expect(await hoverTip(described())).toHaveTextContent("The summer trip");
+  });
+
+  it("shows nothing for a row with no tags, or one from a server that sends none, and asks for no list", () => {
+    renderRow(row());
+    expect(screen.queryByRole("list", { name: "Tags" })).not.toBeInTheDocument();
+    expect(apiMock.GET).not.toHaveBeenCalledWith("/tags");
+  });
+
+  it("saves tags alone with no correction and no review (decision 510)", async () => {
+    mockApi({ ...LIST, "PUT /transactions/{tx_id}/tags": ok(row()) });
+    const { user } = renderRow(row({ tags: [brief(MAINE)] }));
+    await user.click(screen.getByRole("button", { name: "More actions for Corner Grocer" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    await user.click(screen.getByRole("button", { name: "Remove Maine 2026" }));
+    await user.type(screen.getByRole("combobox", { name: "Tags" }), "wor");
+    await user.click(await screen.findByRole("option", { name: "Work expense" }));
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.PUT.mock.calls).toEqual([
+        ["/transactions/{tx_id}/tags", { params: { path: { tx_id: "tx-1" } }, body: { tags: ["id-work-expense"] } }],
+      ]),
+    );
+    expect(apiMock.POST).not.toHaveBeenCalled();
   });
 });
 
@@ -1272,6 +1539,23 @@ describe("editing a manual transfer no bank transaction backs (#1186, decision 2
       expect(apiMock.PATCH).toHaveBeenCalledWith("/transactions/{tx_id}", {
         params: { path: { tx_id: "tx-1" } },
         body: { amount: "-250.00", account: "assets.checking" },
+      }),
+    );
+  });
+
+  it("sends its tags with the edit, only when they changed (#1728)", async () => {
+    const { user } = renderFrom("assets.checking", outgoing({ status: "expected" }));
+    mockApi({ "GET /tags": ok([tagOut("Maine 2026")]), "PATCH /transactions/{tx_id}": ok(outgoing()) });
+    await items(user);
+    await user.click(screen.getByRole("menuitem", { name: "Edit transaction…" }));
+    const form = screen.getByRole("form", { name: "Edit this entry" });
+    await user.click(within(form).getByRole("combobox", { name: "Tags" }));
+    await user.click(await screen.findByRole("option", { name: "Maine 2026" }));
+    await user.click(within(form).getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(apiMock.PATCH).toHaveBeenCalledWith("/transactions/{tx_id}", {
+        params: { path: { tx_id: "tx-1" } },
+        body: expect.objectContaining({ tags: ["id-maine-2026"] }),
       }),
     );
   });
@@ -1401,7 +1685,7 @@ describe("editing a manual transfer no bank transaction backs (#1186, decision 2
     });
   });
 
-  it("uses a clearing mark for a transfer instead of status tags", () => {
+  it("uses a clearing mark for a transfer instead of status badges", () => {
     renderRow(outgoing({
       status: "pending", unmatched: "transfer_side",
       clearing_status: "not_cleared", clearing_date: "2026-11-12",

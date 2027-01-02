@@ -45,10 +45,11 @@ the register's per-row ``needs_review``/``review_reason``,
 
 import uuid
 from collections.abc import Collection
+from datetime import date, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, Select, and_, case, func, literal, select, true
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from purser.db import id_in
 from purser.feed.importer import UNCATEGORIZED_EXPENSE, UNCATEGORIZED_INCOME
@@ -78,6 +79,13 @@ def _uncategorized_enabled() -> bool:
     from purser import appsettings
 
     return bool(appsettings.effective().review_uncategorized)
+
+
+def attention_cutoff() -> tuple[date, int]:
+    from purser import appsettings, clock
+
+    days = appsettings.effective().attention_uncategorized_days
+    return clock.ledger_today() - timedelta(days=days), days
 
 
 def _one_real_leg(tx_id: Any) -> ColumnElement[bool]:
@@ -364,19 +372,23 @@ def agent_draft_clause() -> ColumnElement[bool]:
     )
 
 
-def summary(session: Session) -> dict[str, Any]:
+def summary(session: Session, *, account_id: uuid.UUID | None = None) -> dict[str, Any]:
     """Counts and register destinations for the attention panel: global
     totals count each row once; per-account totals count a row on each real
     account it posts to, so they must not be summed. No monetary or merchant
     data — only where to go. ``agent_pending`` (pending rows an API token
     wrote) is a separate legacy count, unrelated to the reasons and to Needs
     attention (decision 226)."""
-    flagged = flagged_rows().cte("flagged")
+    flagged = flagged_rows(account_id=account_id).cte("flagged")
     agent_draft = agent_draft_clause()
+    if account_id is not None:
+        agent_draft &= Transaction.id.in_(
+            select(Posting.transaction_id).where(Posting.account_id == account_id)
+        )
     is_flagged = flagged.c.id.is_not(None)
     # The totals read every row the predicate asks about, so the rows with
     # no category that need no review (#796) come in the same statement.
-    rows = review_rows().subquery("review_rows")
+    rows = review_rows(account_id=account_id).subquery("review_rows")
     needs = rows.c.reason.is_not(None)
     other = is_uncategorized_other(rows)
     totals = session.execute(
@@ -393,7 +405,7 @@ def summary(session: Session) -> dict[str, Any]:
         .select_from(rows)
         .join(Transaction, Transaction.id == rows.c.id)
     ).one()
-    accounts = session.execute(
+    account_counts = (
         select(
             Account.id,
             Account.path,
@@ -415,7 +427,10 @@ def summary(session: Session) -> dict[str, Any]:
         .where(Account.is_virtual.is_(False), is_flagged | agent_draft)
         .group_by(Account.id)
         .order_by(Account.name, Account.id)
-    ).all()
+    )
+    if account_id is not None:
+        account_counts = account_counts.where(Account.id == account_id)
+    accounts = session.execute(account_counts).all()
     return {
         "total": totals[0],
         "uncategorized": totals[1],
@@ -457,6 +472,7 @@ def batch(
     account_ref: str | None = None,
     reason: str | None = None,
     offset: int = 0,
+    attention: bool = False,
 ) -> dict[str, Any]:
     """The rows that need review, newest first, each with what it takes to
     fix it in one round-trip: its reason, account, payee, description,
@@ -474,40 +490,87 @@ def batch(
         raise LedgerError(f"reason must be one of {', '.join(REASONS)}")
     if offset < 0:
         raise LedgerError("offset must not be negative")
+    if attention:
+        if reason not in (None, REASON_UNCATEGORIZED):
+            raise LedgerError("attention uses the uncategorized review reason")
+        reason = REASON_UNCATEGORIZED
     limit = max(1, min(limit, BATCH_CAP))
     account = ledger_service.resolve_account(session, account_ref) if account_ref else None
     # One account's batch builds the set for that account's rows only (#1433).
     flagged_stmt = flagged_rows(account_id=account.id if account is not None else None)
     if reason is not None:
         flagged_stmt = flagged_stmt.where(flagged_stmt.selected_columns[1] == reason)
+    if attention:
+        return _attention_batch(session, flagged_stmt, limit=limit, offset=offset)
+
     flagged = flagged_stmt.subquery("flagged")
     stmt = (
         select(Transaction, flagged.c.reason)
         .join(flagged, flagged.c.id == Transaction.id)
         .order_by(Transaction.date.desc(), Transaction.id.desc())
     )
-    total_stmt = select(func.count()).select_from(flagged)
-    if account is not None:
-        on_account = Transaction.id.in_(
-            select(Posting.transaction_id).where(Posting.account_id == account.id)
-        )
-        stmt = stmt.where(on_account)
-        total_stmt = (
-            select(func.count())
-            .select_from(flagged)
-            .join(Transaction, Transaction.id == flagged.c.id)
-            .where(on_account)
-        )
-    rows = session.execute(stmt.offset(offset).limit(limit)).all()
-    total = int(session.scalar(total_stmt) or 0)
+    total = int(session.scalar(select(func.count()).select_from(flagged)) or 0)
+    rows = session.execute(stmt.options(*_batch_options()).offset(offset).limit(limit)).all()
     return {
         "total": total,
-        "rows": [_row_payload(session, tx, row_reason) for tx, row_reason in rows],
+        "rows": [_row_payload(tx, row_reason, attention=False) for tx, row_reason in rows],
         "remaining": max(0, total - offset - len(rows)),
     }
 
 
-def _row_payload(session: Session, tx: Transaction, reason: str) -> dict[str, Any]:
+def _batch_options() -> tuple[Any, ...]:
+    return (
+        selectinload(Transaction.postings).joinedload(Posting.account),
+        joinedload(Transaction.payee),
+    )
+
+
+def _attention_batch(
+    session: Session, flagged: Select[uuid.UUID, str], *, limit: int, offset: int
+) -> dict[str, Any]:
+    since, _ = attention_cutoff()
+    # A page and both counts share one traversal of the review predicate.
+    # The count gives an answer even when the requested offset has no rows.
+    review_set = flagged.cte("attention_review_set")
+    dates = (
+        select(review_set.c.id, review_set.c.reason, Transaction.date.label("day"))
+        .join(Transaction, Transaction.id == review_set.c.id)
+        .cte("attention_review_days")
+    )
+    recent = dates.c.day >= since
+    counts = select(
+        func.count().filter(recent).label("total"), func.count().filter(~recent).label("older")
+    ).subquery()
+    page = (
+        select(dates.c.id, dates.c.reason, dates.c.day)
+        .where(recent)
+        .order_by(dates.c.day.desc(), dates.c.id.desc())
+        .offset(offset)
+        .limit(limit)
+        .subquery()
+    )
+    results = session.execute(
+        select(Transaction, page.c.reason, counts.c.total, counts.c.older)
+        .select_from(counts)
+        .outerjoin(page, true())
+        .outerjoin(Transaction, Transaction.id == page.c.id)
+        .options(*_batch_options())
+        .order_by(page.c.day.desc(), page.c.id.desc())
+    ).all()
+    total, older = results[0][2:]
+    rows = [_row_payload(tx, reason, attention=True) for tx, reason, _, _ in results if tx]
+    return {
+        "total": total,
+        "rows": rows,
+        "remaining": max(0, total - offset - len(rows)),
+        "older": {
+            "count": older,
+            "q": f"category:uncategorized is:needs-review status:pending,posted date:<{since}",
+        },
+    }
+
+
+def _row_payload(tx: Transaction, reason: str, *, attention: bool) -> dict[str, Any]:
     real = next((p for p in tx.postings if not p.account.is_virtual), None)
     if tx.split_account_id is not None:
         real = next((p for p in tx.postings if p.account_id == tx.split_account_id), real)
@@ -523,4 +586,14 @@ def _row_payload(session: Session, tx: Transaction, reason: str) -> dict[str, An
         "reason": reason,
         # A split names no single category; its lines are on get_transaction.
         "category": categories[0].account.path if len(categories) == 1 else None,
+        **(
+            {
+                "account_id": str(real.account.id) if real else None,
+                "account_name": real.account.name if real else None,
+                "currency": real.account.currency if real else None,
+                "is_split": tx.split_account_id is not None or len(categories) != 1,
+            }
+            if attention
+            else {}
+        ),
     }

@@ -670,7 +670,7 @@ class TestTellingThePerson:
         assert (item["rows"], item["skipped"]) == (1, 1)
         assert "attention=feed" in item["settings_url"]
         assert card.draft["account_id"] in item["settings_url"]
-        assert "feed_invert" in item["advice"]
+        assert "Reverse amounts in Bank feed settings" in item["advice"]
         (action,) = item["actions"]
         assert action == {
             "label": "Acknowledge",

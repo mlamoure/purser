@@ -6,6 +6,7 @@ import {
   paramsForMonth,
   previousName,
   resolvePeriod,
+  stepPeriod,
 } from "./periods";
 
 const TODAY = "2026-11-17";
@@ -89,6 +90,23 @@ describe("customRange", () => {
     expect(customRange("2026-5-5", "2026-05-06")).toBeNull();
     expect(customRange("2026-05-06", "2026-05-05")).toBeNull();
     expect(customRange(null, "2026-05-05")).toBeNull();
+  });
+});
+
+describe("stepPeriod", () => {
+  it.each([
+    ["this-quarter", "2026-07-01", "2026-09-30"],
+    ["this-year", "2025-01-01", "2025-12-31"],
+    ["last-12-months", "2024-12-01", "2025-11-30"],
+  ])("steps through complete historical periods for %s and returns to the live period", (key, start, end) => {
+    const current = new URLSearchParams({ period: key, view: "payees" });
+    const live = resolvePeriod(current, TODAY);
+    expect(stepPeriod(live, TODAY, current, 1)).toBeNull();
+    const older = stepPeriod(live, TODAY, current, -1)!;
+    expect(older.get("view")).toBe("payees");
+    const historical = resolvePeriod(older, TODAY);
+    expect(historical).toMatchObject({ key, start, end, anchored: true });
+    expect(stepPeriod(historical, TODAY, older, 1)).toEqual(current);
   });
 });
 

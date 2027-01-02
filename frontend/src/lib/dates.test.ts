@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { addDays, formatDate, formatDayOrTimestamp, formatTimestamp } from "./dates";
+import { addDays, formatDate, formatDayOrTimestamp, formatDueDate, formatTimestamp } from "./dates";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -63,5 +63,14 @@ describe("formatDayOrTimestamp and addDays", () => {
     expect(addDays("2026-10-28", 10)).toBe("2026-11-07"); // DST ends Nov 1
     expect(addDays("2026-03-01", -1)).toBe("2026-02-28");
     expect(addDays("2026-12-31", 1)).toBe("2027-01-01");
+  });
+});
+
+describe("formatDueDate", () => {
+  it("says around only for an estimated date", () => {
+    expect(formatDueDate("2027-01-20", true)).toBe("around Jan 20, 2027");
+    expect(formatDueDate("2027-01-20", false)).toBe("Jan 20, 2027");
+    expect(formatDueDate("2027-01-20", null)).toBe("Jan 20, 2027");
+    expect(formatDueDate(null, true)).toBe(formatDate(null));
   });
 });

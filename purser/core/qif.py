@@ -3,6 +3,10 @@
 QIF, not QXF (proprietary/undocumented). QIF has no stable ids and an
 ambiguous date format; transfers are encoded as [Account Name] in the
 category field — on BOTH sides, which naive importers double-count.
+
+A category or a transfer may carry a class after a slash (``Food:Dining/Trip``,
+``[Savings]/Trip``). Quicken calls it a tag today, and so does Purser (decision
+520): :func:`parse_label`.
 """
 
 import re
@@ -28,14 +32,14 @@ class TooManyLines(Exception):
 # a category about 2 KiB, and a file could name one per row; real files name
 # dozens of accounts and at most a few thousand categories, so these are
 # constants, far above real use, not settings. An account is named by an
-# !Account block, by holding rows, or as a transfer target ([Account]); a
-# category with a class (Food/Trip) is a category of its own.
+# !Account block, by holding rows, or as a transfer target ([Account]). A file
+# may name as many tags as categories.
 MAX_FILE_ACCOUNTS = 2_000
 MAX_FILE_CATEGORIES = 20_000
 
 
 class TooManyNames(Exception):
-    """The file names more accounts or categories than the caller allows
+    """The file names more accounts, categories or tags than the caller allows
     (#975); the parser stops at the first name past the limit."""
 
     def __init__(self, what: str, limit: int) -> None:
@@ -75,6 +79,7 @@ class QifSplit:
     memo: str | None
     # As QifTransaction.peer_date, for a transfer line.
     peer_date: date_type | None = None
+    tags: tuple[str, ...] = ()  # the line's classes
 
 
 @dataclass(frozen=True)
@@ -117,6 +122,9 @@ class QifTransaction:
     # is. QIF spells an opening balance as a transfer to the row's own account
     # instead, and CSV has no way to.
     opening: bool = False
+    # The names of the row's tags (decision 520): a QIF class, a Quicken data
+    # file's tags. A split row has none of its own: its lines carry them.
+    tags: tuple[str, ...] = ()
 
 
 # QIF ``C`` values (case-insensitive): ``*``/``c`` cleared, ``X``/``R``
@@ -141,6 +149,9 @@ class QifFile:
     # ``!Type:Cat`` list marks each ``I`` or ``E``, a Quicken data file tags
     # each. The planner roots an unmapped category by it (#821).
     category_kinds: dict[str, str] = field(default_factory=dict)
+    # The description the file gives a tag: a QIF ``!Type:Class`` list, a
+    # Quicken data file. Most of them are on no row.
+    tag_descriptions: dict[str, str] = field(default_factory=dict)
 
 
 _TYPE_MAP = {
@@ -168,6 +179,7 @@ def parse_category_label(label: str) -> tuple[str | None, str | None]:
     ``[Account]`` bracket notation is a transfer to that account; any other
     non-empty text is a plain category; empty is neither. Shared by the QIF and
     CSV parsers so both inherit the exact same transfer semantics (issue #138).
+    A class is QIF's alone (:func:`parse_label`).
     """
     label = label.strip()
     if label.startswith("[") and label.endswith("]"):
@@ -175,6 +187,45 @@ def parse_category_label(label: str) -> tuple[str | None, str | None]:
     if label:
         return label, None
     return None, None
+
+
+# The longest tag name a file may give, for the Quicken reader too. The name is
+# unique in the database, whose index takes at most 2,704 bytes an entry: 500
+# characters fit in every script.
+MAX_TAG_NAME = 500
+
+# A transfer with a class: the slash after the closing bracket. One inside the
+# brackets belongs to the account's name.
+_TRANSFER_CLASS = re.compile(r"(\[.*?\])\s*/(.*)", re.DOTALL)
+
+
+def parse_label(label: str) -> tuple[str | None, str | None, tuple[str, ...]]:
+    """A QIF ``L`` or ``S`` value as ``(category, transfer, tags)``. What
+    follows the first slash is the class: ``Food:Dining/Trip``,
+    ``[Savings]/Trip``, or ``/Trip`` on a line without a category.
+
+    A colon in a class separates two tags (``/Trip:Work``). That is inferred:
+    the format's descriptions give one class, and Quicken's help writes
+    ``tag1:tag2`` for its CSV import only. Older Quicken had subclasses, so
+    the second name can be one (``/Elm St:Repairs``); Purser's tags have no
+    levels, and it becomes a tag of its own. A repeated name counts once, its
+    case aside. A name over :data:`MAX_TAG_NAME` refuses the file."""
+    label = label.strip()
+    if label.startswith("["):
+        found = _TRANSFER_CLASS.fullmatch(label)
+        label, classes = found.groups() if found else (label, "")
+    else:
+        label, _, classes = label.partition("/")
+    names: dict[str, str] = {}
+    for name in classes.split(":") if classes else ():
+        # PostgreSQL's text holds no NUL.
+        if name := " ".join(name.replace("\0", "").split()):
+            if len(name) > MAX_TAG_NAME:
+                raise QifParseError(
+                    f"a tag's name is longer than {MAX_TAG_NAME:,} characters ({name[:40]}...)"
+                )
+            names.setdefault(name.lower(), name)
+    return (*parse_category_label(label), tuple(names.values()))
 
 
 class DateOutOfRange(QifParseError):
@@ -264,10 +315,12 @@ def parse(
     raise :class:`TooManyLines` at the first line past it (#970): a record
     counts one line, or one per split line when it has them, each counted
     as it is read. With ``max_accounts`` or ``max_categories``, raise
-    :class:`TooManyNames` at the first account or category past it (#975)."""
+    :class:`TooManyNames` at the first account or category past it (#975);
+    a file may name as many tags as categories."""
     result = QifFile()
     accounts_named = NameCounter("accounts", max_accounts)
     categories_named = NameCounter("categories", max_categories)
+    tags_named = NameCounter("tags", max_categories)
     lines_read = 0
     # The account names result.accounts holds, for a membership test that
     # does not rebuild a dict of every account per block (#970: 80,000
@@ -286,6 +339,8 @@ def parse(
     in_investment = False  # inside a !Type:Invst section (issue #274)
     in_categories = False  # inside a !Type:Cat list (#821)
     category: dict[str, str] = {}
+    in_classes = False  # inside a !Type:Class list, or the same list as !Type:Tag
+    tag: dict[str, str] = {}
     pending_account_name: str | None = None
     pending_account_type = "checking"
     pending_investment = False
@@ -306,7 +361,7 @@ def parse(
     def build_splits() -> tuple[QifSplit, ...]:
         out = []
         for line in split_lines:
-            category, transfer = parse_category_label(line.get("S", ""))
+            category, transfer, tags = parse_label(line.get("S", ""))
             raw = line.get("$", "").strip()
             out.append(
                 QifSplit(
@@ -314,6 +369,7 @@ def parse(
                     transfer_account=transfer,
                     amount=_parse_amount(raw) if raw else Decimal(0),
                     memo=line.get("E", "").strip() or None,
+                    tags=tags,
                 )
             )
         return tuple(out)
@@ -353,15 +409,17 @@ def parse(
             return
         try:
             splits = build_splits()
+            # With split lines, L is only a summary (--Split--, or in some
+            # exporters the first line's category): the lines categorize the row.
+            category, transfer, tags = (
+                (None, None, ()) if splits else parse_label(record.get("L", ""))
+            )
             amount = _parse_amount(record.get("T") or record["U"])
             when = parse_date(record["D"], date_format=date_format)
         except QifParseError as exc:
             # Name the row (#1013, #1401): the line of its date in the file.
             raise QifParseError(f"line {_line_of(content, date_offset)}: {exc}") from None
         split_lines.clear()
-        # With split lines, L is only a summary (--Split--, or in some
-        # exporters the first line's category): the lines categorize the row.
-        category, transfer = (None, None) if splits else parse_category_label(record.get("L", ""))
         txn = QifTransaction(
             date=when,
             amount=amount,
@@ -371,6 +429,7 @@ def parse(
             transfer_account=transfer,
             cleared=is_cleared_mark(record.get("C", "")),
             splits=splits,
+            tags=tags,
         )
         accounts_named.add(current_account)
         accounts_named.add(transfer)
@@ -378,6 +437,10 @@ def parse(
         for line in splits:
             accounts_named.add(line.transfer_account)
             categories_named.add(line.category)
+            for name in line.tags:
+                tags_named.add(name)
+        for name in tags:
+            tags_named.add(name)
         result.transactions.setdefault(current_account, []).append(txn)
         record = {}
 
@@ -393,7 +456,7 @@ def parse(
             header = line[1:].strip()
             if header.lower() == "account":
                 flush_record()
-                in_categories = False
+                in_categories = in_classes = False
                 in_account_block = True
                 in_transactions = False
                 in_investment = False
@@ -405,7 +468,9 @@ def parse(
                 type_name = header.split(":", 1)[1]
                 in_categories = type_name.strip() == "Cat"
                 category = {}
-                if type_name in ("Cat", "Class", "Memorized", "Prices", "Security"):
+                in_classes = type_name.strip() in ("Class", "Tag")
+                tag = {}
+                if type_name in ("Cat", "Class", "Tag", "Memorized", "Prices", "Security"):
                     in_transactions = False
                     in_account_block = False
                     in_investment = False
@@ -454,6 +519,18 @@ def parse(
                 category["N"] = value
             elif code in ("I", "E"):
                 category["kind"] = "income" if code == "I" else "expense"
+            continue
+        if in_classes:
+            # A class list record: N names it, D describes it.
+            code, value = line[0], line[1:].replace("\0", "").strip()
+            if code != "^":
+                tag[code] = value
+                continue
+            name = " ".join(tag.get("N", "").split())
+            if name and tag.get("D"):
+                tags_named.add(name)
+                result.tag_descriptions[name] = tag["D"]
+            tag = {}
             continue
         if in_transactions:
             code, value = line[0], line[1:]

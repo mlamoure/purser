@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session, aliased, load_only, selectinload
+from sqlalchemy.sql.selectable import CTE
 
 from purser import hand_entries, lineage, voids
 from purser.core.ledger import Status
@@ -342,6 +343,7 @@ def _posted_sightings(
                 select(RawFetch)
                 .where(
                     RawFetch.connection_id == connection_id,
+                    RawFetch.bank_link_check.is_(False),
                     RawFetch.fetched_at >= min(imported(row) for row in wanted.values()),
                 )
                 .order_by(RawFetch.fetched_at, RawFetch.id)
@@ -393,6 +395,73 @@ def bank_marks(session: Session, rows: list[Transaction]) -> dict[SideKey, Clear
     """Read the closest bank sighting of each side, including linked originals."""
     marks, _ = _bank_evidence(session, rows)
     return marks
+
+
+def transfer_receipt_sides(heads: Select[uuid.UUID]) -> CTE:
+    """Prove bank evidence for candidate transfer sides without loading their history.
+
+    Follow the transfer's corrections to its linked bank originals. A bank
+    row corrected once or converted to a transfer still speaks for its
+    original account. Leave less direct provenance to the full evidence read.
+    Both pending and posted bank evidence keep an overdue reminder quiet.
+    """
+    from purser import transfers
+
+    owner, reversal = aliased(Transaction), aliased(Transaction)
+    owners = (
+        select(
+            Transaction.id.label("head_id"),
+            Transaction.id.label("owner_id"),
+            literal(0).label("depth"),
+        )
+        .where(Transaction.id.in_(heads))
+        .cte("transfer_receipt_owners", recursive=True)
+    )
+    owners = owners.union_all(
+        select(owners.c.head_id, reversal.reverses_id, owners.c.depth + 1)
+        .join(owner, owner.id == owners.c.owner_id)
+        .join(reversal, reversal.id == owner.reverses_id)
+        .where(reversal.reverses_id.is_not(None), owners.c.depth < lineage._MAX_HOPS)
+    )
+    child = aliased(Transaction)
+    linked = (
+        select(owners.c.head_id, child.id.label("row_id"))
+        .join(child, child.superseded_by == owners.c.owner_id)
+        .where(child.status == "void", transfers.linked_original_clause(child))
+        .cte("linked_transfer_receipts")
+    )
+    row, undo, original = aliased(Transaction), aliased(Transaction), aliased(Transaction)
+    sources = (
+        select(linked.c.head_id, linked.c.row_id)
+        .union_all(
+            select(linked.c.head_id, original.id)
+            .join(row, row.id == linked.c.row_id)
+            .join(undo, undo.id == row.reverses_id)
+            .join(original, original.id == undo.reverses_id)
+            .where(row.source_fetch_id.is_(None)),
+            select(row.id, original.id)
+            .join(undo, undo.id == row.reverses_id)
+            .join(original, original.id == undo.reverses_id)
+            .where(row.id.in_(heads), row.source_fetch_id.is_(None)),
+        )
+        .subquery()
+    )
+    return (
+        select(sources.c.head_id, func.array_agg(Posting.account_id)[1].label("account_id"))
+        .join(row, row.id == sources.c.row_id)
+        .join(Posting, Posting.transaction_id == row.id)
+        .join(Account, Account.id == Posting.account_id)
+        .where(
+            row.source_fetch_id.is_not(None),
+            row.reverses_id.is_(None),
+            row.split_account_id.is_(None),
+            ~_inherited_fetch(row),
+            Account.is_virtual.is_(False),
+        )
+        .group_by(sources.c.head_id, row.id)
+        .having(func.count() == 1)
+        .cte("transfer_receipt_sides")
+    )
 
 
 def _bank_evidence(
@@ -679,11 +748,12 @@ def _with_stored_marks(
     ``blank`` holds sides that show nothing unless one is stored.
     """
     open_ = sides | blank
-    # One head per (stable_id, account), as a rule. Deleting an account can
-    # leave several that share a stable id (#1629): the mark then clears the
-    # one its public id opens (``transaction_identity``), the newest that is no
-    # reversal, whatever order they were read in. ``clearing_open`` keeps every
-    # such side listed, so only this choice is ever made.
+    # One head per (stable_id, account), as a rule. A ledger where an account
+    # was deleted before #1635 can hold several that share a stable id (#1629):
+    # the mark then clears the one its public id opens
+    # (``transaction_identity``), the newest that is no reversal, whatever order
+    # they were read in. ``clearing_open`` keeps every such side listed, so only
+    # this choice is ever made.
     keys = {
         (rows[row_id].stable_id, account_id): (row_id, account_id)
         for (row_id, account_id), side in sorted(
@@ -693,15 +763,25 @@ def _with_stored_marks(
     }
     if not keys:
         return sides
-    for stable_id, account_id, marked_on in session.execute(
-        select(ClearedMark.stable_id, ClearedMark.account_id, ClearedMark.marked_on).where(
-            id_in(ClearedMark.stable_id, {stable_id for stable_id, _ in keys})
-        )
-    ):
+    marks = stored_marks(session, {stable_id for stable_id, _ in keys})
+    for (stable_id, account_id), marked_on in marks.items():
         if (key := keys.get((stable_id, account_id))) is None:
             continue  # the mark of the row's other side
         sides[key] = Side(ClearingMark("cleared", marked_on, marked=True), open_[key].amount)
     return sides
+
+
+def stored_marks(session: Session, stable_ids: Collection[uuid.UUID]) -> dict[SideKey, date]:
+    if not stable_ids:
+        return {}
+    return {
+        (stable_id, account_id): marked_on
+        for stable_id, account_id, marked_on in session.execute(
+            select(ClearedMark.stable_id, ClearedMark.account_id, ClearedMark.marked_on).where(
+                id_in(ClearedMark.stable_id, stable_ids)
+            )
+        )
+    }
 
 
 def settled_side_clause() -> tuple[ColumnElement[bool], Any, Any]:
@@ -998,12 +1078,15 @@ def refuse_unmarkable(session: Session, row: Transaction, account: Account, toda
     and one the bank lists as pending. The one rule for a single mark and for
     a reconcile that names its transactions (which counts a pending, and marks
     nothing on it)."""
+    from purser import transfer_clearing
     from purser.ledger.errors import LedgerError
 
     side = classify(session, [row], today).get((row.id, account.id))
     if side is None and not (
         synced_account(account) and row.id in _waiting(session, account, today)
     ):
+        if transfer_clearing.can_mark(session, row, account.id, today):
+            return
         other = " Pass account to mark another side of this row." if len(_real_ids(row)) > 1 else ""
         raise LedgerError(
             f"the side on {account.path} has no clearing mark to change: the account is closed, "
@@ -1149,6 +1232,7 @@ def leave_feed(session: Session, account: Account, today: date) -> list[uuid.UUI
     listed = _waiting(session, account, today) if synced else set()
     account.external_id = None
     account.connection_id = None
+    account.bank_link_evidence = None
     session.flush()  # the trigger opens the account's sides
     if not synced:
         return []

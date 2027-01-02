@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import appsettings, audit, clock, matching, merges, splits, voids
+from purser import appsettings, audit, clock, hand_entries, matching, merges, splits, voids
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser import suggestions as suggestions_service
@@ -177,7 +177,7 @@ def _draft(
         split_transaction_id=entry.head.id,
         split_account=str(split_account.path) if split_account is not None else "",
         split_date=entry.date,
-        payee=entry.head.payee.name if entry.head.payee else None,
+        payee=entry.head.payee.label if entry.head.payee else None,
         line_target=f"[{entry.account.path}]",
         line_amount=core.quantize(entry.amount),
         account=str(entry.account.path),
@@ -494,7 +494,7 @@ def plan_settlements(
     """Every settlement the automatic step would make, without making any:
     first the pairs a transfer_link rule covers (:func:`_covered`), then the
     certain pairs (``_certain_pairs``) among what is left; each only when its
-    row is posted, no other paycheck from the split's payer is nearer to it,
+    row is posted without a chosen category, no paycheck from the same payer is nearer,
     the transfer planner claims no row of it (``declared`` is what the
     planner runs with), and nobody rejected or took back that pair. With
     ``rule_id``, only that rule's settlements: a rule's projection (the
@@ -515,7 +515,12 @@ def plan_settlements(
     if not pairs:
         return []
     claimed = _transfer_claims(session, declared)
-    pairs = [p for p in pairs if p.row.id not in claimed]
+    rows = [p.row for p in pairs if p.row.id not in claimed]
+    automatic = matching.automatic_heads(session, rows)
+    # A payee-only edit can also replace a posted row. Keep matching if
+    # its history shows that automation still supplied the category.
+    automatic |= hand_entries.set_by_automation(session, [r for r in rows if r.id not in automatic])
+    pairs = [p for p in pairs if p.row.id in automatic]
     keys = bank_keys(session, [p.row.id for p in pairs])
     memory = memory_keys(session, [p.row.id for p in pairs])
     out: list[Settlement] = []

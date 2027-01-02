@@ -176,6 +176,9 @@ out.
 
 ## Upgrade and roll back
 
+[Upgrade Purser](../upgrade/) is the standard procedure for every release, from
+the backup to the desktop apps; this section has the detail behind it.
+
 Upgrades move the database schema forward, and there is no downgrade. Your
 rollback point is a backup taken **before** the upgrade, together with the
 image you were running and the same key.

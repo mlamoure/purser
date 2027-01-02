@@ -37,73 +37,109 @@ type Line = components["schemas"]["RecordedLineOut"];
 
 const TAXES: Line = { target: "expenses.taxes", amount: "-1400.0000" };
 const SAVINGS: Line = { target: "[assets.savings]", amount: "-400.0000" };
+const PLACED: components["schemas"]["DifferencePlacementOut"] = {
+  amount: "-6.4000",
+  more: false,
+  against: "scheduled",
+  goes: "line",
+  target: "income.salary",
+  scheduled_amount: "5000.0000",
+  new_amount: "4993.6000",
+  can_change: true,
+  can_keep: true,
+};
 const paycheck = (over: Partial<Match> = {}): Match => ({
   schedule_name: "Paycheck",
   expected_payee: "Example Payroll",
   expected_description: null,
   expected_date: "2026-12-21",
   expected_row_amount: "3200.0000",
-  variance: "-5.2200",
+  variance: "-6.4000",
   recorded_category: null,
   recorded_lines: [
-    { target: "income.salary", amount: "4994.7800", difference: "-5.2200", scheduled_amount: "5000.0000" },
+    { target: "income.salary", amount: "4993.6000", difference: "-6.4000", scheduled_amount: "5000.0000" },
     TAXES,
     SAVINGS,
   ],
   asks_first: false,
+  difference_placement: PLACED,
   ...over,
 });
 
-function show(match: Match, amount = "3194.7800") {
+function show(match: Match, amount = "3193.6000") {
   const { container } = render(<RecommendedMatchBody match={match} amount={amount} currency="USD" pathName={name} />);
   return container.firstElementChild as HTMLElement;
 }
 
-describe("Recommended match card (#1573)", () => {
-  it("tints the line that takes the difference, with its scheduled amount struck through", () => {
+describe("Recommended match card (#1573, #1836)", () => {
+  it("says first where the difference goes, then its line, then how many lines are unchanged", () => {
     const card = show(paycheck());
-    expect(card).toHaveTextContent("Recommended matchPaycheck · scheduled Dec 21, 2026");
-    expect(card).toHaveTextContent("Scheduled+$3,200.00This deposit+$3,194.78Difference−$5.22");
-    const line = screen.getByTestId("changed-line");
-    expect(line).toHaveTextContent("Salary+$4,994.78difference −$5.22+$5,000.00");
-    expect(within(line).getByText("+$5,000.00").tagName).toBe("S");
-    expect(card).toHaveTextContent("Recorded asIncome+$4,994.78");
-    expect(card).toHaveTextContent("Expenses−$1,400.00Taxes−$1,400.00Transfers−$400.00To Savings−$400.00");
-    expect(card).toHaveTextContent(/Total · this deposit\+\$3,194\.78$/);
-    // Figures and tags only: the split's own words stay off a match's card.
-    expect(card).not.toHaveTextContent(/Recommended split|Copied from|asks you first|Left to place/);
+    expect(card).toHaveTextContent(
+      /^Recommended matchPaycheck · scheduled Dec 21, 2026\$6\.40 less than scheduled\. Goes to: SalaryScheduled\+\$3,200\.00This deposit\+\$3,193\.60Difference−\$6\.40Salary\+\$4,993\.60scheduled \+\$5,000\.002 unchanged linesTotal · this deposit\+\$3,193\.60$/,
+    );
+    // A Detail card holds no controls.
+    expect(within(card).queryByRole("button")).toBeNull();
   });
 
-  it("tints a line added for the difference; the scheduled lines keep their amounts", () => {
-    const card = show(
+  it("marks a line added for the difference, in its own category or uncategorized", () => {
+    const lines = [{ target: "income.salary", amount: "5000.0000" }, TAXES, SAVINGS];
+    const added = (target: string) =>
       paycheck({
-        recorded_lines: [
-          { target: "income.salary", amount: "5000.0000" },
-          TAXES,
-          SAVINGS,
-          { target: "expenses.paycheck_difference", amount: "-5.2200", difference: "-5.2200", scheduled_amount: null },
-        ],
+        recorded_lines: [...lines, { target, amount: "-6.4000", difference: "-6.4000", scheduled_amount: null }],
+        difference_placement: { ...PLACED, goes: "added", target, scheduled_amount: null, new_amount: "-6.4000" },
+      });
+    const { unmount } = render(
+      <RecommendedMatchBody match={added("expenses.paycheck_difference")} amount="3193.6000" currency="USD" pathName={name} />,
+    );
+    expect(screen.getByTestId("changed-line")).toHaveTextContent(/^expenses\.paycheck_difference−\$6\.40Added$/);
+    expect(screen.getByText("3 unchanged lines")).toBeInTheDocument();
+    unmount();
+    const card = show(added("income.uncategorized"));
+    expect(card).toHaveTextContent("Goes to: Uncategorized");
+    expect(card).not.toHaveTextContent("from —");
+  });
+
+  it("still names a line that falls to zero", () => {
+    show(
+      paycheck({
+        recorded_lines: [TAXES, SAVINGS],
+        difference_placement: { ...PLACED, scheduled_amount: "6.4000", new_amount: "0.0000" },
       }),
     );
-    expect(screen.getByTestId("changed-line")).toHaveTextContent("expenses.paycheck_difference−$5.22added line");
-    expect(card).toHaveTextContent("Salary+$5,000.00");
-    expect(card.querySelector("s")).toBeNull();
+    expect(screen.getByTestId("changed-line")).toHaveTextContent("Salary$0.00scheduled +$6.40");
   });
 
-  it("shows no difference and tints nothing when the amounts are the same", () => {
+  it("says a figure from the lines where it is not the scheduled difference", () => {
+    const card = show(
+      paycheck({
+        expected_row_amount: "4700.00",
+        variance: "380.00",
+        difference_placement: {
+          ...PLACED, amount: "480.0000", more: true, against: "lines", goes: "added", target: "income.salary",
+          scheduled_amount: null, new_amount: "480.0000",
+        },
+      }),
+      "5080.0000",
+    );
+    expect(card).toHaveTextContent("$480.00 more than the lines. Goes to: Salary");
+    expect(card).toHaveTextContent("Difference+$380.00");
+  });
+
+  it("shows no effect and changes no line when the amounts are the same", () => {
     const card = show(
       paycheck({
         variance: "0.0000",
         recorded_lines: [{ target: "income.salary", amount: "5000.0000" }, TAXES, SAVINGS],
+        difference_placement: null,
       }),
       "3200.0000",
     );
-    expect(card).not.toHaveTextContent(/difference/i);
+    expect(card).not.toHaveTextContent(/difference|Goes to/i);
     expect(screen.queryByTestId("changed-line")).toBeNull();
-    expect(card).toHaveTextContent(/Total · this deposit\+\$3,200\.00$/);
+    expect(card).toHaveTextContent(/3 unchanged linesTotal · this deposit\+\$3,200\.00$/);
   });
 
-  it("shows one category under the figures, for an entry of money out", () => {
+  it("keeps the short form for one category, for an entry of money out", () => {
     const entry = paycheck({
       schedule_name: null,
       expected_payee: "City Power",
@@ -111,50 +147,47 @@ describe("Recommended match card (#1573)", () => {
       variance: "-6.40",
       recorded_category: "expenses.taxes",
       recorded_lines: [],
+      difference_placement: {
+        ...PLACED, amount: "-6.4000", more: true, goes: "category", target: "expenses.taxes",
+        scheduled_amount: null, new_amount: null, can_change: false, can_keep: false,
+      },
     });
     const card = show(entry, "-96.40");
     expect(card).toHaveTextContent(
-      /^Recommended matchCity Power · Dec 21, 2026Expected−\$90\.00This payment−\$96\.40Difference−\$6\.40CategoryTaxes$/,
+      /^Recommended matchCity Power · Dec 21, 2026\$6\.40 more than expected\.Expected−\$90\.00This payment−\$96\.40Difference−\$6\.40CategoryTaxes$/,
     );
     expect(matchWords(entry, "-96.40", name)).toBe(
-      "City Power · Dec 21, 2026. Expected −$90.00, This payment −$96.40, Difference −$6.40. Category Taxes",
+      "City Power · Dec 21, 2026. $6.40 more than expected. Expected −$90.00, This payment −$96.40, Difference −$6.40. Category Taxes",
     );
   });
 
-  it("totals a payment as this payment", () => {
-    const card = show(
-      paycheck({
-        expected_row_amount: "-1800.0000",
-        variance: null,
-        recorded_lines: [TAXES, SAVINGS],
-      }),
-      "-1800.0000",
-    );
-    expect(card).toHaveTextContent(/Total · this payment−\$1,800\.00$/);
-  });
-
-  it("tags the lines of a schedule that asks when the amount differs", () => {
-    const match = paycheck({ asks_first: true, recorded_category: "income.salary" });
+  it("says a schedule that asks will ask", () => {
+    const match = paycheck({
+      asks_first: true,
+      recorded_category: "income.salary",
+      difference_placement: { ...PLACED, goes: "ask" },
+    });
     const card = show(match);
-    expect(card).toHaveTextContent("Recorded asasks you firstIncome");
+    expect(card).toHaveTextContent("$6.40 less than scheduled. Asks you where it goes");
+    expect(screen.getByTestId("changed-line")).toHaveTextContent("asks you first · scheduled +$5,000.00");
     expect(card).not.toHaveTextContent("Category");
-    expect(matchWords(match, "3194.7800", name)).toContain("Recorded as (asks you first): Salary");
   });
 
   it("names what the lines leave of the bank amount", () => {
     // Only account lines: no category line can take the difference.
-    const match = paycheck({ asks_first: true, recorded_lines: [{ ...SAVINGS, amount: "3200.0000" }] });
-    expect(show(match)).toHaveTextContent("Left to place−$5.22Total · this deposit+$3,194.78");
+    const match = paycheck({
+      asks_first: true,
+      recorded_lines: [{ ...SAVINGS, amount: "3200.0000" }],
+      difference_placement: { ...PLACED, goes: "left", target: null, scheduled_amount: null, new_amount: null },
+    });
+    expect(show(match)).toHaveTextContent("Left to place−$6.401 unchanged lineTotal · this deposit+$3,193.60");
   });
 
-  it("says the same to a screen reader", () => {
-    expect(matchWords(paycheck(), "3194.7800", name)).toBe(
-      "Paycheck · scheduled Dec 21, 2026. Scheduled +$3,200.00, This deposit +$3,194.78, Difference −$5.22. " +
-        "Recorded as: Salary +$4,994.78 (difference −$5.22, scheduled +$5,000.00), Taxes −$1,400.00, " +
-        "To Savings −$400.00. Total +$3,194.78",
+  it("says the same to a screen reader, in the same order", () => {
+    expect(matchWords(paycheck(), "3193.6000", name)).toBe(
+      "Paycheck · scheduled Dec 21, 2026. $6.40 less than scheduled. Goes to: Salary. " +
+        "Scheduled +$3,200.00, This deposit +$3,193.60, Difference −$6.40. " +
+        "Salary +$4,993.60, scheduled +$5,000.00. 2 unchanged lines. Total +$3,193.60",
     );
-    expect(
-      matchWords(paycheck({ recorded_lines: [{ ...TAXES, difference: "-1400.00", scheduled_amount: null }] }), "-1400.0000", name),
-    ).toContain("Taxes −$1,400.00 (added line)");
   });
 });

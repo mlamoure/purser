@@ -104,8 +104,8 @@ def _batch(session: Session, *, after: clearing.SideKey | None) -> dict[clearing
 
 def _live_sides() -> Select[*tuple[Any, ...]]:
     """Every side ``clearing_reopen`` could open (migration 0149). A reversal
-    is one while it heads its chain: deleting an account takes the
-    replacement of a correction and leaves its reversal on the other one."""
+    is one while it heads its chain: deleting an account, before #1635, took the
+    replacement of a correction and left its reversal on the other one."""
     return (
         select(Posting.transaction_id, Posting.account_id)
         .distinct()

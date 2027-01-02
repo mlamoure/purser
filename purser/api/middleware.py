@@ -47,6 +47,7 @@ _READ_POSTS = frozenset(
         "/import/quicken/investments/preview",
         "/transactions/present",
         "/transactions/selection/totals",
+        "/transactions/selection/tags/state",
         "/schedules/match-preview",
         "/positions/{position_id}/sell-estimate",
     }

@@ -1,4 +1,5 @@
 import { screen, waitFor, within } from "@testing-library/react";
+import { useLocation } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail } from "../../test/api";
 import { budgetOut, budgetStatus } from "../../test/fixtures";
@@ -50,6 +51,23 @@ describe("SpendingCard", () => {
     // No budget: no budget line and no status read.
     expect(screen.queryByTestId("budget-line")).not.toBeInTheDocument();
     expect(apiMock.GET).not.toHaveBeenCalledWith("/budgets/{budget_id}/status", expect.anything());
+  });
+
+  it("opens the selected category by keyboard and leaves Everything else as a plain bar", async () => {
+    function Address() {
+      const { pathname, search } = useLocation();
+      return <output>{pathname + search}</output>;
+    }
+    routeOverview({ spending: seven });
+    const { user } = renderWithProviders(<><SpendingCard /><Address /></>);
+    const housing = await screen.findByRole("link", { name: "Housing, $1,850.00. Open Spending" });
+    await user.tab();
+    expect(screen.getByRole("link", { name: "Spending report" })).toHaveFocus();
+    await user.tab();
+    expect(housing).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("status")).toHaveTextContent("/spending?chart=expenses.housing");
+    expect(screen.queryByRole("link", { name: /Everything else/ })).toBeNull();
   });
 
   it("adds no Everything else row when the top five are all there is", async () => {

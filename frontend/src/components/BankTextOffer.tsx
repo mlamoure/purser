@@ -14,10 +14,18 @@ import { Button, ErrorText, Input, Label } from "./ui";
  * made the entry. */
 export type BankTextAnswer = components["schemas"]["MatchBankTextOut"] | null | undefined;
 
-export default function BankTextOffer({ answer, label }: { answer: BankTextAnswer; label: string }) {
+export default function BankTextOffer({ answer, label, resolution, onResolved }: {
+  answer: BankTextAnswer;
+  label: string;
+  /** Undefined until answered, null if declined, or the bank text that was saved. */
+  resolution?: string | null;
+  onResolved?: (resolution: string | null) => void;
+}) {
   const qc = useQueryClient();
   const id = useId();
-  const [skipped, setSkipped] = useState(false);
+  const [localResolution, setLocalResolution] = useState<string | null>();
+  const resolved = onResolved ? resolution : localResolution;
+  const resolve = onResolved ?? setLocalResolution;
   // What the person typed; null while the offer stands as it came.
   const [typed, setTyped] = useState<string | null>(null);
   const save = useMutation({
@@ -29,14 +37,17 @@ export default function BankTextOffer({ answer, label }: { answer: BankTextAnswe
       if (error) throw new Error(errorDetail(error));
     },
     // The schedule's waiting matches are decided again with the new text.
-    onSuccess: () => qc.invalidateQueries(),
+    onSuccess: (_, { text }) => {
+      resolve(text);
+      void qc.invalidateQueries();
+    },
   });
-  if (!answer?.offer || skipped) return null;
-  if (save.isSuccess)
+  if (!answer?.offer || resolved === null) return null;
+  if (resolved !== undefined)
     return (
       <p role="status" className="w-full break-words text-xs text-muted-foreground">
         {label} now also matches the bank text{" "}
-        <span className="font-medium text-foreground">{save.variables.text}</span>.
+        <span className="font-medium text-foreground">{resolved}</span>.
       </p>
     );
   const text = typed ?? answer.offer;
@@ -62,7 +73,7 @@ export default function BankTextOffer({ answer, label }: { answer: BankTextAnswe
         <Button type="submit" size="sm" variant="outline" disabled={save.isPending || text.trim() === ""}>
           Add
         </Button>
-        <Button type="button" size="sm" variant="ghost" onClick={() => setSkipped(true)}>
+        <Button type="button" size="sm" variant="ghost" onClick={() => resolve(null)}>
           No thanks
         </Button>
       </div>

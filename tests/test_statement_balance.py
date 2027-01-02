@@ -87,8 +87,8 @@ def _card_schedule(
             "counterparty_account": card,
             "rrule": rrule,
             "dtstart": dtstart.isoformat(),
-            "amount_type": "estimated",
-            "estimate_basis": "counterparty_balance",
+            "amount_from": "current_balance",
+            "amount": "400.00",
         },
     )
     assert resp.status_code == 201, resp.text
@@ -96,7 +96,7 @@ def _card_schedule(
 
 
 class TestRecordStatement:
-    def test_by_id_sets_both_legs_pins_and_the_next_cycle_keeps_the_balance(
+    def test_by_id_sets_both_legs_pins_and_the_next_cycle_keeps_its_estimate(
         self, with_card: None, client: TestClient, migrated_engine: Engine
     ) -> None:
         _card_purchase(client, "-340.00")
@@ -131,14 +131,14 @@ class TestRecordStatement:
         }
 
         # The card moves: the recorded payment stays put, the next cycle
-        # keeps following the balance.
+        # keeps its estimate.
         _card_purchase(client, "-60.00")
         client.post("/schedules/materialize")
         live = {i["transaction_id"]: i for i in _instances(client, sid)}
         assert live[first["transaction_id"]]["amount"] == "-300.0000"
         assert live[first["transaction_id"]]["basis"] == "statement"
         assert live[second["transaction_id"]]["amount"] == "-400.0000"
-        assert live[second["transaction_id"]]["basis"] == "counterparty_balance"
+        assert live[second["transaction_id"]]["basis"] == "rolling_avg"
         assert live[second["transaction_id"]]["statement_balance"] is None
 
         (row,) = _audit(client, "schedule.statement_balance")
@@ -564,7 +564,8 @@ class TestForecastBasis:
                 "name": "Rent",
                 "account": "assets.checking",
                 "category": "expenses.housing",
-                "rrule": "FREQ=MONTHLY;BYMONTHDAY=1",
+                # Never due today: that one would be entered, not forecast (#1916).
+                "rrule": f"FREQ=MONTHLY;BYMONTHDAY={(today() + timedelta(days=3)).day}",
                 "amount": "-900.00",
             },
         ).json()["id"]
@@ -588,11 +589,11 @@ class TestForecastBasis:
         events = [e for d in forecast.json()["days"] for e in d["events"]]
         by_id = {e["transaction_id"]: e for e in events if e["transaction_id"]}
         assert by_id[first["transaction_id"]]["basis"] == "statement"
-        assert by_id[second["transaction_id"]]["basis"] == "counterparty_balance"
+        assert by_id[second["transaction_id"]]["basis"] == "rolling_avg"
         assert by_id[rent_first]["basis"] == "override"
         assert by_id[one_off]["basis"] == "fixed"
         projected = [e for e in events if e["projected"]]
-        assert projected and {e["basis"] for e in projected} == {"counterparty_balance", "fixed"}
+        assert projected and {e["basis"] for e in projected} == {"rolling_avg", "fixed"}
         # The card's own forecast sees the same instance from its side.
         card = client.get("/forecast", params={"account": CARD, "days": 30}).json()
         card_events = {e["transaction_id"]: e for d in card["days"] for e in d["events"]}
@@ -651,7 +652,8 @@ class TestStatementInvariants:
         follower = {i["transaction_id"]: i for i in _instances(client, sid)}[
             second["transaction_id"]
         ]
-        assert Decimal(follower["amount"]) == -(Decimal("340") + purchase)
+        # The later payments are the schedule's estimate, whatever the card owes now.
+        assert Decimal(follower["amount"]) == Decimal("-400")
 
 
 # --------------------------------------------------------------------------
@@ -683,8 +685,8 @@ def _mcp_card(client: TestClient, *, owed: str = "412.00") -> tuple[str, list[di
             "counterparty_account": "liabilities.rewards",
             "rrule": "FREQ=WEEKLY",
             "dtstart": (today() + timedelta(days=2)).isoformat(),
-            "amount_type": "estimated",
-            "estimate_basis": "counterparty_balance",
+            "amount_from": "current_balance",
+            "amount": "400.00",
         },
     ).json()
     return str(created["id"]), _instances(client, created["id"])
@@ -800,7 +802,7 @@ class TestMcp:
         }
         assert every[first["transaction_id"]]["basis"] == "statement"
         assert every[second["transaction_id"]]["basis"] == "override"
-        assert every[third["transaction_id"]]["basis"] == "counterparty_balance"
+        assert every[third["transaction_id"]]["basis"] == "rolling_avg"
         assert all("basis" in e for d in daily["days"] for e in d["events"])
 
     def test_budget_holds_when_every_event_carries_a_basis(

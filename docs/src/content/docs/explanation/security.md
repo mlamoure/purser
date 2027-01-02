@@ -18,11 +18,19 @@ Every token carries one or more scopes:
 | `write` | Every write: transactions, matches, transfers, rules, schedules, suggestions, value changes, holdings. |
 | `admin` | Token and configuration management. |
 
-The recommended default for an agent is **`read + write`**.
+A `read` token lets an agent see your finances and answer requests from the
+Purser app. A `read + write` token, which the token screen creates unless you
+change it, also lets it make changes. `admin` includes both. Which scopes an
+agent gets is your choice.
 
-REST transaction edits and suggestion decisions return `204 No Content`
-for a write-only token. The updated transaction or suggestion details
-require read access.
+See [How agents work with Purser](../agents-and-purser/#tokens-and-what-they-allow)
+for examples of what your agent can do with each scope.
+
+Over REST, editing a transaction, changing its tags, renaming, recoloring,
+merging or deleting a tag, and deciding a suggestion return `204 No Content`
+for a write-only token. Transaction and suggestion details, tag usage counts
+and the number of past transactions a proposed tag rule would affect require
+read access.
 
 Historical edit previews and split-entry match previews require both read
 and write access. A write-only token can make or undo the match and gets a
@@ -194,6 +202,19 @@ create tokens**, just as an admin's browser session can. Reserve that scope for
 trusted administration; it does not distinguish a human caller from automation.
 An administrator can also create tokens from an app they approved for
 [account access](#device-permissions).
+
+## Replace a credential without splitting its audit history
+
+In **Settings -> Agents & API**, choose **Replace credential for ...** under
+**Integration identity** when creating the replacement. The new credential keeps
+the same integration ID, with its own grant and effective permissions. Update the
+agent to use it, then revoke the old credential. Creating a replacement does
+not automatically revoke the old one. Enable **Show expired and revoked** if you
+need to select an older credential. Only an administrator can create replacements,
+and they must belong to that administrator's user.
+
+Give separate integrations separate identities. A gateway credential shared by
+several agents identifies the gateway. Purser cannot infer which agent used it.
 
 ## Who can revoke a token
 
@@ -519,8 +540,8 @@ tokens for its own user, send event webhooks to any address, change which
 server the AI categorizer sends transactions to, allow new addresses for
 agents' event webhooks, and change the single sign-on settings. With the last,
 a token that points SSO at an identity provider it controls could sign in as an
-existing account whose email that provider asserts as verified. Agents need
-`read` and `write`, never `admin`.
+existing account whose email that provider asserts as verified. For everyday
+agent tasks, the scopes are `read` or `read + write`, never `admin`.
 
 An account that signs in only through SSO has no password, and nothing here
 gives it one: an administrator who set an account up for SSO expects to end it

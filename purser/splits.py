@@ -34,7 +34,7 @@ from typing import Any
 from sqlalchemy import and_, select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import audit, balances, events, hand_entries, matching, voids
+from purser import audit, balances, events, hand_entries, matching, tags, voids
 from purser import ledger as ledger_service
 from purser import lineage as bank_lineage
 from purser import rules as rules_service
@@ -46,7 +46,15 @@ from purser.feed.reconcile import PENDING_MATCH_WINDOW_DAYS
 from purser.ledger import LedgerError
 from purser.ledger.accounts import _assert_accounts_open
 from purser.ledger.errors import closed_account
-from purser.models import Account, ApiToken, Event, Posting, Suggestion, Transaction
+from purser.models import (
+    Account,
+    ApiToken,
+    Event,
+    Posting,
+    PostingTag,
+    Suggestion,
+    Transaction,
+)
 
 # Backing candidates for an [Account] line are listed this many days either
 # side of the split row's date — the window the feed's own pending→posted
@@ -103,6 +111,8 @@ class LineInput:
     takes_difference: bool = False
     settled: bool = False
     from_loan_terms: bool = False  # Accepted by schedule inputs only.
+    # The line's tags by id; None keeps those of the line it replaces.
+    tags: tuple[uuid.UUID, ...] | None = None
 
 
 def check_limits(lines: list[LineInput]) -> None:
@@ -130,6 +140,7 @@ class _Line:
     memo: str | None
     backers: list[Transaction] = field(default_factory=list)
     takes_difference: bool = False
+    tags: tuple[uuid.UUID, ...] = ()
 
     @property
     def leg(self) -> Decimal:
@@ -329,7 +340,8 @@ def describe_lines(session: Session, tx: Transaction) -> list[dict[str, Any]]:
     of the live merge holding it (#1042). A settled line's leg sits on
     ``equity.split_clearing`` and is shown as its ``[Account]`` line. A
     split never written through this module (a QIF import) lists its lines
-    largest first."""
+    largest first. ``posting_id`` and ``tag_ids`` are the line's posting and
+    its tags (decision 510)."""
     return describe_lines_many(session, [tx])[tx.id]
 
 
@@ -362,8 +374,11 @@ def describe_lines_many(
         merge_id: [row.id for row in rows]
         for merge_id, rows in merges.record_rows_many(session, settled.values()).items()
     }
+    tagged = tags.line_tags(session, [p.id for _, legs in work for p in legs])
     for tx, legs in work:
         out[tx.id] = _describe(tx, legs, held, backers_of[tx.id], recorded_of[tx.id], records)
+        for line in out[tx.id]:
+            line["tag_ids"] = tuple(tag.id for tag in tagged.get(line["posting_id"], ()))
     return out
 
 
@@ -426,6 +441,7 @@ def _describe(
             "amount": core.quantize(-Decimal(posting.amount)),
             "memo": posting.memo,
             "takes_difference": posting.takes_difference,
+            "posting_id": posting.id,
         }
         if is_account:
             merge = held[posting.id][1] if posting.id in held else None
@@ -570,6 +586,64 @@ class _Plan:
     current: list[dict[str, Any]]
 
 
+def kept_tags(
+    current: list[dict[str, Any]], lines: list[tuple[str, Decimal, str | None]]
+) -> list[tuple[uuid.UUID, ...]]:
+    """For each new ``(target, amount, memo)`` line, the tags of the
+    ``current`` line it replaces (``_replaced``); none for a new line."""
+    replaced = _replaced(current, lines)
+    return [replaced[i]["tag_ids"] if i in replaced else () for i in range(len(lines))]
+
+
+def _replaced(
+    current: list[dict[str, Any]], lines: list[tuple[str, Decimal, str | None]]
+) -> dict[int, dict[str, Any]]:
+    """The ``current`` line each new line replaces, by the new one's index: the
+    same line, else one of the same target and amount, else one of the same
+    target, else one of the same amount. Each is replaced once."""
+    left = list(current)
+    found: dict[int, dict[str, Any]] = {}
+    for same in (slice(3), slice(2), slice(1), slice(1, 2)):  # target, amount, memo
+        for index, line in enumerate(lines):
+            if index in found:
+                continue
+            for old in left:
+                if (old["target"], old["amount"], old["memo"] or None)[same] == line[same]:
+                    left.remove(old)
+                    found[index] = old
+                    break
+    return found
+
+
+def take_line_tags(
+    session: Session,
+    tx: Transaction,
+    lines: list[dict[str, Any]],
+    *,
+    token_id: uuid.UUID | None,
+    keep: Collection[uuid.UUID] = (),
+) -> None:
+    """Give each line of split ``tx`` the tags of the one of ``lines``
+    (another row's, as ``describe_lines`` reads them) it stands for. A tag of
+    ``keep`` that none of those has stays on the lines of ``tx`` that have it."""
+    if tx.split_account_id is None:
+        return
+    session.expire(tx, ["postings"])
+    own = describe_lines(session, tx)
+    stands_for = _replaced(lines, [(x["target"], x["amount"], x["memo"] or None) for x in own])
+    stay = set(keep).difference(*(line["tag_ids"] for line in lines))
+    tags.set_line_tags(
+        session,
+        tx_id=tx.id,
+        lines={
+            own[i]["posting_id"]: [*line["tag_ids"], *stay.intersection(own[i]["tag_ids"])]
+            for i, line in stands_for.items()
+        },
+        token_id=token_id,
+        chosen=False,
+    )
+
+
 def _plan(
     session: Session,
     tx: Transaction,
@@ -613,6 +687,9 @@ def _plan(
             )
         )
         asked.append(list(item.backing_ids))
+    before = kept_tags(current, [(line.target, line.amount, line.memo) for line in lines])
+    for line, item, kept in zip(lines, requested, before, strict=True):
+        line.tags = item.tags if item.tags is not None else kept
     clearing = (
         ledger_service.split_clearing_account(session)
         if any(line.settled for line in requested)
@@ -629,6 +706,7 @@ def _plan(
                     line.memo,
                     line.is_account,
                     line.takes_difference,
+                    line.tags,
                 )
                 for line, item in zip(lines, requested, strict=True)
             ],
@@ -762,6 +840,7 @@ def _rewrite_in_place(
                 currency=spec.currency,
                 memo=spec.memo,
                 takes_difference=spec.takes_difference,
+                tag_links=[PostingTag(tag_id=tag_id) for tag_id in spec.tags],
             )
         )
     tx.split_account_id = split_account_id
@@ -792,11 +871,17 @@ def _write(
     origin: core.Origin | None = None,
     payee: str | None = None,
     split_line_date: date_type | None = None,
+    chosen: bool = False,
 ) -> Transaction:
     """A posted row through reversal + replacement (``origin``: the
-    replacement's, default the actor's), a manual pending in place."""
+    replacement's, default the actor's), a manual pending in place.
+    ``chosen``: a person or an agent wrote these lines."""
+    tags_before = tags.snapshots(session, [tx.id])[tx.id]
+    token_id = token.id if token else None
+    by_schedule = audit_extra.get("source") == "schedule" and "schedule_id" in audit_extra
+    why = {key: audit_extra[key] for key in ("source", "schedule_id")} if by_schedule else None
     if tx.status == core.Status.POSTED.value:
-        return ledger_service.reverse_and_replace_with_specs(
+        head = ledger_service.reverse_and_replace_with_specs(
             session,
             tx=tx,
             token=token,
@@ -808,11 +893,13 @@ def _write(
             payee_name=payee,
             split_line_date=split_line_date,
         )
+        tags.record_line_changes(session, head.id, tags_before, token_id, why, chosen=chosen)
+        return head
     if payee is not None:
         tx.payee = ledger_service.resolve_payee(session, payee) if payee else None
     if split_account_id is None or split_line_date is not None:
         tx.split_line_date = split_line_date
-    return _rewrite_in_place(
+    _rewrite_in_place(
         session,
         tx=tx,
         specs=specs,
@@ -821,6 +908,8 @@ def _write(
         action=action,
         audit_extra=audit_extra,
     )
+    tags.record_line_changes(session, tx.id, tags_before, token_id, why, chosen=chosen)
+    return tx
 
 
 def _restore(
@@ -992,6 +1081,7 @@ def _plan_out(plan: _Plan) -> dict[str, Any]:
                 "amount": line.amount,
                 "memo": line.memo,
                 "takes_difference": line.takes_difference,
+                "tag_ids": line.tags,
                 **({"backing_ids": [str(b.id) for b in line.backers]} if line.is_account else {}),
             }
             for line in plan.lines
@@ -1209,6 +1299,19 @@ def _split(
         restored = detach_rows(
             session, head=tx, rows=plan.dropped, token=token, reason="transaction.split"
         )
+        retagged = {
+            now["posting_id"]: line.tags
+            for now, line in zip(plan.current, plan.lines, strict=True)
+            if set(now["tag_ids"]) != set(line.tags)
+        }
+        if retagged:  # no correction: the lines themselves are the same
+            tags.set_line_tags(
+                session,
+                tx_id=tx.id,
+                lines=retagged,
+                token_id=token.id if token else None,
+                chosen=not carried,
+            )
         head_id = _settle_lines(
             session, head_id=tx.id, plan=plan, token=token, via_suggestion=via_suggestion
         )
@@ -1258,6 +1361,7 @@ def _split(
         action="transaction.split",
         payee=payee,
         split_line_date=split_line_date,
+        chosen=not carried,
         audit_extra={
             "split_lines": audit_lines,
             "backing_added": out["backing_added"],
@@ -1564,7 +1668,7 @@ def backing_candidates(
             "date": row.date,
             "amount": leg(row),
             "status": row.status,
-            "payee": row.payee.name if row.payee else None,
+            "payee": row.payee.label if row.payee else None,
             "description": row.description,
             "backing": is_backing,
             "exact": target is not None and leg(row) == target,
@@ -2004,7 +2108,7 @@ def sync_split_suggestions(
                 "date": row.date.isoformat(),
                 "amount": str(core.quantize(Decimal(own.amount))),
                 "template_amount": str(core.quantize(Decimal(template_own.amount))),
-                "payee": row.payee.name if row.payee else None,
+                "payee": row.payee.label if row.payee else None,
                 "lines": lines,
             }
         )

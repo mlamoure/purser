@@ -523,3 +523,95 @@ def test_two_entered_payments_to_one_card_leave_its_row_to_a_person(
     assert ("1500.0000", "posted", SAVINGS) not in card
     assert card.count(("1200.0000", "pending", CHECKING)) == 1
     assert card.count(("1200.0000", "pending", SAVINGS)) == 1
+
+
+@pytest.mark.parametrize("target,mode", [(CARD, "when_certain"), (SAVINGS, "recommend")])
+def test_forecast_keeps_the_debit_until_the_paying_bank_reports_it(
+    clean_db: None,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    migrated_engine: Engine,
+    pinned_clock: PinnedClock,
+    target: str,
+    mode: str,
+) -> None:
+    from tests.test_charts import _chart
+    from tests.test_charts import _row as record
+    from tests.test_register_forecast import _activity
+    from tests.test_schedule_transfer_signal import _matches as matches
+
+    harness, connection = _connected(client, monkeypatch, auto_match=mode)
+    pinned_clock.set(datetime(2026, 6, 18, 15, tzinfo=UTC))
+    record(client, CHECKING, "1000", date(2026, 6, 17), category="income.other")
+    record(
+        client,
+        CHECKING,
+        "-300",
+        date(2026, 6, 24),
+        category="expenses.utilities",
+        status="expected",
+    )
+    account = next(a for a in client.get("/accounts").json() if a["path"] == CHECKING)
+    assert (
+        client.patch(f"/accounts/{account['id']}", json={"min_balance": "650"}).status_code == 200
+    )
+    schedule = _transfer_schedule(client, name=NAME, counterparty_account=target, amount="-100.00")
+    entry = client.get(f"/schedules/{schedule}").json()["instances"][0]["transaction_id"]
+    credit = _row("credit", "100.00", ISSUER_TEXT, 19)
+    readings = []
+    for day in range(18, 24):
+        pinned_clock.set(datetime(2026, 6, day, 15, tzinfo=UTC))
+        if day in (19, 23):
+            debit = [_row("debit", "-100.00", "ONLINE PAYMENT", 23)] if day == 23 else []
+            harness.use_payload(
+                _payload(checking=debit, **{"card" if target == CARD else "savings": [credit]})
+            )
+            harness.sync(connection)
+        if day == 19:
+            if mode == "recommend":
+                ((proposal, _, _),) = matches(migrated_engine, entry)
+                assert client.post(f"/matching/{proposal}/confirm").status_code == 200
+            assert [state for state, _ in _matches(migrated_engine, entry)] == ["confirmed"]
+        forecast = client.get("/forecast", params={"account": CHECKING, "days": 8}).json()
+        points = {d["date"]: Decimal(d["balance"]) for d in forecast["days"]}
+        readings.append((points["2026-06-23"], points["2026-06-24"], forecast["first_shortfall"]))
+        assert _balance(client, CHECKING) == Decimal("900" if day == 23 else "1000")
+        if day == 21:
+            chart = _chart(client, account["id"], history="off", forecast=30)
+            line = {p["date"]: Decimal(p["value"]) for p in chart["points"] if p["forecast"]}
+            assert line["2026-06-23"] == Decimal("900")
+            assert line["2026-06-24"] == Decimal("600")
+            # The bill reflects the debit without reopening the settled payment.
+            (bill,) = _activity(client, register_section="ahead", forecast_days=7)["items"]
+            assert Decimal(bill["amount"]) == Decimal("-300")
+            assert Decimal(bill["projected_balance"]) == Decimal("600")
+    assert readings == [(Decimal("900"), Decimal("600"), "2026-06-24")] * 6
+
+
+@pytest.mark.parametrize(
+    "debit,expected", [(None, "-1500"), ("-1500", "-1500"), ("-1499", "-2999")]
+)
+def test_forecast_uses_the_matched_amount_until_an_exact_debit_or_the_window_ends(
+    clean_db: None,
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned_clock: PinnedClock,
+    debit: str | None,
+    expected: str,
+) -> None:
+    from tests.test_forecast_other_side import _ends_at
+
+    harness, connection = _connected(client, monkeypatch)
+    _occurrence(client, pinned_clock, entered=False)
+    credit = _row("credit", "1500.00", ISSUER_TEXT, 19)
+    harness.use_payload(_payload(card=[credit]))
+    harness.sync(connection)
+    if debit:
+        pending = _row("debit", debit, "ONLINE PAYMENT", 19, pending=True)
+        harness.use_payload(_payload(card=[credit], checking=[pending]))
+        harness.sync(connection)
+    pinned_clock.set(datetime(2026, 6, 24, 15, tzinfo=UTC))
+    assert _ends_at(client, CARD) == Decimal("1500")
+    assert _ends_at(client, CHECKING) == Decimal(expected)
+    pinned_clock.set(datetime(2026, 6, 25, 15, tzinfo=UTC))
+    assert _ends_at(client, CHECKING) == Decimal(debit or "0")

@@ -132,6 +132,19 @@ export function ReviewStep({
     );
   const list = (items: string[]) =>
     items.length <= 5 ? items.join(", ") : `${items.slice(0, 5).join(", ")} and ${n(items.length - 5)} more`;
+  const tagged = (created: boolean) =>
+    list(
+      preview.tags
+        .filter((t) => t.created === created)
+        .map(
+          (t, i) =>
+            // Tags somebody has are on other transactions too.
+            `${t.name} on ${i ? n(t.transactions) : count(t.transactions, created ? "transaction" : "new transaction")}`,
+        ),
+    );
+  const [newTags, yourTags] = [tagged(true), tagged(false)];
+  // A file with nothing to decide opens here, past the reader's notes.
+  const noTags = preview.warnings.find((w) => w.code === "tags_not_found");
   const dedup = total(preview, "skipped_dedup");
   const transfers = total(preview, "transfers");
   const oneLeg = total(preview, "one_leg_transfers");
@@ -231,6 +244,9 @@ export function ReviewStep({
           </Line>
         )}
         {intoExisting.length > 0 && <Line tone="ok">Into accounts you have: {list(intoExisting)}.</Line>}
+        {newTags && <Line>New tags: {newTags}.</Line>}
+        {yourTags && <Line tone="ok">Tags you have: {yourTags}.</Line>}
+        {noTags && <Line>{noTags.message}</Line>}
         {promoted > 0 && (
           <Line tone="ok">
             {count(promoted, "row")} an earlier import left expected {promoted === 1 ? "posts" : "post"} now, marked
@@ -251,6 +267,10 @@ export function ReviewStep({
         {transfers === 0 && oneLeg > 0 && (
           <Line>{n(oneLeg)} transfers go to accounts you left out and import one-sided.</Line>
         )}
+        {receiving.filter((a) => request.account_options[a.name]?.invert).map((a) => {
+          const target = a.will_create?.name ?? names.get(a.mapped?.path ?? "") ?? "the file";
+          return <Line key={a.name}>Purser will flip the signs of amounts in {a.name === DEFAULT_ACCOUNT ? target : a.name}.</Line>;
+        })}
         {cutoff > 0 && (
           <Line>
             {preview.accounts.some((a) => a.cutoff_check)

@@ -4,7 +4,6 @@ import {
   assetClassColor,
   assetClassLabel,
   MIX_CLASSES,
-  amountBasisLabel,
   capitalize,
   humanize,
   labelFor,
@@ -25,13 +24,6 @@ describe("labels (#541)", () => {
     expect(labelFor(RULE_TYPE_LABELS, "some-new_kind")).toBe("Some new kind");
     expect(labelFor(RULE_TYPE_LABELS, "transfer_link")).toBe("Link transfers");
     expect(labelFor(RULE_TYPE_LABELS, "")).toBe("—");
-  });
-
-  it("says where a scheduled amount comes from", () => {
-    expect(amountBasisLabel("counterparty_balance")).toBe("current balance");
-    expect(amountBasisLabel("rolling_avg_3")).toBe("3-payment average");
-    expect(amountBasisLabel("future_basis")).toBe("future basis");
-    expect(amountBasisLabel(null)).toBe("—");
   });
 
   it("reads a path's last label as words", () => {

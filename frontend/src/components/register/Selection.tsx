@@ -1,4 +1,4 @@
-/* Selecting rows of a register to add them up (#1590): the state both the
+/* Selecting rows of a register to add them up (#1590) and to tag them (#1728): the state both the
  * account register and the Transactions page hold, the "Select" button, a
  * row's checkbox and the line that says what is selected and its total.
  *
@@ -20,6 +20,7 @@ import { useDebouncedValue } from "../../lib/useDebouncedValue";
 import { cn } from "../../lib/utils";
 import { Hint } from "../Tooltip";
 import { Button, ErrorText } from "../ui";
+import { TagSelection } from "./TagSelection";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
 /** What the list is asked for, without its page: the rows Select All takes. */
@@ -39,6 +40,18 @@ type Picked = { filters: ListFilters; all: boolean; ids: ReadonlySet<string>; ro
 const nothing = (filters: ListFilters, round = 0): Picked => ({ filters, all: false, ids: new Set(), round });
 const isNothing = (picked: Picked) => !picked.all && picked.ids.size === 0;
 const count = (n: number) => n.toLocaleString("en-US");
+
+/** The selection as every call about it takes it: the rows ticked one by one
+ * by id, Select All as the list's own filters with the ids taken out again. */
+const selectionRequest = ({ filters, all, ids }: Omit<Picked, "round">) => {
+  const listed = [...ids].sort();
+  const { account } = filters;
+  return {
+    params: { query: all ? filters : account ? { account } : {} },
+    body: all ? { excluded_ids: listed } : { transaction_ids: listed },
+  };
+};
+export type SelectionRequest = ReturnType<typeof selectionRequest>;
 
 export type RowSelection = ReturnType<typeof useRowSelection>;
 
@@ -160,11 +173,7 @@ export function SelectionLine({ selection, total }: { selection: RowSelection; t
     queryFn: async () => {
       if (isNothing(settled)) return null;
       liveBridge.refreshOnChange();
-      const { account } = settled.filters;
-      const { data, error } = await api.POST("/transactions/selection/totals", {
-        params: { query: settled.all ? settled.filters : account ? { account } : {} },
-        body: settled.all ? { excluded_ids: ids } : { transaction_ids: ids },
-      });
+      const { data, error } = await api.POST("/transactions/selection/totals", selectionRequest(settled));
       if (error) throw new Error(errorDetail(error));
       return { ...data, everything: settled.all && ids.length === 0 };
     },
@@ -228,6 +237,7 @@ export function SelectionLine({ selection, total }: { selection: RowSelection; t
         )}
       </p>
       <span className="flex gap-2">
+        <TagSelection request={selectionRequest(picked)} disabled={isNothing(picked)} />
         <Button
           type="button"
           size="sm"

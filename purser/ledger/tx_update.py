@@ -46,7 +46,7 @@ from purser.ledger.tx_create import (
     check_category_currency,
 )
 from purser.ledger.tx_read import get_transaction
-from purser.models import Account, ApiToken, Posting, Schedule, Transaction
+from purser.models import Account, ApiToken, Match, Posting, Schedule, Transaction
 
 # ---------------------------------------------------------------------------
 # Transactions — update / lifecycle
@@ -66,8 +66,10 @@ def update_transaction(
     account_ref: str | None = None,
     securities_trade: bool | None = None,
     enter_due: bool = True,
+    refresh_schedule: bool = True,
     addressed_as: uuid.UUID | None = None,
     via_suggestion: uuid.UUID | None = None,
+    change_note: str | None = None,
 ) -> Transaction:
     """Edit semantics by status (DESIGN §4):
 
@@ -132,7 +134,9 @@ def update_transaction(
             securities_trade=securities_trade,
             addressed_as=addressed_as,
             enter_due=enter_due,
+            refresh_schedule=refresh_schedule,
             via_suggestion=via_suggestion,
+            change_note=change_note,
         )
 
 
@@ -150,7 +154,9 @@ def _edit_transaction(
     securities_trade: bool | None,
     addressed_as: uuid.UUID | None,
     enter_due: bool,
+    refresh_schedule: bool,
     via_suggestion: uuid.UUID | None,
+    change_note: str | None,
 ) -> Transaction:
     from purser import historical_edits, matching, transfers
 
@@ -167,6 +173,10 @@ def _edit_transaction(
             due_entries.lock_entry_accounts(session, tx)
         due_schedule = due_entries.lock_schedule(session, tx.schedule_id)
         tx = lock_transaction(session, tx_id)
+    if tx.status == "posted" and tx.schedule_id is not None and date is not None:
+        timing_owner = session.get(Schedule, tx.schedule_id)
+        if timing_owner is not None and timing_owner.timing_varies:
+            due_entries.lock_schedule(session, tx.schedule_id)
     # Locked before its checks: a concurrent merge or correction of this row
     # waits for this edit, or this edit for it (#386 review).
     lock_rows(session, [tx])
@@ -310,11 +320,22 @@ def _edit_transaction(
             via_suggestion=via_suggestion,
         )
 
-    from purser import occurrences
+    from purser import occurrences, schedule_timing
 
+    planned_payment = tx.superseded_by is None and (
+        tx.status == core.Status.EXPECTED
+        or (tx.status == core.Status.PENDING and tx.schedule_id is not None)
+    )
     certainty_row = None
     if due_entries.is_plan(tx) and (amount is not None or date is not None):
         certainty_row = occurrences.remember(session, tx, reason="edit", actor=token.id)
+    entered_row = None
+    if amount is not None and occurrences.awaits_bank(tx):
+        # An entered occurrence is marked as an estimate until someone sets its
+        # amount (decision 504).
+        owner = session.get(Schedule, tx.schedule_id)
+        if owner is not None and any(p.account_id == owner.account_id for p in tx.postings):
+            entered_row = occurrences.remember(session, tx, reason="edit", actor=token.id)
     before = _tx_audit_shape(tx, _specs_of(tx))
     old_date = tx.date
     was_pending = tx.status == core.Status.PENDING
@@ -349,20 +370,21 @@ def _edit_transaction(
         tx.description = description
     if payee_name is not None:
         tx.payee = resolve_payee(session, payee_name) if payee_name else None
-    if certainty_row is not None:
+    evidence_row = certainty_row or entered_row
+    if evidence_row is not None:
         evidence = occurrences.Evidence(
             state="estimated",
             source="user" if token.kind == "session" else "agent",
             as_of=clock.ledger_today(),
-            note="Supplied override; confirmation evidence not supplied",
+            note=schedule_timing.DATE_OVERRIDE_NOTE,
         )
         if amount is not None:
             schedule = session.get(Schedule, tx.schedule_id)
             assert schedule is not None
             occurrences.set_evidence(
-                certainty_row, "amount", evidence, occurrences.amount_of(tx, schedule), token
+                evidence_row, "amount", evidence, occurrences.amount_of(tx, schedule), token
             )
-        if date is not None:
+        if date is not None and certainty_row is not None:
             occurrences.set_evidence(certainty_row, "date", evidence, tx.date, token)
     session.flush()
     # In-place edits move date/amount on countable rows; expected rows are
@@ -375,10 +397,22 @@ def _edit_transaction(
     # user's override: pin it so the rule's refresh/resync never undoes it
     # (#231). Description and payee are labels, not overrides: they leave the
     # instance on the rule's estimate (decision 79).
-    schedules_service.touch_instance(
-        session, tx, pin=not (date is None and amount is None and category_ref is None)
-    )
+    date_selected = date is not None and certainty_row is not None
+    varying = due_schedule is not None and due_schedule.timing_varies
+    if varying and date_selected and certainty_row is not None:
+        tx.schedule_pinned_at = certainty_row.date_set_at
+    if refresh_schedule:
+        override = date is not None or amount is not None or category_ref is not None
+        schedules_service.touch_instance(
+            session, tx, pin=override and (not varying or tx.schedule_pinned_at is None)
+        )
     after = _tx_audit_shape(tx, _specs_of(tx))
+    if planned_payment and (
+        change_note is not None or tx.date != old_date or after["postings"] != before["postings"]
+    ):
+        before["change_note"] = tx.change_note
+        tx.change_note = (change_note or "").strip() or None
+        after["change_note"] = tx.change_note
     if payee_name is not None:
         after["payee_selected"] = True
     # A person can confirm what a rule or payee memory already picked:
@@ -411,6 +445,7 @@ def _specs_of(tx: Transaction) -> list[core.PostingSpec]:
             currency=p.currency.strip(),
             memo=p.memo,
             takes_difference=p.takes_difference,
+            tags=tuple(link.tag_id for link in p.tag_links) if tx.split_account_id else (),
         )
         for p in tx.postings
     ]
@@ -671,6 +706,7 @@ def reverse_and_replace_with_specs(
         stable_id=tx.stable_id,
         correction={"part": "replacement", "corrects": str(tx.id)},
         entry_terms=tx.entry_terms,
+        change_note=tx.change_note,
         # The corrected row is still the occurrence it was: without its
         # schedule it reads as a manual transaction everywhere (#1604), and
         # an occurrence a person edited stays marked as edited (#1664).
@@ -704,6 +740,10 @@ def reverse_and_replace_with_specs(
             ),
         },
     )
+    if replacement.schedule_id is not None and replacement.date != tx.date:
+        from purser import schedules as schedules_service
+
+        schedules_service.reflow_timing(session, replacement, payment=True)
     return replacement
 
 
@@ -780,6 +820,20 @@ def transition_status(
         due_entries.lock_entry_accounts(session, tx)
     if due_entries.is_plan(tx) and tx.schedule_id is not None:
         schedule = due_entries.lock_schedule(session, tx.schedule_id)
+    timing_receiver = None
+    if tx.status == "pending" and new_status == core.Status.POSTED:
+        timing_receiver = session.scalar(
+            select(Transaction)
+            .join(Match, Match.expected_id == Transaction.id)
+            .join(Schedule, Schedule.id == Transaction.schedule_id)
+            .where(
+                Match.posted_id == tx.id,
+                Match.state == "confirmed",
+                Schedule.timing_varies.is_(True),
+            )
+        )
+        if timing_receiver is not None and timing_receiver.schedule_id is not None:
+            due_entries.lock_schedule(session, timing_receiver.schedule_id)
     if tx.status == core.Status.PENDING:
         matching.lock_bank_line(session, tx.id)
     tx = lock_transaction(session, tx_id)
@@ -814,6 +868,7 @@ def transition_status(
 
             expected.refuse_bank_fed(tx)
             due_entries.refuse_proposed(session, tx)
+            due_entries.refuse_unsized(tx)
         if (
             enters
             and schedule is not None
@@ -839,13 +894,18 @@ def transition_status(
     pending_transfer = matching._pending_transfer(tx)
     tx.status = new_status.value
     session.flush()
-    if tx.schedule_id is not None:
+    if tx.schedule_id is not None or timing_receiver is not None:
         # A skipped (voided) instance keeps its occurrence_date, so the slot
         # stays filled and the bill does not come back; the schedule's
         # next_due moves on (#231).
         from purser import schedules as schedules_service
 
-        schedules_service.touch_instance(session, tx, pin=False)
+        if tx.schedule_id is not None:
+            schedules_service.touch_instance(
+                session, tx, pin=False, payment=new_status == core.Status.POSTED
+            )
+        if timing_receiver is not None:
+            schedules_service.reflow_timing(session, timing_receiver, payment=True)
     audit.record(
         session,
         actor_token_id=token.id if token else None,

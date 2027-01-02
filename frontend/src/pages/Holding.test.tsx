@@ -251,7 +251,7 @@ describe("lots and vesting", () => {
     }
   });
 
-  it("tags the next, due, recorded and forfeited vests, and folds a fully vested award", async () => {
+  it("marks the next, due, recorded and forfeited vests, and folds a fully vested award", async () => {
     mockApi({
       ...detailMocks(),
       "GET /accounts/{account_id}/holdings/summary": ok({ ...summary, unvested: [award] }),
@@ -695,8 +695,8 @@ describe("Ask your agent on holdings and lots (#1341 2c)", () => {
       const drawer = await screen.findByRole("dialog", { name: "Lot acquired Feb 29, 2024" });
       await user.click(await within(drawer).findByRole("button", { name: "Ask Agent" }));
       expect(screen.queryByRole("dialog", { name: "Lot acquired Feb 29, 2024" })).not.toBeInTheDocument();
-      const composer = await screen.findByRole("dialog", { name: "Ask Agent" });
-      expect(within(composer).getByRole("list", { name: "Picked items" })).toHaveTextContent("Lot · XLOT · Feb 29, 2024");
+      const composer = await screen.findByRole("dialog", { name: "Agent" });
+      expect(within(composer).getByRole("region", { name: "About" })).toHaveTextContent("Lot · XLOT · Feb 29, 2024");
       expect(await within(composer).findByRole("list", { name: "Starting questions" }))
         .toHaveTextContent("When does this lot turn long-term?");
       await user.type(within(composer).getByRole("textbox", { name: "Your message" }), "Why?");

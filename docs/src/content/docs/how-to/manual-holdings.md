@@ -941,7 +941,7 @@ Purser never guesses a mix.
 - **A fund the bank names by a description** (a plan's collective trust with
   no ticker) takes a mix too: give the description as `symbol`.
 - **A feed holding with neither a symbol nor a description** is stored as
-  `UNKNOWN` (Plaid: `UNKNOWN #` and a tag). A mix set for `UNKNOWN` applies to
+  `UNKNOWN` (Plaid: `UNKNOWN #` and a short code). A mix set for `UNKNOWN` applies to
   every such holding in every account.
 - **Read the mix** with `GET /investments/allocation` (read scope; `account`,
   `group` or `tax_treatment` for a scope, `as_of` for a past day): the total,

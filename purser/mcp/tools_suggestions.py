@@ -13,6 +13,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from purser import schedule_changes
 from purser.mcp._registry import (
     _amount,
     _bank_text_out,
@@ -28,6 +29,7 @@ from purser.privacy import Emits
 # a transfer_pair draft both bank texts and the amount moved).
 SUGGESTION_TEXT = (
     "items[].draft.name",
+    *schedule_changes.value_paths("items[].", schedule_changes.DESCRIPTION_FIELDS),
     "items[].draft.label",
     "items[].draft.outgoing_description",
     "items[].draft.incoming_description",
@@ -38,6 +40,7 @@ SUGGESTION_TEXT = (
 )
 SUGGESTION_AMOUNTS = (
     "items[].draft.amount",
+    *schedule_changes.value_paths("items[].", schedule_changes.AMOUNT_FIELDS),
     "items[].draft.expected_amount",
     "items[].draft.posted_amount",
     "items[].draft.variance",
@@ -76,48 +79,64 @@ async def list_suggestions(
     offset: int = 0,
     sort: str = "confidence",
 ) -> dict[str, Any]:
-    """What Purser thinks you should decide. kind='schedule': detected
-    recurring bills and transfers, agent-proposed schedules, payments for a
-    newly added card. kind='match': an open match
-    proposal — an expected bill paired with a bank transaction (draft = both rows'
-    dates and amounts on `account`, and the variance; confidence = the match
-    score). kind='transfer_pair': two bank transactions of exactly opposite amounts
-    on two accounts, close in date, that nothing links automatically — is it
-    one transfer? (draft = both rows, from_account/to_account, amount, the
-    dates and both bank texts). kind='split': a recommended split — a new
-    bank transaction from a payee with a split a person or agent made for a close
-    amount (draft = the row, the template split, and the lines to apply: the
-    template's, with the amount difference on its largest category line, and
-    an account line's one exact backing row when there is exactly one).
-    kind='trade_rule':
-    a rule proposed because a row was marked a securities trade — it would
-    mark rows like it on that brokerage account the same way (draft =
-    account, match_field, match_mode, match_text, direction).
-    kind='sign_change': a problem, not an offer — the bank re-sent transactions the
-    ledger holds with the opposite sign, so it may have changed how it signs
-    amounts on that account (draft = account, count, skipped, imported and
-    pairs: date, was, now as the bank sent them); tell the person, never
-    change a setting yourself; accept acknowledges it.
-    kind='split_backing': a bank transaction (or one day's from one fetch) that
-    may match a split entry, a split's waiting account line (draft =
-    split_transaction_id, line_target, line_amount, account, rows); accept
-    matches them. Omit kind for all. Each row carries a
-    one-line headline naming accounts as people know them (the draft keeps
-    their paths, which other tools take), the typed draft accept would apply
-    unchanged, an
-    evidence summary (count, first/last, amount range, a schedule's earlier
-    amount range, latest amount and possible price change, cadence, the
-    proposing agent's note if it left one, and for a trade_rule card
-    projected_matches: how many its rule would mark now), and a confidence
-    (null for transfer pairs and agent proposals, which nothing scored).
-    Snoozed rows are hidden until their date. `open` counts every open row
-    and `open_by_kind` each kind's, so `limit` never hides how many wait;
-    `offset` skips the rows of earlier pages to reach the rest.
-    sort: confidence (scored first, the default), oldest (the order of the
-    Needs attention page and of needs_attention), or difference (match cards with the
-    largest difference from the scheduled amount first).
-    Decide with decide_suggestion; GET /suggestions/{id} has the
-    full evidence."""
+    """What Purser thinks the person should decide, one card per row;
+    decide_suggestion decides it. kind keeps one kind (omit it for all):
+    schedule (a detected or proposed recurring bill or transfer),
+    schedule_update (a change to an existing schedule), match (an expected bill
+    paired with a bank transaction), transfer_pair (two opposite bank
+    transactions on two accounts: one transfer?), split (a recommended split of
+    a new bank transaction), trade_rule (a rule to mark rows as securities
+    trades), split_backing (a bank transaction that may match a split entry) and
+    sign_change (a problem, not an offer: the bank re-sent transactions with the
+    opposite sign; tell the person, never change a setting yourself).
+
+    Each row carries a headline, the draft accept would apply unchanged, an
+    evidence summary and a confidence (null when nothing scored it). On a match,
+    failed names what does not agree with the schedule: bank_text, amount or
+    date.
+
+    open counts every open row and open_by_kind each kind's, whatever limit
+    shows; offset reaches the rest. sort: confidence (default), oldest or
+    difference. Snoozed rows are hidden until their date (include_snoozed=true
+    shows them).
+
+    Details:
+
+    kind='schedule': detected recurring bills and transfers, agent-proposed
+    schedules, payments for a newly added card. kind='schedule_update': changes
+    to an existing schedule, with the schedule's currency and the current and
+    proposed values. kind='match': an open match proposal — an expected bill
+    paired with a bank transaction (draft = both rows' dates and amounts on
+    `account`, the variance, and failed: each criterion of the schedule it does
+    not meet, bank_text, amount or date; confidence = the match score).
+    kind='transfer_pair': two bank transactions of exactly opposite amounts on
+    two accounts, close in date, that nothing links automatically — is it one
+    transfer? (draft = both rows, from_account/to_account, amount, the dates and
+    both bank texts). kind='split': a recommended split — a new bank transaction
+    from a payee with a split a person or agent made for a close amount (draft =
+    the row, the template split, and the lines to apply: the template's, with
+    the amount difference on its largest category line, and an account line's
+    one exact backing row when there is exactly one). kind='trade_rule': a rule
+    proposed because a row was marked a securities trade — it would mark rows
+    like it on that brokerage account the same way (draft = account,
+    match_field, match_mode, match_text, direction). kind='sign_change': a
+    problem, not an offer — the bank re-sent transactions the ledger holds with
+    the opposite sign, so it may have changed how it signs amounts on that
+    account (draft = account, count, skipped, imported and pairs: date, was, now
+    as the bank sent them). kind='split_backing': a bank transaction (or one
+    day's from one fetch) that may match a split entry, a split's waiting
+    account line (draft = split_transaction_id, line_target, line_amount,
+    account, rows); accept matches them. The headline is one line, naming
+    accounts as people know them (the draft keeps their paths, which other tools
+    take). The evidence summary has count, first/last, amount range, a
+    schedule's earlier amount range, latest amount and possible price change,
+    cadence, the proposing agent's note if it left one, and for a trade_rule
+    card projected_matches: how many its rule would mark now. confidence is null
+    for transfer pairs and agent proposals. sort: confidence (scored first, the
+    default), oldest (the order of the Needs attention page and of
+    needs_attention), or difference (match cards with the largest difference
+    from the scheduled amount first). GET /suggestions/{id} has the full
+    evidence."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import suggestions as service
@@ -166,47 +185,63 @@ async def decide_suggestion(
     create_rule: bool = False,
     link_earlier: bool = False,
     confirm_links: int | None = None,
+    difference_category: str | None = None,
+    keep_for_schedule: bool = False,
 ) -> dict[str, Any]:
-    """Decide a suggestion (write scope). accept applies the draft exactly
-    as shown: a schedule suggestion becomes an active, materialized schedule.
-    edit_then_accept applies it with `edits` (schedule draft fields: name,
-    rrule, dtstart, amount, amount_type, estimate_basis, payee, category,
-    counterparty_account; trade_rule: match_field, match_mode, match_text,
-    direction). A trade_rule
-    suggestion becomes a DRAFT categorize rule marking rows as a securities
-    trade (rule.projected_matches is how many live rows it selects); it
-    marks nothing until activated, and history only through apply-history
-    (dry run first). A match
-    suggestion: accept confirms the proposal (match{id, state, variance, and
-    bank_text as match answers it} in the result) and reject rejects it for
-    good — the matcher never proposes that pair again; it has nothing to
-    edit, and a proposal already gone withdraws the suggestion with an error.
-    A transfer_pair suggestion:
-    accept confirms the two bank transactions as one transfer (or joins the bank transaction to the
-    transfer waiting for it), as confirm_transfer does
-    (transfer{merged_transaction_id, and its rule or repeats}), and reject
-    means "not a transfer": nothing ever links that pair automatically; it has nothing to
-    edit, and a pair whose rows moved on withdraws it with an error. A split
-    suggestion: accept splits the row with the draft's lines (as
-    split_transaction does; split{transaction_id} in the result) and
-    edit_then_accept with edits={"lines": [...]} applies changed lines,
-    each {target, amount, memo?}: target is the category path or
-    [account path] the draft shows (split_transaction says category
-    instead); reject (reject_scope=
-    counterparty: never for this payee on this account). A sign_change
-    suggestion: accept acknowledges it once the person has seen it (nothing
-    else changes; only a newly re-sent row opens it again). A split_backing
-    suggestion: accept matches its bank transactions to the split entry (they become
-    the record on the account; split_backing{transaction_id, backing_ids,
-    and its rule or repeats}); reject means they are not its own,
+    """Decide a list_suggestions card as the person decided (write scope). decision
+    is accept (apply the draft exactly as shown), edit_then_accept (apply it
+    with edits), reject or snooze (hidden until snooze_until, YYYY-MM-DD,
+    default 30 days).
+
+    What accept does, by kind: schedule makes an active schedule;
+    schedule_update changes the existing one; match confirms the bank
+    transaction as that payment; transfer_pair makes the two rows one transfer;
+    split applies the draft's lines; split_backing matches the bank transactions
+    to the split entry; trade_rule makes a DRAFT rule that marks nothing until
+    activated; sign_change only acknowledges that the person has seen it.
+
+    edits, for a schedule: name, rrule, dtstart, amount, amount_from,
+    estimate_from, estimate_count, payee, category, counterparty_account; for a
+    trade_rule: match_field, match_mode, match_text, direction; for a split:
+    {"lines": [{target, amount, memo?}]}. The other kinds have nothing to edit.
+
+    reject is durable: Purser never proposes that again.
+    reject_scope=counterparty, only when the person wants it, means never
+    suggest this payee or counterparty on this account again; the default
+    rejects exactly this one.
+
+    Details:
+
+    Accepting a schedule_update withdraws it if the schedule has ended or a
+    proposed field changed. A trade_rule's draft is a categorize rule marking
+    rows as a securities trade (rule.projected_matches is how many live rows it
+    selects); it marks history only through apply-history (dry run first). A
+    match suggestion: accept confirms the proposal (match{id, state, variance,
+    and bank_text as match answers it} in the result) and reject rejects it for
+    good — the matcher never proposes that pair again; it has nothing to edit,
+    and a proposal already gone withdraws the suggestion with an error.
+    Accepting one takes difference_category and keep_for_schedule as match does.
+    A transfer_pair suggestion: accept confirms the two bank transactions as one
+    transfer (or joins the bank transaction to the transfer waiting for it), as
+    confirm_transfer does (transfer{merged_transaction_id, and its rule or
+    repeats}), and reject means "not a transfer": nothing ever links that pair
+    automatically; it has nothing to edit, and a pair whose rows moved on
+    withdraws it with an error. A split suggestion: accept splits the row with
+    the draft's lines (as split_transaction does; split{transaction_id} in the
+    result) and edit_then_accept with edits={"lines": [...]} applies changed
+    lines, each {target, amount, memo?}: target is the category path or [account
+    path] the draft shows (split_transaction says category instead); reject
+    (reject_scope= counterparty: never for this payee on this account). A
+    sign_change suggestion: accept acknowledges it once the person has seen it
+    (nothing else changes; only a newly re-sent row opens it again). A
+    split_backing suggestion: accept matches its bank transactions to the split
+    entry (they become the record on the account; split_backing{transaction_id,
+    backing_ids, and its rule or repeats}); reject means they are not its own,
     remembered (exact only); nothing to edit — merge_split_entries chooses
-    others. Accepting a transfer_pair or split_backing card takes
-    create_rule, link_earlier and confirm_links as confirm_transfer does.
-    reject is durable — reject_scope=counterparty means never suggest this
-    payee/counterparty on this account again (for a trade_rule: any trade
-    rule for this account; a match or transfer_pair rejects exactly);
-    snooze hides it until snooze_until (YYYY-MM-DD, default 30 days).
-    Nothing auto-accepts."""
+    others. Accepting a transfer_pair or split_backing card takes create_rule,
+    link_earlier and confirm_links as confirm_transfer does.
+    reject_scope=counterparty, for a trade_rule, means any trade rule for this
+    account; a match or transfer_pair rejects exactly. Nothing auto-accepts."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import match_criteria
@@ -234,6 +269,8 @@ async def decide_suggestion(
                 create_rule=create_rule,
                 link_earlier=link_earlier,
                 confirm_links=confirm_links,
+                difference_category=difference_category,
+                keep_for_schedule=keep_for_schedule,
             )
         except service.SuggestionWithdrawn:
             session.commit()  # the withdrawal stands; the card leaves the inbox

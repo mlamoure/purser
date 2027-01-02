@@ -123,7 +123,13 @@ def test_one_walk_per_file_type(tmp_path: Path) -> None:
             expect(
                 page.get_by_role("heading", name=re.compile(r"new transactions? from"))
             ).to_be_visible()
+            # Its classes are tags (#1728): named here, then on the rows.
+            expect(
+                page.get_by_text("New tags: Beach trip on 2 transactions, Birthday on 1.")
+            ).to_be_visible()
             _import_and_check(page, context, url, expect)
+            page.goto(url + "/#/transactions?tag=Beach+trip")
+            expect(page.get_by_text("Synthetic Cafe").first).to_be_visible()
 
             # CSV that names no account: the person names the new account.
             page.goto(url + "/import")

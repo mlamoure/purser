@@ -1,3 +1,4 @@
+import { AttentionRow, AttentionRows, insertRetainedRows, type RetainedAttentionRow } from "../AttentionRow";
 /* Split entries and merges (#1042, decision 185). A split's `[Account]` line
  * is a split entry: it counts on that destination account at once, and the
  * destination's own bank row settles it when it arrives. One row for one
@@ -13,7 +14,7 @@
  * Review, #1186). "Merge" names only this; transfers keep "Confirm
  * transfer". Money stays a decimal string: totals are exact (sumMoney). */
 
-import { useId, useState } from "react";
+import { useContext, useId, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
@@ -349,8 +350,13 @@ export function daysFromRow(days: number): string {
  * bank row, the entries that sum exactly to it with how far each is dated
  * from the row, their total and its difference from the row. Review opens
  * the merge panel with exactly these ticked. */
-function CombinationItem({ group, combination: c }: { group: SplitEntries; combination: Combination }) {
+function CombinationItem({ group, combination: c, reviewNow = false, onMatched, onClose }: {
+  group: SplitEntries; combination: Combination; reviewNow?: boolean;
+  onMatched: (text: string) => void; onClose: () => void;
+}) {
   const [reviewing, setReviewing] = useState(false);
+  const active = reviewing || reviewNow;
+  const close = () => { setReviewing(false); onClose(); };
   const [done, setDone] = useState<string | null>(null);
   const rowName = `${formatDate(c.row.date)} ${formatMoney(c.row.amount)}`;
   return (
@@ -385,7 +391,7 @@ function CombinationItem({ group, combination: c }: { group: SplitEntries; combi
         </span>
         {c.same_payee && <Badge>same payee</Badge>}
       </p>
-      {!reviewing && (
+      {!active && (
         <Button
           size="sm"
           aria-label={`Review: ${group.account_name}, ${rowName}`}
@@ -397,14 +403,16 @@ function CombinationItem({ group, combination: c }: { group: SplitEntries; combi
           Review
         </Button>
       )}
-      {reviewing && (
+      {active && (
         <MergePanel
           account={group.account_id}
           preselect={{ entries: c.entries, rowIds: [c.row.transaction_id] }}
-          onClose={() => setReviewing(false)}
+          onClose={close}
           onDone={(result) => {
-            setReviewing(false);
-            setDone(`Matched ${plural(result.entries.length, "split entry", "split entries")}.`);
+            close();
+            const text = `Matched ${plural(result.entries.length, "split entry", "split entries")}.`;
+            setDone(text);
+            onMatched(text);
           }}
         />
       )}
@@ -421,32 +429,57 @@ function CombinationItem({ group, combination: c }: { group: SplitEntries; combi
  * its supported combinations, each with its evidence and Review, and a line
  * for merges the bank's change of a pending row took back this week (their
  * entries wait again; the register's Merge… lists them). */
-function SplitEntriesItem({ group, focused }: { group: SplitEntries; focused: boolean }) {
+function SplitEntriesItem({ group, focused, onMatched, result }: {
+  group: SplitEntries; focused: boolean; result?: string; onMatched: (text: string) => void;
+}) {
+  const [singleReview, setSingleReview] = useState(false);
   const combinations = group.combinations ?? [];
   const undone = (group.undone ?? []).length;
+  const selection = useContext(AttentionRows);
+  const details = <>
+    {undone > 0 && (
+      <p className="text-xs text-muted-foreground">
+        The bank changed a pending transaction, which undid {plural(undone, "match", "matches")} this week: the split
+        entries wait again. When the posted transaction arrives,{" "}
+        <Link className="text-primary underline" to={`/accounts/${group.account_id}?status=unmatched`}>
+          match them in the account&apos;s register
+        </Link>
+        .
+      </p>
+    )}
+    {combinations.length > 0 && (
+      <ul aria-label={`Combined matches on ${group.account_name}`} className="space-y-2">
+        {combinations.map((c) => (
+          <CombinationItem key={c.row.transaction_id + c.entries.map(entryKey).join()}
+            group={group} combination={c} reviewNow={singleReview && combinations.length === 1}
+            onMatched={onMatched} onClose={() => setSingleReview(false)} />
+        ))}
+      </ul>
+    )}
+  </>;
+  if (selection) return (
+    <li><AttentionRow id={group.account_id} name={group.account_name}
+      why={[
+        combinations.length ? plural(combinations.length, "possible match", "possible matches") : null,
+        undone ? plural(undone, "match undone", "matches undone") : null,
+      ].filter(Boolean).join(" · ")}
+      result={result && <span role="status">{result}</span>}
+      actions={combinations.length > 0
+        ? <Button size="sm" onClick={() => {
+            setSingleReview(combinations.length === 1);
+            selection.setOpen(group.account_id);
+          }}>Review</Button>
+        : undone > 0 && <Link className="text-primary underline" to={`/accounts/${group.account_id}?status=unmatched`}>Match them in the account&apos;s register</Link>}
+      details={combinations.length || undone ? details : undefined}
+    /></li>
+  );
   return (
     <li
       id={attentionCardId(group.account_id)}
       className={cn("space-y-2 py-3 text-sm", focused && linkedCardClass)}
     >
       <p className="font-medium">{group.account_name}</p>
-      {undone > 0 && (
-        <p className="text-xs text-muted-foreground">
-          The bank changed a pending transaction, which undid {plural(undone, "match", "matches")} this week: the split
-          entries wait again. When the posted transaction arrives,{" "}
-          <Link className="text-primary underline" to={`/accounts/${group.account_id}?status=unmatched`}>
-            match them in the account&apos;s register
-          </Link>
-          .
-        </p>
-      )}
-      {combinations.length > 0 && (
-        <ul aria-label={`Combined matches on ${group.account_name}`} className="space-y-2">
-          {combinations.map((c) => (
-            <CombinationItem key={c.row.transaction_id + c.entries.map(entryKey).join()} group={group} combination={c} />
-          ))}
-        </ul>
-      )}
+      {details}
     </li>
   );
 }
@@ -454,11 +487,22 @@ function SplitEntriesItem({ group, focused }: { group: SplitEntries; focused: bo
 /** Needs attention's "Split entries to merge" (#1042): one item per
  * destination account. */
 export function SplitEntriesList({ groups, focus }: { groups: SplitEntries[]; focus: string | null }) {
-  useScrollToCard(focus, groups.some((g) => g.account_id === focus));
+  const selection = useContext(AttentionRows);
+  const [matched, setMatched] = useState<Map<string, RetainedAttentionRow<SplitEntries> & { result: string }>>(
+    () => new Map(),
+  );
+  const shown = insertRetainedRows(groups, matched.values(), (group) => group.account_id);
+  useScrollToCard(focus, shown.some((g) => g.account_id === focus));
   return (
     <ul className="divide-y divide-border">
-      {groups.map((g) => (
-        <SplitEntriesItem key={g.account_id} group={g} focused={g.account_id === focus} />
+      {shown.map((g, position) => (
+        <SplitEntriesItem key={g.account_id} group={g} focused={g.account_id === focus}
+          result={matched.get(g.account_id)?.result}
+          onMatched={(result) => {
+            if (selection) setMatched((previous) => new Map(previous).set(g.account_id, {
+              row: { ...g, combinations: [], undone: [] }, position, result,
+            }));
+          }} />
       ))}
     </ul>
   );

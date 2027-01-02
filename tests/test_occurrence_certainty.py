@@ -22,7 +22,7 @@ def create(
     client: TestClient,
     *,
     amount: str = "-100",
-    date_mode: str = "estimated",
+    varies: bool = False,
     name: str = "Example landscaping",
     policy: str = "wait_for_match",
 ) -> tuple[str, list[dict]]:
@@ -37,7 +37,7 @@ def create(
             "amount_type": "estimated",
             "estimate_basis": "last",
             "autopost_policy": policy,
-            "date_type": date_mode,
+            "timing_varies": varies,
             "category": "expenses.housing",
         },
     )
@@ -80,9 +80,9 @@ def update(client: TestClient, tx: str, **changes: dict) -> dict:
 def test_independent_dimensions_and_occurrence_isolation(
     seeded: None, client: TestClient, amount_state: str, date_state: str
 ) -> None:
-    sid, rows = create(client)
+    sid, rows = create(client, varies=True)
     tx = rows[0]["transaction_id"]
-    first = update(client, tx, amount=evidence(amount_state, "-125"))
+    first = update(client, tx, amount=evidence(amount_state))
     assert first["date_estimated"] is True
     result = update(client, tx, date=evidence(date_state))
     assert result["amount_estimated"] == (amount_state == "estimated")
@@ -95,6 +95,8 @@ def test_independent_dimensions_and_occurrence_isolation(
     assert get(client, rows[1]["transaction_id"])["amount_estimated"] is True
     assert get(client, rows[1]["transaction_id"])["date_estimated"] is True
     assert client.get(f"/schedules/{sid}").json()["amount_type"] == "estimated"
+    given = update(client, tx, amount=evidence("confirmed", "-125"))
+    assert given["amount_estimated"] is False
     assert client.get(f"/schedules/{sid}").json()["instances"][0]["basis"] == "override"
 
 
@@ -237,7 +239,7 @@ def test_two_payments_alike_are_never_decided_between(
 ) -> None:
     """At any amount: one payment that fits is the occurrence's, and of two
     alike neither is until a person says which."""
-    create(client, amount=amount, date_mode="fixed")
+    create(client, amount=amount)
     for _ in range(copies):
         _imported(
             client,
@@ -278,7 +280,6 @@ def test_card_statement_and_actual_keep_original_on_both_perspectives(
             "amount_type": "estimated",
             "estimate_basis": "last",
             "autopost_policy": "wait_for_match",
-            "date_type": "estimated",
         },
     )
     assert response.status_code == 201, response.text
@@ -296,7 +297,7 @@ def test_card_statement_and_actual_keep_original_on_both_perspectives(
     assert statement.status_code == 200, statement.text
     stated = get(client, tx)
     assert stated["amount"]["state"] == "confirmed"
-    assert stated["date"]["state"] == "estimated"
+    assert stated["date"]["state"] == "confirmed"
     assert Decimal(stated["original"]["amount"]) == Decimal("-100")
     card_forecast = client.get(
         "/forecast", params={"account": "liabilities.example", "days": 2}
@@ -352,7 +353,7 @@ def test_card_statement_and_actual_keep_original_on_both_perspectives(
 def test_real_mcp_independent_updates_and_privacy(
     seeded: None, client: TestClient, live_server: LiveServer
 ) -> None:
-    _, rows = create(client)
+    _, rows = create(client, varies=True)
     tx = rows[0]["transaction_id"]
     token = client.post(
         "/tokens", json={"name": "occurrence-agent", "scopes": ["read", "write"]}
@@ -500,7 +501,7 @@ def test_one_posted_movement_has_one_winner_under_concurrent_matches(
 def test_date_variance_and_projected_uncertainty(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
-    sid, rows = create(client)
+    sid, rows = create(client, varies=True)
     tx = rows[0]["transaction_id"]
     posted = _imported(
         client,

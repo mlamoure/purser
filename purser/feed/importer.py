@@ -41,7 +41,7 @@ from typing import TYPE_CHECKING, Any, Literal, get_args
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import audit, balances, ledger, lineage
+from purser import audit, balances, ledger, lineage, tags
 from purser import rules as rules_service
 from purser.core import ledger as core
 from purser.db import id_in
@@ -187,6 +187,8 @@ def import_fetch(
     unless this is a replay or the caller passes ``notify_sign_changes=False``
     to tell them once for several fetches (a sync and its gap windows).
     """
+    if raw_fetch.bank_link_check:
+        raise ValueError("Bank link verification is outside the import archive")
     payload = envelope.load(raw_fetch)  # the fetch's account set, decrypted once (#688)
     if tail_before is None:
         tail_before = raw_fetch.fetched_at.date() - timedelta(days=RESYNC_OVERLAP_DAYS)
@@ -241,6 +243,7 @@ def import_fetch(
     investment = _investment_block(payload)
     ambiguous = envelope.duplicate_account_ids(payload)
     staged: dict[uuid.UUID, Transaction] = {}
+    tagged: dict[uuid.UUID, list[Transaction]] = {}
     masked_pending_ids: set[uuid.UUID] = set()
     for sf_account in payload.get("accounts", []):
         if sf_account["id"] in ambiguous:
@@ -296,6 +299,7 @@ def import_fetch(
             masked_pending_ids=masked_pending_ids,
             investment=investment,
             staged=staged,
+            tagged=tagged,
             window_start=window_start,
         )
         if landing is not None and stats_account["imported"]:
@@ -336,6 +340,19 @@ def import_fetch(
 
     for row in staged.values():
         reconcile.finish_feed_post(session, row)
+
+    # The tags rules add (#1728), once each row has the identity it keeps: a
+    # posted row may have taken its pending's, with the tags somebody took off
+    # it. Before the passes below, which carry a row's tags along.
+    tags.from_rules(
+        session,
+        [
+            tags.RuleMatches(rule.id, {row.stable_id for row in tagged[rule.id]})
+            for rule in active_rules
+            if rule.id in tagged
+        ],
+        token_id=None,
+    )
 
     # A merge whose record row was a pending the bank has since posted or
     # dropped (#1042 A4): its posted successor takes its place at the same
@@ -746,6 +763,7 @@ def _import_account(
     masked_pending_ids: set[uuid.UUID],
     investment: dict[str, Any] | None = None,
     staged: dict[uuid.UUID, Transaction] | None = None,
+    tagged: dict[uuid.UUID, list[Transaction]],
     window_start: date | None = None,
 ) -> dict[str, int]:
     stats = {
@@ -1044,12 +1062,7 @@ def _import_account(
             from purser import matching
 
             if matching.scheduled_transfer_holds(session, only=[posted_twin.id]):
-                shaped = rules_service.Shaped(
-                    payee_name=shaped.payee_name,
-                    category_id=None,
-                    applied=[rule for rule in shaped.applied if rule != shaped.categorize_rule_id],
-                    for_the_pass=True,
-                )
+                shaped = shaped.without_category(for_the_pass=True)
         payee_name = shaped.payee_name
         rule_category = shaped.category_id
 
@@ -1068,11 +1081,7 @@ def _import_account(
                     system_leg = True
                 else:
                     rule_category = None
-                    shaped = rules_service.Shaped(
-                        payee_name=shaped.payee_name,
-                        category_id=None,
-                        applied=[r for r in shaped.applied if r != shaped.categorize_rule_id],
-                    )
+                    shaped = shaped.without_category(for_the_pass=False)
         if (
             rule_category is None
             and sf_tx.get(envelope.TRADE)
@@ -1147,8 +1156,9 @@ def _import_account(
             # One audit row per rule, each naming its rule, so the row's
             # history says which rule renamed it (and from what) and which
             # set its category (#1484).
-            renamed_by = [r for r in shaped.applied if r != shaped.categorize_rule_id]
-            if renamed_by:
+            for rule in shaped.tagged_by:
+                tagged.setdefault(rule.id, []).append(tx)
+            if shaped.rename_rule_id is not None:
                 audit.record(
                     session,
                     actor_token_id=None,
@@ -1160,7 +1170,7 @@ def _import_account(
                         "renamed_from": bank_payee,
                         "source": "rule",
                         "stage": "import",
-                        "rule_id": str(renamed_by[0]),
+                        "rule_id": str(shaped.rename_rule_id),
                     },
                 )
             if rule_category and shaped.categorize_rule_id is not None:

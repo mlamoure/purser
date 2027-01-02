@@ -92,7 +92,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_card_picked": {
   "accounts": [
@@ -186,7 +188,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_created": {
   "accounts": [
@@ -280,7 +284,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_feed": {
   "accounts": [
@@ -374,7 +380,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_feed_picked": {
   "accounts": [
@@ -468,7 +476,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_first": {
   "accounts": [
@@ -550,7 +560,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_new_card": {
   "accounts": [
@@ -650,7 +662,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "preview_new_card_picked": {
   "accounts": [
@@ -750,7 +764,9 @@
    "category_map": {},
    "uncleared_older_than": null
   },
-  "total_transactions": 3
+  "tags": [],
+  "total_transactions": 3,
+  "warnings": []
  },
  "result": {
   "accounts_created": [
@@ -803,6 +819,7 @@
   "skipped_zero_amount": 0,
   "split_remainders": 0,
   "split_transfers": 0,
+  "tags": [],
   "transfers_absorbed": 0,
   "transfers_auto_linked": 0,
   "transfers_created": 0,
@@ -818,6 +835,7 @@
    "rows": []
   },
   "uncategorized": 0,
-  "uncleared": 0
+  "uncleared": 0,
+  "warnings": []
  }
 }

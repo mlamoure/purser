@@ -640,17 +640,18 @@ def void_pending(
             tx.status = "void"
             if successor is not None:
                 tx.superseded_by = successor.id
-                from purser import memos
+                from purser import memos, tags
 
                 # A successor that did not take the pending's identity takes
-                # its memo (decision 413).
-                memos.carry(
-                    session,
-                    source=tx,
-                    survivor=successor,
-                    token_id=None,
-                    reason={"pending_id": str(tx.stable_id)},
-                )
+                # its memo (decision 413) and its tags (decision 510).
+                for kept in (memos, tags):
+                    kept.carry(
+                        session,
+                        source=tx,
+                        survivor=successor,
+                        token_id=None,
+                        reason={"pending_id": str(tx.stable_id)},
+                    )
                 clearing.carry_marks(session, source=tx, survivor=successor, token_id=None)
             session.flush()
             balances.mark_dirty(session, tx.date)

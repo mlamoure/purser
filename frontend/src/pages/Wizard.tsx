@@ -94,16 +94,25 @@ export default function Wizard() {
       {step === 5 && (
         <>
           <aside aria-labelledby="desktop-app" className="mb-4 rounded-lg border bg-muted/50 p-4 text-sm">
-            <h2 id="desktop-app" className="font-semibold">Using Linux?</h2>
+            <h2 id="desktop-app" className="font-semibold">Using Linux or a Mac?</h2>
             <p className="mt-1">
               We recommend{" "}
               <a
-                href="https://mlamoure.github.io/purser/how-to/clients/"
+                href="https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-linux"
                 target="_blank"
                 rel="noopener noreferrer"
                 className="font-medium underline underline-offset-4"
               >
                 Purser for Linux
+              </a>{" "}
+              or{" "}
+              <a
+                href="https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-mac"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-medium underline underline-offset-4"
+              >
+                Purser for Mac
               </a>{" "}
               for quick access from your desktop. After setup, open Settings → Agents &amp; API
               → Signed-in devices → Connect a device. You can also keep using Purser in this browser.

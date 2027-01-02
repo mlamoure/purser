@@ -19,15 +19,12 @@ import {
 } from "../lib/accountChart";
 import { dayNumber, isLiabilityType } from "../lib/balanceChart";
 import { formatDate } from "../lib/dates";
-import { amountBasisLabel } from "../lib/labels";
-import { compareMoney, formatEstimate, formatMoney, formatNonzeroMoney, formatThresholdMoney, moneySign, typographicMinus } from "../lib/money";
+import { formatEstimate, formatMoney, formatNonzeroMoney, formatThresholdMoney, moneySign, typographicMinus } from "../lib/money";
 import { cn } from "../lib/utils";
-import { EstimatedAmount } from "./EstimatedAmount";
-import { OccurrenceCertainty, OccurrenceEvidence } from "./OccurrenceCertainty";
 import { Segmented } from "./Segmented";
-import { TrendChart, type TrendBand, type TrendGap, type TrendLine, type TrendReference } from "./TrendChart";
+import { TrendChart, type ChartDays, type TrendGap, type TrendLine, type TrendReference } from "./TrendChart";
 import { LegendItem, PUT_IN_COLOR, PUT_IN_HINT, PUT_IN_LABEL } from "./ChartLegend";
-import { DetailCard, Hint } from "./Tooltip";
+import { DetailCard } from "./Tooltip";
 import { Card } from "./ui";
 
 type AccountOut = components["schemas"]["AccountOut"];
@@ -89,11 +86,14 @@ function SummaryTile({
   );
 }
 
-/** The day card's last line where selecting a day opens the register. */
+/** The day card's last line where choosing a day opens the register. */
 const PICK_HINT = "Click to see it in the register";
 
 /** The most events a day card lists before "+N more". */
 const DAY_CARD_EVENTS = 5;
+
+/** How many schedules that end the card names before "and N more". */
+const ENDING_SHOWN = 3;
 
 /** The account page's Balance card (#594, #1144): the balance history as the
  * solid line up to Today and, when the forecast is on, the forecast after it
@@ -102,18 +102,21 @@ const DAY_CARD_EVENTS = 5;
  * charts what is owed, on both sides of Today.
  *
  * Summary tiles show the history change, the lowest point on the whole
- * plot and the forecast end when the balance moves. Selecting a day hands its date
- * and whether it is ahead of today to `onPickDate`. */
+ * plot and the forecast end when the balance moves. The chart draws `dates`,
+ * the register's own date filter, and choosing days on it hands
+ * `onDatesChange` the new ones, null for none (#1902). */
 export function BalanceCard({
   account,
   ranges,
   onRangesChange,
-  onPickDate,
+  dates,
+  onDatesChange,
 }: {
   account: AccountOut;
   ranges: ChartRanges;
   onRangesChange: (next: ChartRanges) => void;
-  onPickDate?: (date: string, ahead: boolean) => void;
+  dates?: ChartDays | null;
+  onDatesChange?: (dates: ChartDays | null) => void;
 }) {
   const currency = account.currency;
   const closed = !!account.closed_at;
@@ -191,12 +194,11 @@ export function BalanceCard({
     const lowest = chart.tiles.lowest;
     const index = (marker(chart, "lowest") ?? marker(chart, "most_owed"))?.index ?? 0;
     const joinIndex = marker(chart, "today")?.index ?? -1;
-    // Every scheduled day (#1442): the chart marks it in the row under the
-    // axis, snaps to it and jumps to it with [ and ].
+    // Every scheduled day (#1442): the chart marks it with a tick under the
+    // plot, snaps to it and jumps to it with [ and ].
     const scheduledDays = chart.markers.flatMap((m) => (m.kind === "scheduled" && m.index != null ? [m.index] : []));
-    const band: (TrendBand | null)[] | null = points.some((p) => p.band) ? points.map((p) => p.band ?? null) : null;
     const spanDays = dayNumber(points[points.length - 1].date) - dayNumber(points[0].date);
-    return { points, joinIndex, ahead: joinIndex >= 0, index, lowest, end: chart.tiles.at_end, scheduledDays, band, spanDays };
+    return { points, joinIndex, ahead: joinIndex >= 0, index, lowest, end: chart.tiles.at_end, scheduledDays, spanDays };
   }, [chart]);
 
   // A brokerage account (#1344): the dashed "Starting value plus money
@@ -226,7 +228,6 @@ export function BalanceCard({
   const changeGood = change != null && (owed ? moneySign(change) < 0 : moneySign(change) > 0);
   const changeFlat = change == null || moneySign(change) === 0;
 
-  const today = chart?.today ?? null;
   const forecastDays = shown?.forecast;
   const threshold = limit ?? minimum;
   const references: TrendReference[] = threshold != null ? [{
@@ -288,7 +289,7 @@ export function BalanceCard({
       ` ${lowLabel} ${money(lowest.value)} on ${lowDetail}.` +
       (view.end ? ` In ${forecastDays} days, ${money(view.end.value)} on ${formatDate(view.end.date)}.` : "") +
       " Use the arrow keys to read each day." +
-      (onPickDate ? " Select a day to see it in the register." : "") +
+      (onDatesChange ? " Select a day to see it in the register. Hold Shift with the arrow keys to select several." : "") +
       (view.scheduledDays.length > 0 ? " Press [ and ] to jump between scheduled days, Enter to keep a day's card open." : "")
     : "";
   const percentText = changePct == null ? "" : `${moneySign(changePct) > 0 ? "+" : ""}${trimZeros(changePct)}% · `;
@@ -321,12 +322,11 @@ export function BalanceCard({
     </div>
   );
 
-  // Selecting a day opens the register there: the day card says so (#1490).
-  const pickHint = onPickDate ? <span className="mt-1 text-xs text-muted-foreground">{PICK_HINT}</span> : null;
+  // Choosing a day opens the register there: the day card says so (#1490).
+  const pickHint = onDatesChange ? <span className="mt-1 text-xs text-muted-foreground">{PICK_HINT}</span> : null;
   const foot = chart?.footnote ?? null;
+  const ending = chart?.schedules_ending ?? [];
   const scheduled = foot?.scheduled_count ?? 0;
-  const banded = !!foot?.banded;
-  const aheadPoints = view ? view.points.filter((p) => p.ahead) : [];
 
   const chartName = forecastOn ? "Balance and forecast" : "Balance history";
   const pick = usePickable<HTMLDivElement>(
@@ -338,7 +338,6 @@ export function BalanceCard({
       series: [
         owed ? "amount owed" : "balance",
         ...(forecastOn ? ["forecast"] : []),
-        ...(banded ? ["estimated range"] : []),
         ...references.map(({ label }) => label),
       ],
     },
@@ -400,13 +399,13 @@ export function BalanceCard({
         marks={view ? [{ index: view.index, label: lowLabel, direct: true, above: owed, warning }] : undefined}
         references={references}
         scheduled={view?.ahead ? view.scheduledDays : undefined}
-        band={view?.band}
         dashFrom={view?.ahead ? view.joinIndex : undefined}
         nowIndex={view?.ahead ? view.joinIndex : undefined}
         todayLine={!!view?.ahead}
         height={210}
         spanDays={view?.spanDays}
-        onPick={onPickDate ? (date) => onPickDate(date, today != null && date > today) : undefined}
+        chosen={dates}
+        onChoose={onDatesChange}
         summary={tiles || undefined}
         header={(hovered) => {
           const point = hovered as BalancePoint | null;
@@ -432,8 +431,6 @@ export function BalanceCard({
           }
           const events = p.ahead ? (p.events ?? []) : [];
           if (events.length === 0) return null;
-          const ranged =
-            p.band != null && (compareMoney(p.band.low, p.balance) !== 0 || compareMoney(p.band.high, p.balance) !== 0);
           const listed = events.slice(0, DAY_CARD_EVENTS).map(
             (e) =>
               `${eventName(e)}${eventDetail(e) ? `, ${eventDetail(e)}` : ""} ${eventAmount(e)}${e.overdue ? ", overdue" : ""}`,
@@ -441,7 +438,6 @@ export function BalanceCard({
           const more = events.length > DAY_CARD_EVENTS ? `, and ${events.length - DAY_CARD_EVENTS} more` : "";
           return (
             `${owed ? "Owed after" : "Balance after"} ${money(p.balance)}.` +
-            (ranged && p.band ? ` Could be ${money(p.band.low)} to ${money(p.band.high)}.` : "") +
             ` ${plural(events.length, "scheduled transaction")}: ${listed.join("; ")}${more}.`
           );
         }}
@@ -465,7 +461,7 @@ export function BalanceCard({
                     </tr>
                   ))}
                 </tbody>
-                {onPickDate && (
+                {onDatesChange && (
                   <tfoot>
                     <tr>
                       <td colSpan={2} className="pt-1 text-muted-foreground">{PICK_HINT}</td>
@@ -477,8 +473,6 @@ export function BalanceCard({
           }
           const events = p.ahead ? (p.events ?? []) : [];
           if (events.length === 0) return null;
-          const ranged =
-            p.band != null && (compareMoney(p.band.low, p.balance) !== 0 || compareMoney(p.band.high, p.balance) !== 0);
           return (
             <>
               <div className="flex items-baseline justify-between gap-2">
@@ -489,14 +483,6 @@ export function BalanceCard({
                 <span className="text-muted-foreground">{owed ? "Owed after" : "Balance after"}</span>
                 <span className="font-semibold">{money(p.balance)}</span>
               </div>
-              {ranged && p.band && (
-                <div className="flex justify-between gap-2 text-xs text-muted-foreground">
-                  <span>Could be</span>
-                  <span>
-                    {money(p.band.low)} to {money(p.band.high)}
-                  </span>
-                </div>
-              )}
               <div className="mb-1 mt-1.5 border-t border-border" />
               {events.slice(0, DAY_CARD_EVENTS).map((e, i) => (
                 <div key={i} className="flex justify-between gap-3">
@@ -505,8 +491,8 @@ export function BalanceCard({
                     {eventDetail(e) && (
                       <span className="block truncate text-xs text-muted-foreground">{eventDetail(e)}</span>
                     )}
-                    {e.certainty?.amount_estimated && e.basis && (
-                      <span className="block truncate text-xs text-muted-foreground">{amountBasisLabel(e.basis)}</span>
+                    {e.certainty?.amount_estimated && e.certainty.amount_source && (
+                      <span className="block text-xs text-muted-foreground">{e.certainty.amount_source}</span>
                     )}
                     {e.overdue && <span className="block text-xs text-destructive">overdue</span>}
                   </span>
@@ -540,18 +526,6 @@ export function BalanceCard({
                 <li key={a.kind}>{alertText(a, currency, limit)}</li>
               ))}
             </ul>
-          )}
-          {/* A cash account's worst case, when its estimates could take it
-              under its minimum (or zero) though the expected line stays
-              above: a warning line of its own (#1490). */}
-          {foot.could_dip && (
-            <p className="mt-2 text-sm font-medium text-warning" data-testid="balance-could-dip">
-              <Hint text="If estimated amounts come in at the edge of their range." focusable>
-                <span className="rounded-sm">
-                  Could dip to {money(foot.could_dip.value)} on {formatDate(foot.could_dip.date)}
-                </span>
-              </Hint>
-            </p>
           )}
           {/* The legend (#1490, decision 416): only what the chart draws,
               each key explaining itself on hover and focus. */}
@@ -587,44 +561,16 @@ export function BalanceCard({
                 Forecast · {scheduled} scheduled
               </LegendItem>
             )}
-            {banded && (
-              <LegendItem color="var(--chart-band)" band hint="Bills with estimated amounts could land anywhere in the band.">
-                Estimate range
-              </LegendItem>
-            )}
           </div>
-          <details className="mt-1 text-sm">
-            <summary className="cursor-pointer text-xs font-medium text-primary">Upcoming and estimate details</summary>
-            <div className="max-h-80 space-y-2 overflow-auto">
-              {aheadPoints.flatMap((day) =>
-                (day.events ?? []).map((event, index) => (
-                  <div key={`${day.date}-${index}`}>
-                    <span>
-                      {formatDate(day.date)} · {event.label} ·{" "}
-                      {event.certainty?.amount_estimated ? (
-                        <EstimatedAmount value={event.amount} currency={currency} />
-                      ) : (
-                        money(event.amount)
-                      )}
-                    </span>
-                    <span className="text-xs text-muted-foreground">
-                      {" "}
-                      · Amount calculation: {event.basis ? amountBasisLabel(event.basis) : "not recorded"}
-                    </span>
-                    <OccurrenceCertainty value={event.certainty} />
-                    {event.certainty?.slot && (
-                      <OccurrenceEvidence
-                        slot={event.certainty.slot}
-                        onSaved={() => {
-                          void read.refetch();
-                        }}
-                      />
-                    )}
-                  </div>
-                )),
-              )}
-            </div>
-          </details>
+          {/* The schedules with no occurrence after this period (#1903): what
+              explains a line that stops moving. */}
+          {ending.length > 0 && (
+            <p className="mt-1 text-xs text-muted-foreground" data-testid="balance-ending">
+              Ends in this period:{" "}
+              {ending.slice(0, ENDING_SHOWN).map((e) => `${e.name}, ${formatDate(e.last_date)}`).join(" · ")}
+              {ending.length > ENDING_SHOWN && ` and ${ending.length - ENDING_SHOWN} more`}
+            </p>
+          )}
         </>
       )}
     </Card>

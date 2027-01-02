@@ -252,7 +252,7 @@ export function ColumnsControl({ choice, onChoose, sets }: {
   );
 }
 
-/** A line's tags. Where a price comes from is not shown (#689); only a
+/** A line's badges. Where a price comes from is not shown (#689); only a
  * price entered by hand is. */
 function Flags({ line }: {
   line: {

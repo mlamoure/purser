@@ -1,16 +1,21 @@
 """The shared queue, request threads and claim lifecycle."""
 
 import json
+from bisect import bisect_left
+from collections import defaultdict
+from collections.abc import Iterator, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 from uuid import UUID, uuid4
 
 from cryptography.fernet import InvalidToken
+from markdown_it import MarkdownIt
+from markdown_it.token import Token
 from pydantic import JsonValue
 from sqlalchemy import Select, and_, case, func, or_, select, true, tuple_
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased, load_only
 
-from purser import audit, crypto, events, privacy
+from purser import audit, crypto, events, privacy, transaction_identity
 from purser.agent_ui import kinds, prompts, settings
 from purser.agent_ui.errors import RequestError
 from purser.agent_ui.notify import notify
@@ -19,6 +24,7 @@ from purser.agent_ui.schemas import (
     AgentActivityOut,
     AnswerIn,
     AnswerOut,
+    Change,
     CompactItem,
     CreateIn,
     HoldingPin,
@@ -26,7 +32,9 @@ from purser.agent_ui.schemas import (
     Ref,
     ReleaseIn,
     ReplyIn,
+    ReportedChange,
     RequestOut,
+    RequestPreview,
     RequestStatus,
     ResolvedRef,
     StatusOut,
@@ -40,6 +48,7 @@ from purser.models import AgentRequest, AgentRequestClaim, AgentRequestEntry, Ap
 LEASE = timedelta(minutes=15)
 _PERSON = ("question", "reply")
 _REQUEST = "agent_request"
+_ANSWER_MARKDOWN = MarkdownIt("commonmark", {"html": False})
 
 
 def _instant(session: Session) -> datetime:
@@ -62,8 +71,8 @@ def _item(
     row: AgentRequest,
     latest_kind: str,
     preview: str | None,
-) -> CompactItem:
-    return CompactItem.model_validate(
+) -> RequestPreview:
+    return RequestPreview.model_validate(
         {
             "id": row.id,
             "mode": row.mode,
@@ -105,7 +114,33 @@ def _text(
     return value
 
 
+def _markdown_text(tokens: Sequence[Token]) -> Iterator[str]:
+    for token in tokens:
+        if token.children:
+            yield from _markdown_text(token.children)
+        elif token.type in {"text", "code_inline"}:
+            yield token.content
+        elif token.type in {"code_block", "fence"}:
+            yield token.content
+            yield " "
+        elif token.type in {"softbreak", "hardbreak", "paragraph_close", "heading_close", "hr"}:
+            yield " "
+
+
 _AMOUNT_FILTER_KEYS = {"amount", "min_amount", "max_amount"}
+_ANCHOR_LABEL_TEXT = (
+    "name",
+    "description",
+    "memo",
+    "payee",
+    "account",
+    "account_name",
+    "category",
+    "budget",
+    "scope",
+    "shown",
+    "breakdown",
+)
 
 
 def _without_filter_amounts(value: JsonValue) -> JsonValue:
@@ -167,8 +202,20 @@ def _safe_anchors(anchors: list[dict[str, Any]], withheld: set[str]) -> list[dic
     for original in anchors:
         facts = original["_facts"].copy()
         anchor = {key: value for key, value in original.items() if key not in ("label", "_facts")}
-        if privacy.AMOUNT in withheld and facts.pop("amount", None) is not None:
-            privacy.note(left_out={privacy.AMOUNT})
+        if privacy.AMOUNT in withheld:
+            amount = facts.pop("amount", None)
+            known = privacy.KnownAmounts([amount]) if amount is not None else None
+            if amount is not None:
+                privacy.note(left_out={privacy.AMOUNT})
+            # Scrub the narrative parts before composing the label, so
+            # permitted aggregate figures in the label stay exact.
+            for field in _ANCHOR_LABEL_TEXT:
+                # These names are built from a share quantity and a ticker.
+                if field == "name" and anchor["kind"] in ("sale", "sell_estimate"):
+                    continue
+                text = facts.get(field)
+                if isinstance(text, str):
+                    facts[field] = kinds.scrub_label_amounts(text, known)
         # A lot's figures are its own amounts, withheld as the lots read
         # withholds them; every other investment figure is an aggregate, and
         # the shares in no lot (a lot anchor with no lot_id) are valued
@@ -214,6 +261,8 @@ def _safe_anchors(anchors: list[dict[str, Any]], withheld: set[str]) -> list[dic
                 facts["name"] = "Transaction"
             if facts.pop("memo", None) is not None:
                 privacy.note(left_out={privacy.DESCRIPTION})
+        if anchor["kind"] == "schedule_item":
+            facts["name"] = kinds.schedule_label(facts["name"], withheld)
         result.append(
             {
                 **_safe_filters(anchor, withheld),
@@ -249,7 +298,9 @@ def _compact_query() -> Select[AgentRequest, str, bytes]:
         .limit(1)
         .lateral()
     )
-    return select(AgentRequest, latest.c.kind, latest.c.body_enc).join(latest, true())
+    return select(AgentRequest, latest.c.kind, latest.c.body_enc).join_from(
+        AgentRequest, latest, true()
+    )
 
 
 def list_items(
@@ -260,15 +311,16 @@ def list_items(
     before: datetime | None = None,
     agent: bool = False,
     withheld: set[str] | None = None,
-    panel: bool = False,
+    reader: ApiToken | None = None,
     for_pins: bool = False,
     before_id: UUID | None = None,
     before_open: bool | None = None,
-) -> list[CompactItem]:
+) -> list[RequestPreview]:
     status = status if status is not None else "queued" if agent else None
     query = _compact_query()
     if status is not None:
         query = query.where(AgentRequest.status == status)
+    panel = reader is not None and reader.kind == "session"
     pins = for_pins and panel
     is_open = AgentRequest.status.in_(("queued", "claimed"))
     if pins:
@@ -297,9 +349,57 @@ def list_items(
         if not pins:
             query = query.order_by(case((is_open, 0), else_=1))
         query = query.order_by(AgentRequest.created_at.desc(), AgentRequest.id.desc())
-    items: list[CompactItem] = []
-    for row, entry_kind, body in session.execute(query.limit(limit)):
-        item = _item(row, entry_kind, _visible_body(session, row, body, withheld or set()))
+    items: list[RequestPreview] = []
+    latest = aliased(
+        AgentRequestEntry,
+        select(AgentRequestEntry)
+        .where(
+            AgentRequestEntry.request_id == AgentRequest.id,
+            AgentRequestEntry.kind.in_((*_PERSON, "answer")),
+        )
+        .order_by(AgentRequestEntry.seq.desc())
+        .limit(1)
+        .lateral(),
+    )
+    listed = (
+        query.join_from(AgentRequest, latest, true())
+        .add_columns(latest)
+        .options(
+            load_only(
+                latest.kind, latest.body_enc, latest.at, latest.author_user, latest.author_token
+            )
+        )
+        if reader is not None
+        else query
+    )
+    withheld = withheld or set()
+    for row, entry_kind, body, *messages in session.execute(listed.limit(limit)):
+        anchors = (
+            _context(session, row)[0] if reader is not None or privacy.AMOUNT in withheld else []
+        )
+        known = _known_amounts(anchors, withheld)
+        item = _item(row, entry_kind, _text(plaintext(session, body), withheld, known))
+        if reader is not None:
+            latest_message = cast(AgentRequestEntry, messages[0])
+            latest_text = plaintext(session, latest_message.body_enc)
+            if (
+                latest_text is not None
+                and latest_message.kind == "answer"
+                and privacy.DESCRIPTION not in withheld
+            ):
+                # Remove markup before scrubbing amounts that span formatting boundaries.
+                latest_text = " ".join(
+                    "".join(_markdown_text(_ANSWER_MARKDOWN.parse(latest_text))).split()
+                )
+            item = _conversation_item(
+                item,
+                row,
+                latest_message,
+                reader,
+                anchors,
+                withheld,
+                _text(latest_text, withheld, known),
+            )
         if panel:
             transaction_ids = dict.fromkeys(
                 anchor["transaction_id"]
@@ -317,6 +417,32 @@ def list_items(
     return items
 
 
+def _conversation_item(
+    item: RequestPreview,
+    row: AgentRequest,
+    latest: AgentRequestEntry,
+    reader: ApiToken,
+    anchors: list[dict[str, Any]],
+    withheld: set[str],
+    text: str | None,
+) -> CompactItem:
+    subject = _safe_anchors(anchors[:1], withheld)
+    person = latest.kind in _PERSON
+    return CompactItem(
+        **item.model_dump(),
+        subject=subject[0]["label"] if subject else None,
+        subject_more=max(0, len(row.anchors) - 1),
+        last_text=text[:120] if text is not None else None,
+        last_from="person" if person else "agent",
+        last_own=(
+            (person and latest.author_user == reader.user_id)
+            if reader.kind == "session"
+            else latest.author_token == reader.id
+        ),
+        last_at=latest.at,
+    )
+
+
 def _holding_pins(session: Session, row: AgentRequest) -> list[HoldingPin]:
     """The holdings a thread is about (#1341 2c): the symbol lives in the
     encrypted anchor context, so only a thread with a holding anchor is
@@ -331,7 +457,7 @@ def _holding_pins(session: Session, row: AgentRequest) -> list[HoldingPin]:
     return [HoldingPin(account_id=account, symbol=symbol) for account, symbol in held]
 
 
-def compact_item(session: Session, request_id: UUID) -> CompactItem | None:
+def compact_item(session: Session, request_id: UUID) -> RequestPreview | None:
     found = session.execute(_compact_query().where(AgentRequest.id == request_id)).one_or_none()
     if found is None:
         return None
@@ -396,6 +522,21 @@ def _thread(session: Session, request_id: UUID) -> list[tuple[AgentRequestEntry,
     ]
 
 
+def _claims(session: Session, request_id: UUID) -> list[AgentRequestClaim]:
+    return list(
+        session.scalars(
+            select(AgentRequestClaim)
+            .where(AgentRequestClaim.request_id == request_id)
+            .order_by(AgentRequestClaim.claimed_at)
+        )
+    )
+
+
+def _reported_changes(session: Session, entry: AgentRequestEntry) -> list[Change]:
+    raw = plaintext(session, entry.changes_enc)
+    return [Change.model_validate(item) for item in json.loads(raw)] if raw is not None else []
+
+
 def _reference(
     session: Session,
     ref: Ref,
@@ -411,7 +552,61 @@ def _reference(
     if resolved is None:
         return None
     canonical, label = resolved
+    if withheld and privacy.AMOUNT in withheld and canonical.kind != "transaction":
+        label = kinds.scrub_label_amounts(label)
     return ResolvedRef(kind=canonical.kind, id=canonical.id, label=label)
+
+
+def _qualify_labels(
+    session: Session,
+    items: Sequence[ResolvedRef | ReportedChange],
+    *,
+    withheld: set[str],
+    account_names: dict[tuple[str, UUID], str | None] | None = None,
+) -> None:
+    account_names = account_names if account_names is not None else {}
+    by_label: dict[str, set[tuple[str, UUID]]] = defaultdict(set)
+    for item in items:
+        if item.label is not None:
+            by_label[item.label].add((item.kind, item.id))
+    for item in items:
+        if item.label is not None and len(by_label[item.label]) > 1 and item.kind != "payee":
+            key = (item.kind, item.id)
+            if key not in account_names:
+                name = kinds.ref_account_name(session, Ref(kind=item.kind, id=item.id))
+                if name and privacy.AMOUNT in withheld:
+                    name = kinds.scrub_label_amounts(name)
+                account_names[key] = name
+            if name := account_names[key]:
+                item.label = f"{item.label} · {name}"
+
+
+def _unreported_refs(
+    session: Session,
+    entry: AgentRequestEntry,
+    refs: list[ResolvedRef],
+    transaction_ids: dict[UUID, UUID | None],
+) -> list[ResolvedRef]:
+    kinds_in_refs = {ref.kind for ref in refs}
+    reported = {
+        (change.kind, change.id)
+        for change in _reported_changes(session, entry)
+        if change.kind in kinds_in_refs
+    }
+    # Only transaction IDs can redirect to another public ID. Resolve
+    # those in one batch without fetching rows or building their labels.
+    reported_tx_ids = {id_ for kind, id_ in reported if kind == "transaction"}
+    unknown = reported_tx_ids - transaction_ids.keys()
+    if unknown:
+        exact = transaction_identity.resolve_many(session, unknown)
+        public = transaction_identity.references(session, set(exact.values()))
+        transaction_ids.update(
+            {id_: public.get(exact[id_]) if id_ in exact else None for id_ in unknown}
+        )
+    canonical_reported = {
+        (kind, transaction_ids[id_] if kind == "transaction" else id_) for kind, id_ in reported
+    }
+    return [ref for ref in refs if (ref.kind, ref.id) not in canonical_reported]
 
 
 def _render(
@@ -444,21 +639,57 @@ def _render(
     )
 
 
-def _out(session: Session, row: AgentRequest, withheld: set[str] | None = None) -> RequestOut:
+def _out(
+    session: Session,
+    row: AgentRequest,
+    withheld: set[str] | None = None,
+    *,
+    reader: ApiToken | None = None,
+) -> RequestOut:
     withheld = withheld or set()
     thread = _thread(session, row.id)
-    latest = next(entry for entry, _ in reversed(thread) if entry.kind in _PERSON)
+    messages = [entry for entry, _ in thread if entry.kind in _PERSON]
+    latest = messages[-1]
+    messages.sort(key=lambda entry: entry.at)
     active = _claim(session, row.id) if row.status == "claimed" else None
     anchors, view = _context(session, row)
     known = _known_amounts(anchors, withheld)
+    answered_claims = (
+        {
+            (claim.ended_at, claim.token_id): claim.claimed_at
+            for claim in _claims(session, row.id)
+            if claim.ended_by == "answer"
+        }
+        if any(entry.kind == "answer" for entry, _ in thread)
+        else {}
+    )
+    reader_user_id = reader.user_id if reader is not None and reader.kind == "session" else None
     entries = []
+    references: dict[tuple[str, UUID], ResolvedRef | None] = {}
+    transaction_ids: dict[UUID, UUID | None] = {}
+    account_names: dict[tuple[str, UUID], str | None] = {}
     for entry, author in thread:
-        refs = [
-            resolved
-            for ref in entry.refs or []
-            if (resolved := _reference(session, Ref.model_validate(ref), withheld=withheld))
-            is not None
-        ]
+        refs = []
+        for stored in entry.refs or []:
+            ref = Ref.model_validate(stored)
+            key = (ref.kind, ref.id)
+            if key not in references:
+                references[key] = _reference(session, ref, withheld=withheld)
+                if ref.kind == "transaction":
+                    resolved = references[key]
+                    transaction_ids[ref.id] = resolved.id if resolved is not None else None
+            if resolved := references[key]:
+                refs.append(resolved)
+        if reader_user_id is not None and entry.kind == "answer" and refs:
+            refs = [
+                ref.model_copy() for ref in _unreported_refs(session, entry, refs, transaction_ids)
+            ]
+            _qualify_labels(session, refs, withheld=withheld or set(), account_names=account_names)
+        claimed_at = (
+            answered_claims.get((entry.at, entry.author_token))
+            if entry.author_token is not None and entry.kind == "answer"
+            else None
+        )
         entries.append(
             {
                 "id": entry.id,
@@ -473,6 +704,13 @@ def _out(session: Session, row: AgentRequest, withheld: set[str] | None = None) 
                 ),
                 "mode": entry.mode,
                 "outcome": entry.outcome,
+                "own": (reader_user_id is not None and entry.author_user == reader_user_id)
+                if entry.kind in _PERSON
+                else None,
+                "worked_seconds": int((entry.at - claimed_at).total_seconds())
+                if claimed_at is not None
+                else None,
+                "in_reply_to": _message_before(messages, claimed_at),
             }
         )
     asker = session.scalar(select(User.display_name).where(User.id == row.created_by))
@@ -493,6 +731,7 @@ def _out(session: Session, row: AgentRequest, withheld: set[str] | None = None) 
             "prompt": prompt,
             "prompt_version": row.prompt_version,
             "claim_id": active.id if active is not None else None,
+            "working_on": _message_before(messages, active.claimed_at) if active else None,
             "claimed_by": row.claimed_by,
             "claimed_at": row.claimed_at,
             "lease_until": row.lease_until,
@@ -504,10 +743,21 @@ def _out(session: Session, row: AgentRequest, withheld: set[str] | None = None) 
     )
 
 
+def _message_before(messages: list[AgentRequestEntry], at: datetime | None) -> UUID | None:
+    if at is None:
+        return None
+    index = bisect_left(messages, at, key=lambda entry: entry.at)
+    return messages[index - 1].id if index else None
+
+
 def get_request(
-    session: Session, request_id: UUID, *, withheld: set[str] | None = None
+    session: Session,
+    request_id: UUID,
+    *,
+    withheld: set[str] | None = None,
+    reader: ApiToken | None = None,
 ) -> RequestOut:
-    return _out(session, _row(session, request_id), withheld)
+    return _out(session, _row(session, request_id), withheld, reader=reader)
 
 
 def _append(
@@ -602,7 +852,7 @@ def _new(
         _audit(session, row, "resend", token, resent_from=str(resent_from))
     _queued_event(session, row, follow_up=False)
     _notify(session, row, "created" if resent_from is None else "resent")
-    return _out(session, row)
+    return _out(session, row, reader=token)
 
 
 def create(session: Session, token: ApiToken, body: CreateIn) -> RequestOut:
@@ -793,7 +1043,7 @@ def reply(session: Session, request_id: UUID, token: ApiToken, body: ReplyIn) ->
         row.prompt_enc = crypto.encrypt(prompt)
     _audit(session, row, "reply", token)
     _notify(session, row, "reply")
-    return _out(session, row)
+    return _out(session, row, reader=token)
 
 
 def seen(session: Session, request_id: UUID, token: ApiToken, answer_id: UUID) -> RequestOut:
@@ -810,7 +1060,7 @@ def seen(session: Session, request_id: UUID, token: ApiToken, answer_id: UUID) -
             row.seen_by = token.user_id
             _audit(session, row, "seen", token)
             _notify(session, row, "seen")
-    return _out(session, row)
+    return _out(session, row, reader=token)
 
 
 def resend(session: Session, request_id: UUID, token: ApiToken) -> RequestOut:

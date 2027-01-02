@@ -57,8 +57,6 @@
   /* Native controls (selects and their menus, date pickers, scrollbars)
    * follow the scheme too. */
   color-scheme: light dark;
-  /* The forecast's estimate range band (#247), read by the chart's SVG. */
-  --chart-band: oklch(0.6 0.13 250 / 0.16);
   /* The Investments charts' benchmark lines (#1344): blue, then orange. */
   --chart-benchmark-1: oklch(0.5 0.13 255);
   --chart-benchmark-2: oklch(0.62 0.15 55);
@@ -73,6 +71,16 @@
   --asset-crypto: oklch(0.58 0.16 330);
   --asset-other: oklch(0.5 0.06 210);
   --asset-unclassified: oklch(0.9 0.008 250);
+  /* A tag's eight colors (#1728), by the names the server sends: the asset
+   * classes' hues, so each follows the scheme without values of its own. */
+  --tag-grey: var(--asset-cash);
+  --tag-blue: var(--asset-international-stocks);
+  --tag-teal: var(--asset-other);
+  --tag-green: var(--asset-us-stocks);
+  --tag-olive: var(--asset-commodities);
+  --tag-amber: var(--asset-bonds);
+  --tag-rust: var(--asset-real-estate);
+  --tag-pink: var(--asset-crypto);
   /* Payoff shades retain each measure's theme hue. Recorded is the darkest. */
   --payoff-history-lightness: 0.40;
   --payoff-scheduled-lightness: 0.46;
@@ -114,7 +122,6 @@
   --color-agent-glyph: oklch(0.86 0.16 150);
   --color-qr-module: oklch(0 0 0); /* unchanged: a QR code stays dark on light */
   --color-qr-paper: oklch(1 0 0);
-  --chart-band: oklch(0.7 0.12 250 / 0.3);
   --chart-benchmark-1: oklch(0.74 0.12 250);
   --chart-benchmark-2: oklch(0.8 0.13 65);
   --asset-us-stocks: oklch(0.7 0.14 165);
@@ -161,7 +168,6 @@
     --color-agent-glyph: oklch(0.86 0.16 150);
     --color-qr-module: oklch(0 0 0); /* unchanged: a QR code stays dark on light */
     --color-qr-paper: oklch(1 0 0);
-    --chart-band: oklch(0.7 0.12 250 / 0.3);
     --chart-benchmark-1: oklch(0.74 0.12 250);
     --chart-benchmark-2: oklch(0.8 0.13 65);
     --asset-us-stocks: oklch(0.7 0.14 165);
@@ -201,7 +207,7 @@ body {
 
 /* The balance chart's entrance (#594, #1152): one clip widens from the left
  * edge across the plot and uncovers every part of the series at one pace (the
- * line, its fill, the dashed part, the band, the shortfall shade, the Today
+ * line, its fill, the dashed part, the shortfall shade, the Today
  * divider, a mark's words), so the line runs through Today without a gap. The
  * dots and rings pop when the reveal ends, and today's dot then pulses softly
  * twice. Motion is decoration only: with reduced motion everything is simply

@@ -1,6 +1,6 @@
 ---
 title: Categories
-description: Why categories are hierarchical virtual accounts rather than tags, how the curated default set works, and how imports arrive already categorized.
+description: Why categories are hierarchical virtual accounts rather than labels, what tags add on top of them, how the curated default set works, and how imports arrive already categorized.
 ---
 
 In Purser a category is not a label you stick on a transaction. It is an
@@ -45,10 +45,21 @@ A path is labels joined by single dots, each label made of letters, digits,
 `expenses.eating out` is rejected with a 422 whose message names the
 offending segment, so a typo never reaches the database.
 
-## Why this beats tags
+## Categories and tags
 
-A tag is metadata bolted onto a row; nothing balances, and a subtotal means
-scanning and summing. Making the category an account means the
+Purser has both, and they do different work.
+
+- **A category is the accounting.** Every posted transaction has one, or one on
+  each line of a split, and your totals and budgets come from it.
+- **A tag is a label on top.** A transaction can have several, or none. Use one
+  for what crosses categories: a trip that is part hotels, part restaurants and
+  part fuel, or what your employer pays back. A tag never changes a balance, a
+  category's total or a budget. See
+  [Tag your transactions](../../how-to/search-transactions/#tag-your-transactions).
+  The Spending page also
+  [adds up each tag](../../how-to/review-spending/#compare-your-tags).
+
+Making the category an account means the
 [flat write](../../explanation/ledger/) `{ "category": "expenses.dining" }` expands to
 a balanced posting pair, subtree totals fall out of the ledger itself, and a
 transfer is just a transaction whose "category" happens to be another **real**

@@ -15,13 +15,14 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from purser import assets, db, due_entries, matching
+from purser import assets, db, due_entries, hand_entries, matching, webhooks
 from purser.core.ledger import Origin
-from purser.models import Match
+from purser.models import Match, Transaction
 from tests.conftest import PinnedClock, today
 from tests.test_feed import FeedHarness, _map_typed, account_of, multi_payload_of
 from tests.test_feed import feed_env as feed_env
 from tests.test_feed import harness as harness
+from tests.test_hand_entered import _late_ids
 from tests.test_loan_ledger import (
     CHECKING,
     LOAN,
@@ -46,7 +47,12 @@ def _category(harness: FeedHarness) -> None:
 
 
 def _enter(
-    harness: FeedHarness, account: str = LOAN, amount: str = "100.00", on: date | None = None
+    harness: FeedHarness,
+    account: str = LOAN,
+    amount: str = "100.00",
+    on: date | None = None,
+    *,
+    status: str = "expected",
 ) -> dict[str, Any]:
     """A one-sided manual transaction, as the register's form records it."""
     resp = harness.client.post(
@@ -56,7 +62,7 @@ def _enter(
             "category": PAYMENT,
             "amount": amount,
             "date": (on or today()).isoformat(),
-            "status": "expected",
+            "status": status,
         },
     )
     assert resp.status_code == 201, resp.text
@@ -104,7 +110,10 @@ def test_a_payment_entered_before_the_lender_reports_it_counts_once(harness: Fee
 
 
 @pytest.mark.parametrize("kind", ["loan", "property"])
-def test_a_manual_transaction_there_waits_for_nothing(harness: FeedHarness, kind: str) -> None:
+@pytest.mark.parametrize("status", ["expected", "posted"])
+def test_a_manual_transaction_there_waits_for_nothing(
+    harness: FeedHarness, kind: str, status: str
+) -> None:
     """No waiting ring, no row in Not cleared, and none late."""
     client = harness.client
     path = LOAN if kind == "loan" else HOUSE
@@ -113,7 +122,8 @@ def test_a_manual_transaction_there_waits_for_nothing(harness: FeedHarness, kind
     _map_typed(harness, connection, "LOAN-1", path, kind)
     harness.sync(connection)
     _category(harness)
-    entered = _enter(harness, path, on=today() - timedelta(days=60))
+    entered = _enter(harness, path, on=today() - timedelta(days=60), status=status)
+    assert entered["status"] == "pending"
     harness.use_payload(_loan_payload("1100.00"))
     harness.sync(connection)
     assert _balance(client, path) == Decimal("1100.00")
@@ -396,6 +406,29 @@ def test_a_payment_there_is_never_posted_by_hand(harness: FeedHarness, kind: str
     assert harness.client.get(f"/transactions/{entry}").json()["status"] == before
 
 
+@pytest.mark.parametrize("days_ago", [0, 2])
+def test_a_bill_marked_paid_is_not_late_on_the_next_day(
+    harness: FeedHarness, pinned_clock: PinnedClock, days_ago: int
+) -> None:
+    client = harness.client
+    connection = _loan(harness)
+    bill = _bill(harness, days_ago=days_ago)
+    before = {bill} if days_ago else set()
+    assert _late_ids(client) == (before, len(before), before)
+    assert client.post(f"/expected/{bill}/settle").status_code == 200
+    _reports(harness, connection, "-900.00")
+    pinned_clock.advance(timedelta(days=1))
+    assert _balance(client, LOAN) == Decimal("-900.00")
+    assert _late_ids(client) == (set(), 0, set())
+    assert client.get(f"/expected/{bill}").json()["late"] is False
+    with db.get_sessionmaker().begin() as session:
+        late = select(Transaction.id).where(
+            Transaction.id == uuid.UUID(bill), hand_entries.late_clause(today())
+        )
+        assert session.scalar(late) is None
+        assert webhooks.emit_late_bills(session) == 0
+
+
 @pytest.mark.parametrize("amount", [None, "98.50"])
 def test_mark_paid_there_enters_the_bill_as_pending(
     harness: FeedHarness, amount: str | None
@@ -440,7 +473,7 @@ def test_a_transfer_from_a_bank_that_sends_its_rows_is_still_found(harness: Feed
     assert "has a bank feed" in paid.json()["detail"]
 
 
-@pytest.mark.parametrize("kind", ["pending", "bill_same_payee", "bill_other_payee"])
+@pytest.mark.parametrize("kind", ["posted", "pending", "bill_same_payee", "bill_other_payee"])
 def test_the_lender_s_own_row_after_it_counts_once(harness: FeedHarness, kind: str) -> None:
     """The row carries the payment's category by a rule, so a pair left side
     by side would be spending twice while the balance read right. A bill
@@ -461,7 +494,10 @@ def test_the_lender_s_own_row_after_it_counts_once(harness: FeedHarness, kind: s
     )
     assert rule.status_code == 201, rule.text
     client.post(f"/rules/{rule.json()['id']}/state", json={"state": "active"})
-    if kind == "pending":
+    if kind == "posted":
+        created = _enter(harness, status="posted")
+        assert _balance(client, LOAN) == Decimal("-900.00")
+    elif kind == "pending":
         entry = _enters(harness, kind)
         assert client.post(f"/transactions/{entry}/post").status_code == 422
     else:
@@ -476,6 +512,13 @@ def test_the_lender_s_own_row_after_it_counts_once(harness: FeedHarness, kind: s
         harness.sync(connection)
     assert _balance(client, LOAN) == Decimal("-900.00")
     assert _payments(harness) == ([Decimal("100.00")], Decimal("-100.00"))
+    if kind == "posted":
+        assert created["status"] == "pending"
+        # Only the opening balance and the lender's payment, no offsetting adjustment.
+        assert sorted((r["status"], Decimal(r["amount"])) for r in _rows(client, LOAN)) == [
+            ("posted", Decimal("-1000.00")),
+            ("posted", Decimal("100.00")),
+        ]
 
 
 def test_a_late_bill_there_finds_a_lender_row_of_another_amount(harness: FeedHarness) -> None:

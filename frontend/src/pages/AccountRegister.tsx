@@ -1,9 +1,9 @@
 import { useAgentPageFilters } from "../agent-ui/AgentProvider";
-import { useEffect, useState, type MouseEvent } from "react";
+import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { Plus, Search } from "lucide-react";
-import { readRanges, writeRanges } from "../lib/accountChart";
+import { Plus, Search, X } from "lucide-react";
+import { FORECAST_OPTIONS, forecastDays, readRanges, rememberForecast, writeRanges } from "../lib/accountChart";
 import { api, errorDetail } from "../lib/api";
 import { useLedgerToday } from "../lib/clock";
 import { loanPayoffQuery, loanTermsQuery } from "../lib/loanQueries";
@@ -51,7 +51,7 @@ const VIEWS: readonly { value: View; label: string; hint: string }[] = [
   {
     value: "all",
     label: "All activity",
-    hint: "Pending and posted transactions, with the entries still waiting for the bank's transaction",
+    hint: "Recorded transactions and plans within the Forecast range",
   },
   {
     value: "unmatched",
@@ -61,7 +61,7 @@ const VIEWS: readonly { value: View; label: string; hint: string }[] = [
   {
     value: "upcoming",
     label: "Upcoming",
-    hint: "Plans: scheduled transactions and entries dated ahead. Not in the balance yet",
+    hint: "All plans and transactions dated ahead",
   },
 ];
 
@@ -181,6 +181,12 @@ function AccountPage() {
     ...orderQuery(order),
   };
   const brokerage = account.data?.type === "brokerage";
+  const ranges = account.data ? readRanges(params, account.data) : undefined;
+  const days = ranges ? forecastDays(ranges.forecast) : undefined;
+  const activity = status === "all" && account.data?.is_virtual !== true;
+  const dateActivity = activity && order.sort === "date";
+  const splitDateActivity = dateActivity && order.direction === "desc";
+  const oldestFirstActivity = dateActivity && !splitDateActivity;
   // The Tax tab is on a taxable account only (S8); its year is in the address.
   const taxable = brokerage && account.data?.tax_treatment === "taxable";
   const taxYear = Number(params.get("year")) || undefined;
@@ -194,52 +200,74 @@ function AccountPage() {
   // Select All's total (#1590) all ask for exactly these.
   const filters = {
     account: accountId!,
-    status: STATUS_QUERY[status],
+    ...(activity ? {} : { status: STATUS_QUERY[status] }),
     ...(reviewOnly ? { needs_review: true } : {}),
     ...(showVoided ? { include_voided: true } : {}),
     ...(searchQ ? { q: searchQ } : {}),
     ...(start ? { start } : {}),
     ...(registerEnd ? { end: registerEnd } : {}),
   };
-  const selection = useRowSelection(filters);
-  const listKey = ["register", accountId, searchQ, status, start, registerEnd, reviewOnly, showVoided, offset, order];
+  const selection = useRowSelection({
+    ...filters,
+    ...(activity ? { register_view: "activity", forecast_days: days } as const : {}),
+  });
+  const pageFilters = {
+    ...filters,
+    register_view: activity ? "activity" as const : "annotated" as const,
+    ...(splitDateActivity ? { register_section: "history" as const } : activity ? { forecast_days: days } : {}),
+  };
+  const listKey = ["register", accountId, filters, offset, order];
+  const keepSortedPage = keepWhileSorting(listKey);
   const page = useQuery({
-    queryKey: listKey,
-    placeholderData: keepWhileSorting(listKey),
+    queryKey: [...listKey, splitDateActivity ? null : days],
+    placeholderData: (last, previous) => keepSortedPage(
+      last, previous && { queryKey: previous.queryKey.slice(0, -1) },
+    ),
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
           query: {
-            ...filters,
+            ...pageFilters,
             ...orderQuery(order),
             limit: PAGE_SIZE,
             offset,
             // The rows come without the count, which on a long history costs
             // more than the page itself (#1434); `registerTotal` reads it
             // beside them.
-            include_total: false,
+            include_total: oldestFirstActivity,
           },
         },
       });
       if (error) throw new Error(errorDetail(error));
       return data;
     },
-    enabled: !!accountId,
+    enabled: !!accountId && (!activity || splitDateActivity || days !== undefined),
+  });
+  const ahead = useQuery({
+    queryKey: ["register", accountId, "ahead", filters, days],
+    enabled: !!accountId && splitDateActivity && shownTab === "register" && days !== undefined,
+    queryFn: async () => {
+      const { data, error } = await api.GET("/transactions", {
+        params: { query: { ...filters, register_view: "activity", register_section: "ahead", forecast_days: days } },
+      });
+      if (error) throw new Error(errorDetail(error));
+      return data;
+    },
   });
   // The page's "of N": the same filters, counted, read beside the rows so
   // they never wait for it (#1434).
   const registerTotal = useQuery({
-    queryKey: ["register", accountId, "total", searchQ, status, start, registerEnd, reviewOnly, showVoided],
+    queryKey: ["register", accountId, "total", pageFilters],
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions", {
         params: {
-          query: { ...filters, limit: 1 },
+          query: { ...pageFilters, limit: 1 },
         },
       });
       if (error) throw new Error(errorDetail(error));
       return data?.total ?? 0;
     },
-    enabled: !!accountId,
+    enabled: !!accountId && !oldestFirstActivity && (!activity || splitDateActivity || days !== undefined),
   });
   // The "Needs review" toggle's count: this account's rows that need review,
   // by the same predicate as the filter (one row asked for, the total read).
@@ -258,14 +286,16 @@ function AccountPage() {
 
   // A saved link can name an older revision, or a row outside the page.
   const linkedTransaction = params.get("transaction");
-  const hasLinkedRow = page.data?.items.some((row) => row.id === linkedTransaction) ?? false;
+  const inList = (id: string | null | undefined) => !!page.data?.items.some((row) => row.id === id)
+    || (splitDateActivity && !!ahead.data?.items.some((row) => row.id === id));
+  const hasLinkedRow = inList(linkedTransaction);
   const linked = useQuery({
     queryKey: ["register", accountId, "linked-transaction", linkedTransaction],
-    enabled: !!accountId && !!linkedTransaction && !!page.data && !hasLinkedRow,
+    enabled: !!accountId && !!linkedTransaction && !!page.data && (!splitDateActivity || ahead.isFetched) && !hasLinkedRow,
     retry: false,
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions/{tx_id}", {
-        params: { path: { tx_id: linkedTransaction! }, query: { account: accountId! } },
+        params: { path: { tx_id: linkedTransaction! }, query: { account: accountId!, register_view: "annotated" } },
       });
       if (error) throw new Error(errorDetail(error));
       return data;
@@ -273,15 +303,25 @@ function AccountPage() {
   });
   const targetId = hasLinkedRow ? linkedTransaction : linked.data?.id;
   const linkedLeg = linked.data?.postings.find((posting) => posting.account_id === accountId);
-  const linkedRow = linkedLeg && !page.data?.items.some((row) => row.id === targetId)
+  const linkedRow = linkedLeg && !inList(targetId)
     ? linked.data
     : undefined;
   const movedLeg = !linkedLeg
     ? linked.data?.postings.find((posting) => posting.account_path === linked.data?.account_path)
     : undefined;
+  const scrolledLink = useRef<string | null>(null);
   useEffect(() => {
-    if (targetId) document.getElementById(`transaction-${targetId}`)?.scrollIntoView?.({ block: "center" });
-  }, [targetId, page.data]);
+    if (!linkedTransaction) {
+      scrolledLink.current = null;
+      return;
+    }
+    if (!targetId || scrolledLink.current === linkedTransaction) return;
+    const row = document.getElementById(`transaction-${targetId}`);
+    if (row) {
+      row.scrollIntoView?.({ block: "center" });
+      if (!splitDateActivity || ahead.isFetched) scrolledLink.current = linkedTransaction;
+    }
+  }, [linkedTransaction, targetId, page.data, ahead.data, ahead.isFetched, splitDateActivity]);
   if (!accountId) return null;
   const currency = account.data?.currency;
   const snapshot = account.data?.bank_snapshot;
@@ -291,8 +331,14 @@ function AccountPage() {
   // no balance to compare and nothing to wait for (#1665, decision 461).
   const noFeed = !!account.data && !account.data.feed_provider;
   const showBalanceSummary = (figures != null && !noFeed) || manualBalance != null;
-  const total = registerTotal.data;
+  const total = oldestFirstActivity ? page.data?.total ?? undefined : registerTotal.data;
   const shown = page.data?.items.length ?? 0;
+  // The independent reads can straddle a commit that recorded a planned row.
+  // Keep the history copy when both snapshots name it.
+  const historyIds = new Set(page.data?.items.map((row) => row.id));
+  const aheadRows = splitDateActivity
+    ? ahead.data?.items.filter((row) => !historyIds.has(row.id)) ?? []
+    : [];
   const manualHoldings = account.data?.type === "brokerage" && account.data?.holdings_source === "manual";
   const positionsOpen = manualHoldings && shownTab === "positions";
   const holdingsOpen = brokerage && (shownTab === "holdings" || (shownTab === "positions" && !manualHoldings));
@@ -367,6 +413,31 @@ function AccountPage() {
   // The entries no bank row fits (#1186, section K), listed in Not cleared.
   const reconcile = (waitingHere.data ?? []).find((g) => g.account_id === accountId || g.account === accountId);
   const filtered = !!searchQ || !!start || !!end || reviewOnly || showVoided;
+  const empty = (
+    <p className="px-4 py-6 text-sm text-muted-foreground sm:px-6">
+      {view === "unmatched" && !filtered
+        ? noFeed && figures ? "Everything on this account is cleared." : "Nothing is waiting for the bank on this account."
+        : view === "upcoming" && !filtered
+          ? "Nothing is planned on this account."
+          : "No transactions match."}
+      {page.data?.did_you_mean && (
+        <>
+          {" "}Did you mean{" "}
+          <button
+            type="button"
+            className="font-medium text-primary underline"
+            onClick={() => {
+              setQ(page.data?.did_you_mean ?? "");
+              setOffset(0);
+            }}
+          >
+            {page.data.did_you_mean}
+          </button>
+          ?
+        </>
+      )}
+    </p>
+  );
 
   return (
     <div className="space-y-6">
@@ -397,20 +468,22 @@ function AccountPage() {
       )}
       {isLoan && <QueryState query={loanTerms} what="loan terms" />}
       {/* The Performance tab draws its own value chart (#1344). */}
-      {account.data && !account.data.is_virtual && !hasLoanTerms && !performanceOpen && (!isLoan || loanTerms.data === null || loanTerms.isError) && (
+      {account.data && ranges && !account.data.is_virtual && !hasLoanTerms && !performanceOpen && (!isLoan || loanTerms.data === null || loanTerms.isError) && (
         <BalanceCard
           account={account.data}
           // Both ranges live in the address (#1144), absent at the type's default.
-          ranges={readRanges(params, account.data)}
+          ranges={ranges}
           onRangesChange={(next) => setParams(writeRanges(params, next, account.data!), { replace: true })}
-          onPickDate={(day, ahead) => {
-            // A day on the chart opens that day in the register (#594): a day
-            // ahead in Upcoming, where its plans are (#1144).
-            setTab("register");
-            if (ahead) chooseStatus("upcoming");
-            else if (status === "upcoming") chooseStatus("all");
-            setStart(day);
-            setEnd(day);
+          // The register's date filter, whichever of the two sets it (#1902).
+          dates={start || end ? { start, end } : null}
+          onDatesChange={(dates) => {
+            if (dates) {
+              // Forecast days and history days both open in All activity.
+              setTab("register");
+              if (status !== "all") chooseStatus("all");
+            }
+            setStart(dates?.start ?? "");
+            setEnd(dates?.end ?? "");
             filterChanged();
           }}
         />
@@ -511,7 +584,7 @@ function AccountPage() {
         <Card role="region" aria-label="Transactions" className="p-0 sm:p-0">
           <div className="flex gap-1 border-b border-border px-2 sm:px-4" role="tablist" aria-label="View">
             {VIEWS.map((v) => (
-              <Hint key={v.value} text={v.value === "all" && noFeed ? "Pending and posted transactions" : v.hint}>
+              <Hint key={v.value} text={v.hint}>
                 <button
                   type="button"
                   role="tab"
@@ -563,10 +636,10 @@ function AccountPage() {
                 onChange={chooseStatus}
               />
             )}
-            <div role="group" aria-label="Dates" className="flex items-center gap-1">
+            <div role="group" aria-label="Dates" className="flex max-w-full items-center gap-1">
               <Input
                 type="date"
-                className="w-36"
+                className="w-36 min-w-0"
                 aria-label="Start date"
                 value={start}
                 onChange={(e) => {
@@ -579,7 +652,7 @@ function AccountPage() {
               </span>
               <Input
                 type="date"
-                className="w-36"
+                className="w-36 min-w-0"
                 aria-label="End date"
                 value={end}
                 onChange={(e) => {
@@ -587,6 +660,24 @@ function AccountPage() {
                   filterChanged();
                 }}
               />
+              {(start || end) && (
+                <Hint text="Clear dates" announced>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    aria-label="Clear dates"
+                    className="w-8 shrink-0 px-0"
+                    onClick={() => {
+                      setStart("");
+                      setEnd("");
+                      filterChanged();
+                    }}
+                  >
+                    <X aria-hidden="true" className="h-4 w-4" />
+                  </Button>
+                </Hint>
+              )}
             </div>
             <Explainer name="Needs review" body="A bank transaction with no category, or a reconciliation adjustment nobody has explained or accepted.">
               <Button
@@ -626,6 +717,20 @@ function AccountPage() {
               </Button>
             </Explainer>
             <SelectButton selection={selection} />
+            {activity && hasLoanTerms && account.data && !account.data.closed_at && ranges && (
+              <div className="flex items-center gap-2">
+                <span aria-hidden="true" className="text-xs text-muted-foreground">Forecast</span>
+                <Segmented
+                  label="Forecast"
+                  options={FORECAST_OPTIONS}
+                  value={ranges.forecast}
+                  onChange={(forecast) => {
+                    rememberForecast(account.data!, forecast);
+                    setParams(writeRanges(params, { ...ranges, forecast }, account.data!), { replace: true });
+                  }}
+                />
+              </div>
+            )}
             {canMerge && (
               <Hint text="Match split entries waiting on this account to its bank transactions, which become their record">
                 <Button
@@ -662,10 +767,10 @@ function AccountPage() {
               onDone={(waiting, ahead, transfer) => {
                 setAdding(false);
                 setSaved(
-                  waiting
-                    ? `${transfer ? "Saved. It stays out of the balance until it matches the bank's transaction." : "Saved. It counts from its date and remains not cleared until it matches."}${
-                        ahead && view !== "upcoming" ? " Dated ahead, it is listed under Upcoming until its date." : ""
-                      }`
+                  waiting && !ahead
+                    ? transfer
+                      ? "Saved. It stays out of the balance until it matches the bank's transaction."
+                      : "Saved. It counts from its date and remains not cleared until it matches."
                     : "Saved.",
                 );
               }}
@@ -706,42 +811,27 @@ function AccountPage() {
                 : "In Purser today, not yet seen by the online sync. Each one clears by itself when the bank's transaction arrives."}
             </p>
           )}
-          {selection.on && <SelectionLine selection={selection} total={total} />}
+          {selection.on && <SelectionLine selection={selection} total={splitDateActivity ? undefined : total} />}
           {linkedRow && <p className="px-4 pt-3 text-sm text-muted-foreground">Linked transaction</p>}
+          {splitDateActivity && <QueryState query={ahead} what="transactions ahead" />}
           <QueryState
             query={page}
             what="transactions"
-            empty={
-              <p className="px-4 py-6 text-sm text-muted-foreground sm:px-6">
-                {view === "unmatched" && !filtered
-                  ? noFeed && figures ? "Everything on this account is cleared." : "Nothing is waiting for the bank on this account."
-                  : view === "upcoming" && !filtered
-                    ? "Nothing is planned on this account."
-                    : "No transactions match."}
-                {page.data?.did_you_mean && (
-                  <>
-                    {" "}
-                    Did you mean{" "}
-                    <button
-                      type="button"
-                      className="font-medium text-primary underline"
-                      onClick={() => {
-                        setQ(page.data?.did_you_mean ?? "");
-                        setOffset(0);
-                      }}
-                    >
-                      {page.data.did_you_mean}
-                    </button>
-                    ?
-                  </>
-                )}
-              </p>
-            }
-            isEmpty={(data) => data.items.length === 0 && !linkedRow}
+            empty={empty}
+            isEmpty={(data) => !dateActivity && data.items.length === 0 && !linkedRow}
           >
             {(data) => (
               <RegisterTable
                 items={linkedRow ? [linkedRow, ...data.items] : data.items}
+                ahead={splitDateActivity ? {
+                  items: aheadRows,
+                  register: ahead.data?.register,
+                  scrollKey: JSON.stringify([filters, days]),
+                } : undefined}
+                orderedActivity={oldestFirstActivity && !page.isPlaceholderData ? data.register : undefined}
+                oldestPageKey={oldestFirstActivity ? JSON.stringify([filters, offset, days]) : undefined}
+                lastPage={!data.has_more}
+                hideBalance={view === "upcoming"}
                 showClearing={!!figures}
                 accountPath={account.data?.path ?? ""}
                 registerAccountId={accountId}
@@ -770,6 +860,8 @@ function AccountPage() {
               />
             )}
           </QueryState>
+          {dateActivity && page.data?.items.length === 0 && !page.isPlaceholderData && !linkedRow &&
+            (!splitDateActivity || ahead.data?.items.length === 0) && empty}
           {movedLeg && targetId && (
             <Link className="block px-4 py-2 text-sm text-primary underline"
               to={`/accounts/${movedLeg.account_id}?transaction=${targetId}${params.get("edit") === "1" ? "&edit=1" : ""}`}>
@@ -780,13 +872,18 @@ function AccountPage() {
             <NotClearedTotal snapshot={snapshot} currency={currency ?? "USD"} filtered={filtered} />
           )}
           <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-border px-4 py-3 text-[13px] text-muted-foreground sm:px-6">
-            <span>
-              {shown === 0 && offset === 0
+            {splitDateActivity && aheadRows.length > 0 ? (
+              <span className="flex flex-wrap gap-x-3">
+                <span>{aheadRows.length} ahead</span>
+                <span>History {shown ? `${offset + 1}–${offset + shown}${total === undefined ? "" : ` of ${total}`}` : total ?? 0}</span>
+              </span>
+            ) : <span>
+              {shown === 0
                 ? (linkedRow ? "0 transactions match the filters" : "0 transactions")
                 : `Showing ${offset + 1} to ${offset + shown}${
                     total === undefined ? "" : ` of ${total} transaction${total === 1 ? "" : "s"}`
                   }`}
-            </span>
+            </span>}
             <span className="flex gap-2">
               <Button
                 size="sm"

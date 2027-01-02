@@ -731,11 +731,15 @@ class TestLandingAfterThePasses:
         movements and no cash rows, and the link's other accounts sync."""
         connection = new_link(db_session)
         sync(db_session, connection)
-        ira = service.map_account(
+        # A legacy link can still be in a different currency. New mappings
+        # reject the mismatch, while imports must keep handling the old one.
+        ira = ledger.create_account(
             db_session,
+            name=f"IRA {uuid.uuid4().hex[:6]}",
+            type_="brokerage",
+            currency="EUR",
             connection_id=connection.id,
             external_id="acct-ira",
-            create={"name": f"IRA {uuid.uuid4().hex[:6]}", "type": "brokerage", "currency": "EUR"},
             actor_token_id=None,
         )
         k401 = service.map_account(

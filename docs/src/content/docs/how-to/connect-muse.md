@@ -109,7 +109,7 @@ Muse says in the chat that it has joined your Tailscale network.
 ## Create a token in Purser
 
 In Purser, open **Settings -> Agents & API** and create a token for Muse.
-[Connect an agent](../connect-an-agent/#endpoint-and-auth) explains the
+[How agents work with Purser](../../explanation/agents-and-purser/#tokens-and-what-they-allow) explains the
 scopes. Keep the page open: you paste the token into Muse in the next step.
 
 ## Ask Muse to connect
@@ -221,8 +221,7 @@ usage.
 
 ## Related
 
-- [Connect an agent](../connect-an-agent/): tokens, scopes and what every
-  client should do first.
+- [Connect an agent](../connect-an-agent/#check-the-connection) explains how to check the connection.
 - [Use Purser over Tailscale](../tailscale/): the address, and using it from
   your own devices and the Purser apps too.
 - [Work with your agent in the Purser UI](../agent-ui/): asking from inside

@@ -284,7 +284,7 @@ export function absMoney(value: string): string {
 }
 
 /** How many whole percent `part` is of `whole`, by magnitude, rounded
- * half-up ("587.13" of "-1077.13" -> 55), exactly: both are scaled to
+ * half-up ("583.20" of "-1069.40" -> 55), exactly: both are scaled to
  * integers at their widest fraction and divided as BigInts (#705). null when
  * either is malformed or `whole` is zero. */
 export function percentOf(part: string, whole: string): number | null {

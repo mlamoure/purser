@@ -77,7 +77,7 @@ export function SellEstimateDialog({ scope, trigger, onClose, currency = "USD" }
   const [shares, setShares] = useState("");
   const [way, setWay] = useState<Way | null>(null);
   const [chosen, setChosen] = useState<Record<string, string>>({});
-  const [importing, setImporting] = useState<{ account: string; trigger: HTMLElement } | null>(null);
+  const [importing, setImporting] = useState<{ holding: TaxHolding; trigger: HTMLElement } | null>(null);
   const money = (value: string | null | undefined, signed = false) =>
     formatMoney(value, { currency, ...(signed ? { signDisplay: "always" as const } : {}) });
 
@@ -187,7 +187,7 @@ export function SellEstimateDialog({ scope, trigger, onClose, currency = "USD" }
     // The dialog is modal: it closes first, so the popover is not behind it.
     const returnTo = trigger ?? null;
     onClose();
-    agent.openPopover([{ anchor, label, element: returnTo }], "question", undefined, returnTo);
+    agent.startConversation([{ anchor, label, element: returnTo }], "question", undefined, returnTo);
   };
 
   return (
@@ -227,7 +227,7 @@ export function SellEstimateDialog({ scope, trigger, onClose, currency = "USD" }
                       <span className="text-xs text-muted-foreground">
                         {why}{" "}
                         <Button type="button" variant="ghost" size="sm" className="h-auto px-1 py-0 text-primary"
-                          onClick={(event) => setImporting({ account: row.account_id, trigger: event.currentTarget })}>
+                          onClick={(event) => setImporting({ holding: row, trigger: event.currentTarget })}>
                           Import lots
                         </Button>
                       </span>
@@ -282,7 +282,8 @@ export function SellEstimateDialog({ scope, trigger, onClose, currency = "USD" }
         </footer>
       </div>
       {importing && (
-        <LotImportDialog accountId={importing.account} trigger={importing.trigger} onClose={() => {
+        <LotImportDialog accountId={importing.holding.account_id} symbol={importing.holding.symbol}
+          trigger={importing.trigger} onClose={() => {
           setImporting(null);
           // The holding may have lots now: read the holdings again.
           void queryClient.invalidateQueries({ queryKey: ["tax-unsold"] });

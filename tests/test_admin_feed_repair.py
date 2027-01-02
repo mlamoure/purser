@@ -24,7 +24,7 @@ from purser import crypto, qif_import
 from purser.admin import feed_repair
 from purser.admin.feed_repair import RepairRefused
 from purser.db import get_sessionmaker
-from purser.feed import importer
+from purser.feed import envelope, importer
 from purser.models import Account, Posting, RawFetch, Transaction
 from tests.conftest import now, today
 
@@ -709,15 +709,19 @@ class TestPurgeAfterFeedReplaced:
     def test_an_account_that_lost_its_feed_keeps_all_its_rows_by_default(
         self, harness: FeedHarness
     ) -> None:
-        """Mapping OLD onto another account leaves assets.card with no feed:
-        a replay rebuilds none of its rows, so every one is an earlier feed's."""
+        """Disconnecting OLD leaves assets.card with no feed: a replay
+        rebuilds none of its rows, so every one is an earlier feed's."""
         harness.use_payload(
             multi_payload_of([account_of(_card_rows("old", [9, 4], "-12.00"), account_id="OLD")])
         )
         cid = harness.connect()
-        harness.map_new(cid, "OLD", "assets.card")
+        card = harness.map_new(cid, "OLD", "assets.card")["account_id"]
         harness.sync(cid)
-        harness.map_new(cid, "OLD", "assets.other")  # takes OLD from assets.card
+        response = harness.client.post(
+            f"/accounts/{card}/bank-feed/disconnect", json={"confirm": True}
+        )
+        assert response.status_code == 204
+        harness.map_new(cid, "OLD", "assets.other")
         plan = self._plan("assets.card")
         assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (2, 2)
         assert "takes no feed now" in self._refused("assets.card")
@@ -777,14 +781,14 @@ class TestPurgeAfterFeedReplaced:
         cid = harness.connect()
         harness.map_new(cid, "Demo Checking", "assets.checking")
         assert harness.sync(cid)["imported"] == 4
-        opened: list[bytes] = []
-        real = crypto.decrypt_json
+        opened: list[uuid.UUID] = []
+        real = envelope.load
 
-        def counting(token: bytes) -> dict:
-            opened.append(token)
-            return real(token)
+        def counting(raw: RawFetch) -> dict:
+            opened.append(raw.id)
+            return real(raw)
 
-        monkeypatch.setattr(crypto, "decrypt_json", counting)
+        monkeypatch.setattr(envelope, "load", counting)
         plan = self._plan("assets.checking")
         assert (plan["doomed_count"], plan["earlier_feed_rows"]) == (4, 0)
         assert len(opened) == 1  # the occurrence-2 row's fetch, once

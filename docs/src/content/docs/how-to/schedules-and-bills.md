@@ -11,6 +11,9 @@ in Needs attention.
 
 ## Create a schedule
 
+**Starts from** defaults to today in your household's time zone. Purser also
+uses that day and month to fill in monthly and yearly repeats.
+
 Recurrence is an RFC 5545 `RRULE` (the same syntax calendars use). Create a
 schedule on the Purser UI's **Bills & income** page (its cadence picker writes the
 rule for you), over REST (`POST /schedules`) or MCP with `create_schedule` — an
@@ -40,37 +43,111 @@ yourself; send `""` to clear either one. Clients written before payee and memo
 existed may still send `name`: without a memo it becomes a transfer's memo, a
 flat schedule's payee when no payee is sent, and otherwise its memo.
 
-The Bills & income page lists each schedule under its account, in a column
-headed **Payee or account**: a transfer reads "Transfer to" or "Transfer
-from" its other account, anything else its payee, and a schedule with no
-payee its category, or its account when it has no category either. The memo
+The Bills & income page lists each schedule once, under its account, in a
+column headed **Payee or account**: a transfer reads "Transfer to" and the
+account it pays, anything else its payee, and a schedule with no payee its
+category, or its account when it has no category either. A transfer is listed
+under the account it is paid from, whichever of its two accounts it was set up
+on, and not again under the account that receives it; that account's own page
+and forecast still show the payment. The memo
 is not shown in the list; it is edited in the schedule's form, which the
 schedule's name opens.
 
-Amounts are decimal strings; negative is money out. `amount_type` defaults to
-`fixed` for a bill that is the same every period; `estimated` schedules take
-their amount from confirmed matches (`estimate_basis`: `last`, `rolling_avg_3`,
-`rolling_avg_12`) with `amount` as the fallback before any history exists.
-Once two matched amounts differ, the forecast shows an estimated occurrence
-with its range — the lowest and highest of the last six together with the
-estimate (see [Estimate range](../../explanation/forecasting/#estimate-range)).
-The Purser UI marks an estimated amount `≈ −$95.00`, muted, with its basis in
-a tooltip (on hover or keyboard focus), and a screen reader hears "estimated −$95.00"; the forecast, the
-overdue bills and the forecast widget mark an estimated occurrence the same
-way. A fixed amount carries no mark.
+The accounts are in the order the sidebar lists them: bank accounts first,
+then credit cards, investments, property and loans, with your favorites first
+in each group. Inside an account, schedules run by next due date. An account
+with no schedules of its own is not listed.
+
+Amounts are decimal strings; negative is money out. How much a schedule plans
+is one or two choices: see [How much it is](#how-much-it-is).
+The forecast counts an estimated occurrence at that amount (see
+[Estimated amounts](../../explanation/forecasting/#estimated-amounts)).
+Purser marks an estimated amount `≈ −$95.00` everywhere it shows the payment,
+the account's register included, and a screen reader hears "estimated −$95.00".
+A fixed amount carries no mark. See
+[Known and estimated payments](#known-and-estimated-payments).
 
 `dtstart` is the rule's **anchor** — the date the recurrence counts from. Rules
 that name their day (`BYMONTHDAY=6,20`, `BYDAY=FR`) barely need it; rules that
 do not (`FREQ=WEEKLY;INTERVAL=2` — every other week) take their phase from it,
 so pass the last real occurrence. `FREQ` must be `DAILY` or coarser.
 
+### How much it is
+
+**Amount** says how much. A bill, an income or a transfer offers these; a
+payment to a credit card has [its own](#card-payments-from-the-statement-cycle).
+
+| Amount | `amount_from` | Each payment is |
+| --- | --- | --- |
+| **Fixed amount** | `fixed` | the amount you typed |
+| **Estimate** | `estimate` | what **Estimate from** says |
+| **Current balance** | `current_balance` | everything the account owes; only on a transfer to a loan or a line of credit |
+
+| Estimate from | `estimate_from` | The estimate is |
+| --- | --- | --- |
+| **The last payment** | `last` | what you paid last time |
+| **Average of the last … payments** | `average`, with `estimate_count` | the average of that many past payments, 1 to 24; 3 to start with |
+| **Same time last year** | `last_year` | the payment nearest the same day a year ago, for a bill that follows the seasons; the average when there is none |
+| **An amount I type** | `typed` | the amount you typed, still marked as an estimate |
+
+Past payments are the bank transactions matched to the schedule. While it has
+none, an estimate plans the schedule's `amount`, which the form then asks for
+as the first amount.
+
+```json
+{ "payee": "Example Electric", "account": "assets.checking",
+  "rrule": "FREQ=MONTHLY;BYMONTHDAY=12", "category": "expenses.utilities",
+  "amount_from": "estimate", "estimate_from": "average", "estimate_count": 6,
+  "amount": "-90.00" }
+```
+
+The form shows the next three payments as you choose, each with where its amount
+comes from, before you save anything. `POST /schedules/next-payments` and MCP
+`preview_schedule_payments` answer the same. `GET /schedules/amount-form` gives a
+client the choices themselves, with their labels and fields.
+
+Reads also carry the older names of these settings (`amount_type`,
+`estimate_basis`, `payment_amount`, `later_estimate`, `later_window`), and REST
+still accepts them for one more release, and saves the choice they mean. Send one
+kind or the other in a call; both together are refused.
+
+### When timing varies
+
+Choose **Timing varies** under **When it happens** for a recurring purchase
+that comes earlier or later depending on when you need it. A four-week
+schedule can match a bank transaction up to **14 days early** or **13 days
+late**. Shorter intervals have shorter windows. The form and the schedule
+show the window for its next due date. The date, bank text and amount still
+need to agree for a match to happen on its own. Purser asks when more than one
+bank transaction or occurrence fits, and always asks under **Recommend**.
+
+Purser waits for the bank transaction instead of entering the occurrence on
+its due date. It becomes late the day after the matching window ends. If you
+miss a payment, the occurrence stays open until you match it or skip it. The
+forecast continues to plan for each open occurrence once.
+
+Future dates count from the closest earlier occurrence you paid or gave a
+date. For example, when you move a four-week purchase to February 5, its next
+date is March 5. Reset the moved occurrence to count from the earlier payment
+again. The repeat rule still decides how many occurrences there are, including
+its end date and any exceptions. A payment for its final occurrence can fall
+after the end date.
+
+For REST create or edit and MCP `create_schedule` and `update_schedule`,
+send `timing_varies: true` when you want this behavior. Agents set it when
+asked. The default is off. Turning it off restores the original repeat rule,
+matching days and automatic entry choice. If that would move a coming
+payment before today, it keeps its date. While timing varies, the next due
+date reads "around Jan 20, 2027" until someone sets or confirms it.
+
 ### An end date, or once
 
 A schedule can **end on a date**: a loan's last payment, a subscription you
 cancelled, a seasonal bill. Send `ends_on` (`"2027-06-30"`) on create or edit
 (MCP `create_schedule` / `update_schedule`), or choose **Ends: On a date** in
-the form; you never write `UNTIL` yourself. The date is inclusive: an
-occurrence on it still happens, none after it. Setting or moving the end drops
+the form; you never write `UNTIL` yourself. The date is inclusive. An
+occurrence on it still happens. With **Timing varies** the end applies to the
+repeat rule and the last due date can move past it. Setting or moving the end drops
 the expected instances after it, except one you edited or whose amount or date
 you confirmed (as with any rule change), and keeps the ones on or before it,
 including a late one still waiting for its bank transaction; `ends_on: null` (MCP `""`)
@@ -109,7 +186,7 @@ a `counterparty_account` instead of a `category`:
 { "name": "Example Card payment", "account": "assets.checking",
   "counterparty_account": "liabilities.card",
   "rrule": "FREQ=MONTHLY;BYMONTHDAY=5", "dtstart": "2026-09-05",
-  "amount_type": "estimated", "estimate_basis": "counterparty_balance" }
+  "amount_from": "statement_balance", "estimate_from": "average" }
 ```
 
 Its instances are two-leg expected transfers — the schedule account's leg is
@@ -121,11 +198,9 @@ schedule is itself what links the two when their descriptors say nothing
 about a transfer, and the two sides may post on different days — see
 [Scheduled transfers](../../how-to/transfers/#scheduled-transfers). An
 entered occurrence can still match that bank transfer. Undo reopens its
-pending transaction. The
-`counterparty_balance` basis sizes each instance from the counterparty's
-reported balance: "pay the card in full". For a card that is the **current**
-balance, charges since the statement closed included, so record the
-statement when it arrives (next section). The `whats_new` week of upcoming
+pending transaction. A payment to a credit card takes its amount from the card:
+see [Card payments from the statement cycle](#card-payments-from-the-statement-cycle).
+The `whats_new` week of upcoming
 bills reads an instance from the schedule account's leg, the side that pays:
 a card or loan payment due this week is listed with its (negative) amount and
 counts toward the total, while a transfer *into* the schedule's account (a
@@ -133,10 +208,11 @@ sweep from savings, say) is money arriving, not a bill.
 
 ## Card statement balances
 
-A card payment estimated from the card's current balance usually runs high:
-you pay the **statement balance** from the last close, and the card has new
-charges since. Purser cannot read statements (SimpleFIN carries no statement
-figure), so you or your agent record it against the payment it is due on —
+You pay the **statement balance** from the last close, and the card has new
+charges since. Purser works the statement out from the card's transactions once
+it knows the closing day (next section), but it cannot read the statement itself
+(SimpleFIN carries no statement figure). To use the printed figure, you or your
+agent record it against the payment it is due on —
 on the Bills & income page (**Statement…** in a card payment's occurrence **⋯** menu), over
 REST, or with MCP `record_statement_balance`. An agent reading a statement
 email ("statement balance 8,347.00, payment due October 19") makes one call
@@ -151,8 +227,8 @@ minimum):
 `statement_balance` is the figure as printed: the amount owed, positive.
 Purser finds the card's live payment instance due nearest `due_date` (within
 14 days), sets it to the statement balance on both legs (`-8347.00` from
-checking), and pins it, so the current-balance estimate no longer moves it;
-the next cycle's payment keeps following the balance. Over REST (`POST
+checking), and pins it, so no estimate moves it any more;
+the next cycle's payment keeps following the card. Over REST (`POST
 /schedules/statement-balance`) you can name the instance by `transaction_id`
 instead of `account` and `due_date`. The statement, its closing date and
 who recorded it stay on the instance, the instance and the
@@ -166,16 +242,42 @@ payments only; a loan payment, or any other bill, is an ordinary override
 payment's bank transactions, whatever its
 [amount match](#how-much-the-amount-may-differ) is.
 
+
+### Notes and payment history
+
+When your agent changes a planned payment because an order or bill email
+arrived, it can leave a note of up to 200 characters. It can also leave a
+note confirming the existing plan. Bills & income shows the note beside the
+payment's date, and the transaction's History shows who added it. Changing
+the plan again without a note clears the old one, as does Reset. The bank
+transaction still confirms what actually happened.
+
+An agent can read one schedule's payment history with
+`get_schedule_history` or `GET /schedules/{schedule_id}`. The answer counts
+posted payments Purser already matched to the schedule. It gives the shortest,
+middle and longest gap between payments and the range of actual amounts.
+For schedules with fixed timing, it also shows how early or late payments
+came relative to the original planned dates. With **Timing varies**, the
+planned dates follow the payments and the early or late figures are blank.
+
+To offer a change to the repeating rule, including **Timing varies**, the
+agent can use `update_schedule` with `propose=true`. Open **Proposed schedule
+changes** in Needs attention to compare the current and proposed values and
+read the reason. **Apply changes**
+updates the schedule. **Snooze 30d** hides the proposal for 30 days, and
+**Reject** dismisses that exact change.
+
 ## Card payments from the statement cycle
 
 A card issuer bills on a cycle: the statement closes on a day of the month,
 and a full-pay autopay pays what that statement showed, less any refunds,
-credits or payments since it closed. Purser can size each card
+credits or payments since it closed. Purser sizes each card
 payment that way once it knows the card's **closing day**. Without one, a
-card payment keeps following its estimate basis, as above.
+payment by statement is estimated from past payments.
 
-1. **Set the card's closing day.** On the card's register page, **Account
-   options -> Statement closing day…** (it also offers the day the card's history suggests), or
+1. **Set the card's closing day.** In the payment's own form (**Statement closes
+   on day**; it is saved on the card), on the card's register page, **Account
+   options -> Statement closing day…** (both offer the day the card's history suggests), or
    `PATCH /accounts/{id}` with `statement_close_day`, or MCP
    `update_account(statement_close_day=…)`. Days run 1 to 31; a month
    shorter than the day closes on its last day. `GET
@@ -184,24 +286,33 @@ card payment keeps following its estimate basis, as above.
    closing balance equals most of the card's full payments (at least three).
    The suggestion is never applied for you.
 2. **Choose how the schedule pays.** On the payment schedule (a transfer to
-   the card), set **Card payment** (`payment_amount`) and **Later payments**
-   (`later_estimate`). A new *estimated* payment to a card that has a closing
-   day starts at statement balance and the average of past statements.
+   the card), set **Amount** (`amount_from`) and **Estimate from**
+   (`estimate_from`). A new payment to a card starts at **Statement balance**
+   and the average of the last 6 statements.
 
-| `payment_amount` | The payment is |
-| --- | --- |
-| `statement_balance` | what the statement showed, less credits since |
-| `cycle_to_date` (**Spending so far**) | the same, but the next statement is what the card owes so far, with no spending projected |
-| `minimum_due` | the minimum a recorded statement printed; else the schedule's amount |
-| `fixed` | the schedule's amount, never more than a known statement |
-| `current_balance` | the card's balance now, on the next payment only |
+| Amount | `amount_from` | The payment is |
+| --- | --- | --- |
+| **Statement balance** | `statement_balance` | what the statement showed, less credits since; while the next statement is still open, what is charged so far plus your usual daily spending until it closes |
+| **Current balance** | `current_balance` | what the card owes now, on the next payment only; it needs no closing day |
+| **Minimum due** | `minimum_due` | the minimum a recorded statement printed; else the amount you typed; else an estimate of 40.00, or 1% of the statement when that is more |
+| **Fixed amount** | `fixed` | the amount you typed, even when the statement is smaller |
 
-| `later_estimate` | Payments after the next one are |
-| --- | --- |
-| `statement_average` | the average of the last `later_window` statements (6 by default; a month with nothing owed counts as 0) |
-| `same_cycle_last_year` | the statement a year earlier, once the card's history reaches back that far (the average until then) |
-| `fixed` | the schedule's amount |
-| `none` (**No estimate**) | not planned until their statement is the next one; starts with **Spending so far** |
+**Estimate from** sizes the payments after those:
+
+| Estimate from | `estimate_from` | Each one is |
+| --- | --- | --- |
+| **The last statement** | `last` | the latest statement that closed |
+| **Average of the last … statements** | `average`, with `estimate_count` | the average of that many statements, 1 to 24 (a month with nothing owed counts as 0) |
+| **Same time last year** | `last_year` | the statement a year earlier, once the card's history reaches back that far (the average until then) |
+| **An amount I type** | `typed` | the amount you typed |
+| **No estimate** | `none` | not planned until the card says something. Under **Statement balance** the next payment is then only what is charged so far, with no spending projected |
+
+Type an amount as a positive figure in the form. Over MCP, and over REST beside
+`amount_from`, `estimate_from` or `estimate_count`, either sign is a payment to
+the card. An `amount` sent over REST without them is stored with the sign it
+has, and a positive one is money coming in from the card. The estimated minimum leaves out interest and fees,
+which your bank adds. A minimum payment leaves the rest of the statement on
+the card, so the statement after it includes what you left.
 
 Each payment then shows where its amount comes from:
 
@@ -210,13 +321,17 @@ Each payment then shows where its amount comes from:
 - `cycle_to_date`: what the card owes so far on the next statement;
 - `cycle_projection`: the next statement, projected to its close from what
   the card owes now plus its usual daily spending;
-- `statement_average` or `same_cycle_last_year`: a later month.
+- `last_statement`, `statement_average` or `same_cycle_last_year`: a later month;
+- `minimum_due`: the estimated minimum.
+
+Beside the amount, `amount_source` says the same in words: "Statement closed
+Mar 5", "50.00 charged so far, plus 12.55 a day until Apr 5".
 
 A [recorded statement](#card-statement-balances) still wins over all of these, and a
 payment you override keeps your amount. The nightly refresh moves a payment
 exactly once its statement has closed. Before that it moves only when the
 projection changes by more than 5%, so a few new charges do not rewrite the
-forecast every night. **Spending so far** follows every change exactly, after
+forecast every night. With **No estimate** it follows every change exactly, after
 each bank sync. Changing the card's closing day resizes its payments at
 once. A payment you have entered, matched or skipped, or one with a bank transaction
 proposed for it, takes nothing off the next one.
@@ -225,8 +340,15 @@ Credits since include payments and refunds that are still pending, and ones
 dated ahead, up to the day before the next payment. If you pay a 300.00
 statement early and have charged 200.00 since, the next payment is based on the
 200.00 while the 300.00 is still pending, not only once it posts. The planned
-300.00 itself goes only with **Spending so far** or **No estimate**; with any
-other choice it keeps its amount until you match or skip it. If you pay
+300.00 itself goes only with **No estimate**; with any
+other choice it keeps its amount until you match or skip it.
+
+When a schedule stops planning an amount for a planned payment, the payment is
+removed, unless you or your assistant added something to it, such as a memo, a tag
+or a reminder. Then it stays at 0.00 and says why, until you type an amount or the
+schedule has one again.
+
+If you pay
 100.00 of the 300.00, the planned payment becomes 200.00. A bank
 transaction proposed as the match for a payment does not change that payment's
 amount. The statements on the card's own page leave pending transactions out, as
@@ -245,7 +367,7 @@ it does not come, check that the card's bank connection is working. The payment
 goes back to the right figure when the card's transaction arrives.
 
 If you pay a card in full and want only real charges in the forecast, choose
-**Spending so far** with **No estimate**. While nothing is owed there is no
+**Statement balance** with **No estimate**. While nothing is owed there is no
 payment, in the register or the forecast, and none is entered on the due date.
 
 Example: a card that closes on the 15th and is paid on the 10th. On the
@@ -254,6 +376,32 @@ Example: a card that closes on the 15th and is paid on the 10th. On the
 payment is what the card owes now, less that 800.00, plus the usual spending
 until the next close (`cycle_projection`). Every later month is the average
 of the last six statements (`statement_average`).
+
+### If you upgraded from 2027.1.0
+
+The upgrade saves every schedule as one of the choices above. Most plan the same
+amounts as before. These read or plan differently:
+
+| It was | It is now | What changes |
+| --- | --- | --- |
+| The card's whole balance, every month | **Current balance**, average of the last 6 | The next payment is the same. Later ones are an average. With no closing day and no past payments they take the schedule's amount, and without one they are not planned |
+| Only what is charged so far, with an estimate for later months | **Statement balance** with that estimate | The second payment adds your usual daily spending. Choose **No estimate** to leave it out |
+| **Statement balance**, later months not estimated | **Statement balance**, **No estimate** | The second payment is only what is charged so far |
+| A fixed amount or a minimum due, later months not estimated | **Fixed amount** or **Minimum due** | It is planned every month |
+| A minimum due you typed, on a card with a closing day, with any estimate for later months but the average of 6 | **Minimum due** | Each one after the next statement is the amount you typed, or the average of the last 6 statements when that is less. Where that average is zero, only the next payment is planned |
+| **Statement balance** or **Current balance** with a number of statements other than 6 kept behind last year's statement or a typed amount | The same choice, which has no number of its own | The daily spending in the payment after the closed statement, and the average used when there is no statement a year back, come from the last 6 |
+| **Statement balance** or **Current balance** with a typed amount and an average for later months, on a card with no statement yet | The same choice | Payments in later months are the average of past payments, not the amount you typed |
+| A fixed amount, on a card with a closing day | **Fixed amount** | It is the amount you typed, also when the statement is smaller |
+| A fixed amount or a minimum due, on a card with no closing day | **Fixed amount** or **Minimum due** | It is the amount you typed, not an average or the balance |
+| The whole balance of a savings or checking account | **Estimate**, average of the last 3 payments | It plans that average, or the schedule's amount while there are none |
+
+A payment whose amount or date you changed, and one with a recorded statement,
+keep their amounts. Fixed amounts change during the upgrade, and the other
+planned payments at the next nightly run. To see a schedule's next three payments, open it under
+**Bills & income** and choose **Edit**.
+
+The upgrade cannot be undone by installing the older version again. Restore a
+[backup](../backup-restore/) from before it to get the old settings back.
 
 ## Rules and instances
 
@@ -266,12 +414,21 @@ have not touched, and the forecast looks a year ahead either way. Each instance 
 and materialization never creates a second instance for a slot that already
 has one — matched, skipped, or edited.
 
+A schedule can have **tags**: use the **Tags** field in its form (`tags` on `POST /schedules` and `PATCH
+/schedules/{id}`, MCP `create_schedule` and `update_schedule`). Every transaction
+it enters or is matched to gets them, beside the tags that transaction has. A
+tag you take off one transaction stays off it. Changing the schedule's tags
+changes its upcoming instances, not the transactions already entered. **Bills &
+income** shows a schedule's tags under its category, and its menu's **Show
+occurrences** shows the ones on each upcoming payment.
+
 Instances are yours to edit; the rule never overrides what you touched:
 
 - **Override** an occurrence — a different amount ("this month's card payment
   is 8,067.37") or date ("it lands on the 3rd") — with the ordinary transaction
   edit (`PATCH /transactions/{id}`, MCP `override_instance`). The instance
-  becomes **pinned**: estimate refreshes and rule edits leave it alone. On a
+  becomes **pinned**: estimate refreshes and rule edits leave it alone. An
+  amount you set is known, so it loses the `≈`. On a
   transfer schedule both legs move: the amount is the schedule account's leg
   in the schedule's sign (`-8067.37` for a card payment from checking), or the
   leg of the account a PATCH names in `account` (`{"amount": "8067.37",
@@ -366,8 +523,8 @@ emits a `variance.threshold` event.
 **The bank transaction takes the schedule's category.** Once a match is confirmed (on
 its own or by you or an agent), the bank transaction gets the occurrence's category,
 replacing what a rule, the payee's history or the AI model gave it at import; a
-category you or an agent chose on the bank transaction stays. The register tags it
-**schedule**, and rules and the AI leave it alone from then on. A transfer
+category you or an agent chose on the bank transaction stays. The row's history
+says it came from the schedule, and rules and the AI leave it alone from then on. A transfer
 schedule changes no category. Matching runs after each scheduled bank sync (and
 once a day), before the AI is asked to categorize what is left, so a bill that
 is matched on its own never reaches it. **Undoing the match** (`POST
@@ -413,8 +570,10 @@ gross pay, taxes, insurance and a transfer to savings. Give its schedule
 as if you had split it yourself, and its bank transaction takes the split when it
 matches. Lines are written as a
 [split](../../how-to/split-transactions/)'s are: a category or an `[Account]`, an
-amount in the schedule's sign, an optional memo. In the schedule's form open
-**Split…**; there, **Use a transaction's split…** copies one of the payee's
+amount in the schedule's sign, an optional memo and optional tags. When only one
+category line is left, there is no split, and the transaction gets that line's
+tags. In the schedule's form open
+**Split…**, where each line has its own **Tags** field; there, **Use a transaction's split…** copies one of the payee's
 recent splits. Over the API it is `lines` on `POST /schedules` and
 `PATCH /schedules/{id}` (`lines_from` copies a split transaction, `[]`
 removes the lines); an agent does it in one `update_schedule` call.
@@ -451,40 +610,60 @@ stays.
 
 | Choice | What happens |
 | --- | --- |
-| Add it to a line (`line`, default) | The category line marked **Takes any difference** receives it. By default it goes to the largest category line in the row's direction. |
+| Leave it uncategorized (`uncategorized`, the default for a new split) | The lines stay as written and one more line carries the difference with no category. The bank transaction is flagged for review until you choose one, while **Flag bank-sync transactions with no category for review** (**Settings -> Categories**) is on. |
+| Add it to a line (`line`) | The category line marked **Takes any difference** receives it. With no line marked, it goes to the largest category line in the row's direction. |
 | Put it in its own category (`category`) | The lines stay as written and one more line carries the difference to the category `difference_target` names. |
 | Ask me (`ask`) | An entered occurrence: the difference goes on one more uncategorized line, and the row is flagged for review while **Flag bank-sync transactions with no category for review** (**Settings -> Categories**) is on; edit the split to put it where it belongs. A planned occurrence's bank transaction is not split on its own: it gets a split card with the lines and the difference, to accept or edit. With the exact amount it is split. |
+
+A new split starts with **Leave it uncategorized**. Marking a line, naming a
+target, or a line that pays a loan makes it **Add it to a line** instead: the
+difference on a loan payment made from the loan's terms goes to its interest line. A schedule that already
+has lines keeps the choice it has. With no difference, no line is added.
 
 Account lines keep their amounts and their matches. When an entered
 occurrence's split has no category line to take a difference (a loan's zero
 interest line is not written, for example), the schedule's lines still
 decide: it goes on one more line to the category the line rule would pick
-from them. Only a schedule with no category line at all puts it on one more
-uncategorized line, flagged for review the same way; a planned occurrence
-with only account lines gets a split card instead. A difference applied on its own shows in the row's history ("3.12 added to
+from them. Under those two choices, only a schedule with no category line at all
+puts it on one more uncategorized line, flagged for review the same way; a planned
+occurrence with only account lines gets a split card instead. A difference applied on its own shows in the row's history ("3.12 added to
 Salary"). A line whose category or account was deleted, closed or changed
 currency since, also gives the split card instead.
 
 ### Preview a match
 
-Before you confirm, point at **Recommended match** in the register, or at
-**Confirm match** under [Needs attention](../../how-to/suggestions/#confirm-matches),
-or reach either with Tab. The preview shows the scheduled amount, the bank's
-amount and the difference, then under **Recorded as** the lines the bank transaction
-will have, with a total equal to the bank's amount:
+Under [Needs attention](../../how-to/suggestions/#confirm-matches) the card says
+what confirming records. In the register, point at **Recommended match**, or reach it
+with Tab, and select it to open the same thing with its controls.
 
-- The line that takes the difference is highlighted, with its scheduled
-  amount struck through. For a deposit $5.22 under a $3,200.00 paycheck,
-  Salary reads +$4,994.78, "difference −$5.22" and +$5,000.00 struck through.
-- With **Put it in its own category**, the highlighted line is an **added
-  line** and every scheduled line keeps its amount.
-- **asks you first** marks lines the match does not write on its own: they
-  are what the split card proposes afterwards.
+It starts with the difference and where it goes. For a deposit $6.40 under a
+$3,200.00 paycheck: "$6.40 less than scheduled. Goes to: Salary". Then:
 
-A match with one category shows the category instead of lines. If you already
-chose a category for the bank transaction, it stays and the preview shows it. Over
-REST, `GET /matching/proposed` returns the same as `recorded_lines` or
-`recorded_category`.
+- The line that takes the difference, with its new amount and the scheduled
+  one. A line added for it says **Added**.
+- The other lines, behind their number: select **6 unchanged lines** to see them.
+- The total, which is the bank's amount.
+
+**Asks you where it goes** means the match writes no lines yet: a split card proposes
+them afterwards. **Left to place** means no category line can take the difference.
+
+To put this difference somewhere else, select **Change** and choose a category
+before you confirm. It applies to this match only. Tick **Use this category from
+now on** to make it the schedule's choice too.
+
+An occurrence can be entered with a difference of its own, when its planned
+amount is not the sum of its lines. If the bank's amount differs again, both go
+on one line, and the card compares with the lines: "$480.00 more than the lines".
+If you edited the entered split, your lines stay as they are.
+
+A match with one category shows the category and the difference, without lines. If you
+already chose a category for the bank transaction, it stays.
+
+Over REST, `GET /matching/proposed` returns this as `difference_placement`,
+`recorded_lines` and `recorded_category`. `GET /matching/{match_id}/preview` with
+`difference_category` shows another choice, and
+`POST /matching/{match_id}/confirm` takes `difference_category` and
+`keep_for_schedule`. The MCP tools `match` and `decide_suggestion` take the same two.
 
 ### Loan payment lines from terms
 
@@ -496,7 +675,7 @@ loan. Keep escrow, insurance and other charges on their own lines.
 When the occurrence enters, Purser uses the loan's balance dated that day
 and its terms to divide the combined payment into principal and interest.
 The bank transaction takes those saved amounts when it matches, with any difference
-handled by your existing setting. A planned occurrence matched before
+added to the interest line unless you chose otherwise. A planned occurrence matched before
 entry uses the amounts in the schedule. **Mark paid** enters the occurrence
 first, so it captures the same allocation. If a loan's terms are removed or
 its interest category changes, entry uses the configured line amounts.
@@ -522,7 +701,7 @@ The form shows the option for both kinds, and switching a schedule between
 fixed and estimated (or turning statement sizing on or off) moves it to the new
 kind's default unless you choose another. A bank transaction whose text agrees but
 whose amount the option does not allow waits as a card in **Needs
-attention** that says the amount changed (a manual transaction
+attention** with the badge **Amount differs**, or **Price changed** for a fixed bill (a manual transaction
 has no such option or card: it matches a bank transaction of exactly its amount, see
 [How a manual transaction finds its bank transaction](../../explanation/matching/#how-a-manual-transaction-finds-its-bank-transaction)).
 With **Any amount**, a different charge from the same
@@ -709,10 +888,17 @@ carries its actions where it is listed:
 - **Find payment** (**Find deposit** for income, **Find transfer** for a
   transfer), on an account with a bank feed. It lists that account's posted
   bank transactions that nothing else has matched, in the same direction, best
-  first: one of exactly the amount, then those whose payee, amount and date
-  agree best. It starts with the dates Purser checks on its own (the
-  schedule's match window); **Search more dates** widens it to 30, 90 and
-  365 days. Pick one to compare payee, date and amount with the bill, then
+  first. Exact amounts come first, with agreeing payees ahead of the other
+  rows. Then come other amounts with an agreeing payee, then the rest.
+  Within each group the closest amount comes first, then the nearest date.
+  Purser starts with the schedule's match window and looks within 30 days
+  of the expected date if it finds no exact amount or bank transaction that
+  meets the schedule's bank text rule.
+  **Search more dates** takes the next step through 30, 90 and 365 days.
+  When the two payee names start with the same word of five or more letters,
+  the transaction can move up the list and the search can still widen.
+  **Find transaction** uses the same search for an unmatched entry. Pick one
+  to compare payee, date and amount with the bill, then
   **Link this payment**: your own link matches the bill however late the
   transaction is or however different its amount, and records the
   difference. What Purser matches on its own does not change.
@@ -748,7 +934,7 @@ happened to it.
 
 Over REST these are `GET /expected/{transaction_id}` (the row, the next
 date in its series, and what happened to it once it is no longer open), `GET
-/expected/{transaction_id}/candidates` (`days` widens the search; the
+/expected/{transaction_id}/candidates` (`days` sets the search window; the
 answer's `wider_days` is the next value) and `POST
 /expected/{transaction_id}/link`, `/settle`, `/reschedule`, `/skip` and
 `/remind`. A request for a row that is no longer open answers `409` with
@@ -813,7 +999,7 @@ fixed schedule's amount is updated to a new price.
 
 A schedule with a **fixed** amount matches on its own only at that amount
 (`exact`, unless you chose another option). A charge at a new price waits as a
-card under **Confirm matches** that says the amount changed: confirming it
+card under **Confirm matches** with the badge **Price changed**: confirming it
 matches the bill and offers to make the new price the schedule's amount
 (**Update the schedule**). Updating a fixed amount, there or in the form, emits
 `recurring.price_changed` (`fixed: true`). Agents confirm the card with
@@ -863,20 +1049,44 @@ replacement. Editing a posted bank transaction does not double its amount in
 the history, whether the correction was made by a person, an agent or a rule.
 
 
-## Estimate certainty on one occurrence
+## Known and estimated payments
 
-An **Estimate** badge identifies an uncertain amount, date, or both. Open its
-accessible details on the **Bills & income** page (on a schedule's occurrence)
-or under an account's forecast (**Upcoming and estimate details** in its Balance
-card) to see the basis, evidence and original estimate. **Confirmed upcoming** is still scheduled; it is not posted
-cash. **Match awaiting review** is a proposal, while **Matched actual** identifies
-a linked posted transaction. A link to a pending bank entry is labelled separately.
+`≈` before an amount means it is an estimate. The schedule decides that until
+one payment has an amount of its own:
 
-A schedule's `date_type` is `fixed` or `estimated` (MCP `date_mode`). Use an
-estimated date for an approved reimbursement with an uncertain deposit date, or
-a seasonal service whose arrival varies. A pattern Purser detected is only a
+| This payment's amount | Marked |
+| --- | --- |
+| is the schedule's fixed amount | no |
+| is worked out by the schedule (the last amount, an average, a card's balance or its open statement) | `≈` |
+| is what a card's [closed statement](#card-payments-from-the-statement-cycle) still asks for | no |
+| is a card's minimum due that you typed | no |
+| was set by you or your agent | no |
+| was confirmed from a bill or a paystub, and has not changed since | no |
+| came from a [card statement](#card-statement-balances) recorded for it | no |
+
+Point at an amount with `≈`, or tap it on a touch screen, to see where it comes
+from: "Average of the last 6 statements", or "25.00 charged so far, plus 80.00 a
+day until Jan 20". Tab reaches it too. The words leave their figures out when the
+figures have moved on since the amount was last worked out. The API sends them
+as `amount_source` beside `amount_estimated`.
+
+The **Bills & income** list shows the next payment's amount, marked the same way.
+A payment you entered keeps the mark it had until its bank transaction arrives
+or you set its amount.
+
+Moving a payment's date or changing its category leaves the amount's mark as it
+was. A date is an estimate, and reads "around Jan 20, 2027", only when the
+schedule's timing varies and nobody set or confirmed that date. A schedule's
+`date_type` (MCP `date_mode`) is still accepted and has no effect.
+
+On **Bills & income**, **Match awaiting review** on an occurrence is a proposal, while **Matched actual** identifies
+a linked posted transaction. A link to a pending bank entry is labelled
+separately. **Evidence** opens the note someone left on the occurrence, with its
+source and the original estimate.
+
+A pattern Purser detected is only a
 guess while it waits as a suggestion; once you accept it, its schedule's fixed
-amount and date are known, exactly like a schedule you created, and an exact
+amount is known, exactly like a schedule you created, and an exact
 match is confirmed on its own.
 
 Use **Update evidence…** in an occurrence's **⋯** menu on Bills & income to change one dimension. The REST
@@ -896,11 +1106,14 @@ paycheck's amount without changing the date or confirming next month's pay:
 }
 ```
 
+In the app, **Known** is `confirmed` and **As the schedule says** is
+`estimated`: it keeps your note and leaves the mark to the schedule.
+
 Omit `value` to keep the current amount or date. Omit the other dimension
 entirely to leave it alone. Every change needs a source, as-of date and evidence
 note. `history` can support an estimate but cannot confirm an obligation.
-Confirmation never creates a posted transaction. A generic amount/date override
-is not confirmation evidence, and only changes that dimension's certainty.
+Confirmation never creates a posted transaction. Set one payment's amount only
+when it is known. For a guess, change how the schedule estimates its amounts.
 
 Confirmed dimensions survive automatic estimate refresh. Reset returns the
 occurrence to its rule but retains the original and superseded evidence. The
@@ -926,16 +1139,10 @@ forecast treatment; rejecting them restores the expected contribution.
 
 ## Evidence on projected slots
 
-A fixed amount is a calculation choice, not proof that a future payment is known.
-Keep `amount_type="fixed"` when the model should use the entered Decimal amount.
-Changing it to `estimated` selects a history-based estimator and can change the
-forecast. To mark a fixed planning value uncertain without changing it, annotate
-its occurrence instead.
-
-For a projection beyond the materialization window (60 days unless changed), use the forecast
-**Upcoming and estimate details** list and **Update evidence**. The
-amount calculation is shown separately from the Estimate label. This form keeps
-the amount and date unchanged.
+A projection beyond the materialization window (60 days unless changed) has no
+row on Bills & income yet. When its bill is already in hand, an agent or a
+script records that through the API below, which keeps the amount and date
+unchanged. In the app, wait until the occurrence appears.
 
 REST: `GET` or `PATCH /schedules/{schedule_id}/occurrences/{occurrence_date}/certainty`.
 MCP: pass `schedule_id` and `occurrence_date` to `get_schedule_occurrence` or
@@ -947,28 +1154,22 @@ includes that address in `certainty.slot`. For example:
   "schedule_id": "00000000-0000-4000-8000-000000000001",
   "occurrence_date": "2027-02-01",
   "amount": {
-    "state": "estimated",
-    "source": "agent",
+    "state": "confirmed",
+    "source": "invoice",
     "as_of": "2026-11-15",
-    "note": "Fixed planning value; no statement for this occurrence yet"
+    "note": "February invoice received"
   }
 }
 ```
 
 Omit `value`. A slot address rejects a different amount or date even after the
 slot materializes; use the existing transaction endpoint for an intentional
-value edit. Annotate the date separately when its timing is approximate. One
-slot's confirmation never confirms the following slot. Unannotated fixed rules
-retain their existing certainty defaults; annotate each relevant slot explicitly.
+value edit. One slot's confirmation never confirms the following slot.
 
 The first annotation saves a **First retained snapshot** with its real capture
 time. Evidence, attribution and history follow the slot into materialization and
 rematerialization. If a rule changes the calculated value, the earlier evidence
-stays visible, with its previous value, and the current value is estimated.
-`{"clear": ["amount"]}` returns amount certainty to its rule default without
+stays visible, with its previous value, and the schedule says again whether the
+current amount is an estimate.
+`{"clear": ["amount"]}` removes the evidence without
 changing the amount; superseded evidence remains in the REST detail's history.
-
-For existing plans, first record the forecast's amounts, dates and daily balances,
-then apply evidence with no `value` fields. Re-read the forecast to verify that
-only certainty changed. The schema migration does not annotate existing plans,
-recalculate history, extend the materialization horizon, or create transactions.

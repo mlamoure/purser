@@ -3,7 +3,7 @@
 Run via:
   uv run --group e2e python tests/e2e/run_helm_drill.py --image purser:dev
 
-It needs docker, kind, kubectl and helm on PATH. It creates its own kind
+It needs docker (28 or later), kind, kubectl and helm on PATH. It creates its own kind
 cluster (Kubernetes in Docker), loads the image into it, and deletes the
 cluster at the end; it never touches your kubeconfig or another cluster.
 
@@ -240,6 +240,20 @@ class Cluster:
             self.kubectl("delete", "pod", name, "-n", namespace, "--wait=false", check=False)
 
 
+def load_image(cluster: Cluster, name: str, image: str, archive: Path) -> None:
+    """Put a local image on the kind cluster's node, for the host's platform only.
+
+    `kind load docker-image` imports every platform the image's index names,
+    and Docker with the containerd image store (the default of a new Docker 29)
+    keeps only the host's, so it fails with "content digest … not found"
+    (#1815). `docker save --platform` needs Docker 28.
+    """
+    platform = docker("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").decode().strip()
+    docker("save", "--platform", platform, "--output", str(archive), image)
+    cluster.run("kind", "load", "image-archive", str(archive), "--name", name)
+    archive.unlink()
+
+
 def components(cluster: Cluster, namespace: str) -> dict[str, list[dict[str, Any]]]:
     """The release's current pods by component (api, worker, postgres).
 
@@ -418,7 +432,7 @@ def main() -> int:
             for image in (args.image, args.postgres_image):
                 if image == args.postgres_image:
                     docker("pull", "-q", image)
-                cluster.run("kind", "load", "docker-image", image, "--name", name)
+                load_image(cluster, name, image, Path(temp) / "image.tar")
             report = drill(cluster, args.image, args.postgres_image)
             version = cluster.json("version")["serverVersion"]["gitVersion"]
         finally:

@@ -159,7 +159,7 @@ export const DEMO: NeedsAttentionResult = {
     {
       key: "uncategorized",
       title: "Uncategorized transactions",
-      help: "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.",
+      help: "Bank transactions with no category. Find older ones in Transactions.",
       level: "decide",
       count: 4,
       counted: 1,

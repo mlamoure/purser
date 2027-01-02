@@ -14,6 +14,7 @@ The guarded calls, one per kind, each calling :func:`refuse` first:
   (SimpleFIN), ``feed.plaid.request`` (every Plaid call);
 - price providers: ``TiingoProvider.closes`` and ``EodhdProvider.closes``;
 - the AI provider: ``ai_providers._request`` (every request, ``_post`` included);
+- server release checks: ``updates._request_latest``;
 - admin webhooks: ``webhooks._post``;
 - MCP event subscriptions: ``event_subscriptions.post``.
 

@@ -62,7 +62,7 @@ function routes(list: (query: Query) => Reply | Promise<Reply> = answered) {
     "GET /accounts/{account_id}/charts/balance": balanceChartRoute,
     "GET /categories": ok([]),
     "GET /matching/proposed": ok([]),
-    "GET /transactions": (init) => list(queryOf(init)),
+    "GET /transactions": (init) => queryOf(init).register_section === "ahead" ? ok({ items: [] }) : list(queryOf(init)),
     "POST /transactions/selection/totals": ok({ count: 1, totals: [{ currency: "USD", total: "-418.2000" }], without_amount: 0 }),
   });
 }
@@ -101,7 +101,7 @@ const address = () => new URLSearchParams(screen.getByTestId("address").textCont
 /** What the list was last asked for, not a count (limit 1). */
 const asked = () =>
   apiMock.GET.mock.calls
-    .filter(([path, init]) => path === "/transactions" && queryOf(init as CallInit).limit !== 1)
+    .filter(([path, init]) => path === "/transactions" && queryOf(init as CallInit).limit !== 1 && queryOf(init as CallInit).register_section !== "ahead")
     .map(([, init]) => queryOf(init as CallInit))
     .at(-1)!;
 const order = () => [asked().sort, asked().direction];

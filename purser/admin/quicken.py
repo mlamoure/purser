@@ -76,6 +76,12 @@ def _print_file(file: dict[str, Any]) -> None:
     )
 
 
+def _print_tags(tags: list[dict[str, Any]]) -> None:
+    for tag in tags:
+        new = "new " if tag["created"] else ""
+        typer.echo(f"  {new}tag {tag['name']}: {tag['transactions']} transaction(s)")
+
+
 def _print_warnings(warnings: list[dict[str, Any]]) -> None:
     for warning in warnings:
         typer.echo(f"  warning: {warning['message']}")
@@ -310,6 +316,7 @@ def run_import(
                 quicken_investments.merge_override_report(result, result["investments"])
                 quicken_investments.merge_balance_only(result, result["investments"])
                 quicken_investments.merge_new_transactions(result, result["investments"])
+                quicken_investments.merge_warnings(result, result["investments"])
                 session.commit()
         except LedgerError as exc:
             session.rollback()
@@ -339,6 +346,7 @@ def run_import(
         _print_file(result["file"])
         _print_warnings(result["warnings"])
         _print_accounts(result["accounts"])
+        _print_tags(result["tags"])
         _print_unmatched(result)
         _print_balance_only(result)
         _print_reconciliation(result["reconciliation"])
@@ -367,6 +375,7 @@ def run_import(
         typer.echo(f"  created account {created}")
     for found in result.get("accounts_found") or []:
         typer.echo(f"  found account {found}, created by an earlier run")
+    _print_tags(result["tags"])
     _print_unmatched(result)
     _print_balance_only(result)
     unpaired = result.get("transfers_unpaired") or {"count": 0, "rows": []}

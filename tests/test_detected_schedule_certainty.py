@@ -4,7 +4,8 @@ decision 144, amending 108).
 A pattern Purser found is a suggestion until a person accepts it. From then on
 its rule is what the person accepted: a fixed amount and a fixed date are known,
 exactly as on a schedule typed in, so the matcher's certain tier settles a bank
-row that agrees with them. An estimated amount (or date) stays an estimate.
+row that agrees with them. An estimated amount stays an estimate; a date is one
+only when the schedule's timing varies (#1901).
 ``source = detected`` is provenance only.
 
 Synthetic data only; occurrences materialize from the test clock's today.
@@ -112,12 +113,12 @@ def test_an_estimated_amount_settles_a_changed_amount(
     assert (stats["auto_matched"], stats["rule_confirmed"], stats["proposed"]) == (0, 1, 0), stats
 
 
-def test_an_estimated_date_still_asks(
+def test_a_changed_amount_still_asks_and_date_type_decides_nothing(
     seeded: None, client: TestClient, migrated_engine: Engine
 ) -> None:
     schedule = _accepted_detected(client, migrated_engine, date_type="estimated")
     instance = schedule["instances"][0]
-    assert instance["certainty"]["date"]["state"] == "estimated"
+    assert instance["certainty"]["date"]["state"] == "confirmed"
     _imported(
         client,
         migrated_engine,

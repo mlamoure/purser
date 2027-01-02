@@ -200,10 +200,10 @@ class TestSharedIdAcrossLogins:
         payload = as_v2({"accounts": [first, second]})
         payload["connections"].append(dict(CONN, conn_id="CON-DEMO-2", name="Demo Bank - Sam"))
         payload["accounts"][1]["conn_id"] = "CON-DEMO-2"
-        harness.use_payload(payload)
+        harness.use_payload(as_v2({"accounts": [account_of([])]}))
         connection_id = harness.connect()
-        harness.sync(connection_id)
         harness.map_new(connection_id, "Demo Checking", "assets.checking")
+        harness.use_payload(payload)
         assert _import_count(migrated_engine) == 0
         result = harness.sync(connection_id)
         assert result["skipped_ambiguous_accounts"] == 2

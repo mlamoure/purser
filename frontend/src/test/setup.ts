@@ -13,6 +13,9 @@ import { attentionSummaryOut, categorizeStatus } from "./fixtures";
 // at random. vitest.config.ts raises the per-test limit to match.
 configure({ asyncUtilTimeout: 3000 });
 
+// A fired event has no real pointer behind it, which jsdom refuses to capture.
+Element.prototype.setPointerCapture = () => {};
+
 // Swap the API client for the route-table mock in ./api in EVERY test file;
 // the module's other exports (errorDetail, setOnUnauthorized) stay real.
 vi.mock("../lib/api", async (importOriginal) => ({
@@ -32,6 +35,8 @@ export const DEFAULT_CLOCK = { ledger_today: "2026-11-17", timezone: "UTC" };
 // categorization is off unless a test routes its own.
 // GET /payees completes a payee as it is typed in every form (#1591): the
 // ledger has none unless a test routes its own.
+// GET /tags fills the Tags fields, the Transactions page's tag filter and a
+// row's tag descriptions (#1728): there are none unless a test routes its own.
 beforeEach(() => {
   // AppShell connects only in the browser. Tests can drive their own socket.
   vi.stubGlobal("WebSocket", class {
@@ -51,6 +56,7 @@ beforeEach(() => {
     "GET /attention/summary": ok(attentionSummaryOut()),
     "GET /categorize/status": ok(categorizeStatus()),
     "GET /payees": ok({ items: [] }),
+    "GET /tags": ok([]),
   });
 });
 

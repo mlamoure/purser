@@ -3,8 +3,12 @@
 The I/O side of :mod:`purser.core.cycles`: it reads a credit card's
 history and closing day, and sizes each payment slot of a card-payment
 schedule. A schedule is *cycle-sized* when it is a transfer to a credit card
-that has a closing day and the schedule sets ``payment_amount``; every other
-schedule keeps its estimate basis, as before.
+that has a closing day and the schedule sets ``payment_amount``.
+
+Two more schedules have a figure per payment (#1900): one that pays a card's
+current balance while the card has no closing day, and one estimated from the
+same time last year. Every other schedule has one figure for all its payments
+(``schedules.legacy_estimate``).
 
 The statement balance is the balance on the closing day counted over POSTED
 rows (a statement leaves pendings out), using the register's chain heads
@@ -18,16 +22,20 @@ from dataclasses import dataclass, replace
 from datetime import date as date_type
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from purser import clock
+from purser.core import amounts
 from purser.core import cycles as core_cycles
 from purser.core import forecasting as core_forecasting
 from purser.ledger import LedgerError
 from purser.models import Account, Schedule
+
+# A closing day a person is still typing, or the card's own.
+CloseDay = int | Literal["card"] | None
 
 # How far back a plan reads: a year for same-cycle-last-year, the widest
 # later window, and a cycle of slack.
@@ -96,20 +104,20 @@ def card_history(session: Session, card: Account, *, start: date_type) -> core_c
     )
 
 
-def cycle_card(session: Session, schedule: Schedule) -> Account | None:
-    """The credit card a cycle-sized schedule pays, or None when the schedule
-    is not cycle-sized (no payment setting, not a transfer to a card, or the
-    card has no closing day)."""
+def paid_card(session: Session, schedule: Schedule) -> Account | None:
+    """The credit card a schedule with a payment setting pays."""
     if schedule.payment_amount is None or schedule.counterparty_account_id is None:
         return None
     card = session.get(Account, schedule.counterparty_account_id)
-    if card is None or card.type != "credit_card" or card.statement_close_day is None:
-        return None
-    return card
+    return card if card is not None and card.type == "credit_card" else None
 
 
-def is_cycle_sized(session: Session, schedule: Schedule) -> bool:
-    return cycle_card(session, schedule) is not None
+def sized_per_payment(schedule: Schedule) -> bool:
+    """Whether the estimate basis itself gives every payment its own figure."""
+    return (
+        schedule.amount_type == "estimated"
+        and schedule.estimate_basis == core_forecasting.EstimateBasis.SAME_TIME_LAST_YEAR.value
+    )
 
 
 def _owed(leg: Decimal | None) -> Decimal | None:
@@ -118,31 +126,47 @@ def _owed(leg: Decimal | None) -> Decimal | None:
     return None if leg is None else abs(Decimal(leg))
 
 
-def _plan_settings(session: Session, schedule: Schedule, card: Account) -> core_cycles.CyclePlan:
+def _plan_settings(session: Session, schedule: Schedule, close_day: int) -> core_cycles.CyclePlan:
     from purser import schedules as schedules_service
 
-    fallback = schedules_service.legacy_estimate(session, schedule).amount
-    assert card.statement_close_day is not None
+    fallback = schedules_service.legacy_estimate(session, schedule)
     return core_cycles.CyclePlan(
-        close_day=card.statement_close_day,
+        close_day=close_day,
         payment_amount=schedule.payment_amount or core_cycles.PAYMENT_STATEMENT_BALANCE,
         later_estimate=schedule.later_estimate or core_cycles.LATER_STATEMENT_AVERAGE,
         later_window=schedule.later_window or core_cycles.DEFAULT_LATER_WINDOW,
         fixed_amount=_owed(schedule.amount),
-        fallback=abs(fallback),
+        fallback=abs(fallback.amount),
+        # A later payment sized by a fixed amount for want of a statement.
+        fallback_source=fallback.source if fallback.source.estimated else amounts.UNTIL_HISTORY,
     )
 
 
 @dataclass(frozen=True)
 class SchedulePlan:
-    """Every planned payment of one cycle-sized schedule, as the schedule
-    account's leg (negative when that account pays the card), with its basis."""
+    """Every planned payment of one schedule whose payments each have their
+    own figure, as the schedule account's leg (negative when that account
+    pays), with its basis. ``statement_cycle`` is False when no card statement
+    sizes them."""
 
     schedule_id: uuid.UUID
-    card: Account
     sign: int
     figures: dict[date_type, core_cycles.SlotFigure]
-    statements: tuple[tuple[date_type, Decimal], ...]
+    statement_cycle: bool = True
+
+    def exact(self, slot: date_type) -> bool:
+        """Whether a planned row follows this figure to the cent. A figure
+        that moves with each day's spending does not (``should_refresh``)."""
+        figure = self.figures[slot]
+        return (
+            not self.statement_cycle
+            or figure.basis in (core_cycles.BASIS_STATEMENT_CLOSE, core_cycles.BASIS_CYCLE_TO_DATE)
+            or (
+                figure.basis == core_cycles.BASIS_MINIMUM_DUE
+                and figure.close is not None
+                and figure.close <= clock.ledger_today()
+            )
+        )
 
     def amount(self, slot: date_type) -> Decimal | None:
         figure = self.figures.get(slot)
@@ -156,11 +180,6 @@ class SchedulePlan:
         """Whether the slot is zero because its closed statement was paid."""
         figure = self.figures.get(slot)
         return figure is not None and figure.paid
-
-    def band_actuals(self) -> tuple[Decimal, ...]:
-        """Past statement balances in the schedule account's sign, newest
-        first: the range band of the later estimates (decision 85)."""
-        return tuple(self.sign * owed for _, owed in self.statements)
 
 
 def _rule_slots(schedule: Schedule, start: date_type, end: date_type) -> list[date_type]:
@@ -285,15 +304,23 @@ def plan_schedule(
     *,
     through: date_type | None = None,
     extra_slots: tuple[date_type, ...] = (),
+    close_day: CloseDay = "card",
 ) -> SchedulePlan | None:
-    """Plan a cycle-sized schedule's payments: every rule slot from its
-    earliest live (unpaid) instance — or today — through ``through``
-    (default: the full forecast horizon), plus ``extra_slots``. None when the
-    schedule is not cycle-sized."""
+    """Plan a schedule whose payments each have their own figure: every rule
+    slot from its earliest live (unpaid) instance — or today — through
+    ``through`` (default: the full forecast horizon), plus ``extra_slots``.
+    None when one figure serves every payment. ``close_day`` stands in for the
+    card's own closing day while a person is still typing it."""
     from purser import schedules as schedules_service
 
-    card = cycle_card(session, schedule)
-    if card is None:
+    card = paid_card(session, schedule)
+    if close_day == "card":
+        close_day = card.statement_close_day if card is not None else None
+    pays_balance = (
+        card is not None and schedule.payment_amount == core_cycles.PAYMENT_CURRENT_BALANCE
+    )
+    by_statement = card is not None and close_day is not None
+    if not by_statement and not pays_balance and not sized_per_payment(schedule):
         return None
     today = clock.ledger_today()
     end = through or today + timedelta(days=schedules_service.FORECAST_MAX_DAYS)
@@ -326,7 +353,13 @@ def plan_schedule(
         if slot >= first:
             planned.append((slot, previous))
         previous = slot
-    settings = _plan_settings(session, schedule, card)
+    if card is None or not (by_statement or pays_balance):
+        return SchedulePlan(
+            schedule_id=schedule.id,
+            sign=1,
+            figures=schedules_service.flat_figures(session, schedule, [s for s, _ in planned]),
+            statement_cycle=False,
+        )
     history = card_history(session, card, start=today - timedelta(days=HISTORY_DAYS))
     from purser import networth as networth_service
 
@@ -335,26 +368,43 @@ def plan_schedule(
     on_the_way = _not_on_the_card_yet(session, schedule, card, today)
     history = replace(history, pending_credits=(*history.pending_credits, *on_the_way))
     balance += sum((amount for _, amount in on_the_way), Decimal(0))
+    current_owed = max(Decimal(0), -balance)
+    sign = 1 if schedule.account_id == card.id else -1
+    if close_day is None:
+        # No statements to read: the first payment not made yet is what the
+        # card owes, and the rest come from the estimate basis.
+        first_unpaid = next((slot for slot, _ in planned if slot not in answered), None)
+        figures = {
+            slot: replace(figure, amount=abs(figure.amount))
+            for slot, figure in schedules_service.flat_figures(
+                session, schedule, [s for s, _ in planned]
+            ).items()
+        }
+        for slot in figures:
+            if first_unpaid is None or slot <= first_unpaid:
+                figures[slot] = core_cycles.SlotFigure(
+                    current_owed.quantize(core_cycles.QUANT),
+                    core_cycles.BASIS_CURRENT_BALANCE,
+                    amounts.balance(current_owed),
+                )
+        return SchedulePlan(
+            schedule_id=schedule.id, sign=sign, figures=figures, statement_cycle=False
+        )
+    settings = _plan_settings(session, schedule, close_day)
     figures = core_cycles.plan_payments(
         planned,
         plan=settings,
         history=history,
-        current_owed=max(Decimal(0), -balance),
+        current_owed=current_owed,
         today=today,
         answered=answered,
         held=_held_slots(session, schedule),
         next_slot=next_slot,
     )
-    statements = core_cycles.statement_balances(
-        history, settings.close_day, today, settings.later_window
-    )
-    sign = 1 if schedule.account_id == card.id else -1
     return SchedulePlan(
         schedule_id=schedule.id,
-        card=card,
         sign=sign,
         figures=figures,
-        statements=tuple(statements),
     )
 
 
@@ -381,6 +431,15 @@ class CloseDaySuggestion:
     tried: int
     source: str  # history | statement | none
     detail: str
+
+    @property
+    def text(self) -> str | None:
+        """The suggestion as a form offers it."""
+        if self.close_day is None:
+            return None
+        if self.source == "statement":
+            return f"Day {self.close_day}, from the latest recorded statement"
+        return f"Day {self.close_day}: {self.explained} of {self.tried} payments"
 
 
 def _recorded_statement_day(session: Session, card: Account) -> int | None:

@@ -7,7 +7,6 @@ gets the same text from read_skill, and describe lists the skills."""
 
 import asyncio
 import hashlib
-import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -98,13 +97,14 @@ class TestSkillsExtension:
 
 
 class TestReadSkillTool:
+    @pytest.mark.parametrize("name", ["budgets", "orders-and-receipts"])
     def test_read_skill_returns_the_served_file_byte_for_byte(
-        self, tokens: dict[str, str], live_server: LiveServer
+        self, tokens: dict[str, str], live_server: LiveServer, name: str
     ) -> None:
-        result = _mcp_raw(live_server.url, tokens["reader"], "read_skill", {"name": "budgets"})
+        result = _mcp_raw(live_server.url, tokens["reader"], "read_skill", {"name": name})
         assert not result.is_error
         assert result.structured_content is None
-        assert result.content[0].text.encode() == SKILLS["budgets"].files["SKILL.md"]
+        assert result.content[0].text.encode() == SKILLS[name].files["SKILL.md"]
 
     def test_an_unknown_skill_names_the_served_ones(
         self, tokens: dict[str, str], live_server: LiveServer
@@ -125,13 +125,14 @@ class TestReadSkillTool:
         self, tokens: dict[str, str], live_server: LiveServer
     ) -> None:
         (described,) = _mcp_call(live_server.url, tokens["reader"], [("describe", {})])
-        listed = {s["name"]: s["description"] for s in described["skills"]}
-        assert sorted(listed) == sorted(SKILLS)
-        assert all("Use when" in d and "\n" not in d for d in listed.values())
+        # Discovery carries only metadata, regardless of how many skills ship.
+        assert described["skills"] == [
+            {"name": name, "description": " ".join(skill.description.split())}
+            for name, skill in sorted(SKILLS.items())
+        ]
+        assert all("Use when" in item["description"] for item in described["skills"])
         assert "read_skill" in described["conventions"]["skills"]
         assert "trigger_sync" in described["conventions"]["sync"]
-        # Pointers, not payloads: the skills' text never rides along.
-        assert len(json.dumps(described["skills"])) < 4000
 
 
 def test_llms_txt_lists_the_skills(client: TestClient, clean_db: None) -> None:

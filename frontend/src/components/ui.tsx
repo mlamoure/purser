@@ -111,11 +111,13 @@ export function Badge({
   return <span className={cn(badgeVariants({ variant }), className)} {...props} />;
 }
 
-export function Table({ className, scrollLabel, ...props }: React.TableHTMLAttributes<HTMLTableElement> & {
+export function Table({ className, scrollLabel, scrollClassName, scrollRef, ...props }: React.TableHTMLAttributes<HTMLTableElement> & {
   scrollLabel?: string;
+  scrollClassName?: string;
+  scrollRef?: React.Ref<HTMLDivElement>;
 }) {
   return (
-    <div className="relative min-w-0 max-w-full overflow-x-auto"
+    <div ref={scrollRef} className={cn("relative min-w-0 max-w-full overflow-x-auto", scrollClassName)}
       role={scrollLabel ? "region" : undefined} aria-label={scrollLabel} tabIndex={scrollLabel ? 0 : undefined}>
       <table className={cn("w-full text-sm", className)} {...props} />
     </div>

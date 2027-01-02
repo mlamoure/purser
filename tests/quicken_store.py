@@ -23,6 +23,7 @@ ENTITIES = {
     # name: (id, parent id)
     "Account": (3, 0),
     "CashFlowTransactionEntry": (7, 0),
+    "QuickFillRuleSplitEntry": (9, 0),
     "Tag": (20, 0),
     "CashFlowTag": (21, 20),
     "CategoryTag": (22, 21),
@@ -43,7 +44,12 @@ CREATE TABLE ZACCOUNT (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZNAME VARCHAR,
 CREATE TABLE ZUSERPAYEE (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZNAME VARCHAR,
   ZINTERNALNAME VARCHAR);
 CREATE TABLE ZTAG (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZNAME VARCHAR,
-  ZINTERNALNAME VARCHAR, ZTYPE INTEGER, ZPARENTCATEGORY INTEGER);
+  ZINTERNALNAME VARCHAR, ZTYPE INTEGER, ZPARENTCATEGORY INTEGER, ZUSERDESCRIPTION VARCHAR,
+  ZCOLORSTRING VARCHAR, ZHIDDEN INTEGER);
+CREATE TABLE Z_7USERTAGS (Z_7CASHFLOWTRANSACTIONENTRIES INTEGER, Z_23USERTAGS INTEGER,
+  PRIMARY KEY (Z_7CASHFLOWTRANSACTIONENTRIES, Z_23USERTAGS));
+CREATE TABLE Z_9USERTAGS (Z_9QUICKFILLRULESPLITENTRIES INTEGER, Z_23USERTAGS1 INTEGER,
+  PRIMARY KEY (Z_9QUICKFILLRULESPLITENTRIES, Z_23USERTAGS1));
 CREATE TABLE ZTRANSACTION (Z_PK INTEGER PRIMARY KEY, Z_ENT INTEGER, ZACCOUNT INTEGER,
   ZTARGETACCOUNT INTEGER, ZENTEREDDATE TIMESTAMP, ZPOSTEDDATE TIMESTAMP, ZAMOUNT DECIMAL,
   ZUSERPAYEE INTEGER, ZNOTE VARCHAR, ZCHECKNUMBER VARCHAR, ZRECONCILESTATUS INTEGER,
@@ -150,11 +156,28 @@ class QuickenStore:
             (ENTITIES["CategoryTag"][0], name, internal, tag_type, parent),
         )
 
-    def add_user_tag(self, name: str) -> int:
+    def add_user_tag(
+        self, name: str, *, description: str | None = None, hidden: bool = False
+    ) -> int:
         """A tag that is not a category (Quicken's free-form tags)."""
         return self._insert(
-            "INSERT INTO ZTAG (Z_ENT, ZNAME) VALUES (?, ?)", (ENTITIES["UserTag"][0], name)
+            "INSERT INTO ZTAG (Z_ENT, ZNAME, ZUSERDESCRIPTION, ZHIDDEN) VALUES (?, ?, ?, ?)",
+            (ENTITIES["UserTag"][0], name, description, int(hidden)),
         )
+
+    def tag(self, line: int, *tags: int) -> None:
+        """Put user tags on a line (by quicken id), as Quicken does: in the
+        table Core Data makes for the two entities, named by their numbers."""
+        self.db.executemany(
+            "INSERT INTO Z_7USERTAGS SELECT Z_PK, ? FROM ZCASHFLOWTRANSACTIONENTRY"
+            " WHERE ZQUICKENID = ?",
+            [(tag, line) for tag in tags],
+        )
+
+    def tag_rule(self, line_pk: int, tag: int) -> None:
+        """A tag of one of Quicken's own rules, in the other table of that
+        shape. ``line_pk`` can be the key of a register line too."""
+        self._insert("INSERT INTO Z_9USERTAGS VALUES (?, ?)", (line_pk, tag))
 
     def payee(self, name: str | None) -> int | None:
         if name is None:

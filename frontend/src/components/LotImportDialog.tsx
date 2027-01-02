@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { Fragment, useEffect, useId, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { X } from "lucide-react";
 import type { components } from "../api/schema";
@@ -165,6 +165,7 @@ export function LotImportDialog({ accountId, symbol, trigger, onClose }: {
   const fileId = useId();
   const partialId = useId();
   const asOfId = useId();
+  const refusalId = useId();
   const queryClient = useQueryClient();
   const today = useLedgerToday();
   const [stored] = useState(() => readRemembered(accountId));
@@ -274,7 +275,7 @@ export function LotImportDialog({ accountId, symbol, trigger, onClose }: {
   const symbolOnly = problem?.kind === "columns" && !req.columnMap
     && problem.missing.length === 1 && problem.missing[0] === "symbol";
   const clean = preview ? preview.symbols.filter((s) => s.conflicts.length === 0).length : 0;
-  const refused = preview ? preview.symbols.filter((s) => s.conflicts.length > 0) : [];
+  const hasRefusals = preview?.symbols.some((s) => s.conflicts.length > 0);
   const stale = preview ? preview.symbols.filter((s) => s.stale) : [];
   const recounts = preview ? preview.symbols.flatMap((s) => s.changes
     .filter((c) => c.kind === "recount" && c.quantity != null)
@@ -359,7 +360,7 @@ export function LotImportDialog({ accountId, symbol, trigger, onClose }: {
                 file={columns}
                 initial={req.columnMap}
                 remembered={stored.column_map ?? null}
-                symbol={req.symbol}
+                symbol={req.columnMap ? req.symbol : (req.symbol || symbol || "")}
                 busy={busy}
                 onApply={(columnMap, symbol) => void run({ ...req, columnMap, symbol })}
               />
@@ -381,18 +382,34 @@ export function LotImportDialog({ accountId, symbol, trigger, onClose }: {
                         </tr>
                       </thead>
                       <tbody>
-                        {preview.symbols.map((s) => (
-                          <tr key={s.symbol}>
-                            <Td className="font-mono">{s.symbol}</Td>
-                            <Td className="text-right tabular-nums">{count(s, ADDED)}</Td>
-                            <Td className="text-right tabular-nums">{count(s, CLOSED)}</Td>
-                            <Td className="text-right tabular-nums">{count(s, UPDATED)}</Td>
-                            <Td className="text-right tabular-nums">{s.unchanged}</Td>
-                            <Td className={s.conflicts.length > 0 ? "text-right tabular-nums text-destructive" : "text-right tabular-nums"}>
-                              {s.conflicts.length}
-                            </Td>
-                          </tr>
-                        ))}
+                        {preview.symbols.map((s, index) => {
+                          const reasons = s.conflicts.length > 0 ? `${refusalId}-${index}` : undefined;
+                          return (
+                            <Fragment key={s.symbol}>
+                              <tr>
+                                <Th scope="row" aria-describedby={reasons} className="font-mono font-normal text-foreground">
+                                  {s.symbol}
+                                </Th>
+                                <Td className="text-right tabular-nums">{count(s, ADDED)}</Td>
+                                <Td className="text-right tabular-nums">{count(s, CLOSED)}</Td>
+                                <Td className="text-right tabular-nums">{count(s, UPDATED)}</Td>
+                                <Td className="text-right tabular-nums">{s.unchanged}</Td>
+                                <Td className={reasons ? "text-right tabular-nums text-destructive" : "text-right tabular-nums"}>
+                                  {s.conflicts.length}
+                                </Td>
+                              </tr>
+                              {reasons && (
+                                <tr>
+                                  <Td colSpan={6}>
+                                    <ul id={reasons} className="list-disc space-y-1 pl-5">
+                                      {s.conflicts.map((c, i) => <li key={i}>{c.message ?? c.kind}</li>)}
+                                    </ul>
+                                  </Td>
+                                </tr>
+                              )}
+                            </Fragment>
+                          );
+                        })}
                       </tbody>
                     </Table>
                     {recounts.map((line) => <p key={line} className="text-sm">{line}</p>)}
@@ -402,20 +419,13 @@ export function LotImportDialog({ accountId, symbol, trigger, onClose }: {
                       </p>
                     ))}
                     {preview.repeat_of && <p className="text-xs text-muted-foreground">Same lots as before.</p>}
-                    {refused.length > 0 && (
-                      <ul aria-label="Refused" className="space-y-1 text-sm">
-                        {refused.flatMap((s) => s.conflicts.map((c, i) => (
-                          <li key={`${s.symbol}-${i}`}><span className="font-mono">{s.symbol}</span>: {c.message ?? c.kind}</li>
-                        )))}
-                      </ul>
-                    )}
                   </>
                 )}
                 <div className="flex flex-wrap gap-2">
-                  {!preview.retry && refused.length === 0 && (
+                  {!preview.retry && !hasRefusals && (
                     <Button type="button" disabled={busy} onClick={() => void commit(false)}>Import</Button>
                   )}
-                  {!preview.retry && refused.length > 0 && clean > 0 && (
+                  {!preview.retry && hasRefusals && clean > 0 && (
                     <Button type="button" disabled={busy} onClick={() => void commit(true)}>Import the rest</Button>
                   )}
                   {req.columnMap && columns && !mapping && (

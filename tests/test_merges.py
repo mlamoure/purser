@@ -307,6 +307,99 @@ def _pay_split(harness: FeedHarness, pays: list[dict], lines: list[str]) -> tupl
 class TestCertainty:
     """A2: a split entry is settled one-to-one by the matcher's own rules."""
 
+    @pytest.mark.parametrize("choice", ["inline", "before_0158", "edit", "edit_with_rule"])
+    def test_chosen_category_waits_for_confirmation(
+        self, harness: FeedHarness, migrated_engine: Engine, choice: str
+    ) -> None:
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-200.00"])
+        client = harness.client
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        harness.use_payload(_payload(pays, [_row("c", 1, "200.00", "CONTRIBUTION")], "200.00"))
+        harness.sync(cid)
+        (bank,) = [r for r in _register(client) if r["payee"] == "CONTRIBUTION"]
+        path = f"/transactions/{bank['id']}"
+        body = {"category": "income.salary"}
+        if choice in ("edit", "edit_with_rule"):
+            preview = client.post(f"{path}/edit-preview", json=body)
+            assert preview.status_code == 200, preview.text
+            body.update(preview_token=preview.json()["preview_token"], retry_key=str(uuid.uuid4()))
+            resp = client.post(f"{path}/edit-apply", json=body)
+        else:
+            resp = client.patch(path, json=body)
+        assert resp.status_code == 200, resp.text
+        if choice == "before_0158":
+            # Migration 0158 did not backfill earlier choices. Keep the posted correction.
+            with migrated_engine.begin() as conn:
+                removed = conn.execute(
+                    text("DELETE FROM category_choices WHERE stable_id = :id"), {"id": bank["id"]}
+                )
+                assert removed.rowcount == 1
+
+        def register() -> tuple[str, Decimal, int]:
+            rows = _register(client)
+            (row,) = [r for r in rows if r["payee"] == "CONTRIBUTION"]
+            return row["category_path"], _balance(client), len(rows)
+
+        assert register() == ("income.salary", D("400.00"), 2)
+        assert client.put("/config", json={"auto_match": "when_certain"}).status_code == 200
+        if choice == "edit_with_rule":
+            accounts = {a["path"]: a["id"] for a in client.get("/accounts").json()}
+            rule = client.post(
+                "/rules",
+                json={
+                    "type": "transfer_link",
+                    "pair_account_a": accounts[CHECKING],
+                    "pair_account_b": accounts[PLAN],
+                    "match_field": "payee",
+                    "match_mode": "prefix",
+                    "match_text": PAYROLL,
+                    "window_days": 14,
+                },
+            )
+            assert rule.status_code == 201, rule.text
+            active = client.post(
+                f"/rules/{rule.json()['id']}/state", json={"state": "active", "confirm_links": 0}
+            )
+            assert active.status_code == 200, active.text
+        harness.sync(cid)
+        assert register() == ("income.salary", D("400.00"), 2)
+        summary = client.get("/attention/summary").json()
+        group = next(t for t in summary["types"] if t["key"] == "possible_transfers")
+        assert {"kind": "split_backing", "count": 1} in group["kinds"]
+        (card,) = _cards(client, "open")
+        resp = client.post(f"/suggestions/{card['id']}/decide", json={"decision": "accept"})
+        assert resp.status_code == 200, resp.text
+        assert register() == ("equity.split_clearing", D("200.00"), 1)
+
+    def test_payee_edit_leaves_an_automatic_category_matchable(self, harness: FeedHarness) -> None:
+        pays = [_row("pay", 10, "2500.00", PAYROLL)]
+        cid, _ = _pay_split(harness, pays, ["-200.00"])
+        client = harness.client
+        assert client.put("/config", json={"auto_match": "recommend"}).status_code == 200
+        categories = {c["path"]: c["id"] for c in client.get("/categories").json()}
+        rule = client.post(
+            "/rules",
+            json={
+                "type": "categorize",
+                "match_field": "description",
+                "match_mode": "contains",
+                "match_text": "CONTRIBUTION",
+                "category_id": categories["income.salary"],
+                "activate": True,
+            },
+        )
+        assert rule.status_code == 201, rule.text
+        harness.use_payload(_payload(pays, [_row("c", 1, "200.00", "CONTRIBUTION")], "200.00"))
+        harness.sync(cid)
+        (bank,) = [r for r in _register(client) if r["payee"] == "CONTRIBUTION"]
+        assert bank["category_path"] == "income.salary"
+        resp = client.patch(f"/transactions/{bank['id']}", json={"payee": "Plan deposit"})
+        assert resp.status_code == 200, resp.text
+        assert client.put("/config", json={"auto_match": "when_certain"}).status_code == 200
+        assert harness.sync(cid)["split_backing_attached"] == 1
+        assert _balance(client) == D("200.00")
+
     def test_a_pending_row_is_offered_never_matched_on_its_own(self, harness: FeedHarness) -> None:
         pays = [_row("pay", 10, "2500.00", PAYROLL)]
         cid, _ = _pay_split(harness, pays, ["-600.00"])
@@ -800,14 +893,23 @@ class TestPurges:
                 )
             ).scalar()
         assert D(clearing) == 0
-        # The checking account's balance (its register keeps the reversals
-        # whose replacements went with the deleted account, as before #1042).
+        # The checking account's balance, and nothing on it not cleared: the
+        # figure a reconcile to the bank's 2,500.00 compares with (#1635).
         checking = next(
             a
             for a in harness.client.get("/accounts", params={"include_balances": True}).json()
             if a["path"] == CHECKING
         )
         assert D(checking["balance"]) == D("2500.00")
+        shown = harness.client.get(f"/accounts/{checking['id']}").json()
+        summary = shown["bank_snapshot"]["comparison"]
+        assert (summary["not_cleared_count"], D(summary["cleared_balance"])) == (0, D("2500.00"))
+        reconciled = harness.client.post(
+            f"/accounts/{checking['id']}/reconcile",
+            json={"as_of": today().isoformat(), "statement_balance": "2500.00", "dry_run": True},
+        )
+        assert reconciled.status_code == 200, reconciled.text
+        assert D(reconciled.json()["adjustment"]) == 0
 
 
 class TestConcurrency:

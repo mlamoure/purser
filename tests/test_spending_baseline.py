@@ -151,3 +151,43 @@ class TestSpendingBaseline:
         # delivery rolls up into expenses.dining; no deep paths at top level
         assert "expenses.dining" in keys
         assert not any(k.count(".") > 1 for k in keys)
+
+
+def test_the_largest_of_the_usual_is_listed(clean_db: None, db_session: Session) -> None:
+    """What was spent before and is not now has a row, however many there are
+    this month."""
+    _seed(db_session)
+    for n in range(9):
+        ledger_service.create_account(
+            db_session,
+            name=f"Small {n}",
+            type_="category_expense",
+            path=f"expenses.small_{n}",
+            actor_token_id=None,
+        )
+    ledger_service.create_account(
+        db_session,
+        name="Roof",
+        type_="category_expense",
+        path="expenses.roof",
+        actor_token_id=None,
+    )
+    spent = [(f"expenses.small_{n}", f"-{n + 1}.00", date(2026, 7, 5)) for n in range(9)]
+    for category, amount, on in [*spent, ("expenses.roof", "-8000.00", date(2025, 7, 5))]:
+        ledger_service.create_flat_transaction(
+            db_session,
+            account_ref="assets.checking",
+            category_ref=category,
+            amount=Decimal(amount),
+            date=on,
+            payee_name="Example Roofer",
+            requested_status=core.Status("posted"),
+            token=None,
+        )
+    db_session.flush()
+    result = ledger_service.spending_baseline(
+        db_session, period=PERIOD, baseline="same_month_last_year", today=TODAY
+    )
+    assert result["truncated"] is True and len(result["rows"]) == 8
+    first = {k: result["rows"][0][k] for k in ("key", "amount", "baseline")}
+    assert first == {"key": "expenses.roof", "amount": "0.00", "baseline": "8000.00"}

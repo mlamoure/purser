@@ -56,6 +56,9 @@ def _paycheck(client: TestClient, **fields: Any) -> dict[str, Any]:
         "dtstart": today().isoformat(),
         "payee": "Acme Payroll",
         "lines": LINES,
+        # A new split schedule leaves a difference uncategorized (decision
+        # 492, test_uncategorized_difference); these tests read the line rule.
+        "on_difference": "line",
         # Planned until a bank row settles it: these tests read how a planned
         # occurrence's template splits the bank row (decision 189). An
         # entered occurrence is a split itself (decision 308,
@@ -952,7 +955,7 @@ class TestOverMcp:
     max_examples=16, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
 @given(
-    rule=st.sampled_from(["line", "named", "category", "ask"]),
+    rule=st.sampled_from(["line", "named", "category", "ask", "uncategorized"]),
     cents=st.integers(min_value=-50000, max_value=50000),
 )
 def test_the_bank_leg_and_the_lines_and_the_undo(
@@ -968,6 +971,7 @@ def test_the_bank_leg_and_the_lines_and_the_undo(
         "named": {"difference_target": TAXES},
         "category": {"on_difference": "category", "difference_target": BONUS},
         "ask": {"on_difference": "ask"},
+        "uncategorized": {"on_difference": "uncategorized"},
     }[rule]
     schedule = _paycheck(client, **fields)
     amount = Decimal(PAY) + Decimal(cents) / 100

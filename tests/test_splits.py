@@ -1047,9 +1047,8 @@ class TestAccountPurge:
         items = client.get(
             "/transactions", params={"account": CHECKING, "status": ["posted"]}
         ).json()["items"]
-        # The bank line survives on checking as a flat row (the split's
-        # reversal went with the deleted account, so the first correction's
-        # reversal stands beside it): the account still sums to the bank's.
+        # The bank line survives on checking as a flat row: the account still
+        # sums to the bank's.
         assert _balances(client)[CHECKING] == D("2500.00")
         assert any(D(i["amount"]) == D("2500.00") and not i["split_lines"] for i in items)
         # The bank line stands as a flat row (a merge's and its unmerge's

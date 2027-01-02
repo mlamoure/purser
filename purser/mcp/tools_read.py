@@ -5,18 +5,34 @@ Registration happens on import (the ``@audited_tool`` decorator calls
 ``purser.mcp.server``. Adding a tool here needs no wiring beyond that.
 """
 
+import json
 import uuid
 from datetime import date
 from decimal import Decimal
-from typing import Any
+from typing import Annotated, Any
 
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, selectinload
 
-from purser import clearing, clock, history, ledger, memos, privacy, transaction_identity
+from purser import (
+    clearing,
+    clock,
+    history,
+    ledger,
+    memos,
+    occurrences,
+    privacy,
+    tags,
+    transaction_identity,
+)
 from purser.db import consistent_read
+from purser.decimals import plain
+from purser.ledger import SortDirection, SortKey
+from purser.ledger import register as register_read
 from purser.mcp._registry import _amount, _principal, _run, _token_row, audited_tool
 from purser.mcp.tools_skills import skill_index
+from purser.models import Account, Transaction
 from purser.privacy import NOTHING, Emits
 
 
@@ -111,6 +127,11 @@ async def describe() -> dict[str, Any]:
                 "spending": (
                     "spending_summary totals are positive-for-spend (category-leg "
                     "convention); search_transactions amounts are negative-for-spend."
+                ),
+                "tags": (
+                    "labels beside the one category; a tag's total is "
+                    "spending_summary(tag=...), never summed rows; list_tags lists "
+                    "them, set_tags puts them on, only create_tag makes one"
                 ),
                 "history": (
                     "balance over time: ONE account = balance_history(account, "
@@ -210,33 +231,44 @@ def _iso(day: Any) -> str | None:
     ),
 )
 async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
-    """Real accounts with current balances (pending+posted). Brokerage accounts
-    add their latest holdings market value on top of the postings sum
-    (balance_method='postings+holdings', with the snapshot's
-    balance_as_of date). A reconciled account carries
-    last_reconciled_on: the newest date it was reconciled to, among the
-    reconciliations that still stand (information only). A hand-valued
-    asset (type property) carries asset_kind (house, car, ...) and, when
-    it secures loans, equity (its value plus those loans, ledger sign)
-    with secured_loans (their paths). Equity is null for mixed currencies.
-    A secured loan carries secured_by
-    (the asset's path). An asset whose value is older than its
-    revalue_after_days carries value_stale=true and last_valued. Every
-    asset carries gain (the sum of its changes in value) and
-    money_put_in (its purchase and transfers); together they are its
-    value. Credit cards carry credit_limit as a decimal string or null when
-    unset. A loan with terms carries loan_annual_rate, loan_required_payment,
-    and loan_projected_payoff_on from the balance dated today. A brokerage
-    (investment) account carries investment_kind (brokerage, stock_plan,
-    traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other),
-    investment_group (brokerage, retirement, other) and tax_treatment
-    (taxable, tax_deferred, tax_free); update_account sets them."""
+    """Real accounts with current balances (pending+posted) in ledger sign: a
+    credit card or loan is negative when owed. path is what other tools take as
+    account. Brokerage accounts add their latest holdings market value on top of
+    the postings sum (balance_method='postings+holdings', with the snapshot's
+    balance_as_of date). For the total use net_worth; for a day in the past,
+    account_balance or balance_history.
+
+    closed=true marks an account that takes no new transactions.
+    last_reconciled_on is the newest date the account was reconciled to. Credit
+    cards carry credit_limit (null when unset). Loans with terms carry
+    loan_annual_rate, loan_required_payment and loan_projected_payoff_on. A
+    hand-valued asset (type property) carries asset_kind, gain and money_put_in,
+    equity when it secures loans, and value_stale=true when its value is older
+    than its revalue_after_days. A brokerage account carries investment_kind
+    (brokerage, stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa,
+    529, other), investment_group and tax_treatment (taxable, tax_deferred,
+    tax_free), which update_account sets.
+
+    Details:
+
+    last_reconciled_on looks among the reconciliations that still stand
+    (information only). asset_kind is house, car and so on. equity is the
+    asset's (value plus those loans, ledger sign), with secured_loans (their
+    paths). Equity is null for mixed currencies. A secured loan carries
+    secured_by (the asset's path). An asset whose value is older than its
+    revalue_after_days carries value_stale=true and last_valued. Every asset
+    carries gain (the sum of its changes in value) and money_put_in (its
+    purchase and transfers); together they are its value.
+    loan_projected_payoff_on counts from the balance dated today.
+    investment_group is brokerage, retirement or other. transfer_alert gives the
+    days in force, whether they follow the default, and the choices."""
 
     def op(session: Session) -> list[dict[str, Any]]:
         from purser import assets as assets_service
         from purser import loans as loans_service
         from purser import networth as networth_service
         from purser import reconciliation as reconciliation_service
+        from purser import transfer_alerts
         from purser.models import Account
 
         consistent_read(session)
@@ -277,6 +309,7 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
                 "hidden": a.hidden_at is not None,
                 "favorite": a.favorite_at is not None,
                 "closed": a.closed_at is not None,
+                "transfer_alert": transfer_alerts.settings(a),
                 **({"credit_limit": _amount(a.credit_limit)} if a.type == "credit_card" else {}),
                 **(
                     {
@@ -338,35 +371,61 @@ async def list_accounts(include_balances: bool = True) -> list[dict[str, Any]]:
 # case and Plaid-only values provider-neutrally; restore the Plaid wording
 # (git history) when Plaid is released.
 @audited_tool(kind="read", entity="connection", scope="read", emits=NOTHING)
-async def feed_status() -> dict[str, Any]:
-    """Bank feed health in one look: one line per bank login with its
-    provider (simplefin) and status ok, needs_login or error, how
-    many accounts it delivers and how many feed a ledger account. A login
-    that needs the person carries action: simplefin_bridge (sign in again at
-    SimpleFIN Bridge), or another action a provider reports (tell the
-    person what it says; you cannot act on it). When SimpleFIN Bridge
-    refused Purser's own access, every login of that connection reads
-    needs_login with that issue and action simplefin_bridge (renew the
-    access at the Bridge). A login whose holdings did
-    not arrive shows its issue with
-    status error, and not_read for accounts this version does not read.
-    Then only the accounts that need
-    attention: not_connected (a feed account no ledger account takes, e.g. a
-    newly opened one; one the user chose to ignore is not listed), stale Nd
-    (the bank balance has not updated for N days), an act.* code (the bank
-    failed to deliver it), cash_mismatch D (the provider's cash and the balance
-    less holdings differ by D, so no cash adjustment was made), unvested_holdings
-    (holdings counted at their vested figures, so the account reads below
-    the broker's balance), ambiguous_id.
-    Account numbers are never shown. Use it for "did a new account show up?" or "which bank needs
-    me?". A not_connected account carries a ref: map_feed_accounts maps it.
-    Never ask the person for a bank password; they sign in on the feed's or
-    the bank's own page."""
+async def feed_status(account: str | None = None) -> dict[str, Any]:
+    """Bank feed health in one look: one line per bank login with its provider
+    (simplefin) and status ok, needs_login or error, how many accounts it
+    delivers and how many feed a ledger account, then only the accounts that
+    need attention. Use it for "did a new account show up?" or "which bank needs
+    me?". Pass account (ledger path or UUID) for one link's state, last
+    successful update, problem and recovery.
+
+    A login that needs the person carries action: simplefin_bridge (sign in
+    again at SimpleFIN Bridge), or another action a provider reports. Tell the
+    person what it says; you cannot act on it. Never ask the person for a bank
+    password; they sign in on the feed's or the bank's own page.
+
+    Account problems: not_connected (a feed account no ledger account takes,
+    e.g. a newly opened one: its ref goes to map_feed_accounts), stale Nd (the
+    bank balance has not updated for N days), an act.* code (the bank failed to
+    deliver it), cash_mismatch D (the provider's cash and the balance less
+    holdings differ by D), unvested_holdings (holdings counted at their vested
+    figures, so the account reads below the broker's balance) and ambiguous_id.
+
+    Details:
+
+    When SimpleFIN Bridge refused Purser's own access, every login of that
+    connection reads needs_login with that issue and action simplefin_bridge
+    (renew the access at the Bridge). A login whose holdings did not arrive
+    shows its issue with status error, and not_read for accounts this version
+    does not read. An account the user chose to ignore is not listed as
+    not_connected. On a cash_mismatch no cash adjustment was made. With account,
+    state is connected, sync_problem or manual, and the answer adds the provider
+    and the inclusive start date. Account numbers are never shown."""
 
     def op(session: Session) -> dict[str, Any]:
-        from purser.feed import inventory
+        from purser import ledger
+        from purser.feed import inventory, links
+        from purser.models import Connection
 
-        return inventory.feed_status(session)
+        if account is None:
+            return inventory.feed_status(session)
+        target = ledger.resolve_account(session, account)
+        connection = session.get(Connection, target.connection_id) if target.connection_id else None
+        entry, cause, recovery = (
+            links.link_status(session, target, connection) if connection else ({}, None, None)
+        )
+        provider = connection.provider if connection else None
+        return {
+            "account": target.path,
+            "state": "sync_problem" if cause else "connected" if connection else "manual",
+            "provider": provider,
+            "institution": entry.get("institution"),
+            "last_success_at": entry.get("last_success_at"),
+            "cause": cause,
+            "message": links.describe(provider, cause) if provider else None,
+            "recovery": recovery,
+            "feed_start": target.feed_start.isoformat() if target.feed_start else None,
+        }
 
     return await _run(op)
 
@@ -428,14 +487,20 @@ async def account_balance(account: str, as_of: str | None = None) -> dict[str, A
     emits=Emits(
         payee=True,
         description=("did_you_mean", "items[].memo"),
-        amount=("items[].amount", "items[].remainder"),
-        balance=("items[].balance",),
+        amount=(
+            "items[].amount",
+            "items[].amount_source",
+            "items[].remainder",
+            "items[].transfer_clearing.sides[].amount",
+        ),
+        balance=("items[].balance", "items[].projected_balance", "register.today_balance"),
     ),
 )
 async def search_transactions(
     account: str | None = None,
     category: str | None = None,
     payee: str | None = None,
+    tag: str | None = None,
     q: str | None = None,
     start: str | None = None,
     end: str | None = None,
@@ -443,45 +508,83 @@ async def search_transactions(
     limit: int = 20,
     offset: int = 0,
     include_voided: bool = False,
+    register_view: register_read.RegisterView | None = None,
+    forecast_days: Annotated[int | None, Field(ge=0, le=365)] = None,
+    register_section: register_read.RegisterSection | None = None,
+    sort: SortKey = "date",
+    direction: SortDirection = "desc",
 ) -> dict[str, Any]:
-    """Filtered, paginated flat transactions (compact). When `account` names a
-    real account each row also carries `balance` — the stored running balance
-    after that transaction from that account's perspective, the same number
-    the register's Balance column shows. It is RECORDED, not computed: never
-    derive a balance by summing rows. With that account, `amount` is its
-    signed net movement, including zero. Amount and direction searches use
-    that net. For totals use spending_summary — do not sum these rows yourself.
+    """Filtered, paginated transactions, newest first. Never sum these rows: use
+    spending_summary. Totals by tag come from spending_summary(tag=...).
 
-    Transfers carry `counterparty` (the other account's path). With no
-    perspective their `amount` is the outgoing leg's amount and
-    `counterparty` is the receiving account. A plain transfer has no
-    category; a split loan payment (confirm_transfer with remainder_category)
-    carries its interest/fee category as `category` and that posting's amount
-    as `remainder`. Other multi-posting rows are not transfers. A split row
-    carries `split` — its number of lines (categories and [account] lines)
-    — and no `category`, and is never a transfer; get_transaction lists its
-    lines, split_transaction edits them.
+    q: words all found in payee, description or memo ("phrase"; -word excludes;
+    word~ allows one typo; payee: desc: memo: scope one; payee:py_... is that
+    payee), plus account:, category:, tag:, amount:>100 or 10..20 (magnitude;
+    is:debit|credit), date:2026-10 or 2026-01..2026-03, status:pending,posted,
+    [-]is:needs-review.
 
-    q: words all found in payee, description or memo ("phrase"; -word
-    excludes; word~ allows one typo; payee: desc: memo: scope one;
-    payee:py_... is that payee), plus account:, category:, amount:>100 or
-    10..20 (magnitude; is:debit|credit), date:2026-10 or 2026-01..2026-03,
-    status:pending,posted, [-]is:needs-review. One word with no hits may add
-    did_you_mean.
+    Together: tag:maine amount:>100, tag:"work expense", -tag:maine (without
+    it). As arguments: account, category, payee, start, end (YYYY-MM-DD) and tag
+    (from list_tags; on the transaction or a line; with category, those it
+    covers there). status: pending, posted (the default pair), expected, void,
+    hand_entered, unmatched or upcoming. limit and offset page.
 
-    status: pending, posted (the default pair), expected, void, and three
-    views: hand_entered (open entries a person or an agent made, waiting for
-    the bank's transaction), unmatched (the Not cleared view through today, including
-    entries waiting for the bank and bank-pending rows when the account's
-    online balance leaves them out), and upcoming (plans and transactions
-    dated after today). With an account the filter uses that account's side.
-    clearing_status and clearing_date describe the displayed side when a
-    mark applies; clearing_marked=true when the check is a person's, an
-    agent's or a reconcile's mark rather than the bank's (mark_cleared).
+    amount is negative for money out. With account, amount is that account's net
+    movement and balance its RECORDED balance after the row: never derive one by
+    summing rows. A transfer carries counterparty, a split row split (how many
+    lines; get_transaction has them), and neither a category. Tagged rows carry
+    tags, or line_tags for those only a split's lines have.
+
+    Details:
+
+    `balance` is the stored running balance from that account's perspective, the
+    same number the register's Balance column shows. With an account, a net
+    movement may be zero, and amount and direction searches use that net.
+
+    `counterparty` is the other account's path. With no perspective their
+    `amount` is the outgoing leg's amount and `counterparty` is the receiving
+    account. A split loan payment (confirm_transfer with remainder_category)
+    carries its interest/fee category as `category` and that posting's amount as
+    `remainder`. Other multi-posting rows are not transfers. `split` counts
+    category and [account] lines; a split row is never a transfer, and
+    split_transaction edits its lines.
+
+    A word in q with no hits may add did_you_mean.
+
+    Three values of status are views: hand_entered (open entries a person or an
+    agent made, waiting for the bank's transaction), unmatched (the Not cleared
+    view through today, including entries waiting for the bank and bank-pending
+    rows when the account's online balance leaves them out), and upcoming (plans
+    and transactions dated after today). With an account the filter uses that
+    account's side. clearing_status and clearing_date describe the displayed
+    side when a mark applies; clearing_marked=true when the check is a person's,
+    an agent's or a reconcile's mark rather than the bank's (mark_cleared).
+    Recorded transfers and splits with account lines also carry
+    transfer_clearing, with each account's confirmation, the register label and
+    its count, and the confirmation summary. amount_estimated=true marks a
+    scheduled payment, planned or entered and waiting for the bank, whose amount
+    is an estimate; amount_source says where it comes from.
 
     include_voided=true also lists the zero rows voids left (void_transaction;
-    each carries `voided: true`); they are hidden by default because they
-    move nothing."""
+    each carries `voided: true`); they are hidden by default because they move
+    nothing.
+
+    register_view=activity reads All activity for one real account.
+    forecast_days is 0 (Off) to 365, default 30 for an open account. Future
+    recorded rows stay visible at any range. For newest first,
+    register_section=ahead reads above Today and history reads below. Omit the
+    section for one paged list, including for oldest first. In date order
+    today_index places Today before that item on an unsectioned page, or is null
+    when the seam is elsewhere. An unsectioned page with only past rows and no
+    Today line skips forecasting. sort and direction take the REST orders.
+    Date-order ahead rows give a signed projected_balance from the forecast, on
+    the account's postings basis. The Today line uses today_balance. Rows
+    waiting to clear stay in history. A varying occurrence stays planned through
+    the last day of its window. While the forecast settles, projections are null
+    and forecast_state is updating. forecast_only_count counts scheduled
+    transactions the forecast includes that have no stored row.
+    register_view=annotated keeps the usual selection and labels its rows. For
+    either new view, next_offset gives the next compact page."""
     from purser import privacy
 
     withheld = privacy.current_withheld.get() or set()
@@ -489,33 +592,82 @@ async def search_transactions(
     def op(session: Session) -> dict[str, Any]:
         from purser import balances as balance_service
         from purser import ledger as ledger_service
+        from purser import transfer_clearing
         from purser import transfers as transfer_service
         from purser.core import ledger as core
         from purser.search.textcache import consistent_search
 
         today = clock.ledger_today()
-        suggestion = None
-        with consistent_search(session, q) as text_store:
-            rows, total = ledger_service.search_transactions(
-                session,
-                account_ref=account,
-                category_subtree=category,
-                payee=payee,
-                q=q,
-                start=date.fromisoformat(start) if start else None,
-                end=date.fromisoformat(end) if end else None,
-                statuses=status,
-                include_voided=include_voided,
-                limit=min(limit, 50),
-                offset=offset,
-                today=today,
-                snapshot_read=True,
-                text_store=text_store,
-            )
-            if q and total == 0 and not withheld & {"payee", "description"}:
-                suggestion = ledger_service.did_you_mean(
-                    session, q, snapshot_read=True, text_store=text_store
+        forecast_requested = register_read.wants_projection(register_view, register_section, sort)
+        date_union = forecast_requested and register_section is None
+        page_limit = min(limit, 50)
+        try_history = (
+            date_union
+            and direction == "asc"
+            and not (q or start or end or payee or category or tag or status or include_voided)
+        )
+
+        type SearchRead = tuple[
+            register_read.Activity | None,
+            list[Transaction],
+            int | None,
+            str | None,
+            register_read.DatePage | None,
+        ]
+
+        def read_page(begin: register_read.SnapshotStart | None, history_probe: bool) -> SearchRead:
+            with consistent_search(session, q, start=begin) as text_store:
+                activity = register_read.activity_for(
+                    session, register_view, account, today, forecast_days, register_section
                 )
+                rows, total = ledger_service.search_transactions(
+                    session,
+                    account_ref=account,
+                    category_subtree=category,
+                    payee=payee,
+                    tag=tag,
+                    q=q,
+                    start=date.fromisoformat(start) if start else None,
+                    end=date.fromisoformat(end) if end else None,
+                    statuses=status,
+                    include_voided=include_voided,
+                    limit=page_limit + int(date_union),
+                    offset=offset,
+                    today=today,
+                    snapshot_read=True,
+                    text_store=text_store,
+                    activity=activity,
+                    sort=sort,
+                    direction=direction,
+                    history_probe=history_probe,
+                )
+                dated = (
+                    register_read.date_page(
+                        session,
+                        activity,
+                        rows,
+                        limit=page_limit,
+                        direction=direction,
+                        first_page=offset == 0,
+                    )
+                    if date_union and activity is not None
+                    else None
+                )
+                suggestion = None
+                if q and total == 0 and not withheld & {"payee", "description"}:
+                    suggestion = ledger_service.did_you_mean(
+                        session, q, snapshot_read=True, text_store=text_store
+                    )
+            return activity, rows[:page_limit], total, suggestion, dated
+
+        result, snapshot = register_read.search_snapshot(
+            session,
+            read_page,
+            projection=forecast_requested,
+            try_history=try_history,
+            days=forecast_days,
+        )
+        activity, rows, total, suggestion, dated = result
         from purser import voids
 
         void_info = voids.describe(session, [t.id for t in rows]) if include_voided else {}
@@ -526,16 +678,58 @@ async def search_transactions(
         # nulls. resolve_account is safe to call here — search_transactions
         # already resolved the same ref, so an unknown one raised above.
         perspective_id: uuid.UUID | None = None
+        perspective: Account | None = None
         balances_map: dict[uuid.UUID, Decimal] = {}
         if account is not None:
-            target = ledger_service.resolve_account(session, account)
+            target = (
+                activity.account
+                if activity is not None
+                else ledger_service.resolve_account(session, account)
+            )
             if not target.is_virtual:
+                perspective = target
                 perspective_id = target.id
                 balances_map = balance_service.balances_for_transactions(
                     session, target.id, [t.id for t in rows]
                 )
         marks = clearing.classify(session, rows, today)
+        transfer_states = transfer_clearing.read(session, rows, today)
         notes = memos.memos_for(session, rows)
+        tagged = tags.names(session, [t.id for t in rows])
+        answers = occurrences.amount_answers(session, rows, perspective_id)
+        unmatched = (
+            ledger_service.unmatched_kinds(session, rows, perspective_id, today=today)
+            if register_view is not None
+            else {}
+        )
+        register_waiting = (
+            dated.waiting
+            if dated is not None
+            else (
+                register_read.waiting_rows(
+                    session,
+                    rows,
+                    perspective,
+                    today,
+                    activity.section if activity else None,
+                )
+                if register_view is not None
+                else set()
+            )
+        )
+        register_late = (
+            register_read.late_rows(session, rows, today, register_waiting)
+            if register_view is not None
+            else set()
+        )
+        today_index = dated.index if dated is not None else None
+        forecast = (
+            register_read.read_forecast(session, activity, snapshot)
+            if activity is not None
+            and forecast_requested
+            and (dated is None or dated.needs_forecast)
+            else None
+        )
         items = []
         for t in rows:
             real = [p for p in t.postings if not p.account.is_virtual]
@@ -556,7 +750,7 @@ async def search_transactions(
             elif len(real) == 1:
                 leg = real[0]
             elif shape is not None:
-                leg = min(real, key=lambda p: Decimal(p.amount))
+                leg = transfer_service.outgoing_leg(t)
             else:
                 leg = None
             amount = leg.amount if leg is not None else None
@@ -573,13 +767,20 @@ async def search_transactions(
                     "id": str(t.id),
                     "date": t.date.isoformat(),
                     "amount": _amount(amount),
-                    "payee": t.payee.name if t.payee else None,
+                    # Only on a planned or entered payment that is one (decision 504).
+                    **(
+                        {"amount_estimated": True, "amount_source": answers[t.id][1]}
+                        if answers.get(t.id, (False, None))[0]
+                        else {}
+                    ),
+                    "payee": t.payee.label if t.payee else None,
                     "category": virtual[0].account.path
                     if len(virtual) == 1 and not splits
                     else None,
                     "status": t.status,
                     # The person's own note (decision 413), only when there is one.
                     **({"memo": notes[t.stable_id]} if t.stable_id in notes else {}),
+                    **tagged[t.id],
                     "clearing_status": mark.status if mark else None,
                     "clearing_date": mark.date.isoformat() if mark else None,
                     **({"clearing_marked": True} if mark and mark.marked else {}),
@@ -588,6 +789,11 @@ async def search_transactions(
                     **({"counterparty": counterparty} if counterparty is not None else {}),
                     # Present only on split rows (decision 87).
                     **({"split": splits} if splits else {}),
+                    **(
+                        {"transfer_clearing": transfer_states[t.id].model_dump(mode="json")}
+                        if t.id in transfer_states
+                        else {}
+                    ),
                     # Present only on a void's zero row (decision 174).
                     **({"voided": True} if t.id in void_info else {}),
                     **(
@@ -605,12 +811,110 @@ async def search_transactions(
                     ),
                 }
             )
+            if register_view is not None:
+                state = register_read.row_state(
+                    t,
+                    today,
+                    late=t.id in register_late,
+                    voided=t.id in void_info,
+                    waiting=t.id in register_waiting,
+                )
+                items[-1]["register_state"] = state
+                if t.schedule_id is not None:
+                    items[-1]["schedule_id"] = str(t.schedule_id)
+                if t.id in unmatched:
+                    items[-1]["unmatched"] = unmatched[t.id]
+                if forecast_requested:
+                    projected = (
+                        forecast.rows.get(t.id)
+                        if forecast is not None and state != "void"
+                        else None
+                    )
+                    items[-1]["projected_balance"] = plain(projected.balance) if projected else None
+                    items[-1]["projected_balance_date"] = (
+                        projected.date.isoformat() if projected else None
+                    )
         out: dict[str, Any] = {"total": total, "returned": len(items), "items": items}
         if suggestion is not None:
             out["did_you_mean"] = suggestion
+        if activity is not None:
+            out["register"] = {
+                "today": today.isoformat(),
+                "forecast_days": activity.days,
+                "forecast_state": forecast.forecast_state if forecast else None,
+                "today_balance": (
+                    plain(forecast.today_balance)
+                    if forecast and (not date_union or today_index is not None)
+                    else None
+                ),
+                "forecast_only_count": forecast.forecast_only_count if forecast else None,
+                "today_index": today_index,
+            }
+        if register_view is not None:
+            _fit_register_search(
+                out,
+                offset,
+                first_ahead=(
+                    next(
+                        (
+                            i
+                            for i, row in enumerate(rows)
+                            if not register_read.in_history(row, today, register_waiting)
+                        ),
+                        len(rows),
+                    )
+                    if date_union
+                    else None
+                ),
+            )
         return out
 
     return await _run(op)
+
+
+def _fit_register_search(
+    out: dict[str, Any], offset: int, *, first_ahead: int | None = None
+) -> None:
+    """Fit complete opt-in register rows and return the next offset."""
+    candidates = out["items"]
+    items: list[dict[str, Any]] = []
+    out["items"] = items
+    register = out.get("register")
+    today_index = register["today_index"] if register is not None else None
+    today_balance = register["today_balance"] if register is not None else None
+    forecast_state = register["forecast_state"] if register is not None else None
+    forecast_only_count = register["forecast_only_count"] if register is not None else None
+
+    def set_page_size() -> None:
+        out["returned"] = len(items)
+        next_offset = offset + len(items)
+        out["next_offset"] = next_offset if next_offset < out["total"] else None
+        if register is not None and first_ahead is not None:
+            reached_today = today_index is not None and today_index <= len(items)
+            uses_forecast = reached_today or first_ahead < len(items)
+            register["today_index"] = today_index if reached_today else None
+            register["today_balance"] = today_balance if reached_today else None
+            register["forecast_state"] = forecast_state if uses_forecast else None
+            register["forecast_only_count"] = forecast_only_count if uses_forecast else None
+
+    set_page_size()
+    if len(json.dumps(out)) > 1900:
+        out.pop("did_you_mean", None)
+    for item in candidates:
+        items.append(item)
+        set_page_size()
+        if len(json.dumps(out)) <= 1900:
+            continue
+        if len(items) > 1:
+            items.pop()
+            set_page_size()
+            break
+        # Even a long encrypted memo or payee must allow the page to advance.
+        out.pop("did_you_mean", None)
+        for label in ("memo", "payee", "category", "counterparty", "line_tags", "tags"):
+            if len(json.dumps(out)) <= 1900:
+                break
+            item.pop(label, None)
 
 
 @audited_tool(
@@ -622,43 +926,60 @@ async def search_transactions(
         description=(
             "description",
             "memo",
+            "change_note",
             "postings[].memo",
             "split.lines[].memo",
             "void.note",
         ),
         amount=(
+            "change_note",
             "postings[].amount",
             "split.lines[].amount",
             "void.amount",
             "merge.covers[].amount",
+            "transfer_clearing.sides[].amount",
         ),
     ),
 )
 async def get_transaction(transaction_id: str) -> dict[str, Any]:
-    """Full detail for one transaction: postings and provenance links. A
-    split also carries `split`: its account and its lines ({category,
-    amount, memo?, backing_ids?} — the shape split_transaction takes, so an
-    edit can start from it; backing_ids are the bank transactions matched to an
-    account line). A voided row carries `void` ({void_id, original_id,
-    note?, amount}: the zero row a void left and the row it took out both
-    carry it); void_transaction with restore=true undoes it. A split's
-    account line is a split entry: one no bank transaction matches yet says unbacked:
-    true (and suggestion_id when a split_backing suggestion offers a row for
-    it; no_counterpart: true when it is history its account's bank transactions no
-    longer fit, alone or combined: keep_split_entries when the person says so);
-    a matched one names its merge_id (backed_automatically, a date, when Purser
-    matched it on its own), a
-    kept one kept: true. A bank transaction that matches split entries carries
-    `merge` ({merge_id, covers: [{transaction_id, date, line, amount}]}):
-    unmerge undoes it."""
+    """Full detail for one transaction: postings, its tags (names, only when it has
+    any) and provenance links.
+
+    A split also carries split: its account and its lines ({category, amount,
+    memo?, tags?, backing_ids?}, the shape split_transaction takes, so an edit
+    can start from it). An account line is a split entry, waiting for that
+    account's own bank transaction. unbacked: true means none matches yet, with
+    suggestion_id when a split_backing suggestion offers one; no_counterpart:
+    true means no bank transaction fits any longer (keep_split_entries, only
+    when the person says so); a matched line names its merge_id, and unmerge
+    undoes the match; kept: true is one the person kept. backing_ids are the
+    bank transactions matched to a line.
+
+    A voided row carries void ({void_id, original_id, note?, amount});
+    void_transaction with restore=true undoes it. A bank transaction that
+    matches split entries carries merge ({merge_id, covers}). A transfer, or a
+    split with account lines, carries transfer_clearing: each side's state, date
+    and confirmation source.
+
+    Details:
+
+    The transaction's own tags cover every line of a split. void: the zero row a
+    void left and the row it took out both carry it. no_counterpart is history
+    its account's bank transactions no longer fit, alone or combined. A matched
+    line also carries backed_automatically (a date, when Purser matched it on
+    its own). merge's covers is [{transaction_id, date, line, amount}]. A
+    planned payment can carry a change_note with the reason it was moved or
+    edited. transfer_clearing is there once a transfer is recorded, with the
+    register label and the summary."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import ledger as ledger_service
-        from purser import merges, split_backing, splits
+        from purser import merges, split_backing, splits, transfer_clearing
 
         t = ledger_service.get_transaction(
             session, transaction_identity.resolve(session, uuid.UUID(transaction_id))
         )
+        own_tags = [tag.name for tag in tags.tags_for(session, [t]).of(t)]
         split: dict[str, Any] = {}
         if t.split_account_id is not None:
             own = splits.own_leg(t)
@@ -689,6 +1010,8 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                     **({"backed_automatically": auto["at"].date().isoformat()} if auto else {}),
                 }
 
+            lines = splits.describe_lines(session, t)
+            named = _tag_names(session, lines)
             split = {
                 "split": {
                     "account": own.account.path if own is not None else None,
@@ -697,6 +1020,11 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                             "category": line["target"],
                             "amount": _amount(line["amount"]),
                             **({"memo": line["memo"]} if line["memo"] else {}),
+                            **(
+                                {"tags": [named[i] for i in line["tag_ids"]]}
+                                if line["tag_ids"]
+                                else {}
+                            ),
                             **({"takes_difference": True} if line["takes_difference"] else {}),
                             **(
                                 {"backing_ids": [str(i) for i in line["backing_ids"]]}
@@ -705,13 +1033,14 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                             ),
                             **state(number, line),
                         }
-                        for number, line in enumerate(splits.describe_lines(session, t), start=1)
+                        for number, line in enumerate(lines, start=1)
                     ],
                 }
             }
         from purser import voids
 
         info = voids.describe(session, [t.id]).get(t.id)
+        transfer_state = transfer_clearing.read(session, [t], clock.ledger_today()).get(t.id)
         void: dict[str, Any] = {}
         if info is not None:
             void = {
@@ -727,9 +1056,11 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
             "date": t.date.isoformat(),
             "status": t.status,
             "origin": t.origin,
-            "payee": t.payee.name if t.payee else None,
+            "payee": t.payee.label if t.payee else None,
             "description": t.description,
+            **({"change_note": t.change_note} if t.change_note else {}),
             **({"memo": memo} if (memo := memos.effective(session, t)) else {}),
+            **({"tags": own_tags} if own_tags else {}),
             "postings": [
                 {
                     "account": p.account.path,
@@ -744,11 +1075,18 @@ async def get_transaction(transaction_id: str) -> dict[str, Any]:
                 "source_fetch_id": str(t.source_fetch_id) if t.source_fetch_id else None,
             },
             **split,
+            "transfer_clearing": transfer_state.model_dump(mode="json") if transfer_state else None,
             **void,
             **_merge_record(session, t),
         }
 
     return await _run(op)
+
+
+def _tag_names(session: Session, lines: list[dict[str, Any]]) -> dict[uuid.UUID, str]:
+    """The names of the tags on a split's lines, by id."""
+    wanted = {tag_id for line in lines for tag_id in line["tag_ids"]}
+    return {tag.id: tag.name for tag in tags.by_ids(session, wanted)}
 
 
 def _merge_record(session: Session, t: Any) -> dict[str, Any]:
@@ -851,7 +1189,14 @@ def _lines_out(described: dict[str, Any]) -> dict[str, Any]:
     """A schedule's split lines as a tool answers them: money as strings."""
     return {
         **described,
-        "lines": [{**line, "amount": _amount(line["amount"])} for line in described["lines"]],
+        "lines": [
+            {
+                **{key: value for key, value in line.items() if key != "tags"},
+                "amount": _amount(line["amount"]),
+                **({"tags": [tag.name for tag in line["tags"]]} if line["tags"] else {}),
+            }
+            for line in described["lines"]
+        ],
     }
 
 
@@ -887,25 +1232,34 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
     an end carries ends_on (the last day an occurrence can fall on), and a
     one-time schedule once: true. One that names the bank's text carries
     payee_match (equals | contains) and payee_match_texts ({text, anywhere}).
-    autopost_policy says whether occurrences enter the pending ledger on their due dates."""
+    autopost_policy is the ordinary entry choice. With timing_varies=true
+    occurrences wait for a bank transaction and timing_window describes
+    the next due date's matching window in days. amount_from, estimate_from
+    and estimate_count say how the amount is decided (create_schedule), with
+    the card's statement_close_day on a payment to one that has it. tags, on
+    a schedule or on a line, are what it puts on each transaction."""
 
     def op(session: Session) -> list[dict[str, Any]]:
-        from purser import schedule_lines
-        from purser.models import Account, Schedule, ScheduleLine
+        from dataclasses import asdict
+
+        from purser import schedule_lines, schedule_timing, schedules
+        from purser.models import Account, Payee, Schedule, ScheduleLine
 
         stmt = (
             select(Schedule)
             .options(
-                selectinload(Schedule.payee),
+                selectinload(Schedule.payee).selectinload(Payee.alias_target),
                 selectinload(Schedule.lines).selectinload(ScheduleLine.account),
+                selectinload(Schedule.lines).selectinload(ScheduleLine.tags),
+                selectinload(Schedule.tags),
             )
             .order_by(Schedule.next_due)
         )
         if status is not None:
             stmt = stmt.where(Schedule.status == status)
-        schedules = list(session.execute(stmt).scalars())
-        account_ids = {s.account_id for s in schedules} | {
-            s.counterparty_account_id for s in schedules if s.counterparty_account_id
+        rows = list(session.execute(stmt).scalars())
+        account_ids = {s.account_id for s in rows} | {
+            s.counterparty_account_id for s in rows if s.counterparty_account_id
         }
         paths = (
             {
@@ -917,24 +1271,30 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
             if account_ids
             else {}
         )
+        windows = schedule_timing.next_windows(session, rows)
         return [
             {
                 "id": str(s.id),
-                "name": s.name,
-                "payee": s.payee.name if s.payee is not None else None,
+                "name": schedules.display_label(s),
+                "payee": s.payee.label if s.payee is not None else None,
                 "memo": s.memo,
                 "account": paths.get(s.account_id),
                 "rrule": s.rrule,
                 "dtstart": s.dtstart.isoformat(),
                 "amount": _amount(s.amount),
-                "amount_type": s.amount_type,
-                "estimate_basis": s.estimate_basis,
+                **{k: v for k, v in schedules.amount_fields(session, s).items() if v is not None},
                 "counterparty": (
                     paths.get(s.counterparty_account_id) if s.counterparty_account_id else None
                 ),
                 "category": str(s.category_path) if s.category_path else None,
                 "next_due": s.next_due.isoformat() if s.next_due else None,
                 "autopost_policy": s.autopost_policy,
+                "timing_varies": s.timing_varies,
+                "timing_window": (
+                    {**asdict(window), "due_date": window.due_date.isoformat()}
+                    if (window := windows.get(s.id))
+                    else None
+                ),
                 "amount_match": s.amount_match,
                 **(
                     {"payee_match": s.payee_match, "payee_match_texts": s.payee_match_texts}
@@ -943,11 +1303,116 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
                 ),
                 "status": s.status,
                 "source": s.source,
+                **({"tags": [tag.name for tag in tags.ordered(s.tags)]} if s.tags else {}),
                 **(_lines_out(schedule_lines.describe(s)) if s.lines else {}),
                 **_cadence_out(s.rrule),
             }
-            for s in schedules
+            for s in rows
         ]
+
+    return await _run(op)
+
+
+@audited_tool(
+    kind="read",
+    entity="schedule",
+    scope="read",
+    emits=Emits(amount=("payments[].amount", "payments[].amount_source")),
+)
+async def preview_schedule_payments(
+    schedule_id: str | None = None,
+    account: str | None = None,
+    counterparty_account: str | None = None,
+    rrule: str | None = None,
+    dtstart: str | None = None,
+    amount: str | None = None,
+    amount_from: str | None = None,
+    estimate_from: str | None = None,
+    estimate_count: int | None = None,
+    statement_close_day: int | None = None,
+    count: int = 3,
+) -> dict[str, Any]:
+    """The next payments a schedule plans (count, 1 to 12): each one's date,
+    amount, amount_estimated, and amount_source, which says in words with
+    its figures where the amount comes from ("Average of the last 6
+    statements"). Nothing is saved. With schedule_id it answers for that
+    schedule as it stands, or as it would be with the other arguments
+    changed, which are update_schedule's. Without one give account and
+    rrule, as for create_schedule. A payment with no amount says why. Late
+    payments come first."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import schedule_form, schedules
+        from purser.core import forecasting as core_forecasting
+        from purser.ledger import LedgerError
+        from purser.match_criteria import Form
+        from purser.mcp.tools_write import _amount_choice_arg
+
+        choice = _amount_choice_arg(
+            amount, amount_from, estimate_from, estimate_count, new=schedule_id is None
+        )
+        start = date.fromisoformat(dtstart) if dtstart else None
+        where, other, rule, varies = account, counterparty_account, rrule, False
+        if schedule_id is not None:
+            saved = schedules.get_schedule(session, uuid.UUID(schedule_id))
+            where = where or str(saved.account_id)
+            if other is None and saved.counterparty_account_id is not None:
+                other = str(saved.counterparty_account_id)
+            rule, start = rule or saved.rrule, start or saved.dtstart
+            varies = saved.timing_varies
+        if where is None or rule is None:
+            raise LedgerError("send schedule_id, or account and rrule")
+        once = core_forecasting.is_once(rule)
+        rows = schedule_form.next_payments(
+            session,
+            Form(
+                account=where,
+                schedule_id=uuid.UUID(schedule_id) if schedule_id is not None else None,
+                rrule=None if once else rule,
+                once=once,
+                dtstart=start,
+                counterparty_account=other,
+                timing_varies=varies,
+                choice=choice or schedule_form.UNCHANGED,
+                statement_close_day=statement_close_day,
+                statement_close_day_set=statement_close_day is not None,
+            ),
+            max(1, min(count, schedule_form.MAX_NEXT_PAYMENTS)),
+        )
+        return {
+            "payments": [
+                {
+                    "date": row.date.isoformat(),
+                    "amount": _amount(row.amount),
+                    "amount_estimated": row.estimated,
+                    "amount_source": row.source,
+                }
+                for row in rows
+            ]
+        }
+
+    return await _run(op)
+
+
+@audited_tool(
+    kind="read",
+    entity="schedule",
+    scope="read",
+    emits=Emits(amount=("history.amount.min", "history.amount.max")),
+)
+async def get_schedule_history(schedule_id: str) -> dict[str, Any]:
+    """Read the figures for one schedule's matched posted payments: count,
+    minimum, median and maximum calendar days between payments and from
+    their original planned dates, and the range of signed amounts. When
+    timing varies, days from plan are null. Uses existing links only."""
+
+    def op(session: Session) -> dict[str, Any]:
+        from purser import schedules
+        from purser.api.schedules import ScheduleHistory
+
+        schedule = schedules.get_schedule(session, uuid.UUID(schedule_id))
+        history = ScheduleHistory.model_validate(schedules.payment_history(session, schedule))
+        return {"schedule_id": schedule_id, "history": history.model_dump(mode="json")}
 
     return await _run(op)
 
@@ -959,35 +1424,43 @@ async def list_schedules(status: str | None = None) -> list[dict[str, Any]]:
     emits=Emits(payee=True, narrative=True, amount=("[].amount",)),
 )
 async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
-    """Unmatched report with aging. direction=expected includes expected and
-    due pending rows awaiting a bank transaction. Late rows have late=true. A manual
-    transaction recorded after the fact is late once its date is further back
-    than the household's entry match window, 5 days unless changed, plus 2
-    for the bank transaction to arrive. One no bank feed sends a transaction for is never
-    late. Filter using late.
-    direction=posted -> unexpected spend to triage. A late row
-    needs_attention lists today carries attention: late_bill, or
-    unmatched_entry for an entry recorded after the fact, a late transfer
-    recorded as pending or a scheduled occurrence entered on its date that
-    its bank transaction has not confirmed after the same wait; one left out until
-    tomorrow (remind_tomorrow) carries remind_on instead. An expected row the
-    matcher has proposed a bank transaction for carries has_proposed_match,
-    proposed_posted_id (that bank transaction's id) and proposal_id (the proposal's
-    id); both keys are absent otherwise. The proposal waits in
-    list_suggestions (kind='match') for decide_suggestion; match with
-    expected_id = transaction_id and posted_id = proposed_posted_id also
-    confirms it."""
+    """Unmatched report with aging. direction=expected (the default) lists expected
+    and due pending rows awaiting a bank transaction; late=true marks the late
+    ones, and attention (late_bill or unmatched_entry) the late ones
+    needs_attention lists today. direction=posted lists unexpected spend to
+    triage.
+
+    An expected row the matcher has proposed a bank transaction for carries
+    has_proposed_match, proposed_posted_id (that bank transaction's id) and
+    proposal_id; both ids are absent otherwise. To confirm it, once the person
+    agrees: match with expected_id = transaction_id and posted_id =
+    proposed_posted_id, or decide_suggestion on its kind='match' card. For a row
+    with no proposal, payment_candidates lists the bank transactions that could
+    be it.
+
+    Details:
+
+    A manual transaction recorded after the fact is late once its date is
+    further back than the household's entry match window, 5 days unless changed,
+    plus 2 for the bank transaction to arrive. One no bank feed sends a
+    transaction for is never late. A tagged row carries tags (names). attention
+    is late_bill, or unmatched_entry for an entry recorded after the fact, a
+    late transfer recorded as pending or a scheduled occurrence entered on its
+    date that its bank transaction has not confirmed after the same wait; one
+    left out until tomorrow (remind_tomorrow) carries remind_on instead."""
 
     def op(session: Session) -> list[dict[str, Any]]:
         from purser import matching as service
 
-        rows = service.list_unmatched(session, direction=direction)
+        rows = service.list_unmatched(session, direction=direction)[:25]
+        tagged = tags.names(session, [r["transaction_id"] for r in rows])
         return [
             {
                 "transaction_id": str(r["transaction_id"]),
                 "date": r["date"].isoformat(),
                 "amount": _amount(r["amount"]),
                 "payee": r["payee"],
+                **tagged[r["transaction_id"]],
                 "aging_days": r["aging_days"],
                 **({"late": True} if r["late"] else {}),
                 # Expected rows only (#1188): where needs_attention lists it.
@@ -1004,7 +1477,7 @@ async def list_unmatched(direction: str = "expected") -> list[dict[str, Any]]:
                     else {}
                 ),
             }
-            for r in rows[:25]
+            for r in rows
         ]
 
     return await _run(op)

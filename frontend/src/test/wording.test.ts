@@ -35,6 +35,8 @@ const BANK_ROW = /\b(?:bank(?:['’]s|&apos;s)?|feed)(?: own)? rows?\b/i;
 const MERGE = /\b(?:un)?merg(?:e|es|ed|ing)\b/i;
 /** An API path ("/merges/{merge_id}") or a query key ("merges"). */
 const NAME = /^\/merges\b|^merges$/;
+/** One tag merges into another (#1728): the word's only meaning on a page. */
+const TAGS_PAGE = /\/pages\/settings\/Tags\.tsx$/;
 
 describe("The words of the apps (#1632)", () => {
   it('never says "bank row" or "merge" where a person reads it', () => {
@@ -42,7 +44,7 @@ describe("The words of the apps (#1632)", () => {
       .filter(([path]) => !/\.test\.tsx?$|schema\.d\.ts$|^\.\/|\/test\//.test(path))
       .flatMap(([path, text]) =>
         visible(path, text)
-          .filter((words) => BANK_ROW.test(words) || (MERGE.test(words) && !NAME.test(words)))
+          .filter((words) => BANK_ROW.test(words) || (MERGE.test(words) && !NAME.test(words) && !TAGS_PAGE.test(path)))
           .map((words) => `${path}: ${words}`),
       );
     expect(Object.keys(sources).length).toBeGreaterThan(50);

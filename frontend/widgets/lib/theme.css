@@ -21,8 +21,6 @@
   --bg-success: #e1f5ee;
   --text-success: #0f6e56;
   --page: #faf9f5;
-  /* The forecast's estimate range band (#247): the line's blue, translucent. */
-  --chart-band: rgba(55, 138, 221, 0.16);
   --radius: 8px;
 }
 
@@ -43,7 +41,6 @@
     --bg-success: #04342c;
     --text-success: #9fe1cb;
     --page: #161514;
-    --chart-band: rgba(55, 138, 221, 0.3);
   }
 }
 
@@ -64,7 +61,6 @@
   --bg-success: #e1f5ee;
   --text-success: #0f6e56;
   --page: #faf9f5;
-  --chart-band: rgba(55, 138, 221, 0.16);
 }
 
 :root[data-theme="dark"] {
@@ -83,7 +79,6 @@
   --bg-success: #04342c;
   --text-success: #9fe1cb;
   --page: #161514;
-  --chart-band: rgba(55, 138, 221, 0.3);
 }
 
 * {
@@ -178,11 +173,6 @@ body {
 .banner-danger {
   background: var(--bg-danger);
   color: var(--text-danger);
-}
-
-.banner-warning {
-  background: var(--bg-warning);
-  color: var(--text-warning);
 }
 
 .banner-muted {

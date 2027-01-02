@@ -11,7 +11,11 @@
 <p align="center">
   <a href="https://mlamoure.github.io/purser/">Documentation</a>
   ·
+  <a href="https://mlamoure.github.io/purser/reference/changelog/">Changelog</a>
+  ·
   <a href="#install">Install</a>
+  ·
+  <a href="#what-your-agent-can-do-with-purser">AI skills</a>
   ·
   <a href="#whats-inside">What's inside</a>
   ·
@@ -28,7 +32,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/public/screenshots/agent-ui.png" width="900" alt="A credit card account in Purser with its balance chart and register. In a panel beside it, the person asks what a Spotify charge is and their agent answers that it is a monthly subscription and offers to track it as a bill.">
+  <img src="docs/public/screenshots/agent-ui.png" width="900" alt="A credit card register beside the agent panel. The conversation identifies the subscription in About and shows the memo edit in a Changed box below the agent’s answer.">
 </p>
 
 <p align="center">
@@ -37,17 +41,18 @@
 
 Purser is a complete replacement for Quicken that you run on your own computer
 or server: bank sync, a register you can reconcile, bills, budgets, forecasts
-and investments. Purser provides easy connectors to wire it up to your personal
-AI agent, so you can ask about your finances or have your agent keep them up to
-date, while your bank connection and your records stay with you.
+and investments. Connect your own AI agent and use Purser's built-in skills
+to review the week, match purchases to receipts or plan for upcoming bills.
+Your bank connection and your records stay on your server.
 
 ## How it works
 
 <p align="center">
-  <img src="docs/public/architecture.svg" width="920" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call that reads or changes your finances is logged. The Purser apps reach it with your sign-in: the web app in any browser, Purser for Linux and Purser for Mac, which is in beta, with apps for Windows, iPhone and iPad coming soon. Your AI agent, such as OpenClaw, Claude, OpenAI Codex or Meta Muse, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon.">
+  <img src="docs/public/architecture.svg" width="920" alt="How Purser works. Purser runs on your own computer or server: your records are encrypted, you set what each agent may see and change, and every agent call that reads or changes your finances is logged. The Purser apps reach it with your sign-in: the web app in any browser, Purser for Linux and Purser for Mac, with apps for Windows, iPhone and iPad coming soon. Your AI agent, such as OpenClaw, Claude, OpenAI Codex or Meta Muse, reaches it over MCP or REST with a token you create. Your banks are connected to Purser only, never to an AI provider. Bank sync is optional but recommended and runs through SimpleFIN, with Plaid coming soon.">
 </p>
 
-**Works with** Claude Code, Claude Desktop, Codex, Gemini CLI, OpenClaw,
+**Works with** Claude Code, Claude Desktop, Codex, Gemini CLI,
+[OpenClaw](https://mlamoure.github.io/purser/how-to/connect-openclaw/),
 [Meta Muse](https://mlamoure.github.io/purser/how-to/connect-muse/) and any
 other MCP client that can reach your server. There is a REST API as well.
 [Connect an agent](https://mlamoure.github.io/purser/how-to/connect-an-agent/)
@@ -63,28 +68,27 @@ allow.
   paychecks, budgets, cash-flow forecasts, investments with tax lots, mortgages
   and home equity, in your browser. Your Quicken history comes with you.
 - **Connects to your own AI.** A command or a few lines of configuration add
-  Purser to the agent you already use. Ask from your agent, or from inside
-  Purser about whatever is on screen.
+  Purser to the agent you already use. Ask it to walk you through a task
+  from your chat or from the account you're looking at in Purser.
 - **Your data stays under your control.** Records stay on your hardware, with
   sensitive fields encrypted at rest. No Purser account, no Purser
   subscription. You choose the agent, the model and what it may see.
 
-## Ask about your money
+## What your agent can do with Purser
 
-Once your agent is connected, ask it in your own words.
+Purser ships [built-in agent skills](https://mlamoure.github.io/purser/how-to/agent-skills/)
+for categorizing purchases, creating budgets from spending history, reviewing
+bills and tracking investments. Your agent can load the instructions over MCP
+or use the skill folder from your release.
 
-> “How much did we spend on groceries last month, against the month before?”
->
-> “Will checking stay above $500 until the end of the month?”
->
-> “Which bills haven't come in yet?”
->
-> “Here's my card statement email. Set the payment to the statement balance.”
->
-> “What needs a decision from me?”
+When the bank lists only “Amazon”, the
+[orders and receipts skill](https://mlamoure.github.io/purser/how-to/amazon-orders/)
+uses order details to categorize purchases across cards, split mixed charges
+and trace refunds. You can supply records or sign in yourself for an agent
+with browser access. Purser never receives your Amazon credentials.
 
-Purser is not an AI and needs no AI subscription. Everything also works from
-the web app without an agent.
+Your agent follows the instructions within the permissions you grant.
+Purser needs no AI subscription. Everything works from the apps without an agent.
 
 ## What's inside
 
@@ -121,8 +125,8 @@ you create your account and save your encryption key.
 - **[Purser for Linux](https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-linux)**
   ([download](https://github.com/mlamoure/purser-desktop-linux/releases),
   [source](https://github.com/mlamoure/purser-desktop-linux))
-- **[Purser for Mac](https://mlamoure.github.io/purser/how-to/clients/#install-the-purser-for-mac-beta)**,
-  in beta ([download](https://github.com/mlamoure/purser-desktop-mac/releases))
+- **[Purser for Mac](https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-mac)**
+  ([download](https://github.com/mlamoure/purser-desktop-mac/releases))
 - Purser for Windows, coming soon
 - Purser for iPhone and iPad, coming soon
 
@@ -179,6 +183,11 @@ releases are announced too. Bugs and ideas are welcome in
 [Issues](https://github.com/mlamoure/purser/issues); report security problems
 privately through the [Security tab](https://github.com/mlamoure/purser/security)
 ([security policy](.github/SECURITY.md)).
+
+If you find Purser useful, you can
+[support its development on GitHub](https://github.com/sponsors/mlamoure).
+Contributions are optional and help offset the cost of the AI tools I use to
+develop Purser.
 
 Purser is free to self-host for personal and household finances under the
 [PolyForm Noncommercial License 1.0.0](LICENSE), from v2026.12.2; earlier

@@ -86,8 +86,12 @@ describe("a file account sent somewhere else (#1700)", () => {
     expect(sendTo(two, "Card", undefined, false).account_map).toEqual({ Checking: "assets.checking" });
   });
 
-  it("a Quicken account keeps its options: its own rule for old uncleared rows is among them", () => {
-    expect(sendTo(two, "Checking", "assets.savings", true).account_options).toEqual(two.account_options);
+  it("a Quicken account keeps its uncleared rule but drops the old target's cutoff (#1729, #1748)", () => {
+    const uncleared = { action: "post", days: 90 };
+    const request = { ...two, account_options: { ...two.account_options, Checking: { cutoff: "2026-03-03", uncleared } } };
+    const moved = sendTo(request, "Checking", "assets.savings", true);
+    expect(moved.account_options).toEqual({ Checking: { uncleared }, Card: two.account_options.Card });
+    expect(request.account_options.Checking.cutoff).toBe("2026-03-03");
   });
 });
 

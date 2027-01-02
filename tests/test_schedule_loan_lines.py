@@ -99,6 +99,20 @@ def _schedule(client: TestClient, **fields: Any) -> str:
     return str(response.json()["id"])
 
 
+def test_a_loan_payment_keeps_its_difference_on_the_interest_line(
+    admin_client: TestClient, mortgage: tuple[str, str]
+) -> None:
+    """A new split schedule leaves a difference uncategorized; a loan payment
+    does not, even when another category line is larger (decision 492)."""
+    lines = [*_template(interest="-100", extras=False), {"category": ESCROW, "amount": "-400"}]
+    schedule = _schedule(admin_client, lines=lines)
+    detail = admin_client.get(f"/schedules/{schedule}").json()
+    assert (detail["on_difference"], detail["difference_target"]) == ("line", INTEREST)
+    bank = _pay("-1703")
+    _match(admin_client, _slot(admin_client, schedule), bank)
+    assert (INTEREST, D("-103.00")) in _lines_of(admin_client, bank)
+
+
 def _slot(client: TestClient, rule: str, *, on: date | None = None) -> str:
     slots = client.get(f"/schedules/{rule}").json()["instances"]
     (slot,) = [item for item in slots if item["date"] == (on or today()).isoformat()]

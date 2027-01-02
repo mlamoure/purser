@@ -12,12 +12,13 @@ journey, however well its route works.
   J3  the administrator resets the member while the member's page is open:
       that page returns to sign-in without a click
   J4  the member's old password is refused, and the code sets a new one
-  J5  a browser that is already signed in opens the address and sees the form
+  J5  the code form opens with the signed-in account's email
   J6  Change password is in the Settings menu, under Your account, and on the
       administrator's own row under Users
-  J7  the administrator disables the member while the member's page is open:
+  J21 the administrator disables the member while the member's page is open:
       that page returns to sign-in without a click and the password is
       refused; enabled again, the member gets in with the code shown (#1711)
+  J22 a member can find the optional sponsorship link without visiting GitHub
 
 On their own, against a Purser that is set up already (it adds a member):
 
@@ -95,7 +96,7 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
     said: list[str] = []
     for page in pages.values():
         page.set_default_timeout(20000)
-        # The confirmation before a reset, a disable or an enable; J3 and J7
+        # The confirmation before a reset, a disable or an enable; J3 and J21
         # read what it says.
         page.on("dialog", lambda dialog: (said.append(dialog.message), dialog.accept()))
     shown: dict[str, str] = {}
@@ -145,9 +146,20 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
         _use_code(member, member_email, shown["code"], THIRD)
 
     def signed_in_browser_sees_the_form() -> None:
+        from playwright.sync_api import expect
+
         admin.goto(shown["address"])
         admin.get_by_label("One-time code", exact=True).wait_for()
         admin.get_by_text(f"This browser is signed in as {admin_email}").wait_for()
+        expect(admin.get_by_label("Email", exact=True)).to_have_value(admin_email)
+        admin.get_by_role("link", name="Back to Purser").click()
+        _overview(admin)
+        admin.get_by_role("navigation", name="Main").get_by_role("link", name="Settings").click()
+        admin.get_by_role("navigation", name="Settings").get_by_role(
+            "link", name="Your account"
+        ).click()
+        admin.get_by_role("link", name="one-time code", exact=True).click()
+        expect(admin.get_by_label("Email", exact=True)).to_have_value(admin_email)
         admin.get_by_role("link", name="Back to Purser").click()
         _overview(admin)
 
@@ -180,6 +192,13 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
         member.goto(address)
         _use_code(member, member_email, code, FOURTH)
 
+    def member_finds_sponsor_link() -> None:
+        _overview(member)
+        member.get_by_role("navigation", name="Main").get_by_role("link", name="Settings").click()
+        link = member.get_by_role("link", name="Support Purser on GitHub")
+        link.wait_for()
+        assert link.get_attribute("href") == "https://github.com/sponsors/mlamoure"
+
     for id_, what, journey in (
         ("J1", "a new member chooses their password with the code and address shown", new_member),
         ("J2", "a member finds and changes their password from Overview", change_own_password),
@@ -187,7 +206,7 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
         ("J4", "after a reset only the code gets the member in", only_the_code_works),
         (
             "J5",
-            "the address opens the form in a signed-in browser",
+            "the one-time code form fills in the signed-in email",
             signed_in_browser_sees_the_form,
         ),
         (
@@ -196,10 +215,11 @@ def run(browser: Any, base: str, admin_email: str, admin_password: str, add: Add
             menu_and_own_row_lead_to_change_password,
         ),
         (
-            "J7",
+            "J21",
             "a disabled member is out at once, and in again with the code after Enable",
             disabled_and_enabled_again,
         ),
+        ("J22", "a member finds the sponsorship link in Settings", member_finds_sponsor_link),
     ):
         try:
             journey()

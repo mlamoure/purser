@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
-from purser import transaction_identity
+from purser import tags, transaction_identity
 from purser.mcp._registry import _principal, _run, _token_row, audited_tool
 from purser.privacy import NOTHING, Emits
 
@@ -36,15 +36,17 @@ async def review_batch(
     reconciliation_adjustment (the difference a reconcile posted: recategorize
     or split it to what it really was, or accept_reconciliation_adjustment
     when it is right as it is). Each row carries its account, payee,
-    description, amount, status and category. A fixed row leaves the list by
-    itself."""
+    description, amount, status, category and tags (names, when it has any).
+    A fixed row leaves the list by itself."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import review as review_service
 
-        return review_service.batch(
+        page = review_service.batch(
             session, limit=limit, account_ref=account, reason=reason, offset=offset
         )
+        tagged = tags.names(session, [uuid.UUID(row["id"]) for row in page["rows"]])
+        return {**page, "rows": [{**r, **tagged[uuid.UUID(r["id"])]} for r in page["rows"]]}
 
     return await _run(op)
 
@@ -85,37 +87,46 @@ async def accept_reconciliation_adjustment(
 
 @audited_tool(kind="write", entity="transaction", scope="write", emits=NOTHING)
 async def recategorize_with_ai(transaction_ids: list[str], dry_run: bool = False) -> dict[str, Any]:
-    """Ask the AI provider the person configured to categorize the
-    transactions you choose, with or without a category (write scope; 1 to
-    100 ids a call). Use it when the person asks for the model's answer on
-    particular rows; when you know the category yourself, set it with
-    update_transaction. Each transaction is one request from Purser to that
-    provider (its payee, description and amount, plus the category paths and
-    their descriptions). A row held for a scheduled transfer is skipped.
-    The model can answer transfer. Purser records the answer, leaves the
-    category as it was, and handles linking through its own transfer matching.
-    The model is asked directly: rules and earlier choices
-    for the payee are not consulted. Each transaction sent, dry runs
-    included, counts toward the daily limit automatic categorization uses:
-    the call is refused when the limit is 0 or already reached, and past
-    the limit the rest answer not_asked (limit: left_out, remaining_today,
-    resets_at). A category answer applies at or above the confidence floor:
-    a pending transaction changes in place, a posted one becomes a reversal
-    plus a replacement. current_id is the stable ID of the transaction with
-    the updated category. results has one entry per id, in order, with outcome:
-    changed (old_category, new_category, confidence), unchanged (the model
-    chose the category it has), transfer (the model identified a transfer),
-    below_confidence (suggested_category,
-    confidence, threshold; nothing written), no_answer (the reply was
-    unusable), refused (the transaction cannot take the answer; reason),
-    skipped (never sent: a split, a transfer, a securities trade, a balance
-    adjustment or starting balance, a closed account, a replaced or unknown
-    transaction; reason) or not_asked (never sent: today's limit was
-    reached, or the provider failed and provider_error says how; reason).
-    counts totals the outcomes and asked is how many the provider answered.
-    dry_run=true asks and answers without changing any category; each
-    answer is still recorded. Refused when no AI provider is
-    configured (Settings -> Categories -> AI categorization)."""
+    """Ask the AI provider the person configured to categorize the transactions you
+    choose, with or without a category (write scope; 1 to 100 ids a call). Use
+    it only when the person asks for the model's answer on particular rows; when
+    you know the category yourself, set it with update_transaction or
+    categorize_transactions.
+
+    It writes: a category answer at or above the confidence floor is applied.
+    dry_run=true asks without changing any category. Each transaction is sent to
+    that provider (its payee, description and amount) and counts toward the
+    daily limit, dry runs included.
+
+    results has one entry per id, in order: changed (old_category, new_category,
+    confidence), unchanged, transfer (the category is left as it was; Purser's
+    own transfer matching handles it), below_confidence (suggested_category;
+    nothing written), no_answer, refused, skipped (never sent) or not_asked
+    (never sent: today's limit was reached, or the provider failed). counts
+    totals them. current_id is the stable ID of the transaction with the updated
+    category. Refused when no AI provider is configured (Settings -> Categories
+    -> AI categorization).
+
+    Details:
+
+    Each transaction is one request to the provider, with the category paths and
+    their descriptions. A row held for a scheduled transfer is skipped. The
+    model can answer transfer. Purser records the answer, leaves the category as
+    it was, and handles linking through its own transfer matching. The model is
+    asked directly: rules and earlier choices for the payee are not consulted.
+    The daily limit is the one automatic categorization uses: the call is
+    refused when the limit is 0 or already reached, and past the limit the rest
+    answer not_asked (limit: left_out, remaining_today, resets_at). A pending
+    transaction changes in place, a posted one becomes a reversal plus a
+    replacement. Outcomes: unchanged (the model chose the category it has),
+    transfer (the model identified a transfer), below_confidence
+    (suggested_category, confidence, threshold; nothing written), no_answer (the
+    reply was unusable), refused (the transaction cannot take the answer;
+    reason), skipped (never sent: a split, a transfer, a securities trade, a
+    balance adjustment or starting balance, a closed account, a replaced or
+    unknown transaction; reason) or not_asked (never sent: today's limit was
+    reached, or the provider failed and provider_error says how; reason). asked
+    is how many the provider answered. A dry run's answers are still recorded."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import categorize
@@ -149,28 +160,34 @@ async def categorize_transactions(
     category: str | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Give many transactions their category in one call (write scope; 1 to
-    500 a call): rows=[{transaction_id, category}, ...], or transaction_ids
-    with one category for all of them. Use it to clear a backlog you and
-    the person have decided on (a list of rows that share nothing but the
-    decision); when every row from a payee should get the category, a rule
-    is the better tool (propose_rule). Each row is categorized as
-    update_transaction would with a category: a pending row in place, a
-    posted one by a reversal and a replacement, one audit record each.
-    category takes a category path or id; a [account] transfer target is
-    refused here (update_transaction, one row at a time). A refused row
-    never stops the others: splits, transfers, closed accounts, rows a later
-    row replaced, voided rows, Purser's own entries and unknown ids are
-    refused with a reason. The answer is counts (changed, unchanged:
-    already that category, refused) and refused: each reason with its count
-    and its transaction_ids (the first 50 refused ids in all; refused_unlisted
-    counts the rest, and hint says how to see their reasons). An unchanged
-    row's category is recorded as the person's choice, so no rule applied to
-    history or automatic link replaces it; the row is not rewritten. After a
-    lost answer, a repeat counts the rows already changed as unchanged. batch_id ties the call's
-    audit records together (an administrator can find them by it). Every
-    row the call names stays locked until it ends, changed or not; on a
-    slow host send smaller batches. dry_run=true checks every row and writes nothing."""
+    """Give many transactions their category in one call (write scope; 1 to 500 a
+    call): rows=[{transaction_id, category}, ...], or transaction_ids with one
+    category for all of them. Use it to clear a backlog you and the person have
+    decided on; when every row from a payee should get the category, a rule is
+    the better tool (propose_rule). dry_run=true checks every row and writes
+    nothing.
+
+    category takes a category path or id; an [account] transfer target is
+    refused here (update_transaction, one row at a time). A refused row never
+    stops the others, so read refused in the answer: each reason with its count
+    and transaction_ids. Splits, transfers, closed accounts, rows a later row
+    replaced, voided rows, Purser's own entries and unknown ids are refused.
+
+    counts is changed, unchanged (already that category) and refused. Each row
+    is categorized as update_transaction would: a pending row in place, a posted
+    one by a reversal and a replacement. An unchanged row's category is recorded
+    as the person's choice. After a lost answer, repeat the call: rows already
+    changed count as unchanged. On a slow host send smaller batches.
+
+    Details:
+
+    refused lists the first 50 refused ids in all; refused_unlisted counts the
+    rest, and hint says how to see their reasons. Recorded as the person's
+    choice, an unchanged row's category stays: no rule applied to history or
+    automatic link replaces it; the row is not rewritten. Each row has one audit
+    record; batch_id ties the call's audit records together (an administrator
+    can find them by it). Every row the call names stays locked until it ends,
+    changed or not."""
 
     def op(session: Session) -> dict[str, Any]:
         from purser import categorize

@@ -244,6 +244,7 @@ RESET_TABLES = (
     # Keyed by stable_id, no foreign key (#1487).
     "transaction_memos",
     "category_choices",
+    "tags",  # and, by their foreign keys, transaction_tags and posting_tags
 )
 
 

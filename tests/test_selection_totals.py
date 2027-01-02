@@ -397,7 +397,8 @@ def test_what_is_refused(admin_client: TestClient, rows: dict[str, str]) -> None
 
 def test_it_takes_every_filter_of_the_list(admin_client: TestClient) -> None:
     """A filter added to GET /transactions is one here too; only paging, the
-    order and what a listed row carries are the list's own."""
+    order, the date-order section, and what a listed row carries are the
+    list's own. All activity totals cover both sections."""
     paths = admin_client.get("/openapi.json").json()["paths"]
     listed = {p["name"] for p in paths["/transactions"]["get"]["parameters"]}
     totals = {p["name"] for p in paths[TOTALS]["post"]["parameters"]}
@@ -408,6 +409,7 @@ def test_it_takes_every_filter_of_the_list(admin_client: TestClient) -> None:
         "include_total",
         "sort",
         "direction",
+        "register_section",
         "with_category_provenance",
         "withhold",
     }

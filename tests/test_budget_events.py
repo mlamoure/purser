@@ -5,7 +5,7 @@ delivers. Synthetic data only, dates from the pinned clock."""
 
 import json
 import uuid
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 from typing import Any
 
@@ -151,7 +151,10 @@ class TestThresholdCheck:
                 "name": "Power",
                 "account": "assets.checking",
                 "rrule": "FREQ=DAILY",
-                "dtstart": (today() + timedelta(days=1)).isoformat(),
+                # Due from today and waiting for the bank, so a bill is still to
+                # come this month on its last day too.
+                "dtstart": today().isoformat(),
+                "autopost_policy": "wait_for_match",
                 "amount_type": "fixed",
                 "amount": "-5.00",
                 "category": "expenses.utilities",

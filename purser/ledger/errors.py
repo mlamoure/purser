@@ -8,6 +8,10 @@ from sqlalchemy.exc import DBAPIError
 from purser.core import ledger as core
 
 
+class HistoryPageNotFull(Exception):
+    """The oldest-first history probe reached the end before its lookahead."""
+
+
 class LedgerError(Exception):
     """Domain error -> 422 at the API layer."""
 

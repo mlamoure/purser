@@ -27,11 +27,13 @@ type Bill = Schemas["UnmatchedOut"];
 const LAYOUTS = [
   {
     layout: "the Overview card",
+    lines: false,
     show: () => renderWithProviders(<NeedsAttention />),
     scope: (_title: string) => screen.getByRole("region", { name: "Needs attention" }),
   },
   {
     layout: "the Needs attention page",
+    lines: true,
     show: () => renderWithProviders(<NeedsAttentionPage />, { route: "/needs-attention" }),
     scope: (title: string) => screen.getByRole("region", { name: title }),
   },
@@ -82,7 +84,7 @@ async function openMore(user: ReturnType<typeof renderWithProviders>["user"], na
   return (await screen.findAllByRole("menuitem")).map((i) => i.textContent);
 }
 
-describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope }) => {
+describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope, lines }) => {
   it.each([
     ["payment", true, "Find payment"],
     ["income", true, "Find deposit"],
@@ -96,8 +98,8 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
     const first = await screen.findByRole("button", { name: `${label}: Example Bill 1` });
     expect(first).toHaveTextContent(label);
     // Two visible buttons and More, in that order.
-    const row = within(scope("Late bills")).getByRole("listitem");
-    expect(within(row).getAllByRole("button").map((b) => b.textContent)).toEqual([
+    const row = lines ? first.closest<HTMLElement>("[data-attention-line]")! : within(scope("Late bills")).getByRole("listitem");
+    expect(within(row).getAllByRole("button").filter((b) => b.textContent?.trim() !== "Example Bill 1").map((b) => b.textContent)).toEqual([
       label,
       "Change expected date",
       "More",
@@ -107,8 +109,9 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
   it.each([[true, "pending"], [false, "upcoming"]] as const)(
     "links a bill (pending: %s) to its register entry", async (pending, view) => {
     world([lateBill(1, { schedule_id: "s-1", pending })]);
-    show();
-    expect(await screen.findByRole("link", { name: "Example Bill 1" })).toHaveAttribute(
+    const { user } = show();
+    if (lines) await user.click(await screen.findByRole("button", { name: "Example Bill 1" }));
+    expect(await screen.findByRole("link", { name: lines ? "Open in register" : "Example Bill 1" })).toHaveAttribute(
       "href",
       `/accounts/a1?status=${view}&start=2026-11-10&end=2026-11-10&transaction=t1`,
     );
@@ -186,7 +189,9 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
         { params: { path: { transaction_id: "t1" } }, body: { posted_id: "bank-2" } },
       ]),
     );
-    expect(await screen.findByText("Example Bill 1 is linked to its bank transaction.")).toHaveAttribute("role", "status");
+    const notice = await screen.findByText("Example Bill 1 is linked to its bank transaction.");
+    expect(notice).toHaveAttribute("role", "status");
+    if (lines) expect(notice).toHaveFocus();
     // The lists are read again: the bill is gone, the notice stays.
     await waitFor(() => expect(screen.queryByRole("link", { name: "Example Bill 1" })).not.toBeInTheDocument());
     expect(screen.queryByRole("region", { name: "Find payment: Example Bill 1" })).not.toBeInTheDocument();
@@ -233,7 +238,7 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
     // Back on the list, read again; the bill is still open.
     expect(within(region).getByRole("list", { name: "Bank transactions" })).toBeInTheDocument();
     await waitFor(() => expect(calls("GET", "/expected/{transaction_id}/candidates")).toHaveLength(2));
-    expect(screen.getByRole("link", { name: "Example Bill 1" })).toBeInTheDocument();
+    expect(screen.getByRole(lines ? "button" : "link", { name: "Example Bill 1" })).toBeInTheDocument();
   });
 
   it("says when nothing fits the window, offers more dates, and Cancel hands focus back", async () => {
@@ -528,29 +533,31 @@ describe.each(LAYOUTS)("late bill actions on $layout (#1188)", ({ show, scope })
   });
 });
 
-describe.each(LAYOUTS)("unmatched entries on $layout (#1188)", ({ show, scope }) => {
+describe.each(LAYOUTS)("unmatched entries on $layout (#1188)", ({ show, scope, lines }) => {
   it("lists them as their own type, each with Find transaction and Edit entry", async () => {
     world([unmatchedEntry(1), unmatchedEntry(2)], {
       "GET /expected/{transaction_id}/candidates": ok(candidatesOut([candidateOut(1)])),
     });
     const { user } = show();
     const region = await waitFor(() => scope("Unmatched entries"));
-    const rows = await within(region).findAllByRole("listitem");
+    await within(region).findByRole("button", { name: "Find transaction: Example Entry 1" });
+    const rows = lines ? [...region.querySelectorAll<HTMLElement>("[data-attention-line]")] : within(region).getAllByRole("listitem");
     expect(rows).toHaveLength(2);
     // An entry happened on its date: "dated", not "expected".
-    expect(rows[0]).toHaveTextContent("dated Nov 10, 2026");
-    expect(within(rows[0]).getByRole("link", { name: "Example Entry 1" })).toHaveAttribute(
+    expect(rows[0]).toHaveTextContent(lines ? "dated 9 days ago" : "dated Nov 10, 2026");
+    if (lines) await user.click(within(rows[0]).getByRole("button", { name: "Example Entry 1" }));
+    expect(within(rows[0]).getByRole("link", { name: lines ? "Open in register" : "Example Entry 1" })).toHaveAttribute(
       "href",
       "/accounts/a1?status=unmatched&start=2026-11-10&end=2026-11-10&transaction=e1",
     );
     // Two actions and no More menu.
-    expect(within(rows[0]).getAllByRole("button").map((b) => b.textContent)).toEqual(["Find transaction"]);
+    expect(within(rows[0]).getAllByRole("button").filter((b) => b.textContent?.trim() !== "Example Entry 1").map((b) => b.textContent)).toEqual(["Find transaction"]);
     expect(within(rows[0]).getByRole("link", { name: "Edit entry: Example Entry 1" })).toHaveAttribute(
       "href",
       "/accounts/a1?status=unmatched&start=2026-11-10&end=2026-11-10&transaction=e1&edit=1",
     );
     expect(within(region).queryByRole("button", { name: /^More actions/ })).not.toBeInTheDocument();
-    expect(within(rows[1]).getAllByRole("button").map((b) => b.textContent)).toEqual(["Find transaction"]);
+    expect(within(rows[1]).getAllByRole("button").filter((b) => b.textContent?.trim() !== "Example Entry 2").map((b) => b.textContent)).toEqual(["Find transaction"]);
 
     await user.click(within(rows[0]).getByRole("button", { name: "Find transaction: Example Entry 1" }));
     const find = await screen.findByRole("region", { name: "Find transaction: Example Entry 1" });
@@ -562,17 +569,76 @@ describe.each(LAYOUTS)("unmatched entries on $layout (#1188)", ({ show, scope })
         { params: { path: { transaction_id: "e1" } }, body: { posted_id: "bank-1" } },
       ]),
     );
-    expect(await screen.findByText("Example Entry 1 is linked to its bank transaction.")).toBeInTheDocument();
+    const notice = await screen.findByText("Example Entry 1 is linked to its bank transaction.");
+    expect(notice).toBeInTheDocument();
+    if (lines) {
+      await waitFor(() => expect(calls("GET", "/matching/unmatched").length).toBeGreaterThan(1));
+      expect([...region.querySelectorAll("[data-attention-line]")].map((line) => line.id)).toEqual([
+        "attention-card-e1", "attention-card-e2",
+      ]);
+      expect(notice).toHaveFocus();
+      expect(within(rows[0]).queryByRole("button", { name: "Example Entry 1" })).not.toBeInTheDocument();
+      expect(rows[0].querySelector("[aria-expanded]")).not.toBeInTheDocument();
+    }
   });
 
   it("keeps late bills and unmatched entries apart, each with its own count", async () => {
     world([lateBill(1), unmatchedEntry(1)]);
     show();
-    await screen.findByRole("link", { name: "Example Bill 1" });
+    await screen.findByRole(lines ? "button" : "link", { name: "Example Bill 1" });
     expect(screen.getAllByText(/Unmatched entries/).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/Late bills/).length).toBeGreaterThan(0);
     // One read feeds both types.
     expect(calls("GET", "/matching/unmatched")).toHaveLength(1);
+  });
+});
+
+describe("a waiting bank-text question in an attention row", () => {
+  it("keeps the next bill’s action panel open when the previous link responds", async () => {
+    let finish!: (reply: ReturnType<typeof ok>) => void;
+    const response = new Promise<ReturnType<typeof ok>>((resolve) => { finish = resolve; });
+    world([lateBill(1), lateBill(2)], {
+      "GET /expected/{transaction_id}/candidates": ok(candidatesOut([candidateOut(1)])),
+      "POST /expected/{transaction_id}/link": () => response,
+    });
+    const { user } = renderWithProviders(<NeedsAttentionPage />, { route: "/needs-attention" });
+    await user.click(await screen.findByRole("button", { name: "Find payment: Example Bill 1" }));
+    const first = within(await screen.findByRole("region", { name: "Find payment: Example Bill 1" }));
+    await user.click(await first.findByRole("button", { name: /EXAMPLE BILL PMT 1/ }));
+    await user.click(first.getByRole("button", { name: "Link this payment" }));
+    await user.click(screen.getByRole("button", { name: "Change expected date: Example Bill 2" }));
+    expect(await screen.findByRole("button", { name: "Change date" })).toBeVisible();
+    finish(ok({ transaction_id: "t1", status: "posted", date: "2026-11-10",
+      bank_text: { schedule_id: "sch-1", accepted: false, offer: "EXAMPLE BILL" } }));
+    expect(await screen.findByText("Question waiting")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Change date" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Example Bill 2" })).toHaveAttribute("aria-expanded", "true");
+  });
+
+  it.each([
+    { bill: lateBill(1), type: "Late bills", name: "Example Bill 1", find: "Find payment", link: "Link this payment" },
+    { bill: unmatchedEntry(1), type: "Unmatched entries", name: "Example Entry 1", find: "Find transaction", link: "Link this transaction" },
+  ])("shows a waiting question for $type and closes the panel when declined", async ({ bill, type, name, find, link }) => {
+    world([bill], {
+      "GET /expected/{transaction_id}/candidates": ok(candidatesOut([candidateOut(1)])),
+    }, {}, { bank_text: { schedule_id: "sch-1", accepted: false, offer: "EXAMPLE BILL" } });
+    const { user } = renderWithProviders(<NeedsAttentionPage />, { route: "/needs-attention" });
+    const section = within(await screen.findByRole("region", { name: type }));
+    const line = await section.findByRole("button", { name });
+    const row = within(line.closest<HTMLElement>("[data-attention-line]")!);
+    await user.click(row.getByRole("button", { name: `${find}: ${name}` }));
+    await user.click(await row.findByRole("button", { name: /EXAMPLE BILL PMT 1/ }));
+    await user.click(row.getByRole("button", { name: link }));
+    await row.findByText(`${name} is linked to its bank transaction.`);
+    expect(line).toHaveAttribute("aria-expanded", "true");
+    await user.click(line);
+    expect(row.getByText("Question waiting")).toBeVisible();
+    await user.click(line);
+    expect(row.getByLabelText("Also match this bank text next time")).toHaveValue("EXAMPLE BILL");
+    await user.click(row.getByRole("button", { name: "No thanks" }));
+    expect(row.queryByText("Question waiting")).not.toBeInTheDocument();
+    expect(row.queryByRole("region", { name })).not.toBeInTheDocument();
+    expect(row.queryByRole("button", { name })).not.toBeInTheDocument();
   });
 });
 

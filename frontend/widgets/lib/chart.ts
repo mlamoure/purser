@@ -49,10 +49,6 @@ export interface ChartSpec {
   underlay?: [number, number][];
   /** Dashed continuation drawn after `splitAt` (a forecast tail). */
   splitAt?: number;
-  /** A shaded band behind the line (#247): [x, low, high] in domain units,
-   * ascending by x — the forecast's pessimistic/optimistic balances. Drawn
-   * in the line's shape (stepped when `step`), filled with --chart-band. */
-  band?: [number, number, number][];
   /** The balance's ISO currency for the y-axis labels; USD when unset. */
   currency?: string | null;
   ariaLabel: string;
@@ -71,30 +67,10 @@ const MARKER_COLOR: Record<ChartMarker["kind"], string> = {
   plain: CHART.line,
 };
 
-/** The closed outline of a band: along its highs left to right, back along
- * its lows. Stepped bands hold each value until the next x, as stepPath does. */
-export function bandPath(band: [number, number, number][], scales: ChartScales, step: boolean): string {
-  const edge = (pick: 1 | 2): [number, number][] => {
-    const out: [number, number][] = [];
-    band.forEach((row, i) => {
-      const px = scales.x(row[0]);
-      const py = scales.y(row[pick]);
-      if (step && i > 0) out.push([px, scales.y(band[i - 1][pick])]);
-      out.push([px, py]);
-    });
-    return out;
-  };
-  const outline = [...edge(2), ...edge(1).reverse()];
-  return `${outline.map(([px, py], i) => `${i === 0 ? "M" : "L"}${px},${py}`).join(" ")} Z`;
-}
-
 /** Draw the chart and hand back the SVG plus its scales, so a caller can
  * position its own overlays (popovers) in the same coordinate space. */
 export function balanceChart(spec: ChartSpec): { svg: SVGElement; scales: ChartScales } {
-  const values = [
-    ...spec.points.map(([, v]) => v),
-    ...(spec.band ?? []).flatMap(([, low, high]) => [low, high]),
-  ];
+  const values = spec.points.map(([, v]) => v);
   const refValue = spec.reference?.value ?? 0;
   const yMin = Math.min(...values, refValue, 0);
   const yMax = Math.max(...values, refValue, 0);
@@ -181,18 +157,6 @@ export function balanceChart(spec: ChartSpec): { svg: SVGElement; scales: ChartS
       );
       belowStart = null;
     }
-  }
-
-  /* the estimate range band, behind everything that follows */
-  if (spec.band && spec.band.length > 1) {
-    svg.append(
-      s("path", {
-        "data-role": "band",
-        d: bandPath(spec.band, { x, y }, spec.step ?? false),
-        fill: "var(--chart-band)",
-        stroke: "none",
-      }),
-    );
   }
 
   /* full-resolution underlay, faint */

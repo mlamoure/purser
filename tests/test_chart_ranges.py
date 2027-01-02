@@ -7,7 +7,7 @@ A window the history does not cover answers as `all`.
 """
 
 import uuid
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -15,7 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session
 
 from purser import networth
-from tests.conftest import today
+from tests.conftest import PinnedClock, today
 
 
 def test_offered_ranges_follow_the_first_day_of_history() -> None:
@@ -108,14 +108,19 @@ def test_a_short_history_opens_at_all_and_offers_only_what_it_covers(
     assert month["interval_days"] == 1
 
 
-def test_all_reaches_past_ten_years_within_the_point_cap(checking: str, client: TestClient) -> None:
+@pytest.mark.parametrize("january_day", [1, 2])
+def test_all_reaches_past_ten_years_within_the_point_cap(
+    checking: str, client: TestClient, pinned_clock: PinnedClock, january_day: int
+) -> None:
+    pinned_clock.set(datetime(2027, 1, january_day, 12, tzinfo=UTC))
     first = today() - timedelta(days=23 * 365)
     _income(client, "1000.00", first)
     _income(client, "250.00", today() - timedelta(days=4000))
     _income(client, "250.00", today() - timedelta(days=10))
 
     body = _history(client)
-    assert body["ranges"] == list(networth.CHART_RANGES)
+    # Every window, except that the year to date is empty on January 1.
+    assert body["ranges"] == [r for r in networth.CHART_RANGES if r != "ytd" or january_day > 1]
     assert body["range"] == "1y"  # the default when a year is covered
     assert body["interval_days"] == 1
 

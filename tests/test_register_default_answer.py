@@ -36,9 +36,10 @@ REGENERATE = os.environ.get("PURSER_REGEN_REGISTER_FIXTURE") == "1"
 NOW = datetime(2026, 6, 15, 12, tzinfo=UTC)
 CHECKING, SAVINGS = "assets.pin_checking", "assets.pin_savings"
 FOOD, HOME = "expenses.pin_food", "expenses.pin_home"
+UUID_PATTERN = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 ID_OR_INSTANT = re.compile(
     r'(?<="next_cursor":")(?P<cursor>[^"]+)|(?<="clearing_date":")(?P<entered>[^"]+)|'
-    r"(?P<id>[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})|\d{4}-\d\d-\d\dT[\d:.]+Z"
+    rf'(?<="account_id":")(?P<account>{UUID_PATTERN})|(?P<id>{UUID_PATTERN})|\d{{4}}-\d\d-\d\dT[\d:.]+Z'
 )
 
 READS: dict[str, dict[str, Any]] = {
@@ -134,9 +135,12 @@ def _pinned(client: TestClient, params: dict[str, Any]) -> str:
     response = client.get("/transactions", params=params)
     assert response.status_code == 200, response.text
     seen: dict[str, str] = {}
+    accounts: dict[str, str] = {}
 
     def name(match: re.Match[str]) -> str:
         kind = match.lastgroup or "instant"
+        if kind == "account":
+            return accounts.setdefault(match[0], f"account-{len(accounts) + 1}")
         return seen.setdefault(match[0], f"{kind}-{len(seen) + 1}")
 
     return ID_OR_INSTANT.sub(name, response.text)

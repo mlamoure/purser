@@ -26,7 +26,7 @@ return answers without requiring the agent to retrieve and sum transactions:
 agent decides what to ask and how to narrate it.
 
 The same calculations answer over REST. `GET /spending/summary` (read scope)
-groups spending by `category`, `payee` or `month` between `start` and `end`,
+groups spending by `category`, `payee`, `month` or `tag` between `start` and `end`,
 optionally under one `category` subtree, and returns the largest groups (at
 most `limit`) with `grand_total` over every matching row, `group_count` and
 `truncated`: the same groups and totals `spending_summary` reports for the same
@@ -43,7 +43,14 @@ categories or payees with an earlier period: each group then also has its
 `previous` total and its `change`. `previous` is `"0"` for a group with nothing
 in that period. Both are null when Purser cannot say: only the 200 largest
 groups of the earlier period are compared, and this one was not among them.
-For a comparison with the usual month, use `spending_summary` with `baseline`.
+For a comparison with the usual month, or with the same dates a year earlier,
+use `spending_summary` with `baseline`.
+
+`tag` (a tag's name or id) limits the whole report to what that tag covers: all
+of a transaction that has it, or the one split line that does. Grouped by `tag`,
+an amount with two tags counts under each, so the groups can add up to more than
+`grand_total`. `no_tag` is what has no tag, and `overlap` says how many
+transactions count under more than one and how much that adds.
 
 Both interfaces accept `include_accounts` and `exclude_accounts` (account IDs
 from `GET /accounts` or `list_accounts`) and `include_account_types` and
@@ -126,7 +133,7 @@ rebuilds results from their text blocks never loses a "nothing found" answer.
 ## Describe first
 
 In every fresh session an agent calls
-[`describe`](../../how-to/connect-an-agent/) first. One call returns the data model, amount conventions, the caller's token scopes,
+[`describe`](../../how-to/connect-an-agent/#check-the-connection) first. One call returns the data model, amount conventions, the caller's token scopes,
 the category tree, and the account list. The same guide is served unauthenticated
 at `GET /llms.txt`, and the [`search_docs`](../../reference/mcp-tools/) tool answers
 questions about operating Purser from this documentation.
@@ -143,7 +150,7 @@ income**, **Budgets**, **Investments** (every brokerage account's holdings
 in one place, by account, holding or tax type), your accounts (each opens its register; **All accounts** lists
 them), **Import**, and one **Settings**
 area: Connections, Categories (with AI categorization as a tab), Rules (with
-Categorize, Rename and Transfers as its tabs), Market data, Agents & API (with
+Categorize, Rename & tag and Transfers as its tabs), Market data, Agents & API (with
 Tokens, Signed-in devices, Events, Ask me before and Agent Purser UI
 integration as its tabs), Your account (Change password), General, Users, Security and Audit log. A member sees the sections their own
 access works in; the admin-only ones (General, Users, Security, Audit log)

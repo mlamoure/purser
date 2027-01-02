@@ -2,6 +2,7 @@ import { screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../test/api";
 import { accountOut } from "../test/fixtures";
+import { brief, tagOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import { focusTip, hoverTip, openTip } from "../test/tooltip";
 import SplitEditor, { fromUnits, toUnits } from "./SplitEditor";
@@ -105,9 +106,9 @@ describe("SplitEditor (#590)", () => {
       body: {
         dry_run: false,
         lines: [
-          { category: "income.salary", amount: "3400.00", backing_ids: [] },
-          { category: "expenses.taxes", amount: "-700.00", backing_ids: [] },
-          { category: "expenses.uncategorized", amount: "-200.00", backing_ids: [] },
+          { category: "income.salary", amount: "3400.00", backing_ids: [], tags: [] },
+          { category: "expenses.taxes", amount: "-700.00", backing_ids: [], tags: [] },
+          { category: "expenses.uncategorized", amount: "-200.00", backing_ids: [], tags: [] },
         ],
       },
     });
@@ -151,8 +152,8 @@ describe("SplitEditor (#590)", () => {
       body: {
         dry_run: false,
         lines: [
-          { category: "income.salary", amount: "3100.00", backing_ids: [] },
-          { category: "[assets.retirement]", amount: "-600.00", backing_ids: ["bank-1"] },
+          { category: "income.salary", amount: "3100.00", backing_ids: [], tags: [] },
+          { category: "[assets.retirement]", amount: "-600.00", backing_ids: ["bank-1"], tags: [] },
         ],
       },
     });
@@ -289,10 +290,54 @@ describe("SplitEditor account line states (#627)", () => {
     expect(await screen.findByRole("button", { name: "Save edit" })).toBeInTheDocument();
     expect(apiMock.POST).toHaveBeenCalledWith("/transactions/{tx_id}/edit-preview", {
       params: { path: { tx_id: "tx-s" } }, body: { account: "assets.checking", lines: [
-        { category: "income.salary", amount: "3100.00", memo: "Wages", backing_ids: [] },
-        { category: "[assets.retirement]", amount: "-600.00" },
+        { category: "income.salary", amount: "3100.00", memo: "Wages", backing_ids: [], tags: [] },
+        { category: "[assets.retirement]", amount: "-600.00", tags: [] },
       ] },
     });
+    expect(apiMock.PUT).not.toHaveBeenCalled();
+  });
+
+  it("saves a posted split's tags at once, without a review or a correction (#1728)", async () => {
+    names();
+    const travel = tagOut("Travel");
+    mockApi({
+      "GET /tags": ok([travel, tagOut("Gift")]),
+      "GET /transactions/{tx_id}": detail({ backing_ids: ["bank"], merge_id: "shared", merge_kind: "feed_rows", tags: [brief(travel)] }),
+      "GET /transactions/{tx_id}/split/candidates": candidates,
+      "PUT /transactions/{tx_id}/split": ok({}),
+    });
+    const onClose = vi.fn();
+    const { user } = renderWithProviders(
+      <SplitEditor txId="tx-s" isSplit reviewHistoricalEdit accountPath="assets.retirement" onClose={onClose} />,
+    );
+    await user.type(await screen.findByRole("combobox", { name: "Line 1 tags" }), "gi");
+    await user.click(await screen.findByRole("option", { name: "Gift" }));
+    expect(screen.queryByRole("button", { name: "Review split edit" })).not.toBeInTheDocument();
+    await user.click(save());
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(apiMock.PUT).toHaveBeenCalledWith("/transactions/{tx_id}/split", {
+      params: { path: { tx_id: "tx-s" } },
+      body: {
+        lines: [
+          { category: "income.salary", amount: "3100.00", backing_ids: [], tags: ["id-gift"] },
+          { category: "[assets.retirement]", amount: "-600.00", tags: ["id-travel"] },
+        ],
+        dry_run: false,
+      },
+    });
+  });
+
+  it("does not save while a tag is half typed", async () => {
+    names();
+    mockApi({
+      "GET /transactions/{tx_id}": detail({ backing_ids: [] }),
+      "GET /transactions/{tx_id}/split/candidates": candidates,
+    });
+    const { user } = renderWithProviders(
+      <SplitEditor txId="tx-s" isSplit accountPath="assets.checking" onClose={vi.fn()} />,
+    );
+    await user.type(await screen.findByRole("combobox", { name: "Line 1 tags" }), "mai");
+    await user.click(save());
     expect(apiMock.PUT).not.toHaveBeenCalled();
   });
 

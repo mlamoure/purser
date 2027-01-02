@@ -11,8 +11,11 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, text
 
+from purser.db import get_sessionmaker
+from purser.models import Event
 from purser.webhooks import MAX_ATTEMPTS
 from tests.conftest import today
+from tests.revision_rows import live_revision_id
 
 
 @pytest.fixture
@@ -420,6 +423,79 @@ class TestBillLate:
         # Deduped: the same late bill does not re-emit.
         stats = client.post("/webhooks/deliver").json()
         assert stats["late_bills_emitted"] == 0
+
+    @pytest.mark.parametrize("legacy_key", [None, "old-revision", "removed-revision"])
+    @pytest.mark.parametrize("status", ["pending", "posted"])
+    def test_an_edited_transfer_emits_one_late_event_across_revisions(
+        self, seeded: None, client: TestClient, legacy_key: str | None, status: str
+    ) -> None:
+        savings = client.post(
+            "/accounts", json={"name": "Savings", "type": "savings", "path": "assets.savings"}
+        )
+        assert savings.status_code == 201, savings.text
+        setting = client.patch(f"/accounts/{savings.json()['id']}", json={"transfer_alert_days": 3})
+        assert setting.status_code == 200, setting.text
+        made = client.post(
+            "/transactions/transfer",
+            json={
+                "from_account": "assets.checking",
+                "to_account": "assets.savings",
+                "amount": "100.00",
+                "date": (today() - timedelta(days=8)).isoformat(),
+                "status": status,
+            },
+        )
+        assert made.status_code == 201, made.text
+        transfer = made.json()["id"]
+
+        if status == "pending":
+            # Pending edits are in place. Restoring first gives the row
+            # an exact revision distinct from its public transaction ID.
+            voided = client.post(f"/transactions/{transfer}/void", json={})
+            assert voided.status_code == 200, voided.text
+            restored = client.post(f"/transactions/{transfer}/restore")
+            assert restored.status_code == 200, restored.text
+        edited = client.patch(f"/transactions/{transfer}", json={"payee": "Example transfer"})
+        assert edited.status_code == 200, edited.text
+        assert edited.json()["id"] == transfer
+        revision = live_revision_id(transfer)
+        assert revision != transfer
+        if legacy_key is not None:
+            old_id = uuid.uuid4() if legacy_key == "removed-revision" else uuid.UUID(revision)
+            with get_sessionmaker().begin() as session:
+                session.add(
+                    Event(
+                        type="bill.late",
+                        entity_type="transaction",
+                        entity_id=old_id,
+                        transaction_refs={"ids": {str(old_id): transfer}}
+                        if legacy_key == "removed-revision"
+                        else None,
+                        payload={
+                            "date": made.json()["date"],
+                            "aging_days": 8,
+                            "payee": "Example transfer",
+                            "amount": "100.00",
+                        },
+                    )
+                )
+
+        def run_job() -> int:
+            result = client.post("/webhooks/deliver")
+            assert result.status_code == 200, result.text
+            return result.json()["late_bills_emitted"]
+
+        assert [run_job(), run_job()] == [int(legacy_key is None), 0]
+        edited = client.patch(f"/transactions/{transfer}", json={"payee": "Corrected transfer"})
+        assert edited.status_code == 200, edited.text
+        if status == "posted":
+            assert live_revision_id(transfer) != revision
+        alerts = client.get("/attention/late-transfers")
+        assert alerts.status_code == 200, alerts.text
+        assert [item["transaction_id"] for item in alerts.json()["items"]] == [transfer]
+        assert run_job() == 0
+        (event,) = client.get("/events", params={"type": "bill.late"}).json()
+        assert event["entity_id"] == transfer
 
 
 class TestAuditCompleteness:

@@ -9,11 +9,12 @@
  * for a screen reader (`previewWords`). */
 
 import type { ReactNode } from "react";
+import { ChevronRight } from "lucide-react";
 import type { components } from "../api/schema";
 import { formatDate } from "../lib/dates";
-import { formatMoney, moneySign, negateMoney, sumMoney, typographicMinus } from "../lib/money";
+import { absMoney, formatMoney, moneySign, sumMoney, typographicMinus } from "../lib/money";
 import { categoryValueLabel, type PathName } from "../lib/names";
-import { splitCard, splitLineName, type SplitCardData } from "../lib/splits";
+import { splitCard, type SplitCardData } from "../lib/splits";
 import { cn } from "../lib/utils";
 import { CHANGED_ROW, SplitCardBody, SplitCardGroups, SplitCardTotal } from "./SplitCard";
 import { DetailCard } from "./Tooltip";
@@ -99,16 +100,18 @@ function signed(value: string, currency?: string | null): string {
   return typographicMinus(formatMoney(value, { currency, signDisplay: "always" }));
 }
 
-function Row({ label, children }: { label: string; children: ReactNode }) {
+function Row({ label, children, adjacent }: { label: string; children: ReactNode; adjacent?: boolean }) {
   return (
-    <div className="flex justify-between gap-4">
+    <div className={cn("flex", adjacent ? "gap-2" : "justify-between gap-4")}>
       <span className="min-w-0 text-muted-foreground">{label}</span>
-      <span className="min-w-0 text-right font-medium tabular-nums">{children}</span>
+      <span className={cn("min-w-0 font-medium tabular-nums", !adjacent && "text-right")}>{children}</span>
     </div>
   );
 }
 
-type PreviewedMatch = Pick<
+type Placement = NonNullable<MatchOut["difference_placement"]>;
+
+export type PreviewedMatch = Pick<
   MatchOut,
   | "schedule_name"
   | "expected_payee"
@@ -119,17 +122,160 @@ type PreviewedMatch = Pick<
   | "recorded_category"
   | "recorded_lines"
   | "asks_first"
+  | "difference_placement"
 >;
 
-/** The tag on lines the match does not write yet: the schedule asks when
- * the amount differs, and the row's split card proposes them afterwards. */
+/** The note on the line the split card will propose: the schedule asks when
+ * the amount differs, so the match does not write the lines yet. */
 const ASKS_FIRST = "asks you first";
 
-/** What a recommended match makes of the row (#1573, decision 426): the
- * schedule or entry it matches, the scheduled and the bank amount with
- * their difference, and the category or lines the row is recorded as, the
- * line the difference is on tinted. The server computes the lines; `amount`
- * is the bank row's. */
+/** A line that has no category yet: the placeholder of either direction. */
+function isUncategorized(target: string | null | undefined): boolean {
+  return target === "income.uncategorized" || target === "expenses.uncategorized";
+}
+
+function takerName(placement: Placement, pathName: PathName): string {
+  if (!placement.target) return "Left to place";
+  return isUncategorized(placement.target) ? "Uncategorized" : lineName(placement.target, pathName);
+}
+
+/** What a match does with the difference, first on every surface (#1836,
+ * decision 493): "$6.40 less than scheduled" and "Goes to: Salary". The
+ * server decides it (`difference_placement`); null with no difference. */
+export function matchEffect(
+  match: PreviewedMatch,
+  pathName: PathName,
+  currency?: string | null,
+): { amount: string; goes: string | null } | null {
+  const placement = match.difference_placement;
+  if (!placement) return null;
+  const than =
+    placement.against === "lines" ? "the lines" : match.schedule_name ? "scheduled" : "expected";
+  const amount = `${formatMoney(absMoney(placement.amount), { currency })} ${placement.more ? "more" : "less"} than ${than}`;
+  const goes =
+    placement.goes === "category"
+      ? null
+      : placement.goes === "ask"
+        ? "Asks you where it goes"
+        : placement.goes === "left"
+          ? "Left to place"
+          : `Goes to: ${takerName(placement, pathName)}`;
+  return { amount, goes };
+}
+
+export function MatchEffect({
+  match,
+  currency,
+  pathName,
+  warns,
+}: {
+  match: PreviewedMatch;
+  currency?: string | null;
+  pathName: PathName;
+  warns?: boolean;
+}) {
+  const effect = matchEffect(match, pathName, currency);
+  if (!effect) return null;
+  return (
+    <p className="font-medium">
+      <span className={warns ? "text-warning" : undefined}>{effect.amount}.</span>
+      {effect.goes && ` ${effect.goes}`}
+    </p>
+  );
+}
+
+/** The lines the match does not change, as a split shows them. */
+function unchanged(match: PreviewedMatch) {
+  return (match.recorded_lines ?? []).filter((line) => !line.difference);
+}
+
+function unchangedWords(match: PreviewedMatch): string {
+  const count = unchanged(match).length;
+  return `${count} unchanged line${count === 1 ? "" : "s"}`;
+}
+
+/** The line that takes the difference, marked: "Added" when it was added for
+ * it, else its new and its scheduled amount. */
+function TakerRow({ placement, currency, pathName }: { placement: Placement; currency?: string | null; pathName: PathName }) {
+  const notes = [
+    placement.goes === "ask" ? ASKS_FIRST : null,
+    placement.goes === "added" ? "Added" : null,
+    placement.scheduled_amount ? `scheduled ${signed(placement.scheduled_amount, currency)}` : null,
+  ].filter(Boolean);
+  return (
+    <div className={CHANGED_ROW} data-testid="changed-line">
+      <div className="flex justify-between gap-4 font-medium">
+        <span className="min-w-0 break-words">{takerName(placement, pathName)}</span>
+        <span className="shrink-0 whitespace-nowrap tabular-nums">
+          {signed(placement.new_amount ?? placement.amount, currency)}
+        </span>
+      </div>
+      {notes.length > 0 && <div className="text-xs leading-4 text-warning">{notes.join(" · ")}</div>}
+    </div>
+  );
+}
+
+/** What the bank row is recorded as (#1836): the line that takes the
+ * difference first, the unchanged ones behind their count, and the total.
+ * One category needs no table. A Detail card holds no controls, so there the
+ * count is only words; `open` and `onToggle` make it a button. */
+export function MatchLines({
+  match,
+  amount,
+  currency,
+  pathName,
+  open,
+  onToggle,
+  adjacentCategory,
+}: {
+  match: PreviewedMatch;
+  amount: string;
+  currency?: string | null;
+  pathName: PathName;
+  open?: boolean;
+  onToggle?: () => void;
+  adjacentCategory?: boolean;
+}) {
+  const lines = unchanged(match);
+  const placement = match.difference_placement;
+  if (!(match.recorded_lines ?? []).length) {
+    return match.recorded_category ? (
+      <Row label="Category" adjacent={adjacentCategory}>{categoryValueLabel(match.recorded_category, pathName)}</Row>
+    ) : null;
+  }
+  const card = open
+    ? splitCard(
+        { split_brief: lines.map((line) => ({ target: line.target, amount: line.amount, unbacked: false })) },
+        pathName,
+      )
+    : null;
+  return (
+    <div className="flex flex-col gap-2">
+      {placement && <TakerRow placement={placement} currency={currency} pathName={pathName} />}
+      {lines.length > 0 &&
+        (onToggle ? (
+          <button
+            type="button"
+            className="flex items-center gap-1 self-start rounded text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            aria-expanded={!!open}
+            onClick={onToggle}
+          >
+            <ChevronRight aria-hidden="true" className={cn("size-3.5 transition-transform", open && "rotate-90")} />
+            {unchangedWords(match)}
+          </button>
+        ) : (
+          <span className="text-muted-foreground">{unchangedWords(match)}</span>
+        ))}
+      {card && <SplitCardGroups card={withoutShares(card)} currency={currency} />}
+      <SplitCardTotal label={`Total · ${bankSide(amount)}`} value={amount} currency={currency} />
+    </div>
+  );
+}
+
+/** What a recommended match makes of the row (#1573, decisions 426 and 493):
+ * the schedule or entry it matches, where the difference goes, the scheduled
+ * and the bank amount, and the category or lines the row is recorded as. The
+ * server computes all of it; `amount` is the bank row's. */
 export function RecommendedMatchBody({
   match,
   amount,
@@ -141,59 +287,29 @@ export function RecommendedMatchBody({
   currency?: string | null;
   pathName: PathName;
 }) {
-  const card = splitCard(
-    {
-      split_brief: (match.recorded_lines ?? []).map((line) => ({
-        target: line.target,
-        amount: line.amount,
-        unbacked: false,
-        change: line.difference
-          ? { difference: line.difference, scheduled: line.scheduled_amount ?? null }
-          : undefined,
-      })),
-    },
-    pathName,
-  );
-  const rest = card ? unplaced(match, amount) : null;
   return (
     <div className="flex flex-col gap-3">
       <div className="flex flex-col gap-0.5">
         <span className="font-semibold">Recommended match</span>
         <span className="text-xs leading-4 text-muted-foreground">{matchSubject(match)}</span>
       </div>
-      <dl className="flex justify-between gap-3 rounded-md bg-muted/50 p-2">
-        {matchFigures(match, amount).map(([label, value]) => (
-          <div key={label} className="flex min-w-0 flex-col">
-            <dt className="text-xs leading-4 text-muted-foreground">{label}</dt>
-            <dd className="whitespace-nowrap font-medium tabular-nums">{signed(value, currency)}</dd>
-          </div>
-        ))}
-      </dl>
-      {card ? (
-        <>
-          <div className="flex items-center justify-between gap-4">
-            <span className="font-semibold">Recorded as</span>
-            {match.asks_first && (
-              <span className="rounded-full bg-warning-soft px-2 text-xs font-medium leading-5 text-warning">
-                {ASKS_FIRST}
-              </span>
-            )}
-          </div>
-          <SplitCardGroups card={withoutShares(card)} currency={currency} />
-          {rest && (
-            <div className={cn(CHANGED_ROW, "flex justify-between gap-4 font-medium")}>
-              <span className="text-warning">Left to place</span>
-              <span className="whitespace-nowrap">{signed(rest, currency)}</span>
-            </div>
-          )}
-          <SplitCardTotal label={`Total · ${bankSide(amount)}`} value={amount} currency={currency} />
-        </>
-      ) : (
-        match.recorded_category && (
-          <Row label="Category">{categoryValueLabel(match.recorded_category, pathName)}</Row>
-        )
-      )}
+      <MatchEffect match={match} currency={currency} pathName={pathName} />
+      <MatchFigures match={match} amount={amount} currency={currency} />
+      <MatchLines match={match} amount={amount} currency={currency} pathName={pathName} />
     </div>
+  );
+}
+
+export function MatchFigures({ match, amount, currency }: { match: PreviewedMatch; amount: string; currency?: string | null }) {
+  return (
+    <dl className="flex justify-between gap-3 rounded-md bg-muted/50 p-2">
+      {matchFigures(match, amount).map(([label, value]) => (
+        <div key={label} className="flex min-w-0 flex-col">
+          <dt className="text-xs leading-4 text-muted-foreground">{label}</dt>
+          <dd className="whitespace-nowrap font-medium tabular-nums">{signed(value, currency)}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -205,20 +321,13 @@ function withoutShares(card: SplitCardData): SplitCardData {
   };
 }
 
-/** What the lines leave of the bank amount: only when the schedule has no
- * category line to put a difference on, so its split card asks for one. */
-function unplaced(match: PreviewedMatch, amount: string): string | null {
-  const rest = sumMoney([amount, ...(match.recorded_lines ?? []).map((line) => negateMoney(line.amount))]);
-  return moneySign(rest) === 0 ? null : rest;
-}
-
 function bankSide(amount: string): string {
   return moneySign(amount) < 0 ? "this payment" : "this deposit";
 }
 
 /** "Acme Payroll · scheduled Dec 21, 2026"; an entry that is not a
  * schedule's by its payee or description and its date alone. */
-function matchSubject(match: PreviewedMatch): string {
+export function matchSubject(match: PreviewedMatch): string {
   const name = match.schedule_name ?? match.expected_payee ?? match.expected_description ?? "An expected row";
   if (!match.expected_date) return name;
   return `${name} · ${match.schedule_name ? "scheduled " : ""}${formatDate(match.expected_date)}`;
@@ -236,36 +345,42 @@ function matchFigures(match: PreviewedMatch, amount: string): [string, string][]
   return out;
 }
 
-/** The words a screen reader hears for a recommended match. */
+/** The words a screen reader hears for a recommended match: the preview's
+ * facts in the preview's order. */
 export function matchWords(
   match: PreviewedMatch,
   amount: string,
   pathName: PathName,
   currency?: string | null,
 ): string {
+  const effect = matchEffect(match, pathName, currency);
+  const placement = match.difference_placement;
   const parts = [
     matchSubject(match),
+    ...(effect ? [effect.amount, effect.goes] : []),
     matchFigures(match, amount)
       .map(([label, value]) => `${label} ${signed(value, currency)}`)
       .join(", "),
   ];
-  const lines = match.recorded_lines ?? [];
-  if (lines.length) {
-    const named = lines.map((line) => {
-      const text = `${splitLineName({ ...line, unbacked: false }, pathName)} ${signed(line.amount, currency)}`;
-      if (!line.difference) return text;
-      return line.scheduled_amount
-        ? `${text} (difference ${signed(line.difference, currency)}, scheduled ${signed(line.scheduled_amount, currency)})`
-        : `${text} (added line)`;
-    });
-    const rest = unplaced(match, amount);
-    if (rest) named.push(`Left to place ${signed(rest, currency)}`);
-    parts.push(`Recorded as${match.asks_first ? ` (${ASKS_FIRST})` : ""}: ${named.join(", ")}`);
+  if ((match.recorded_lines ?? []).length) {
+    if (placement) {
+      parts.push(
+        [
+          `${takerName(placement, pathName)} ${signed(placement.new_amount ?? placement.amount, currency)}`,
+          placement.goes === "ask" ? ASKS_FIRST : null,
+          placement.goes === "added" ? "added" : null,
+          placement.scheduled_amount ? `scheduled ${signed(placement.scheduled_amount, currency)}` : null,
+        ]
+          .filter(Boolean)
+          .join(", "),
+      );
+    }
+    if (unchanged(match).length) parts.push(unchangedWords(match));
     parts.push(`Total ${signed(amount, currency)}`);
   } else if (match.recorded_category) {
     parts.push(`Category ${categoryValueLabel(match.recorded_category, pathName)}`);
   }
-  return parts.join(". ");
+  return parts.filter(Boolean).join(". ");
 }
 
 /** The other side of a recommended transfer: its account, its row's date

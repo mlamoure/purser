@@ -30,6 +30,8 @@ import SettingsOverview from "./pages/settings/Overview";
 import General from "./pages/settings/General";
 import Connections from "./pages/settings/Connections";
 import Categories from "./pages/settings/Categories";
+import Payees from "./pages/settings/Payees";
+import Tags from "./pages/settings/Tags";
 import Rules, { RulesTabs } from "./pages/settings/Rules";
 import AiCategorization from "./pages/settings/AiCategorization";
 import MarketData from "./pages/settings/MarketData";
@@ -205,6 +207,8 @@ export default function App() {
             <Route index element={<Categories />} />
             <Route path="ai" element={<AiCategorization />} />
           </Route>
+          <Route path="payees" element={<Payees />} />
+          <Route path="tags" element={<Tags />} />
           <Route path="rules" element={<RulesTabs />}>
             <Route index element={<Rules kind="categorize" />} />
             <Route path="rename" element={<Rules kind="rename" />} />

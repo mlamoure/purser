@@ -209,10 +209,13 @@ export function routeAttention({
       const found = open.find((s) => s.id === id);
       return found ? ok({ ...found, evidence: null }) : { error: { detail: "not found" }, status: 404 };
     },
+    "GET /matching/proposed": ok([]),
     "GET /matching/unmatched": ok(bills),
     "GET /matching/auto-confirmed": ok(auto),
     "GET /suggestions/attached-automatically": ok(attached),
     "GET /transactions/review-summary": ok(review),
+    "GET /transactions/review-batch": ok({ total: 0, rows: [], remaining: 0 }),
+    "GET /clock": ok({ ledger_today: "2026-11-17", timezone: "UTC" }),
     ...over,
   });
   return summary;

@@ -1,47 +1,39 @@
 ---
 title: Connect an agent
-description: Give an AI agent access to Purser over MCP and choose what it can read or change.
+description: Find your MCP address, create an API token and check that your agent can reach Purser.
 ---
 
-Looking for the Linux app? [Connect your desktop](../clients/) by signing
-in through your browser. The API token described here is for an AI agent.
+Connect your agent to Purser over MCP and check the connection. See
+[How agents work with Purser](../../explanation/agents-and-purser/) for
+what each client can do.
 
-Any MCP client that speaks
-streamable HTTP and runs on the Purser machine or on your home network
-connects the same way: Claude Code, Claude Desktop, Codex, Gemini CLI, an
-OpenClaw agent or a custom runtime. Meta Muse runs in Meta's cloud and
-connects over your own Tailscale network instead: see
-[Connect Meta Muse](../connect-muse/).
+## The address to use
 
-## Endpoint and auth
+Use the address your agent can reach and add `/mcp`. Choose it based on
+where the agent runs.
 
-- Endpoint: Purser's address plus `/mcp` (streamable HTTP, same process as
-  REST). On the machine Purser runs on that is `http://localhost:8000/mcp`;
-  from another machine on your home network it is the address in
-  `PURSER_PUBLIC_URL` plus `/mcp`, for example `http://192.168.1.20:8000/mcp`
-  (see [Another machine on your home network](../docker-compose/#another-machine-on-your-home-network)).
-  On a device in your own Tailscale network it is Purser's `https://` address
-  there plus `/mcp` (see [Use Purser over Tailscale](../tailscale/)).
-- Auth: the header `Authorization: Bearer` followed by an API token, the same
-  scoped tokens REST uses.
+- **On the machine running Purser**, use `http://localhost:8000/mcp`.
+- **On [another machine on your home network](../docker-compose/#another-machine-on-your-home-network)**,
+  use `PURSER_PUBLIC_URL` with `/mcp` added, for example
+  `http://192.168.1.20:8000/mcp`.
+- **On your [Tailscale network](../tailscale/)**, use Purser's HTTPS
+  address there, for example `https://purser.example.ts.net/mcp`. An agent
+  in the cloud needs a way onto your network to reach a Purser at home.
 
-Create the token in the Purser UI (**Settings -> Agents & API**), or in the setup
-wizard's last step. Both show the steps below with your address and the new
-token already filled in, so you can copy them straight from Purser.
-Recommended agent scopes: **`read + write`**.
+## Create a token
 
-| Scope | Grants |
-| --- | --- |
-| `read` | Every read tool and resource |
-| `write` | Every write, with your authority (audited and reversible) |
-| `admin` | Token and configuration management (REST), and moving a bank feed to an account that already takes one (`map_feed_accounts` with `replace_feed`) |
+A `read` token lets an agent see your finances and answer requests from the
+Purser app. A `read + write` token also lets it make changes. The token screen
+creates `read + write` unless you change it, and the wizard always does. Which
+one you give an agent is your choice.
 
-Your agent acts for you: with `write` it writes directly when carrying out
-your request, and proposes instead when acting on its own initiative (a draft
-rule or a schedule suggestion). Every write is attributed to its
-token in the audit log and reversible. A token with only `read + write`
-cannot create tokens or grant itself more access. Token creation requires
-`admin`: reserve that scope for trusted administration.
+1. As an administrator, open **Settings → Agents & API → Tokens** in Purser.
+   You can also create a token in the last step of the setup wizard.
+2. Name the token, choose [what it allows](../../explanation/agents-and-purser/#tokens-and-what-they-allow)
+   and set when it expires. If you're replacing a token, see
+   [how to keep its audit history](../../explanation/security/#replace-a-credential-without-splitting-its-audit-history).
+3. Choose **Create token**. Copy the token now. Purser shows it only once.
+   You can also copy the instructions with your address and token filled in.
 
 ## Which clients can connect
 
@@ -51,94 +43,21 @@ cannot create tokens or grant itself more access. Token creation requires
 | Claude Desktop | Yes | [The `mcp-remote` bridge](#claude-desktop) in its config file |
 | Codex (CLI, desktop app, IDE extension) | Yes | [`~/.codex/config.toml`](#codex) |
 | Gemini CLI and Code Assist | Yes | [One command](#gemini-cli-and-code-assist) |
-| OpenClaw | Yes | [One command](#openclaw) |
+| OpenClaw | Yes | [Connect OpenClaw](../connect-openclaw/), or just [one command](#openclaw) |
 | Meta Muse | Yes | [Connect Meta Muse](../connect-muse/) |
 | Any other MCP client with streamable HTTP or stdio | Yes | [Generic config](#any-other-mcp-client) |
 | claude.ai (web and mobile), and the Connectors dialog in Claude Desktop | No | They connect from Anthropic's servers, which cannot reach your machine or home network. |
 | The ChatGPT app | No | It connects from OpenAI's servers, and accepts only OAuth or no authentication. Use Codex. |
 | The consumer Gemini app | No | It does not support custom MCP servers. |
 
-The clients marked No need a server on the public internet. Publishing Purser
-there is your own project, with your own HTTPS reverse proxy; it is not a setup
-Purser tests or supports.
-
-## First call: describe
-
-In every fresh session, call `describe` before anything else. One round-trip
-returns the data model, amount conventions, your token's scopes, the category
-tree, and the account list. The same guide is served unauthenticated at
-`GET /llms.txt` on the instance.
-
-## Skills: how-tos your agent loads when it needs them
-
-Purser also serves step-by-step how-tos for whole jobs (a weekly review,
-budgets, bills and card statements, brokerage holdings, hand-valued assets,
-splits and paychecks, watching for events and answering requests from
-the Purser interface). Your agent can load each guide when needed in
-either of two ways.
-
-- **From your Purser, over MCP.** A client that supports the MCP Skills
-  extension discovers them when it connects and loads one when a task needs
-  it. Any other client reads one with the `read_skill(name)` tool; `describe`
-  lists them with a description of when each applies.
-- **As an installed skill folder.** Copy `skills/purser/` from the release you
-  run into your agent's skills directory. It also covers installing and
-  connecting, which the server cannot teach before it exists.
-
-[Give your agent Purser's skills](../agent-skills/) lists them and explains
-when to use which.
-
-## Operating conventions
-
-- Aggregate questions (spending, net worth, forecasts, unmatched) each have a
-  dedicated tool — never page transactions and sum them in-context.
-- Amounts are decimal strings; negative means money out of the account.
-  `spending_summary` totals are positive-for-spend.
-- Accounts and categories accept a UUID or an ltree path like
-  `expenses.dining.coffee`: dot-separated labels of letters, digits, `_`
-  and `-`. A malformed path comes back as an error naming the bad segment.
-- Bill emails: parse them agent-side and call `create_schedule` or
-  `create_transaction` — Purser never parses email server-side.
-- `trigger_sync` when the user asks for fresh data, not on every question —
-  SimpleFIN Bridge allows 24 fetches per day.
-- Full series (`forecast_balance`'s `daily_uri`, `balance_history`'s and
-  `net_worth`'s `series_uri`) are `purser://` resources. A gateway or client
-  that forwards tools but not resources reads them with the `read_series(uri)`
-  tool instead — same body, same auth, `read` scope.
-- If the person turned on **Ask me before**, a few writes pause for their
-  answer through MCP elicitation, and a declined one returns
-  `{"declined": true, ...}` with nothing written. An agent that runs with
-  nobody at the keyboard should not declare elicitation. See
-  [Ask before an agent writes](../ask-before-writes/).
-
-## Tool titles and approval prompts
-
-Every tool publishes a display title and the four MCP behaviour hints, which
-clients use to decide which calls to run without asking and which to confirm
-with you:
-
-- **Read-only**: the tool changes nothing (Purser records the call in its
-  audit log, nothing else). Every read tool is read-only.
-- **Destructive**: a call can remove, void, reverse or replace something
-  already recorded, such as `update_transaction` or `skip_instance`. A write
-  that only adds, such as `create_transaction` or `propose_rule`, is not.
-- **Idempotent**: repeating the call with the same arguments changes nothing
-  more, so a client may retry it safely (`void_lot`, `upsert_lots`).
-- **Open world**: the call reaches a system outside Purser. Only three do:
-  `trigger_sync` and `refetch_feed` fetch from SimpleFIN, and
-  `recategorize_with_ai` asks the AI provider you configured.
-
-Many clients let you allow read-only tools once and keep asking before the
-rest. The [MCP tools reference](../../reference/mcp-tools/) lists each tool's
-title and hints. Hints describe behaviour; they grant nothing. The token's
-scopes decide what a call may do.
+Purser does not test or support publishing your server on the public internet.
 
 ## Connect from your client
 
-Every client wants the same two facts: the endpoint and the token. The
-examples use `http://localhost:8000/mcp`; substitute your home-network address
-when the client runs on another machine. Most clients load a new server only
-in a new session, so restart the client afterwards.
+Use the steps for your client below. Replace `http://localhost:8000/mcp`
+with your address and `YOUR_TOKEN` with the token you copied. For a client
+that asks for a transport, choose streamable HTTP. For a header, enter
+`Authorization: Bearer YOUR_TOKEN`. Restart the client after adding Purser.
 
 ### Claude Code
 
@@ -222,11 +141,19 @@ with `codex mcp list`.
 
 ### OpenClaw
 
+[Connect OpenClaw](../connect-openclaw/) has every step: the address, the
+token, the Purser skill and answering requests from the Purser app. The short
+version is one command on the gateway's machine:
+
 ```bash
 openclaw mcp add purser --url http://localhost:8000/mcp \
   --transport streamable-http \
-  --header "Authorization: Bearer YOUR_TOKEN"
+  --header "Authorization=Bearer YOUR_TOKEN" \
+  --no-probe
 ```
+
+OpenClaw takes the header with `=`, not with a colon. `--no-probe` saves the
+entry without connecting, which OpenClaw requires while the gateway is running.
 
 Or directly in `openclaw.json` under `mcp.servers`, with the token supplied
 via environment variable:
@@ -245,7 +172,8 @@ via environment variable:
 }
 ```
 
-Restart the gateway afterwards so the tools are picked up.
+The gateway picks up the new entry by itself, unless you turned its config
+reload off. Restart it if you added `PURSER_TOKEN` to its environment.
 
 ### Gemini CLI and Code Assist
 
@@ -299,7 +227,20 @@ own. [Connect Meta Muse](../connect-muse/) has every step.
 A client that only speaks stdio can use the `mcp-remote` bridge shown under
 [Claude Desktop](#claude-desktop).
 
-The full toolset is in the [MCP tool catalog](../../reference/mcp-tools/).
+## Check the connection
+
+The `describe` tool needs the `read` scope. With that scope, start each
+new session by asking your agent “Call Purser's describe tool and tell me
+which accounts and token scopes you see.”
+
+Check the accounts and scopes against Purser. The answer also includes
+the data model, amount conventions and category tree.
+
+See the [MCP tool catalog](../../reference/mcp-tools/) and
+[agent tool conventions](../../reference/agent-tools/) for details.
+
+Your agent can load built-in skills such as [matching orders to charges](../../skills/orders-and-receipts/).
+[Give your agent Purser's skills](../agent-skills/) explains how.
 
 ## If the connection fails
 
@@ -307,20 +248,8 @@ The full toolset is in the [MCP tool catalog](../../reference/mcp-tools/).
 | --- | --- | --- |
 | Purser's tools are missing in some folders | The server was registered for one folder. | Register it again with `--scope user` (Claude Code, Gemini CLI). |
 | HTTP 401 | The token is missing, mistyped, revoked or expired, or the header lacks the word `Bearer`. | Create a new token under **Settings -> Agents & API**. |
+| `describe` reports a missing scope | The token lacks `read`. | Check the scopes you chose under **Settings → Agents & API → Tokens**. |
 | HTTP 421 `misdirected request` | The client used an address other than `localhost`, the one in `PURSER_PUBLIC_URL` or a name in `PURSER_ALLOWED_HOSTS`. | Use the address the answer names, or add the name the client uses to `PURSER_ALLOWED_HOSTS` on the Purser host and restart it. |
 | The bridge says `Non-HTTPS URLs are only allowed for localhost` | A plain-HTTP home-network address without the flag. | Add `--allow-http` after the address. |
 | `gemini mcp list` shows Purser as `Disabled` | The current folder is not trusted in Gemini CLI. | Trust the folder when Gemini CLI asks, or start it in a folder you have trusted. |
 | No answer from another machine | Purser listens on `127.0.0.1` only, or a firewall blocks the port. | [Another machine on your home network](../docker-compose/#another-machine-on-your-home-network). |
-
-## Replace a credential without splitting its audit history
-
-In **Settings -> Agents & API**, choose **Replace credential for ...** under
-**Integration identity** when creating the replacement. The new credential keeps
-the same integration ID, with its own grant and effective permissions. Update the
-integrator to use it, then revoke the old credential. Creating a replacement does
-not automatically revoke the old one. Enable **Show expired and revoked** if you
-need to select an older credential. Only an administrator can create replacements,
-and they must belong to that administrator's user.
-
-Give separate integrations separate identities. A gateway credential shared by
-several agents identifies the gateway; Purser cannot infer which agent used it.

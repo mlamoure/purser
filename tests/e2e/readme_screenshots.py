@@ -48,15 +48,15 @@ them: the README's copies were taken on an instance whose checking account
 syncs through SimpleFIN (#1248), which this harness cannot stage.
 
 agent-ui.png (#1270-#1275) is taken after conversation.png: the owner asks
-about the newest subscription charge from the Purser UI, an example agent
-token claims and answers the request over REST, and the panel is opened on
-the thread from the row's pin while the agent still reads as connected.
+an example agent to label the newest subscription charge. The agent token
+claims the request, adds the memo and answers over REST. The panel shows
+the conversation and its recorded change when opened from the row's pin.
 
 needs-attention.png is taken after the other pages, on more synthetic data
 (seed_attention: a late bill, an entry the bank never matched, a payment
 variation, a pending row an API token wrote and a rule confirmation), so the
-pages above stay as described and the Needs attention page shows every level
-(#750) and a late bill's actions (#1188).
+pages above stay as described and the Needs attention page shows problems and decisions
+(#1878) and a late bill's actions (#1188).
 
 conversation.png (the README's first image) is drawn from a page this script
 composes: three questions a person might ask their agent, each answered with
@@ -686,7 +686,6 @@ def shoot_overview(page: Page, path: Path) -> None:
 def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
     """Every README screenshot of the current scheme into `out`."""
     accounts = page.request.get(BASE + "/accounts").json()
-    checking = next(a["id"] for a in accounts if a["path"] == "assets.checking")
     written: list[Path] = []
 
     def save(name: str, tall: bool = False, height: float | None = None, wait: int = 400) -> None:
@@ -706,7 +705,16 @@ def shoot(page: Page, out: Path, quantized: bool) -> list[Path]:
 
     # The register (#824): the Balance card, its history and its 30-day
     # forecast (#1144), above the rows with the hand entry's action menu open.
-    settle(page, f"/accounts/{checking}")
+    settle(page, "/")
+    page.get_by_role("link", name=re.compile(r"^Checking\b")).first.click()
+    register = page.get_by_role("region", name="Account register")
+    expect(register.get_by_text("Today", exact=True)).to_be_visible()
+    expect(register.get_by_text("Projected", exact=True).first).to_be_visible()
+    forecast = page.get_by_role("group", name="Forecast", exact=True)
+    forecast.get_by_role("button", name="Off", exact=True).click()
+    expect(register.get_by_text("Projected", exact=True)).to_have_count(0)
+    forecast.get_by_role("button", name="30d", exact=True).click()
+    expect(register.get_by_text("Projected", exact=True).first).to_be_visible()
     hand = page.get_by_role("row").filter(has_text=str(HAND_ENTRY["payee"]))
     expect(hand).to_be_visible()
     page.wait_for_timeout(2600)  # the balance chart's draw-in (#594)
@@ -956,11 +964,13 @@ def seed_attention() -> None:
 
 
 def shoot_attention(page: Page, out: Path, quantized: bool) -> Path:
-    """needs-attention.png: the Needs attention page, every type in view."""
+    """needs-attention.png: the first tab with problems and decisions."""
     settle(page, "/needs-attention")
+    page.get_by_role("tab", name=re.compile("^Done for you")).click()
     expect(
         page.get_by_role("region", name="Confirmed automatically").get_by_text("Exxon")
     ).to_be_visible()
+    page.get_by_role("tab", name=re.compile("^Needs attention")).click()
     expect(page.get_by_role("button", name="Confirm match", exact=True).first).to_be_visible()
     path = out / "needs-attention.png"
     capture(page, path)
@@ -1087,17 +1097,12 @@ def conversation(browser: Browser, out: Path) -> Path:
 # The name the Purser UI shows for the household's agent (Settings, Agents &
 # API, Agent Purser UI integration) and the question asked from the UI.
 AGENT_NAME = "Ledger Helper"
-AGENT_QUESTION = "What is this charge? I don't recognize it."
+AGENT_REQUEST = "Add a memo to identify this subscription."
 AGENT_VIEWPORT = {"width": 1600, "height": 1000}
 
 
 def seed_agent_request() -> None:
-    """agent-ui.png's thread (#1270-#1275, #1300): the owner picks the
-    newest card charge from the detected subscription and asks about it
-    from the Purser UI, and an example agent with a read token claims the
-    request, says what it is doing and answers with the charges it found
-    and a suggested change. Its calls make the agent read as connected for
-    five minutes; the screenshot is taken at once."""
+    """Stage an audited change to the newest subscription charge for agent-ui.png."""
     session = Client()
     session.json("POST", "/auth/login", {k: ADMIN[k] for k in ("email", "password")})
     session.json("PUT", "/config", {"agent_ui_name": AGENT_NAME})
@@ -1119,8 +1124,8 @@ def seed_agent_request() -> None:
         "POST",
         "/agent-requests",
         {
-            "mode": "question",
-            "text": AGENT_QUESTION,
+            "mode": "change",
+            "text": AGENT_REQUEST,
             "anchors": [
                 {
                     "kind": "transaction",
@@ -1133,7 +1138,7 @@ def seed_agent_request() -> None:
         },
     )
     assert isinstance(request, dict)
-    minted = session.json("POST", "/tokens", {"name": "example-agent", "scopes": ["read"]})
+    minted = session.json("POST", "/tokens", {"name": "example-agent", "scopes": ["read", "write"]})
     assert isinstance(minted, dict)
     agent = Client()
     agent.headers |= {"authorization": f"Bearer {minted['token']}"}
@@ -1149,27 +1154,27 @@ def seed_agent_request() -> None:
             "text": f"Searched Example Card for {SUBSCRIPTION_PAYEE} and compared the charges.",
         },
     )
-    first = Day.fromisoformat(charges[-1]["date"])
+    agent.json(
+        "PUT", f"/transactions/{newest['id']}/memo", {"memo": "Monthly streaming subscription"}
+    )
     agent.json(
         "POST",
         f"/agent-requests/{request['id']}/answer",
         {
             "claim_id": claim,
             "text": (
-                f"It is your **{SUBSCRIPTION_PAYEE} subscription**: {len(charges)} charges of "
-                f"**{money(amount)}**, one a month since {day(first.isoformat())}. Purser has "
-                "spotted the pattern too and suggests adding it to your forecast."
+                f"I added **Monthly streaming subscription** to the memo on the newest "
+                f"{SUBSCRIPTION_PAYEE} charge."
             ),
             "refs": [{"kind": "transaction", "id": c["id"]} for c in charges[1:]],
-            # The panel offers it as "Have <agent> track …".
-            "suggested_change": f"track {SUBSCRIPTION_PAYEE} as a monthly bill",
+            "changes": [{"kind": "transaction", "id": newest["id"], "note": "Added the memo."}],
         },
     )
 
 
 def shoot_agent(page: Page, out: Path, quantized: bool) -> Path:
     """agent-ui.png: the card's register searched for the subscription, the
-    agent panel open on the thread from the asked-about row's pin."""
+    agent panel open on the conversation from the row's pin."""
     accounts = page.request.get(BASE + "/accounts").json()
     card = next(a["id"] for a in accounts if a["path"] == "liabilities.card")
     # Wider than the other shots, so the register keeps its columns beside
@@ -1184,6 +1189,7 @@ def shoot_agent(page: Page, out: Path, quantized: bool) -> Path:
     expect(group.get_by_text(re.compile("^(1 new answer|connected)$"))).to_be_visible()
     pin.click()
     expect(page.get_by_role("article", name="Agent answer")).to_be_visible()
+    expect(page.get_by_role("region", name="Changed 1 transaction")).to_be_visible()
     # Opened, the answer is seen and the status reads connected again.
     expect(group.get_by_text("connected", exact=True)).to_be_visible()
     page.mouse.move(0, 0)
@@ -1199,7 +1205,7 @@ def shoot_agent(page: Page, out: Path, quantized: bool) -> Path:
 
 def open_schedule_editor(page: Page) -> None:
     """The detected subscription on the Needs attention page, open in its editor."""
-    page.get_by_role("button", name="Edit first", exact=True).first.click()
+    page.get_by_role("button", name="Edit first…", exact=True).first.click()
     expect(page.get_by_label("Repeats", exact=True).first).to_be_visible()
 
 
@@ -1299,7 +1305,7 @@ def main() -> None:
             print(json.dumps({"files": [str(conversation(browser, OUT))]}))
         # The agent panel, its request answered just now so the agent reads
         # as connected; light only (the dark scheme's copy with --dark).
-        if not args.no_seed:
+        if wanted("agent-ui.png") and not args.no_seed:
             seed_agent_request()
         for scheme, out in runs:
             if out is None or not wanted("agent-ui.png"):
@@ -1310,7 +1316,7 @@ def main() -> None:
             print(json.dumps({"scheme": scheme, "files": [str(path)]}))
             context.close()
         # The Needs attention page, on more data than the pages above show.
-        if not args.no_seed:
+        if wanted("needs-attention.png") and not args.no_seed:
             seed_attention()
         for scheme, out in runs:
             if out is None or not wanted("needs-attention.png"):

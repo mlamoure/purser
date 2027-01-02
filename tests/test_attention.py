@@ -531,6 +531,7 @@ def _all_groups(url: str, token: str, **args: Any) -> list[dict[str, Any]]:
 SPEC: list[tuple[str, str, str, tuple[str, ...]]] = [
     ("problem", "late_bills", "Late bills", ()),
     ("problem", "unmatched_entries", "Unmatched entries", ()),
+    ("problem", "late_transfers", "Late transfers", ()),
     ("problem", "reconciliation_adjustments", "Reconciliation adjustments", ()),
     ("problem", "sign_changes", "Bank sign changes", ("sign_change",)),
     ("problem", "bank_connections", "Bank connections", ()),
@@ -545,6 +546,7 @@ SPEC: list[tuple[str, str, str, tuple[str, ...]]] = [
         "Recommended scheduled transactions",
         ("schedule",),
     ),
+    ("recommended", "schedule_changes", "Proposed schedule changes", ("schedule_update",)),
     ("recommended", "category_rules", "Category rules", ("split", "trade_rule")),
     ("recommended", "uncategorized_other", "Other uncategorized transactions", ()),
     ("recommended", "stale_prices", "Stale prices", ()),
@@ -597,6 +599,9 @@ def _reads(c: TestClient, account: str | None = None) -> list[tuple[str, str, in
             out.append((key, level, len(late), [b["transaction_id"] for b in late][:10]))
         elif key == "unmatched_entries":
             out.append((key, level, len(entries), [b["transaction_id"] for b in entries][:10]))
+        elif key == "late_transfers":
+            page = _ok(c.get("/attention/late-transfers", params=params))
+            out.append((key, level, page["total"], [item["id"] for item in page["items"]][:10]))
         elif key in ("uncategorized", "reconciliation_adjustments"):
             reason = "uncategorized" if key == "uncategorized" else "reconciliation_adjustment"
             count = int(block[key] if block else 0)
@@ -709,12 +714,21 @@ class TestThePicture:
             s
             for s in SPEC[:-1]
             if s[1]
-            not in ("sign_changes", "bank_connections", "rules_to_closed_accounts", "split_entries")
+            not in (
+                "late_transfers",
+                "sign_changes",
+                "bank_connections",
+                "rules_to_closed_accounts",
+                "split_entries",
+                "schedule_changes",
+            )
         ]
         assert [g[0] for g in got] == [key for _, key, _, _ in listed]
         for group, (_, key, title, _) in zip(groups, listed, strict=False):
             assert (group["key"], group["title"]) == (key, title)
-            assert group["help"] == next(t.help for t in attention.TYPES if t.key == key)
+            spec = next(t for t in attention.TYPES if t.key == key)
+            assert group["help"] == spec.help
+            assert group["short_help"] == spec.short_help
             counts_toward = group["level"] in COUNTED_LEVELS
             assert group["counted"] == (group["count"] if counts_toward else 0)
         assert next(g for g in groups if g["key"] == "uncategorized")["days"] == 90
@@ -734,6 +748,10 @@ class TestThePicture:
         assert [(t["title"], t["help"]) for t in summary["types"]] == [
             (t.title, t.help) for t in attention.TYPES
         ]
+        assert [t["short_help"] for t in summary["types"]] == [
+            t.short_help for t in attention.TYPES
+        ]
+        assert all(t["short_help"] for t in summary["types"])
         # Each type's kinds in its order, with the inbox's counts, and the old
         # link keys that land on it.
         counts = _ok(c.get("/suggestions/counts"))
@@ -745,6 +763,7 @@ class TestThePicture:
         assert {k: t["legacy_keys"] for k, t in by_key.items()} == {
             "late_bills": ["late_bills"],
             "unmatched_entries": [],
+            "late_transfers": [],
             "reconciliation_adjustments": [],
             "sign_changes": ["sign_change"],
             "bank_connections": [],
@@ -754,6 +773,7 @@ class TestThePicture:
             "split_entries": [],
             "uncategorized": [],
             "recommended_schedules": ["schedule"],
+            "schedule_changes": ["schedule_update"],
             "category_rules": ["split", "transfer_link", "trade_rule"],
             "uncategorized_other": [],
             "stale_prices": [],
@@ -884,7 +904,7 @@ class TestThePicture:
             live_server.url, world["reader"], [("needs_attention", {"kind": "bogus"})]
         )
         assert result.is_error
-        assert "kind must be one of late_bills, unmatched_entries, reconciliation_adjustments" in (
+        assert "kind must be one of late_bills, unmatched_entries, late_transfers" in (
             result.content[0].text
         )
 
@@ -1225,8 +1245,8 @@ class TestSummaryRoute:
         # holdings summary is built), and one for the occurrences schedules
         # entered that may still wait for their bank row (#1453): each is
         # loaded only once it is late. Plus one for the late pending manual
-        # transfers (#1609), loaded the same way.
-        assert statements() == before <= 14
+        # transfer batches (#1884) for evidence shared with the register.
+        assert statements() == before <= 33
         assert statements(account_ref=CARD) <= before + 2
 
 
@@ -1318,6 +1338,7 @@ def _source(type_key: str, item: dict[str, Any]) -> str:
         "late_bills": attention.LATE_BILLS,
         "unmatched_entries": attention.UNMATCHED_ENTRIES,
         "uncategorized": attention.REVIEW,
+        "late_transfers": attention.LATE_TRANSFERS,
         "reconciliation_adjustments": attention.REVIEW,
         "uncategorized_other": attention.UNCATEGORIZED_OTHER,
         "stale_prices": attention.STALE_PRICES,
@@ -1664,6 +1685,21 @@ def build_busiest_world(c: TestClient, engine: Engine, ids: dict[str, Any]) -> d
         201,
     )
     _ok(c.post(f"/rules/{rule['id']}/state", json={"state": "active"}))
+    _ok(c.patch(f"/accounts/{ids[SAVINGS]}", json={"transfer_alert_days": 3}))
+    for n in range(15):
+        _ok(
+            c.post(
+                "/transactions/transfer",
+                json={
+                    "from_account": CHECKING,
+                    "to_account": SAVINGS,
+                    "date": (today() - timedelta(days=4 + n)).isoformat(),
+                    "amount": "14.25",
+                    "status": "posted",
+                },
+            ),
+            201,
+        )
     for path in (CHECKING, SAVINGS, BROKER):
         _feed_row(path, "-7.00", "Example Busy Shop", days_ago=1)
     for path, balance in ((CHECKING, "1000.00"), (CARD, "-500.00")):
@@ -1718,6 +1754,7 @@ def build_busiest_world(c: TestClient, engine: Engine, ids: dict[str, Any]) -> d
     due = date.fromisoformat(_ok(c.get(f"/schedules/{schedule['id']}"))["instances"][0]["date"])
     _imported(c, engine, CHECKING, "-71.00", due + timedelta(days=1), payee="Example Gas Co")
     assert _ok(c.post("/matching/run"))["rule_confirmed"] == 1
+    _ok(c.patch(f"/schedules/{schedule['id']}", json={"propose": True, "match_days": 4}))
     # A sign-change episode (#638): three re-sent rows with the opposite sign.
     from purser import suggestions
     from purser.models import Account
@@ -1839,7 +1876,7 @@ def test_every_busy_type_shows_its_first_item_at_the_default_limit(
     live_server: LiveServer,
 ) -> None:
     """Decision 148's rule, in practice (#750): with every type but split
-    entries busy (fourteen) and both review account lists full, every type
+    entries busy (fifteen) and both review account lists full, every type
     shows at least its first item at the default limit, inside the budget."""
     from purser.mcp.tools_attention import BUDGET_CHARS, DEFAULT_LIMIT, size
 
@@ -1867,11 +1904,11 @@ def test_a_split_combination_shows_its_evidence_inside_the_budget(
     migrated_engine: Engine,
     live_server: LiveServer,
 ) -> None:
-    """All fifteen types busy (#1186, #1188, #1457): the split entries item,
+    """All types busy (#1186, #1188, #1457, #1884): the split entries item,
     one account with its combination's evidence, is listed inside the same
     budget, and every type that counts (problems, to decide) and every
     recommendation still shows its first item. The first round then
-    measures about 15,720 characters, so the last type, what was confirmed
+    can exceed the bound, so the last type, what was confirmed
     automatically, gives way and ``truncated`` says so."""
     from purser.mcp.tools_attention import BUDGET_CHARS, size
 
@@ -2060,6 +2097,35 @@ def test_a_review_types_more_pages_every_row_of_that_type(
         live_server.url, world["reader"], [("review_batch", {"reason": "nope"})]
     )
     assert refused.is_error and "reason must be one of" in refused.content[0].text
+
+
+def test_attention_review_page_counts_older_rows_and_keeps_the_cutoff(
+    world: dict[str, Any], admin_client: TestClient
+) -> None:
+    recent = _feed_row(CARD, "-22.00", "Example Recent Shop", 0)
+    edge = _feed_row(CARD, "-3.00", "Example Cutoff Shop", 90)
+    older = _feed_row(CARD, "-4.00", "Example Older Shop", 91)
+    _feed_row(SAVINGS, "-6.00", "Example Other Account", 91)
+    query = {"reason": "uncategorized", "attention": "true", "limit": 2, "account": CARD}
+    page = _ok(admin_client.get("/transactions/review-batch", params=query))
+    assert page["total"] == 3 and page["remaining"] == 1
+    assert [r["id"] for r in page["rows"]] == [recent, world["feed_row"]]
+    assert page["rows"][0]["account_id"] == world[CARD]
+    assert page["rows"][0]["account_name"] == "Rewards"
+    assert page["rows"][0]["currency"] == "USD"
+    assert page["rows"][0]["is_split"] is False
+    assert page["older"]["count"] == 1
+    next_page = _ok(admin_client.get("/transactions/review-batch", params={**query, "offset": 2}))
+    assert next_page["remaining"] == 0
+    assert [r["id"] for r in next_page["rows"]] == [edge]
+    assert next_page["older"] == page["older"]
+    search = _ok(
+        admin_client.get("/transactions", params={"account": CARD, "q": page["older"]["q"]})
+    )
+    assert [r["id"] for r in search["items"]] == [older]
+    legacy = _ok(admin_client.get("/transactions/review-batch", params={"account": CARD}))
+    assert "older" not in legacy
+    assert "is_split" not in legacy["rows"][0]
 
 
 def test_a_narrowed_headline_leads_with_its_type_and_says_the_whole_picture(

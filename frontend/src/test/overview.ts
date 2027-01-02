@@ -104,6 +104,7 @@ export const spendingChartOut = (
   end: "2026-11-17",
   previous_start: null,
   previous_end: null,
+  tag: null,
   total: "0.00",
   group_count: bars.length,
   bars: bars.map(([name, total, share]) => ({

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { api, errorDetail } from "../../lib/api";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import type { components } from "../../api/schema";
@@ -9,8 +9,7 @@ import { useAccountNames } from "../../lib/names";
 type RefetchOut = components["schemas"]["RefetchOut"];
 type GapRepair = components["schemas"]["GapRepairOut"];
 
-// One queryFn for the shared ["inventory"] key (the Connections page and Re-fetch read
-// it): a failed read throws, so it shows as an error, not as "nothing synced".
+// One queryFn for the shared ["inventory"] key (shared across pages): a failed read throws, so it shows as an error, not as "nothing synced".
 export const inventoryQuery = {
   queryKey: ["inventory"],
   queryFn: async () => {
@@ -28,12 +27,13 @@ function isoDaysAgo(days: number): string {
 
 // Re-fetch a date range for some or all mapped accounts (#481, #489): for a gap
 // a bank outage left that the automatic repair after a sync did not cover.
-export function RefetchCard({ connectionId }: { connectionId: string }) {
+export function RefetchCard({ connectionId, inventory }: {
+  connectionId: string;
+  inventory: components["schemas"]["InventoryConnectionOut"] | undefined;
+}) {
   const qc = useQueryClient();
-  const inventory = useQuery(inventoryQuery);
   const accountName = useAccountNames();
-  const mapped = (inventory.data ?? [])
-    .flatMap((c) => c.logins)
+  const mapped = (inventory?.logins ?? [])
     .flatMap((l) => l.accounts)
     .filter((a) => a.connected && a.account)
     .map((a) => a.account as string);

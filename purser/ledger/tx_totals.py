@@ -39,9 +39,28 @@ def totals_of_filter(
 ) -> SelectionTotals:
     """The totals of every row ``search_transactions`` lists for the same
     ``filters`` (its keywords, but for paging), less the ``excluded`` rows."""
+    found = _filtered(session, excluded, filters)
+    return SelectionTotals(0, [], 0) if found is None else _totals(session, *found)
+
+
+def rows_of_filter(
+    session: Session, *, excluded: Collection[uuid.UUID] = (), **filters: Any
+) -> list[uuid.UUID]:
+    """The rows ``totals_of_filter`` adds up, by exact id."""
+    found = _filtered(session, excluded, filters)
+    return (
+        [] if found is None else list(session.scalars(found[0].with_only_columns(Transaction.id)))
+    )
+
+
+def _filtered(
+    session: Session, excluded: Collection[uuid.UUID], filters: dict[str, Any]
+) -> tuple[Select[Transaction], Account | None] | None:
+    """The rows ``filters`` list but for the ``excluded`` ones, and the
+    account they are seen from. None selects nothing."""
     selected = _selected(session, **filters)
     if selected is None:
-        return SelectionTotals(0, [], 0)
+        return None
     stmt = selected.stmt
     if selected.text:
         if selected.store is not None:
@@ -54,7 +73,7 @@ def totals_of_filter(
             stmt = stmt.where(id_not_in(Transaction.id, left_out))
     if excluded:
         stmt = stmt.where(id_not_in(Transaction.id, excluded))
-    return _totals(session, stmt, selected.perspective)
+    return stmt, selected.perspective
 
 
 def _totals(

@@ -111,7 +111,7 @@ describe("theme tokens", () => {
 
   it("gives System on a dark OS exactly the Dark values", () => {
     expect(systemDark).toEqual(dark);
-    // Every custom property, not only the colors (the chart band too).
+    // Every custom property, not only the colors (the chart lines too).
     const props = (start: string) => {
       const from = css.indexOf(start);
       return [...css.slice(from, css.indexOf("}", from)).matchAll(/(--[\w-]+):\s*([^;]+);/g)].map((m) => `${m[1]}: ${m[2]}`);

@@ -234,6 +234,7 @@ def _sync(session: "Session", *, connection: Connection, client: httpx.Client | 
         payload=payload,
         stats=stats,
         window_start=start,
+        complete_account_list=True,
         audit={
             # The window the live fetch covered: wider than the resync
             # overlap while an older pending is still open (#282).
@@ -388,6 +389,13 @@ class SimpleFin:
             accounts=accounts,
             client=client,
         )
+
+    def verify_payload(
+        self, connection: Connection, *, client: httpx.Client | None
+    ) -> tuple[dict[str, Any], bool]:
+        return simplefin.fetch_accounts(
+            self.credential(connection), include_pending=False, balances_only=True, client=client
+        ), True
 
     def account_set(self, payload: dict[str, Any]) -> dict[str, Any]:
         return payload  # the AccountSet is the account set (envelope reads v1 too)

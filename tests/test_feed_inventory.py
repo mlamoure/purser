@@ -56,12 +56,15 @@ def _only(connection_id: str) -> None:
 
 
 def _ready(harness: FeedHarness) -> str:
-    harness.use_payload(_payload())
+    payload = _payload()
+    harness.use_payload(payload)
     connection_id = harness.connect()
     _only(connection_id)
     harness.sync(connection_id)
+    harness.use_payload({**payload, "errlist": []})
     harness.map_new(connection_id, "ACT-CHK", "assets.checking")
     harness.map_new(connection_id, "ACT-BRK", "assets.brokerage")
+    harness.use_payload(payload)
     harness.sync(connection_id)
     return connection_id
 
@@ -184,6 +187,7 @@ class TestIgnoredFeedAccount:
     def test_mapping_an_ignored_account_tracks_it(self, harness: FeedHarness) -> None:
         connection_id = _ready(harness)
         self._ignore(harness, connection_id, external_id="ACT-NEW")
+        harness.use_payload({**_payload(), "errlist": []})
         harness.map_new(connection_id, "ACT-NEW", "liabilities.new_card")
         rows = harness.client.get(f"/connections/{connection_id}/discovered").json()
         card = next(r for r in rows if r["external_id"] == "ACT-NEW")

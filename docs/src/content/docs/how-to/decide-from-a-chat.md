@@ -41,7 +41,8 @@ only when they hold something (`groups` in the answer):
 | `key` | Title | Level | What is in it |
 | --- | --- | --- | --- |
 | `late_bills` | Late bills | `problem` | planned payments, deposits and transfers past their date with nothing recorded for them yet (and no bank transaction proposed for them) |
-| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact, and scheduled transactions entered on their due date on an account a bank feeds, that no bank transaction has matched, past their wait (7 days by default); and transfers recorded as pending that no bank transaction has matched, from the day after their date. Only where a bank feed can send the transaction |
+| `unmatched_entries` | Unmatched entries | `problem` | entries recorded after the fact, and scheduled transactions entered on their due date on an account a bank feeds, that no bank transaction has matched, past their wait (7 days by default). Only where a bank feed can send the transaction |
+| `late_transfers` | Late transfers | `problem` | recorded transfer sides still waiting on the affected account's reminder date |
 | `reconciliation_adjustments` | Reconciliation adjustments | `problem` | differences a reconcile posted that nobody has explained or accepted |
 | `sign_changes` | Bank sign changes | `problem` | suggestion kind `sign_change`: a bank re-sent transactions Purser already had with the opposite sign, so new ones on that account may be landing backwards. One action, **Acknowledge**; the item carries `pairs` (each date with the sign before and now), `rows`, `skipped`, `advice` and `settings_url` |
 | `bank_connections` | Bank connections | `problem` | a bank login that needs the person: for SimpleFIN, they sign in again at SimpleFIN Bridge; code `con.access` (with `institution` null) means the Bridge refused Purser's own access, which they renew there. Each item carries `institution`, `provider`, the issue's `code` and a `url` to the Needs attention page; no tool signs in for them |
@@ -51,6 +52,7 @@ only when they hold something (`groups` in the answer):
 | `split_entries` | Split entries to match | `decide` | one item per account whose bank transactions support a match of several split entries. Its `combinations` (the first three; `combination_count` when there are more) each hold the evidence for one match: the unconfirmed bank transaction (`row`), the two or more waiting `entries` dated so it is inside their window (each with `days_from_row`) that sum exactly to it, their `total`, the `difference` (0) and `same_payee`. One action, **Match** (`merge_split_entries`), which needs the `entries` and the bank transaction's id of the combination the person chooses. Purser never matches one by itself |
 | `uncategorized` | Uncategorized transactions | `decide` | bank transactions with no category |
 | `recommended_schedules` | Recommended scheduled transactions | `recommended` | suggestion kind `schedule`: a recurring pattern Purser found, or a schedule an agent proposed |
+| `schedule_changes` | Proposed schedule changes | `recommended` | suggestion kind `schedule_update`: changes to an existing schedule offered by an agent |
 | `category_rules` | Category rules | `recommended` | suggestion kinds `split` (a new bank transaction to split like the payee's last one), then `trade_rule` (a rule to mark brokerage rows like one you marked) |
 | `uncategorized_other` | Other uncategorized transactions | `recommended` | transactions with no category that need no review, such as imported history: `count` 1, and one item with `rows`, `oldest_date`, `newest_date` and `q` (the `search_transactions` query that lists them); actions **Snooze 30d** and **Don't show this again** (`dismiss_recommendation`) |
 | `stale_prices` | Stale prices | `recommended` | one item per brokerage account with holdings valued at a price older than `price_stale_days` (7 days by default): `account`, and `holdings` (the first five, each `symbol`, `price_as_of` and `value` at that price; `holding_count` when there are more); `url` opens the account's holdings. One action, **Record price** (`record_price`), which needs the `date` and `close` (and the `symbol` when the item names several): ask the person for the price |
@@ -81,8 +83,9 @@ transaction with no category; `counted` is the ones whose transaction date is
 within the last `days` days (90 unless the person changed the look-back
 window; see
 [What the number counts](../../how-to/suggestions/#what-the-number-counts)).
-Only `counted` adds to `total`; every row stays listed, and nothing is hidden
-or dismissed. When some are older, the headline says both: "Uncategorized
+Only `counted` adds to `total`. The tool can page through all flagged rows.
+The web page lists recent rows and links to older ones in Transactions.
+When some are older, the headline says both: "Uncategorized
 transactions 1 in the last 90 days (4 in all)". When nothing counts, the
 headline begins "Nothing counted needs a decision:" if a problem or decision
 type still lists something (older uncategorized transactions), and "All
@@ -105,7 +108,7 @@ problems, 4 to decide)." A type that never counts says so: "Category rules
 (recommendations, not counted): 3. Everything together: …".
 
 Each group lists its first items (`limit`, 1 to 10, default 3). The answer is
-kept to 15,700 characters of compact JSON. When a long answer would go past
+kept to 18,700 characters of compact JSON. When a long answer would go past
 that, every type gets its first item before any gets a second, `truncated`
 is `true`, and the counts stay exact. With every type busy at once, the last
 one, Confirmed automatically, may list nothing.
@@ -127,6 +130,9 @@ the rest, `{tool, arguments}`:
   due date, waits for its bank transaction first (7 days by default). A proposed
   bank match appears under **Confirm matches**. A row the person asked
   to see again tomorrow carries `remind_on` instead.
+- **Late transfers**: the item opens its transaction. It names the account,
+  transfer amount, direction and due date. Actions find the bank transaction
+  when applicable, mark the side cleared, or change the reminder setting.
 - **Uncategorized transactions** and **Reconciliation adjustments**: `more`
   is `review_batch` with the type's `reason` (`uncategorized` or
   `reconciliation_adjustment`) and `offset` set past the rows already listed,
@@ -179,7 +185,7 @@ An abridged answer with `limit: 1` (two of its eight types shown):
     {
       "key": "uncategorized",
       "title": "Uncategorized transactions",
-      "help": "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.",
+      "help": "Bank transactions with no category. Find older ones in Transactions.",
       "level": "decide",
       "count": 1,
       "counted": 1,
@@ -236,7 +242,7 @@ Every item has a `url` and `actions`, as above.
   `transaction_id`). Show the combination's evidence first, and call
   `merge_split_entries` with `dry_run: true` to preview it.
 - Offer the `url` as "Open in Purser". It opens Purser on that item:
-  the Needs attention page with the type selected and the card in view, or
+  the Needs attention page on the type’s tab with the line open, or
   the account's register filtered to the transactions that need review. It
   carries ids only. Links an older Purser sent
   (`/?attention=<group>&card=<id>`) still open the type that now holds the
@@ -310,5 +316,5 @@ ordinary read-scope tool, recorded in the audit log like every read: it
 gives nothing a read token cannot already read with `needs_attention`
 without `withhold`. Withholding is the agent's choice for what enters the
 conversation, not a barrier between the token and the data. See
-[Connect an agent](../../how-to/connect-an-agent/) for tokens and scopes and
+[what a token allows](../../explanation/agents-and-purser/#tokens-and-what-they-allow) and
 [Suggestions inbox](../../how-to/suggestions/) for what each decision does.

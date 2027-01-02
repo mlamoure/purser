@@ -20,7 +20,7 @@ than conventional:
 
 import uuid
 from collections.abc import Collection, Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from datetime import date as date_type
 from decimal import Decimal
@@ -30,11 +30,12 @@ from sqlalchemy import Select, func, or_, select, tuple_
 from sqlalchemy.orm import Session, selectinload
 
 from purser import appsettings, audit, crypto, hand_entries, voids
+from purser import tags as tags_service
 from purser.core import ledger as core_ledger
 from purser.core import matching as core_matching
 from purser.core import rules as core_rules
 from purser.logging import get_logger
-from purser.models import Account, ApiToken, Payee, Posting, Rule, Transaction
+from purser.models import Account, ApiToken, Payee, Posting, Rule, Tag, Transaction
 
 if TYPE_CHECKING:
     from purser.transfers import PlannedAbsorb, PlannedMerge
@@ -78,6 +79,8 @@ class LoadedRule:
     # transfer sugar), which the categorize pass converts; import-time
     # shaping leaves the row uncategorized for it (#1091).
     category_is_account: bool = False
+    # rename only: the tags it adds (#1728).
+    tag_ids: tuple[uuid.UUID, ...] = ()
 
 
 def payee_scope_group(session: Session, payee_id: uuid.UUID | None) -> frozenset[uuid.UUID] | None:
@@ -118,6 +121,7 @@ def load_active(session: Session) -> list[LoadedRule]:
     rows = list(
         session.execute(
             select(Rule)
+            .options(selectinload(Rule.tags))
             .where(Rule.state == STATE_ACTIVE)
             .order_by(Rule.priority, Rule.created_at, Rule.id)
         ).scalars()
@@ -151,6 +155,7 @@ def load_active(session: Session) -> list[LoadedRule]:
                 window_days=row.window_days,
                 payee_scope=payee_scope_group(session, row.payee_scope_id),
                 category_is_account=row.category_id in real_targets,
+                tag_ids=tuple(tag.id for tag in row.tags),
             )
         )
     return loaded
@@ -336,9 +341,21 @@ class Shaped:
     category_id: uuid.UUID | None
     applied: list[uuid.UUID]
     categorize_rule_id: uuid.UUID | None = None  # the categorize rule among ``applied``
+    rename_rule_id: uuid.UUID | None = None  # the one that named the payee
+    tagged_by: tuple[LoadedRule, ...] = ()  # each that adds tags (#1728)
     # An ``[account]`` rule claimed the row: it is born uncategorized for the
     # categorize pass, payee memory left out (#1091).
     for_the_pass: bool = False
+
+    def without_category(self, *, for_the_pass: bool) -> "Shaped":
+        """The same row with the categorize rule's answer left out."""
+        return replace(
+            self,
+            category_id=None,
+            applied=[rule for rule in self.applied if rule != self.categorize_rule_id],
+            categorize_rule_id=None,
+            for_the_pass=for_the_pass,
+        )
 
 
 def shape_new_row(
@@ -374,8 +391,11 @@ def shape_new_row(
         description=description,
     )
 
-    rename = first_match(rules, TYPE_RENAME, candidate)
-    if rename is not None and rename.payee_name:
+    received = candidate
+    # One name, the first match's. A rule that only tags names nothing, so it
+    # does not stand in the way of one that does.
+    rename = first_match([rule for rule in rules if rule.payee_name], TYPE_RENAME, candidate)
+    if rename is not None:
         payee_name = rename.payee_name
         applied.append(rename.id)
         # Re-derive the candidate: a categorize rule matching on payee must
@@ -388,6 +408,18 @@ def shape_new_row(
             payee=payee_name,
             description=description,
         )
+
+    # Tags of every match, on the payee as the bank sent it or as it now reads.
+    tagged_by = tuple(
+        rule
+        for rule in rules
+        if rule.tag_ids
+        and (
+            core_rules.matches(rule.predicate, received)
+            or core_rules.matches(rule.predicate, candidate)
+        )
+    )
+    applied += [rule.id for rule in tagged_by if rule is not rename]
 
     category_id: uuid.UUID | None = None
     categorize_rule_id: uuid.UUID | None = None
@@ -406,6 +438,8 @@ def shape_new_row(
         category_id=category_id,
         applied=applied,
         categorize_rule_id=categorize_rule_id,
+        rename_rule_id=rename.id if rename is not None else None,
+        tagged_by=tagged_by,
         for_the_pass=categorize is not None and categorize.category_is_account,
     )
 
@@ -575,6 +609,7 @@ _EDITABLE = {
     "effective_from",
     "category_id",
     "payee_name",
+    "tags",
     "pair_account_a",
     "pair_account_b",
     "window_days",
@@ -600,14 +635,15 @@ _PAIR_SCOPE = (
 )
 
 
-# One action per type, and what picks a rule's rows. The DB CHECKs
+# One action per type, and what picks a rule's rows. A rename takes a name,
+# tags (#1728) or both; the others need every field here. The DB CHECKs
 # (rules_action_shape, rules_match_shape, rules_amount_shape and the column
 # CHECKs on type, match_field, match_mode and direction) say the same and stay
 # the backstop; a wrong combination is refused here first, in words (#728),
 # because the database's refusal quotes the INSERT and its parameters.
 _ACTION: dict[str, tuple[str, ...]] = {
     TYPE_CATEGORIZE: ("category_id",),
-    TYPE_RENAME: ("payee_name",),
+    TYPE_RENAME: ("payee_name", "tags"),
     TYPE_TRANSFER_LINK: ("pair_account_a", "pair_account_b"),
 }
 _TEXT_MATCH = ("match_field", "match_mode", "match_text")
@@ -635,6 +671,8 @@ def _label(fields: Iterable[str], names: Mapping[str, str]) -> str:
 
 
 def _action_words(rule_type: str, names: Mapping[str, str]) -> str:
+    if rule_type == TYPE_RENAME:
+        return " or ".join(names.get(field, field) for field in _ACTION[rule_type]) + " (or both)"
     words = _label(_ACTION[rule_type], names)
     if rule_type == TYPE_CATEGORIZE:
         return f"{words} (or securities_trade)"
@@ -691,7 +729,8 @@ def check_fields_for_type(
                 f"{_label(scoped[:1], names)} is for categorize and rename rules: "
                 f"{takes(rule_type, names)}"
             )
-    if any(field not in present for field in _ACTION[rule_type]):
+    enough = any if rule_type == TYPE_RENAME else all
+    if not enough(field in present for field in _ACTION[rule_type]):
         raise RuleError(f"a {rule_type} rule needs {_action_words(rule_type, names)}")
     matched = [field for field in _TEXT_MATCH if field in present]
     if matched and len(matched) != len(_TEXT_MATCH):
@@ -707,7 +746,11 @@ def validate_shape(values: Mapping[str, object]) -> None:
     """``check_fields_for_type`` over a rule's field values (a None value is
     an unset field), plus the values the database would otherwise refuse:
     the closed vocabularies and a pair of two different accounts."""
-    present = {field for field, value in values.items() if value is not None}
+    present = {
+        field
+        for field, value in values.items()
+        if value is not None and not (field == "tags" and not value)
+    }
     check_fields_for_type(values.get("type"), present)
     for field, choices in _CHOICES.items():
         if field in present and values[field] not in choices:
@@ -760,6 +803,8 @@ def _shape(rule: Rule) -> dict[str, Any]:
             shape["amount_exact"] = str(rule.amount_exact)
         if rule.effective_from is not None:
             shape["effective_from"] = rule.effective_from.isoformat()
+    if rule.tags:
+        shape["tags"] = [tag.name for tag in tags_service.ordered(rule.tags)]
     return shape
 
 
@@ -909,7 +954,7 @@ def update(
     current = _link_keys(session, current_decl) if current_decl is not None else set()
     before = _shape(rule)
     for key, value in changes.items():
-        setattr(rule, key, value)
+        setattr(rule, key, value if key != "tags" else value or [])
     rule.updated_at = datetime.now(UTC)
     session.flush()
     edited = _declared_of(session, rule) if moved else None
@@ -930,13 +975,16 @@ def update(
     return rule
 
 
-def _require_category(rule: Rule) -> None:
+def _require_action(rule: Rule) -> None:
     """A deleted rule loses its category when that category is deleted
-    (:func:`clear_deleted_category`), and an archived rule is never edited."""
+    (:func:`clear_deleted_category`) and its tags when they are, and an
+    archived rule is never edited."""
     if rule.type == TYPE_CATEGORIZE and rule.category_id is None:
         raise RuleError(
             "this rule's category was deleted: create a new rule with the category it should use"
         )
+    if rule.type == TYPE_RENAME and not rule.payee_name and not rule.tags:
+        raise RuleError("this rule's tag was deleted: create a new rule with the tag it should add")
 
 
 def set_state(
@@ -965,7 +1013,7 @@ def set_state(
     if rule is None:
         raise RuleError("rule not found")
     if state != STATE_ARCHIVED:
-        _require_category(rule)
+        _require_action(rule)
     before: dict[str, Any] = {"state": rule.state}
     if state == STATE_ACTIVE and rule.type == TYPE_TRANSFER_LINK:
         projected = project_links(session, rule)
@@ -1538,7 +1586,7 @@ def apply_history(
     rule = session.get(Rule, rule_id)
     if rule is None:
         raise RuleError("rule not found")
-    _require_category(rule)
+    _require_action(rule)
     return _apply_history(
         session,
         rule,
@@ -1692,6 +1740,7 @@ def _apply_history(
         "skipped_not_trade_account": skipped_not_trade_account,
         "skipped_not_a_transfer": skipped_not_a_transfer,
         "payees_aliased": 0,
+        "tagged": 0,
     }
 
     if rule.type == TYPE_CATEGORIZE:
@@ -1737,7 +1786,7 @@ def _apply_history(
                     # is, and the count says what was applied.
                     continue
             result[counted] += 1
-    elif rule.type == TYPE_RENAME and rule.payee_name:
+    elif rule.payee_name:
         # Retroactive rename ALIASES the payee entity; no transaction is
         # touched, so the posted guard is never engaged and no reversal pair
         # pollutes the register (decision 46, Q1).
@@ -1751,6 +1800,12 @@ def _apply_history(
         if not dry_run:
             for source_id in sources:
                 alias_payee(session, source_id=source_id, target_id=target.id, token=token)
+    if rule.tags:
+        result["pending"] = len(candidates)
+        given = tags_service.RuleMatches(rule.id, {tx.stable_id for tx in candidates})
+        result["tagged"] = tags_service.from_rules(
+            session, [given], token_id=token.id if token else None, dry_run=dry_run
+        )
 
     if not dry_run:
         mark_applied(session, [rule.id])
@@ -1783,6 +1838,34 @@ def project_matches(session: Session, rule: Rule) -> int:
         include_user_categorized=True,
     )
     return int(result["matched"])
+
+
+def project_tagged(session: Session, rule: Rule) -> tuple[int, bool]:
+    """How many recorded transactions a rename rule's apply-history would tag,
+    and whether that is all of them: it stops after the newest ``_SCAN_CAP``
+    rows the rule could match, so it costs the same on any ledger."""
+    predicate = _predicate_of(rule)
+    within = rule.account_ids or None
+    possible = _text_candidates(session, predicate)
+    batches = (
+        _live_row_batches(session, within=within)
+        if possible is None
+        else _batches_among(session, possible, within=within)
+    )
+    found: set[uuid.UUID] = set()
+    read, complete = 0, True
+    for batch in batches:
+        if read >= _SCAN_CAP:
+            complete = False
+            break
+        read += len(batch)
+        found.update(
+            tx.stable_id
+            for tx in batch
+            if (row := _candidate_of(tx)) is not None and core_rules.matches(predicate, row)
+        )
+    given = [tags_service.RuleMatches(rule.id, found)]
+    return tags_service.from_rules(session, given, token_id=None, dry_run=True), complete
 
 
 # --------------------------------------------------------------------------
@@ -1835,7 +1918,8 @@ def rule_names(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, 
     accounts they name. Any state: an archived rule is still named."""
     from purser.ledger.accounts import SECURITIES_PATH
 
-    rules = list(session.scalars(select(Rule).where(Rule.id.in_(set(ids))))) if ids else []
+    named = select(Rule).options(selectinload(Rule.tags)).where(Rule.id.in_(set(ids)))
+    rules = list(session.scalars(named)) if ids else []
     account_ids = {
         a for rule in rules for a in (*(rule.account_ids or []), rule.category_id) if a is not None
     }
@@ -1871,7 +1955,9 @@ def rule_names(session: Session, ids: Collection[uuid.UUID]) -> dict[uuid.UUID, 
         else:
             subject = "every transaction"
         if rule.type == TYPE_RENAME:
-            target = rule.payee_name or "?"
+            added = [tag.name for tag in tags_service.ordered(rule.tags)]
+            target = ", ".join([rule.payee_name, *added] if rule.payee_name else added)
+            target = target or "a deleted tag"
         else:
             category = names.get(rule.category_id) if rule.category_id else None
             if category is None:
@@ -1923,6 +2009,34 @@ def clear_deleted_category(
             entity_id=rule.id,
             before={"category_id": str(category.id), "category": category.path},
             after={**_shape(rule), "category_id": None, "reason": "category_deleted"},
+        )
+    session.flush()
+
+
+def archive_emptied(session: Session, tag: Tag, *, actor_token_id: uuid.UUID | None) -> None:
+    """Delete (archive) the rules that only add ``tag``, which is about to be
+    deleted: nothing would be left for them to do (#1728)."""
+    for rule in session.scalars(
+        select(Rule)
+        .where(
+            Rule.type == TYPE_RENAME, Rule.state != STATE_ARCHIVED, Rule.tags.any(Tag.id == tag.id)
+        )
+        .order_by(Rule.id)
+        .with_for_update()
+    ):
+        if rule.payee_name or any(other.id != tag.id for other in rule.tags):
+            continue
+        before = {"state": rule.state}
+        rule.state = STATE_ARCHIVED
+        rule.updated_at = datetime.now(UTC)
+        audit.record(
+            session,
+            actor_token_id=actor_token_id,
+            action="rule.archive",
+            entity_type="rule",
+            entity_id=rule.id,
+            before=before,
+            after={**_shape(rule), "reason": "tag_deleted"},
         )
     session.flush()
 

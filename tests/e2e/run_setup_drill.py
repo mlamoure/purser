@@ -29,9 +29,14 @@ each password feature from Overview or the sign-in page, by what is on screen;
 the ones in favorite_journeys.py (#1580): they make an account a favorite; the one
 in payee_journeys.py (#1591): a payee completes as they type it; the one in
 selection_journeys.py (#1590): they add up selected transactions; the one in
+tag_journeys.py (#1728): they tag a transaction and find it by its tag, and tag a bill; the one in
 sort_journeys.py (#1589): they sort by a column; the one in
-schedule_journeys.py (#1622): they see what a scheduled transaction matches; and
-the ones in reconcile_journeys.py (#1612, #1665): they reconcile an account.
+schedule_journeys.py (#1622): they see what a scheduled transaction matches;
+lot_import_journeys.py (#1834, #1832): they preview a lot file for a holding.
+The spending_journeys.py check (#1834, #1832) opens a category and steps
+through its chart. The agent_panel_journey.py check (#1844) opens the panel
+from a transaction and reviews two answers from a scripted agent.
+Last come the ones in reconcile_journeys.py (#1612, #1665): they reconcile an account.
 
 Supported setups, and so the scenarios (decided 2026-11-21):
 
@@ -105,13 +110,20 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import agent_panel_journey
+import attention_journeys
 import favorite_journeys
+import lot_import_journeys
 import password_journeys
 import payee_journeys
 import reconcile_journeys
+import register_journeys
 import schedule_journeys
 import selection_journeys
 import sort_journeys
+import spending_journeys
+import tag_journeys
+import update_journey
 from https_pin import pinned_get, unpinned_refused
 
 REPO = Path(__file__).resolve().parents[2]
@@ -850,7 +862,10 @@ class Drill:
             )
             if not n:
                 return r.add(
-                    "A2", "step 2: the guide downloads the release's compose file", False, download
+                    "A2",
+                    "step 2: the compose file arrives and names the release image",
+                    False,
+                    "the guide does not download the release's compose file: " + download,
                 )
             r.notes.append(
                 "stand-in: this checkout's docker-compose.yml instead of the release download"
@@ -878,6 +893,14 @@ class Drill:
         if not r.add("A3", "step 3: the images are pulled", pulled.ok, pulled.out[-400:]):
             return False
 
+        override = self.in_dir(
+            "cat > docker-compose.override.yml <<'YAML'\n"
+            "services:\n  purser:\n    extra_hosts:\n      - 'api.github.com:127.0.0.1'\n"
+            "YAML",
+            record=False,
+        )
+        if not override.ok:
+            return r.add("A3u", "isolate server release checks from GitHub", False, override.out)
         self.key_step_is_safe()
         if not self.key_and_start("A5", "A6", "A7"):
             return False
@@ -990,9 +1013,10 @@ class Drill:
         except (KeyError, ValueError):
             return r.add(
                 "R2",
-                "the guide says how to start over: look, then keep a copy and delete, then verify",
+                "the read-only check shows an installation with no records and a new admin",
                 False,
-                "the section does not have those three bash blocks",
+                "the guide's start-over section does not have its three bash blocks (look, then"
+                " keep a copy and delete, then verify)",
             )
 
         def volume() -> str:
@@ -1437,9 +1461,9 @@ class Drill:
         except KeyError:
             r.add(
                 "L1",
-                "the guide has a section for another machine on the home network",
+                "the home-network section makes Purser answer from a second machine",
                 False,
-                "no such section with a bash block",
+                "the guide has no home-network section with a bash block",
             )
             return
         out = self.in_dir(script).out
@@ -1745,9 +1769,15 @@ class Drill:
                     favorite_journeys,
                     payee_journeys,
                     selection_journeys,
+                    tag_journeys,
                     sort_journeys,
+                    register_journeys,
                     # It needs an account with a bank feed.
-                    *(() if self.args.no_feed else (schedule_journeys,)),
+                    *(() if self.args.no_feed else (schedule_journeys, attention_journeys)),
+                    lot_import_journeys,
+                    spending_journeys,
+                    agent_panel_journey,
+                    update_journey,
                 ):
                     journeys.run(
                         browser,
@@ -1959,11 +1989,11 @@ class AgentRun:
                 bank += Decimal(snapshot["balance"])
         net = Decimal(mcp_call(base, drill.token, "net_worth")["net_worth"])
         if drill.zone:
-            r.add("G4", "after the agent's finish step, net worth equals what the bank reports",
+            r.add("G7", "after the agent's finish step, net worth equals what the bank reports",
                   net == bank, f"Purser {net}, bank {bank}")  # fmt: skip
         else:
             r.notes.append(
-                "G4 not checked: the demo Bridge's balance date is ahead before 10:00 UTC"
+                "G7 not checked: the demo Bridge's balance date is ahead before 10:00 UTC"
             )
         env = self.host.sh("cat purser/.env", record=False).out
         key = re.search(r"^PURSER_ENCRYPTION_KEY=(\S+)$", env, re.M)
@@ -1991,7 +2021,7 @@ def macos_script(host: Host, report: Report) -> bool:
         "Install Homebrew if the script asks for it (it needs the Mac's password)"
     )
     return report.add(
-        "M1",
+        "A0",
         "the macOS script leaves a working `docker compose`",
         out.ok and host.sh("docker compose version").ok,
         out.out[-400:],

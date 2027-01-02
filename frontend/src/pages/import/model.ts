@@ -24,7 +24,6 @@ export type Preview = Omit<Schemas["ImportPreviewResponse"], "accounts" | "sugge
   accounts: (PreviewAccount & Partial<QuickenAccount>)[];
   suggested_request?: unknown;
   file?: Schemas["QuickenFileSummary"];
-  warnings?: Schemas["FileWarning"][];
   overlaps?: Schemas["ImportOverlap"][];
   investments?: Schemas["InvestmentPreviewResponse"] | null;
 };
@@ -94,16 +93,29 @@ export function withSuggestedOptions(request: Request, preview: Preview): Reques
   return { ...request, account_options: { ...request.account_options, ...Object.fromEntries(more) } };
 }
 
-/** The request with a file account sent somewhere else, or with no target
- * yet. A QIF or CSV account's cutoff and flip belong to the target they were
- * set for, so they go with it: the next preview suggests the new one's
- * (#1700). A Quicken account's options stay: they hold the file's own rule
- * for old uncleared rows, and its cutoff is chosen among the file's
- * `cutoff_check`. */
+/** Quicken's mapped row carries the new target's date even when an
+ * uncleared rule prevents a suggestion in account_options (#1748).
+ * A cutoff cleared by hand is explicitly null and stays cleared. */
+export function withQuickenCutoffs(request: Request, preview: Preview): Request {
+  let next = request;
+  for (const { name, default_cutoff } of registerAccounts(preview)) {
+    const option = request.account_options[name];
+    if (!default_cutoff || !request.account_map[name] || option?.cutoff !== undefined) continue;
+    if (next === request) next = { ...request, account_options: { ...request.account_options } };
+    next.account_options[name] = { ...option, cutoff: default_cutoff };
+  }
+  return next;
+}
+
+/** Cutoffs belong to the target. Quicken's rule for old uncleared rows
+ * belongs to the file account and follows it to another target. */
 export function sendTo(request: Request, name: string, target: Target | undefined, quicken: boolean): Request {
   const account_map = { ...request.account_map };
   const account_options = { ...request.account_options };
-  if (!quicken) delete account_options[name];
+  if (quicken && account_options[name]) {
+    account_options[name] = { ...account_options[name] };
+    delete account_options[name].cutoff;
+  } else delete account_options[name];
   if (target === undefined) delete account_map[name];
   else account_map[name] = target;
   return { ...request, account_map, account_options };

@@ -56,6 +56,13 @@ export function ResultStep({
   const noFeed = accounts.filter((a) => created.includes(a.path) && !a.feed_provider && !a.is_virtual);
   const unpaired = result.transfers_unpaired?.count ?? 0;
   const investments = result.investments;
+  const tags = result.tags.filter((t) => t.created).length;
+  const made = [
+    created.length ? count(created.length, "account") : null,
+    result.categories_created.length ? count(result.categories_created.length, "category", "categories") : null,
+    tags ? count(tags, "tag") : null,
+  ].filter(Boolean);
+  const madeCount = created.length + result.categories_created.length + tags;
 
   const firstDiff = (r: (typeof differs)[number]) =>
     r.balances.find((b) => b.difference !== null && !/^-?0(\.0+)?$/.test(b.difference));
@@ -72,14 +79,9 @@ export function ResultStep({
           </h2>
         }
       >
-        {[
-          created.length ? count(created.length, "account") : null,
-          result.categories_created.length ? count(result.categories_created.length, "category", "categories") : null,
-        ]
-          .filter(Boolean)
-          .join(" and ")}
-        {created.length + result.categories_created.length === 1 ? " was created. " : ""}
-        {created.length + result.categories_created.length > 1 ? " were created. " : ""}
+        {made.join(", ").replace(/, (?=[^,]*$)/, " and ")}
+        {madeCount === 1 ? " was created. " : ""}
+        {madeCount > 1 ? " were created. " : ""}
         {closed.length ? `${count(closed.length, "account")} closed in Quicken ${closed.length === 1 ? "is" : "are"} closed here too. ` : ""}
         {result.promoted > 0 && result.new_transactions > 0
           ? `${count(result.promoted, "transaction")} already in Purser ${result.promoted === 1 ? "was" : "were"} posted. `

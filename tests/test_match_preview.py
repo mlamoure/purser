@@ -157,13 +157,13 @@ class TestPlannedOccurrence:
         ("fields", "bank_amount", "took"),
         [
             ({}, "2503.12", (SALARY, "3.12", "4000.00")),
-            ({}, "2494.78", (SALARY, "-5.22", "4000.00")),
+            ({}, "2493.60", (SALARY, "-6.40", "4000.00")),
             ({"difference_target": TAXES}, "2503.12", (TAXES, "3.12", "-900.00")),
             ({"lines": MARKED}, "2503.12", (TAXES, "3.12", "-900.00")),
             (
                 {"on_difference": "category", "difference_target": BONUS},
-                "2494.78",
-                (BONUS, "-5.22", None),
+                "2493.60",
+                (BONUS, "-6.40", None),
             ),
             # The category is one of the lines: still a line of its own.
             (
@@ -698,7 +698,7 @@ def test_a_row_already_split_keeps_its_lines(seeded: None, client: TestClient) -
     max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture]
 )
 @given(
-    rule=st.sampled_from(["line", "category", "ask"]),
+    rule=st.sampled_from(["line", "category", "ask", "uncategorized"]),
     entered=st.booleans(),
     cents=st.integers(min_value=1, max_value=700000),
 )

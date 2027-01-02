@@ -1,34 +1,57 @@
 """Schedules & forecast API."""
 
 import uuid
+from collections.abc import Sequence
+from dataclasses import replace
 from datetime import date as date_value_type
 from datetime import datetime
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, object_session, selectinload
 
-from purser import match_criteria, occurrences, schedule_lines, transaction_identity
+from purser import (
+    amount_choice,
+    match_criteria,
+    occurrences,
+    schedule_amounts,
+    schedule_form,
+    schedule_lines,
+    schedule_timing,
+    tags,
+    transaction_identity,
+)
 from purser import schedules as service
 from purser import suggestions as suggestions_service
 from purser.admin.auth import ReadToken, WriteToken
 from purser.api.disclosure import Emits, disclose
+from purser.api.tags import TAG_REFS_HELP, TagBrief
 from purser.core import forecasting as core_forecasting
 from purser.core import matching as core_matching
-from purser.db import DbSession
+from purser.db import DbSession, id_in
 from purser.decimals import PlainDecimal
 from purser.feed.sync_window import ForecastUpdating, start_forecast_snapshot
 from purser.ledger import LedgerError, NotFoundError
 from purser.live.topics import FINANCE, LEDGER, SCHEDULES, live
-from purser.models import Schedule, ScheduleLine, Suggestion
+from purser.models import Account, Payee, Schedule, ScheduleLine, Suggestion
 
 router = APIRouter(prefix="/schedules", tags=["schedules"])
 forecast_router = APIRouter(prefix="/forecast", tags=["forecast"])
 
 
-EstimateBasisLiteral = Literal["last", "rolling_avg_3", "rolling_avg_12", "counterparty_balance"]
+EstimateBasisLiteral = Literal[
+    "last",
+    "rolling_avg_3",
+    "rolling_avg_12",
+    "counterparty_balance",
+    "rolling_avg",
+    "same_time_last_year",
+    "typed",
+    "none",
+]
 # Where an expected amount came from (decision 80): core_forecasting.AMOUNT_BASES.
 AmountBasisLiteral = Literal[
     "fixed",
@@ -36,6 +59,10 @@ AmountBasisLiteral = Literal[
     "rolling_avg_3",
     "rolling_avg_12",
     "counterparty_balance",
+    "rolling_avg",
+    "same_time_last_year",
+    "typed",
+    "none",
     "override",
     "statement",
     "statement_close",
@@ -43,33 +70,76 @@ AmountBasisLiteral = Literal[
     "cycle_projection",
     "statement_average",
     "same_cycle_last_year",
+    "last_statement",
+    "minimum_due",
 ]
 _BASIS_DESCRIPTION = (
     "where the amount comes from: fixed, an estimate basis (last, rolling_avg_3, "
-    "rolling_avg_12, counterparty_balance = the card's current balance), override (a "
+    "rolling_avg_12, rolling_avg, same_time_last_year, typed, none, counterparty_balance = the "
+    "card's current balance), override (a "
     "pinned instance: the amount is yours), statement (a recorded card statement, decision "
     "80), or a card payment sized from its statement cycle (decision 136): statement_close "
     "(the statement has closed; what remains of it), cycle_to_date (what is owed so far, "
     "less closed statements still to be paid), cycle_projection (the next statement, "
-    "projected to its close), statement_average or same_cycle_last_year (later payments)"
+    "projected to its close), statement_average, same_cycle_last_year or last_statement (later "
+    "payments), minimum_due (an estimated minimum payment)"
 )
+AmountFromLiteral = Literal[
+    "fixed", "estimate", "statement_balance", "current_balance", "minimum_due"
+]
+EstimateFromLiteral = Literal["last", "average", "last_year", "typed", "none"]
+_AMOUNT_FROM = (
+    "how the amount is decided. A bill, income or transfer: fixed (amount) or estimate; a "
+    "transfer to a loan also current_balance (what it owes). A "
+    "payment to a credit card: statement_balance (a closed statement; the open one is what is "
+    "charged so far plus the usual daily spending), current_balance (the next payment is what "
+    "the card owes today), minimum_due (amount; without one, 40.00 or 1% of the statement when "
+    "that is more, never more than the statement) or fixed; one already "
+    "saved as estimate (from its own past payments) keeps it until it is changed. GET "
+    "/schedules/amount-form lists what a schedule offers"
+)
+_ESTIMATE_FROM = (
+    "where an estimate comes from, for estimate, statement_balance, current_balance and a "
+    "minimum_due without an amount: last (the last payment, or the card's last statement), "
+    "average (of the last estimate_count of them), last_year (the payment or statement a year "
+    "earlier, else an average), typed (amount) or none (a card payment is planned only from "
+    "what the card says; not for minimum_due). Null where it does not apply"
+)
+_ESTIMATE_COUNT = (
+    "with estimate_from=average: how many payments (default 3) or statements (default 6)"
+)
+_CLOSE_DAY_DESCRIPTION = (
+    "a payment to a credit card: the day of the month its statement closes, saved on the card "
+    "account itself, so it changes every schedule that pays the card. Null clears it; not sent "
+    "leaves it. Refused with propose=true"
+)
+_AMOUNT_DESCRIPTION = (
+    "the fixed amount, the typed estimate or minimum due, or, under any other estimate, the "
+    "amount until there are past payments; negative = money out. Sent beside amount_from, "
+    "estimate_from or estimate_count, a payment to a credit card is money out whichever sign it "
+    "has; sent without them, every amount is stored as it is sent"
+)
+_OLD_NAME = "an older name; send amount_from and estimate_from instead, never both"
 PaymentAmountLiteral = Literal[
     "statement_balance", "cycle_to_date", "minimum_due", "fixed", "current_balance"
 ]
-LaterEstimateLiteral = Literal["statement_average", "same_cycle_last_year", "fixed", "none"]
+LaterEstimateLiteral = Literal[
+    "statement_average", "same_cycle_last_year", "last_statement", "fixed", "none"
+]
 _PAYMENT_AMOUNT_DESCRIPTION = (
     "a payment to a credit card with a statement closing day (decision 136): how much is "
     "paid — statement_balance (what the statement showed, less credits since), "
     "cycle_to_date (the same, but the next statement is what is owed so far, with no "
     "projected spending, and nothing is planned while nothing is owed), minimum_due "
     "(a recorded statement's minimum; else the schedule's amount), fixed (the schedule's "
-    "amount, never more than the statement) or current_balance (the card's balance now). "
-    "Null: the estimate basis sizes every payment"
+    "amount; saved and read back as amount_type fixed) or current_balance (the card's "
+    "balance now). Null: the estimate basis sizes every payment"
 )
 _LATER_ESTIMATE_DESCRIPTION = (
     "with payment_amount: how payments after the next are estimated — statement_average "
     "(the average of the last later_window statements), same_cycle_last_year (the "
-    "statement a year earlier, else the average), fixed (the schedule's amount) or none "
+    "statement a year earlier, else the average), last_statement, fixed (the schedule's "
+    "amount) or none "
     "(not planned until their statement is the next one)"
 )
 AutopostLiteral = Literal["auto_post", "wait_for_match"]
@@ -109,7 +179,8 @@ _PAYEE_MATCH_TEXTS_DESCRIPTION = (
 _ON_DIFFERENCE_DESCRIPTION = (
     "when a matched bank transaction's amount differs from the lines' total: line = add the "
     "difference to one line (difference_target, else the largest line in the row's "
-    "direction), category = one extra line to the category difference_target names, ask = "
+    "direction), category = one extra line to the category difference_target names, "
+    "uncategorized = one extra line with no category, so the transaction asks for review, ask = "
     "split nothing on its own and offer a split card with the difference placed as line would"
 )
 
@@ -157,6 +228,11 @@ class ScheduleLineIn(BaseModel):
         default=None,
         description="mark the loan account and its interest category to compute at entry",
     )
+    tags: list[str] | None = Field(
+        default=None,
+        description="put on the split line written from this one; an empty list removes them. "
+        f"Left out, the line keeps the tags of the one it replaces. {TAG_REFS_HELP}",
+    )
 
 
 class ScheduleLineOut(BaseModel):
@@ -167,6 +243,25 @@ class ScheduleLineOut(BaseModel):
     memo: str | None = None
     takes_difference: bool = False
     from_loan_terms: bool = False
+    tags: list[TagBrief] = Field(default_factory=list, description="the line's own tags, by name")
+
+
+_TIMING_VARIES_DESCRIPTION = (
+    "For purchases whose day can move. Wait for the bank transaction and count future "
+    "dates from the last payment or date someone set. Off unless chosen."
+)
+
+
+class TimingWindowOut(BaseModel):
+    due_date: date_value_type
+    early_days: int
+    late_days: int
+
+
+_TAGS_DESCRIPTION = (
+    "Put on each transaction the schedule enters or is matched to, beside the tags it has. A tag "
+    "somebody takes off one of them stays off"
+)
 
 
 class ScheduleOut(BaseModel):
@@ -204,9 +299,39 @@ class ScheduleOut(BaseModel):
     later_window: int | None = Field(
         default=None, description="statements later_estimate averages; null = 6"
     )
+    estimate_window: int | None = Field(
+        default=None, description="payments estimate_basis=rolling_avg averages; else null"
+    )
+    amount_from: AmountFromLiteral = Field(description=_AMOUNT_FROM)
+    estimate_from: EstimateFromLiteral | None = Field(description=_ESTIMATE_FROM)
+    estimate_count: int | None = Field(description=_ESTIMATE_COUNT + "; else null")
+    statement_close_day: int | None = Field(
+        description="the closing day of the credit card it pays; null for none and for any "
+        "other schedule"
+    )
     currency: str
     next_due: date_value_type | None
+    next_due_estimated: bool = Field(
+        default=False,
+        description="next_due is an estimate, shown as 'around' it (decision 504): the timing "
+        "varies and nobody set or confirmed that payment's date",
+    )
     autopost_policy: str = Field(description=_AUTOPOST_DESCRIPTION)
+    next_amount: PlainDecimal | None = Field(
+        default=None,
+        description="The amount of the payment on next_due, signed like amount; null when no "
+        "payment is planned or it has no figure.",
+    )
+    next_amount_estimated: bool = Field(
+        default=False, description="next_amount is an estimate, shown with the ≈ sign."
+    )
+    next_amount_source: str | None = Field(
+        default=None,
+        description="Where next_amount comes from, in words to show as they are; with no "
+        "next_amount, why there is none.",
+    )
+    timing_varies: bool = Field(default=False, description=_TIMING_VARIES_DESCRIPTION)
+    timing_window: TimingWindowOut | None = None
     amount_match: AmountMatchLiteral = Field(description=_AMOUNT_MATCH_DESCRIPTION)
     within_amount: PlainDecimal | None = Field(
         default=None, description="within: the largest difference confirmed, in money"
@@ -227,12 +352,13 @@ class ScheduleOut(BaseModel):
     source: str
     status: str
     ended_at: datetime | None
+    tags: list[TagBrief] = Field(default_factory=list, description="by name. " + _TAGS_DESCRIPTION)
     lines: list[ScheduleLineOut] = Field(
         default_factory=list,
         description="split lines (#1079): the bank transaction a matched occurrence is split into; "
         "empty = none",
     )
-    on_difference: Literal["line", "category", "ask"] = Field(
+    on_difference: Literal["line", "category", "uncategorized", "ask"] = Field(
         default="line", description=_ON_DIFFERENCE_DESCRIPTION
     )
     difference_target: str | None = Field(
@@ -242,12 +368,20 @@ class ScheduleOut(BaseModel):
     )
 
     @classmethod
-    def from_model(cls, s: Schedule) -> "ScheduleOut":
+    def from_model(cls, s: Schedule, timing: schedule_timing.Window | None = None) -> "ScheduleOut":
+        session = object_session(s)
+        assert session is not None
+        described = schedule_lines.describe(s)
+        described["lines"] = [
+            {**line, "tags": TagBrief.many(line["tags"])} for line in described["lines"]
+        ]
         return cls(
-            **schedule_lines.describe(s),
+            **described,
+            tags=TagBrief.many(tags.ordered(s.tags)),
+            **service.amount_fields(session, s),
             id=s.id,
-            name=s.name,
-            payee=s.payee.name if s.payee is not None else None,
+            name=service.display_label(s),
+            payee=s.payee.label if s.payee is not None else None,
             memo=s.memo,
             account_id=s.account_id,
             counterparty_account_id=s.counterparty_account_id,
@@ -263,9 +397,16 @@ class ScheduleOut(BaseModel):
             payment_amount=s.payment_amount,
             later_estimate=s.later_estimate,
             later_window=s.later_window,
+            estimate_window=s.estimate_window,
             currency=s.currency.strip(),
             next_due=s.next_due,
             autopost_policy=s.autopost_policy,
+            timing_varies=s.timing_varies,
+            timing_window=TimingWindowOut(
+                due_date=timing.due_date, early_days=timing.early_days, late_days=timing.late_days
+            )
+            if timing
+            else None,
             amount_match=s.amount_match,
             within_amount=s.within_amount,
             within_percent=s.within_percent,
@@ -278,6 +419,31 @@ class ScheduleOut(BaseModel):
         )
 
 
+def _outs(session: Session, rows: Sequence[Schedule]) -> list[ScheduleOut]:
+    windows = schedule_timing.next_windows(session, rows)
+    around = occurrences.next_due_estimated(session, rows)
+    # Held so each row's other account is read from the session, not one by one.
+    others = session.scalars(
+        select(Account).where(
+            id_in(
+                Account.id, {s.counterparty_account_id for s in rows if s.counterparty_account_id}
+            )
+        )
+    ).all()
+    out = []
+    for schedule in rows:
+        item = ScheduleOut.from_model(schedule, windows.get(schedule.id))
+        item.next_due_estimated = schedule.id in around
+        if schedule.next_due is not None:
+            for payment in schedule_amounts.next_payments(session, schedule):
+                item.next_amount = payment.amount
+                item.next_amount_estimated = payment.estimated
+                item.next_amount_source = payment.source
+        out.append(item)
+    del others
+    return out
+
+
 class SuggestionRef(BaseModel):
     """What a `propose=true` create returns (#233, #436): the suggestion the
     draft landed in, not a schedule. `status='proposed'` keeps the old
@@ -287,7 +453,7 @@ class SuggestionRef(BaseModel):
     suggestion_id: uuid.UUID
     status: Literal["proposed"] = "proposed"
     source: str
-    kind: Literal["schedule"] = "schedule"
+    kind: Literal["schedule", "schedule_update"] = "schedule"
     headline: str
 
 
@@ -306,11 +472,17 @@ class InstanceOut(BaseModel):
 
     transaction_id: uuid.UUID
     certainty: occurrences.CertaintyOut | None = None
+    change_note: str | None = None
     date: date_value_type
     occurrence_date: date_value_type | None = Field(
         description="the rule slot the instance fills; differs from date after an edit"
     )
     amount: PlainDecimal | None
+    tags: list[TagBrief] = Field(
+        default_factory=list,
+        description="the payment's own tags, by name: the schedule's, and what somebody added or "
+        "took off. In `matched_instances`, the tags its bank transaction has now",
+    )
     pinned: bool = Field(description="edited by a human/agent; exempt from rule refresh/resync")
     overdue: bool
     basis: AmountBasisLiteral = Field(description=_BASIS_DESCRIPTION)
@@ -334,6 +506,30 @@ class ScheduleDetail(ScheduleOut):
     matched_instances: list[InstanceOut] = Field(
         default_factory=list, description="Most recent 50 matched occurrences"
     )
+
+
+class DaySummary(BaseModel):
+    min: int
+    median: int | float
+    max: int
+
+
+class HistoryAmount(BaseModel):
+    min: PlainDecimal
+    max: PlainDecimal
+    currency: str
+
+
+class ScheduleHistory(BaseModel):
+    matched_count: int
+    gap_days: DaySummary | None
+    from_planned_days: DaySummary | None
+    planned_count: int | None
+    amount: HistoryAmount | None
+
+
+class ScheduleRead(ScheduleDetail):
+    history: ScheduleHistory
 
 
 _ENDS_ON_DESCRIPTION = (
@@ -383,8 +579,16 @@ class ScheduleCreate(BaseModel):
         description=_ENDS_ON_DESCRIPTION,
     )
     date_type: Literal["fixed", "estimated"] = "fixed"
-    amount_type: Literal["fixed", "estimated"] = "fixed"
-    amount: PlainDecimal | None = Field(default=None, decimal_places=4, max_digits=20)
+    amount_from: AmountFromLiteral | None = Field(default=None, description=_AMOUNT_FROM)
+    estimate_from: EstimateFromLiteral | None = Field(default=None, description=_ESTIMATE_FROM)
+    estimate_count: int | None = Field(default=None, ge=1, le=24, description=_ESTIMATE_COUNT)
+    statement_close_day: int | None = Field(
+        default=None, ge=1, le=31, description=_CLOSE_DAY_DESCRIPTION
+    )
+    amount: PlainDecimal | None = Field(
+        default=None, decimal_places=4, max_digits=20, description=_AMOUNT_DESCRIPTION
+    )
+    amount_type: Literal["fixed", "estimated"] = Field(default="fixed", description=_OLD_NAME)
     payee: str | None = Field(
         default=None, description="who is paid or pays; required for a flat schedule without a memo"
     )
@@ -394,7 +598,7 @@ class ScheduleCreate(BaseModel):
         default=None,
         description="the other real account of a recurring transfer (exclusive with category)",
     )
-    estimate_basis: EstimateBasisLiteral | None = None
+    estimate_basis: EstimateBasisLiteral | None = Field(default=None, description=_OLD_NAME)
     payment_amount: PaymentAmountLiteral | None = Field(
         default=None,
         description=_PAYMENT_AMOUNT_DESCRIPTION
@@ -405,6 +609,7 @@ class ScheduleCreate(BaseModel):
     )
     later_window: int | None = Field(default=None, ge=1, le=24, description="default 6")
     autopost_policy: AutopostLiteral = Field(default="auto_post", description=_AUTOPOST_DESCRIPTION)
+    timing_varies: bool = Field(default=False, description=_TIMING_VARIES_DESCRIPTION)
     amount_match: AmountMatchLiteral | None = Field(
         default=None, description=_AMOUNT_MATCH_DESCRIPTION + ". Omitted: the kind's default"
     )
@@ -434,13 +639,19 @@ class ScheduleCreate(BaseModel):
         description="land a suggestion in the inbox for the user to decide instead of "
         "creating the schedule; for an agent acting on its own initiative (#436)",
     )
+    tags: list[str] = Field(
+        default_factory=list, description=f"{_TAGS_DESCRIPTION}. {TAG_REFS_HELP}"
+    )
     lines: list[ScheduleLineIn] | None = Field(
         default=None,
         description=_LINES_DESCRIPTION,
     )
     lines_from: uuid.UUID | None = Field(default=None, description=_LINES_FROM_DESCRIPTION)
-    on_difference: Literal["line", "category", "ask"] | None = Field(
-        default=None, description=_ON_DIFFERENCE_DESCRIPTION + "; default line"
+    on_difference: Literal["line", "category", "uncategorized", "ask"] | None = Field(
+        default=None,
+        description=_ON_DIFFERENCE_DESCRIPTION
+        + ". Default with lines: uncategorized; line when a line is marked, a target is named or a "
+        "line pays a loan",
     )
     difference_target: str | None = Field(
         default=None, description="see on_difference: a line's target, or a category path"
@@ -455,6 +666,8 @@ class ScheduleUpdate(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    propose: bool | None = None
+    note: str | None = Field(default=None, max_length=200)
     name: str | None = Field(default=None, description="deprecated (#534): send payee and memo")
     rrule: str | None = Field(
         default=None, description="replaces the whole rule, its UNTIL, EXDATE and RDATE included"
@@ -470,13 +683,26 @@ class ScheduleUpdate(BaseModel):
         description=_ENDS_ON_DESCRIPTION + "; null removes the end. Not sent: the end stays",
     )
     date_type: Literal["fixed", "estimated"] | None = None
-    amount_type: Literal["fixed", "estimated"] | None = None
-    amount: PlainDecimal | None = Field(default=None, decimal_places=4, max_digits=20)
+    amount_from: AmountFromLiteral | None = Field(default=None, description=_AMOUNT_FROM)
+    estimate_from: EstimateFromLiteral | None = Field(default=None, description=_ESTIMATE_FROM)
+    estimate_count: int | None = Field(default=None, ge=1, le=24, description=_ESTIMATE_COUNT)
+    statement_close_day: int | None = Field(
+        default=None, ge=1, le=31, description=_CLOSE_DAY_DESCRIPTION
+    )
+    amount: PlainDecimal | None = Field(
+        default=None,
+        decimal_places=4,
+        max_digits=20,
+        description=_AMOUNT_DESCRIPTION
+        + ". Null clears it when amount_from, estimate_from or estimate_count is sent too, and "
+        "otherwise means not sent",
+    )
+    amount_type: Literal["fixed", "estimated"] | None = Field(default=None, description=_OLD_NAME)
     payee: str | None = Field(default=None, description='"" clears it (a memo must remain)')
     memo: str | None = Field(default=None, max_length=200, description='"" clears it')
     category: str | None = None
     counterparty_account: str | None = None
-    estimate_basis: EstimateBasisLiteral | None = None
+    estimate_basis: EstimateBasisLiteral | None = Field(default=None, description=_OLD_NAME)
     payment_amount: PaymentAmountLiteral | None = Field(
         default=None,
         description=_PAYMENT_AMOUNT_DESCRIPTION
@@ -488,6 +714,7 @@ class ScheduleUpdate(BaseModel):
     )
     later_window: int | None = Field(default=None, ge=1, le=24, description="default 6")
     autopost_policy: AutopostLiteral | None = Field(default=None, description=_AUTOPOST_DESCRIPTION)
+    timing_varies: bool | None = Field(default=None, description=_TIMING_VARIES_DESCRIPTION)
     amount_match: AmountMatchLiteral | None = Field(
         default=None,
         description=_AMOUNT_MATCH_DESCRIPTION
@@ -523,10 +750,19 @@ class ScheduleUpdate(BaseModel):
         "keeps the payee (on a transfer without one, the other account's name) as the first "
         "text and equals keeps its text. Not sent together with the other bank-text fields",
     )
+    tags: list[str] | None = Field(
+        default=None,
+        description=f"{_TAGS_DESCRIPTION}. The schedule's tags from now on, its upcoming payments "
+        "included, not the transactions already entered; an empty list removes them, absent or "
+        f"null leaves them. {TAG_REFS_HELP}",
+    )
     lines: list[ScheduleLineIn] | None = Field(default=None, description=_LINES_DESCRIPTION)
     lines_from: uuid.UUID | None = Field(default=None, description=_LINES_FROM_DESCRIPTION)
-    on_difference: Literal["line", "category", "ask"] | None = Field(
-        default=None, description=_ON_DIFFERENCE_DESCRIPTION
+    on_difference: Literal["line", "category", "uncategorized", "ask"] | None = Field(
+        default=None,
+        description=_ON_DIFFERENCE_DESCRIPTION
+        + ". Unsent, a schedule keeps its rule; one given its first lines gets the default of a "
+        "create",
     )
     difference_target: str | None = Field(
         default=None,
@@ -534,15 +770,23 @@ class ScheduleUpdate(BaseModel):
     )
 
 
+# The range's fields stay, empty, for the apps released before it went
+# (decision 312).
+RETIRED_RANGE = (
+    "Retired, always null: the forecast has no estimate range. Kept for apps up to 2027.1.0"
+)
+
+
 class ForecastRangeOut(BaseModel):
-    """An estimated amount's band (#247, decision 85), in this account's
-    sign: min/max of the schedule's newest matched amounts and this one."""
+    """Retired: the type of ``range``, which is always null."""
 
     low: PlainDecimal
     high: PlainDecimal
 
 
 class ForecastPointOut(BaseModel):
+    """Retired: the type of ``pessimistic_low`` and ``optimistic_low``, always null."""
+
     date: date_value_type
     balance: PlainDecimal
 
@@ -557,10 +801,7 @@ class ForecastEventOut(BaseModel):
     overdue: bool = Field(default=False, description="dated before today and still due")
     basis: AmountBasisLiteral | None = Field(default=None, description=_BASIS_DESCRIPTION)
     certainty: occurrences.CertaintyOut | None = None
-    range: ForecastRangeOut | None = Field(
-        default=None,
-        description="an estimated amount's band; null when fixed, overridden or stated",
-    )
+    range: ForecastRangeOut | None = Field(default=None, description=RETIRED_RANGE)
     payee: str | None = Field(
         default=None,
         description="the payee's name; null when there is none (a transfer). `label` is the "
@@ -591,7 +832,6 @@ def forecast_event_out(e: core_forecasting.ForecastEvent) -> ForecastEventOut:
         overdue=e.overdue,
         basis=e.basis,
         certainty=e.certainty,
-        range=ForecastRangeOut(low=e.range[0], high=e.range[1]) if e.range is not None else None,
         payee=e.payee,
         schedule_id=e.schedule_id,
         occurrence_date=e.occurrence_date,
@@ -602,14 +842,8 @@ class ForecastDayOut(BaseModel):
     date: date_value_type
     balance: PlainDecimal
     events: list[ForecastEventOut]
-    low: PlainDecimal | None = Field(
-        default=None,
-        description="pessimistic balance: every ranged event at its worst; null without a band",
-    )
-    high: PlainDecimal | None = Field(
-        default=None,
-        description="optimistic balance: every ranged event at its best; null without a band",
-    )
+    low: PlainDecimal | None = Field(default=None, description=RETIRED_RANGE)
+    high: PlainDecimal | None = Field(default=None, description=RETIRED_RANGE)
 
 
 class ForecastCoverage(BaseModel):
@@ -632,6 +866,28 @@ class ForecastCoverage(BaseModel):
     )
 
 
+class ScheduleEndingOut(BaseModel):
+    """A schedule whose last occurrence is inside the forecast (#1903); those
+    that share a name are one entry (#1924)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    schedule_id: uuid.UUID
+    name: str = Field(
+        description="its occurrence's payee, or its label when it has none; for several "
+        'schedules of one name, with how many: "Example Corp (3 schedules)"'
+    )
+    last_date: date_value_type = Field(
+        description="the day its last occurrence lands, the latest of several"
+    )
+
+
+SCHEDULES_ENDING_DESCRIPTION = (
+    "the account's active schedules whose last occurrence falls inside the forecast, by that "
+    "day then name, those that share a name as one entry; a one-time schedule is not listed"
+)
+
+
 class ForecastOut(BaseModel):
     account_id: uuid.UUID
     account_path: str
@@ -640,16 +896,11 @@ class ForecastOut(BaseModel):
     first_shortfall: date_value_type | None
     coverage: ForecastCoverage
     days: list[ForecastDayOut]
-    pessimistic_low: ForecastPointOut | None = Field(
-        default=None,
-        description=(
-            "the minimum of the pessimistic series (decision 85); null without a band. "
-            "first_shortfall stays on the point series"
-        ),
+    schedules_ending: list[ScheduleEndingOut] = Field(
+        default=[], description=SCHEDULES_ENDING_DESCRIPTION
     )
-    optimistic_low: ForecastPointOut | None = Field(
-        default=None, description="the minimum of the optimistic series; null without a band"
-    )
+    pessimistic_low: ForecastPointOut | None = Field(default=None, description=RETIRED_RANGE)
+    optimistic_low: ForecastPointOut | None = Field(default=None, description=RETIRED_RANGE)
     opening_shortfall: bool = Field(
         default=False,
         description=(
@@ -669,7 +920,37 @@ def _handle(exc: LedgerError) -> HTTPException:
     return HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc))
 
 
-def _line_inputs(lines: list[ScheduleLineIn] | None) -> list[Any] | None:
+_SIZING = ("amount_from", "estimate_from", "estimate_count")
+_OLD_SIZING = ("amount_type", "estimate_basis", "payment_amount", "later_estimate", "later_window")
+
+
+def _choice(
+    body: "ScheduleCreate | ScheduleUpdate | ScheduleFormRequest",
+    amount: Decimal | None,
+    lines: list[schedule_lines.Line] | None = None,
+) -> amount_choice.Request | None:
+    """The amount as the request chooses it; None when it uses the older
+    names, or none."""
+    if all(getattr(body, name) is None for name in _SIZING):
+        return None
+    if older := [name for name in _OLD_SIZING if name in body.model_fields_set]:
+        raise LedgerError(
+            f"{', '.join(older)}: an older name for the amount; it cannot be sent together with "
+            f"{', '.join(_SIZING)}"
+        )
+    amount_from = body.amount_from
+    if amount_from == amount_choice.FIXED:
+        amount = schedule_lines.amount_for(lines, "fixed", amount)
+    return amount_choice.Request(
+        amount_from=amount_from,
+        estimate_from=body.estimate_from,
+        estimate_count=body.estimate_count,
+        amount=amount,
+        amount_set=amount is not None or "amount" in body.model_fields_set,
+    )
+
+
+def _line_inputs(session: Session, lines: list[ScheduleLineIn] | None) -> list[Any] | None:
     from purser import splits
 
     if lines is None:
@@ -681,6 +962,9 @@ def _line_inputs(lines: list[ScheduleLineIn] | None) -> list[Any] | None:
             memo=line.memo,
             takes_difference=bool(line.takes_difference),
             from_loan_terms=bool(line.from_loan_terms),
+            tags=tuple(t.id for t in tags.resolve(session, line.tags))
+            if line.tags is not None
+            else None,
         )
         for line in lines
     ]
@@ -695,7 +979,7 @@ def _requested_lines(
     return schedule_lines.requested(
         session,
         account=account,
-        lines=_line_inputs(body.lines),
+        lines=_line_inputs(session, body.lines),
         lines_from=(
             transaction_identity.resolve(session, body.lines_from)
             if body.lines_from is not None
@@ -731,10 +1015,14 @@ def create_schedule(
             category_path=body.category,
             estimate_basis=body.estimate_basis,
             autopost_policy=body.autopost_policy,
+            timing_varies=body.timing_varies,
             source="manual" if token.kind == "session" else "agent",
             token=token,
             dtstart=body.dtstart,
             counterparty_account_ref=body.counterparty_account,
+            choice=_choice(body, body.amount, lines),
+            statement_close_day=body.statement_close_day,
+            statement_close_day_set="statement_close_day" in body.model_fields_set,
             note=body.note,
             propose=body.propose,
             payment_amount=body.payment_amount,
@@ -752,13 +1040,14 @@ def create_schedule(
             on_difference=body.on_difference,
             difference_target=body.difference_target,
             difference_sent=body.difference_target is not None,
+            tag_list=tags.resolve(session, body.tags),
         )
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
     if isinstance(schedule, Suggestion):
         return _suggestion_ref(schedule, suggestions_service.AccountNames(session))
-    return ScheduleOut.from_model(schedule)
+    return _outs(session, [schedule])[0]
 
 
 @router.get(
@@ -774,7 +1063,12 @@ def create_schedule(
                     "[].lines[].memo",
                     "[].payee_match_texts[].text",
                 ),
-                amount=("[].amount", "[].lines[].amount"),
+                amount=(
+                    "[].amount",
+                    "[].lines[].amount",
+                    "[].next_amount",
+                    "[].next_amount_source",
+                ),
             )
         )
     ],
@@ -788,21 +1082,22 @@ def list_schedules(
     stmt = (
         select(Schedule)
         .options(
-            selectinload(Schedule.payee),
+            selectinload(Schedule.payee).selectinload(Payee.alias_target),
             selectinload(Schedule.lines).selectinload(ScheduleLine.account),
+            selectinload(Schedule.lines).selectinload(ScheduleLine.tags),
+            selectinload(Schedule.tags),
         )
         .order_by(Schedule.created_at)
     )
     if status_in:
         stmt = stmt.where(Schedule.status.in_(status_in))
-    return [ScheduleOut.from_model(s) for s in session.execute(stmt).scalars()]
+    rows = list(session.scalars(stmt))
+    return _outs(session, rows)
 
 
-class MatchPreviewRequest(BaseModel):
-    """The scheduled-transaction form as it stands, saved or not. The fields
-    are those of a create; a form still being filled in is answered too: a
-    blank bank text agrees with nothing, and with no amount yet the amount is
-    not compared."""
+class ScheduleFormRequest(BaseModel):
+    """What a scheduled-transaction form says about when it happens and how
+    much, saved or not."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -815,22 +1110,52 @@ class MatchPreviewRequest(BaseModel):
     once: bool = False
     dtstart: date_value_type | None = Field(default=None, description="default today")
     ends_on: date_value_type | None = None
-    payee: str | None = None
-    memo: str | None = Field(
-        default=None, description="stands in for the payee on a flat schedule that has none"
-    )
     counterparty_account: str | None = Field(default=None, description="a transfer's other account")
-    amount_type: Literal["fixed", "estimated"] = "fixed"
+    timing_varies: bool = Field(default=False, description=_TIMING_VARIES_DESCRIPTION)
+    amount_from: AmountFromLiteral | None = Field(default=None, description=_AMOUNT_FROM)
+    estimate_from: EstimateFromLiteral | None = Field(default=None, description=_ESTIMATE_FROM)
+    estimate_count: int | None = Field(default=None, ge=1, le=24, description=_ESTIMATE_COUNT)
+    statement_close_day: int | None = Field(
+        default=None,
+        ge=1,
+        le=31,
+        description="the closing day the card would be saved with; null = none, not sent = the "
+        "card's own",
+    )
     amount: PlainDecimal | None = Field(
         default=None,
         decimal_places=4,
         max_digits=20,
-        description="the amount, or an estimate's fallback; negative = money out",
+        description="the amount, or an estimate's fallback; negative = money out, with the "
+        "same exception as on a save for a payment to a credit card",
     )
-    estimate_basis: EstimateBasisLiteral | None = None
-    payment_amount: PaymentAmountLiteral | None = None
-    later_estimate: LaterEstimateLiteral | None = None
-    later_window: int | None = Field(default=None, ge=1, le=24)
+
+    def form(self, **more: Any) -> match_criteria.Form:
+        names = {"amount_from", "estimate_from", "estimate_count"}
+        values = {
+            **self.model_dump(exclude=names),
+            "choice": _choice(self, self.amount),
+            "statement_close_day_set": "statement_close_day" in self.model_fields_set,
+            **more,
+        }
+        return match_criteria.Form(**values)
+
+
+class MatchPreviewRequest(ScheduleFormRequest):
+    """The scheduled-transaction form as it stands, saved or not. The fields
+    are those of a create; a form still being filled in is answered too: a
+    blank bank text agrees with nothing, and with no amount yet the amount is
+    not compared."""
+
+    payee: str | None = None
+    memo: str | None = Field(
+        default=None, description="stands in for the payee on a flat schedule that has none"
+    )
+    amount_type: Literal["fixed", "estimated"] = Field(default="fixed", description=_OLD_NAME)
+    estimate_basis: EstimateBasisLiteral | None = Field(default=None, description=_OLD_NAME)
+    payment_amount: PaymentAmountLiteral | None = Field(default=None, description=_OLD_NAME)
+    later_estimate: LaterEstimateLiteral | None = Field(default=None, description=_OLD_NAME)
+    later_window: int | None = Field(default=None, ge=1, le=24, description=_OLD_NAME)
     amount_match: AmountMatchLiteral | None = Field(
         default=None, description="omitted: the amount kind's default"
     )
@@ -867,6 +1192,7 @@ class TransferTextOut(BaseModel):
 
 
 class MatchPreview(BaseModel):
+    timing_window: TimingWindowOut | None = None
     rows: list[MatchPreviewRow] = Field(
         description=f"newest first, at most {match_criteria.PREVIEW_ROWS}. When there are more, "
         "those that match are kept first, then those whose bank text agrees"
@@ -913,25 +1239,184 @@ def match_preview(body: MatchPreviewRequest, token: ReadToken, session: DbSessio
     try:
         answer = match_criteria.preview(
             session,
-            match_criteria.Form(
-                **body.model_dump(exclude={"payee_match_texts"}),
-                payee_match_texts=_bank_texts(body.payee_match_texts) or (),
-            ),
+            body.form(payee_match_texts=_bank_texts(body.payee_match_texts) or ()),
         )
     except LedgerError as exc:
         raise _handle(exc) from exc
     return MatchPreview(**answer)
 
 
-def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
-    base = ScheduleOut.from_model(schedule)
-    return ScheduleDetail(
-        **base.model_dump(),
-        instances=[InstanceOut(**row) for row in service.list_instances(session, schedule)],
-        matched_instances=[
-            InstanceOut(**row) for row in service.list_instances(session, schedule, matched=True)
-        ],
+class NextPaymentOut(BaseModel):
+    date: date_value_type
+    amount: PlainDecimal | None = Field(
+        description="on this account, negative = money out; null when the schedule plans none"
     )
+    amount_estimated: bool = Field(description="the amount is an estimate, not a known amount")
+    amount_source: str = Field(description="where the amount comes from, with its figures")
+
+
+class NextPayments(BaseModel):
+    payments: list[NextPaymentOut] = Field(
+        description="late payments first; empty while an amount the choice needs is not typed"
+    )
+
+
+@router.post(
+    "/next-payments",
+    dependencies=[
+        disclose(Emits(amount=("payments[].amount", "payments[].amount_source"), narrative=False))
+    ],
+)
+def next_payments(body: ScheduleFormRequest, token: ReadToken, session: DbSession) -> NextPayments:
+    """The next three payments a scheduled transaction would plan, before it
+    is saved (read scope; nothing is stored): each one's date, its amount,
+    whether that is an estimate, and where it comes from. A payment whose
+    amount a person set or a statement recorded shows that amount, since
+    saving does not change it."""
+    try:
+        form = body.form()
+        if form.choice is None and (body.schedule_id is not None or body.amount is None):
+            form = replace(form, choice=schedule_form.UNCHANGED)
+        rows = schedule_form.next_payments(session, form)
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    return NextPayments(
+        payments=[
+            NextPaymentOut(
+                date=row.date,
+                amount=row.amount,
+                amount_estimated=row.estimated,
+                amount_source=row.source,
+            )
+            for row in rows
+        ]
+    )
+
+
+FormField = Literal[
+    "amount", "estimate_from", "estimate_count", "first_amount", "statement_close_day"
+]
+
+
+AmountSignLiteral = Literal["signed", "positive"]
+_SIGN = (
+    "how the amount is typed: signed = negative is money out; positive = the size of the payment, "
+    "which Purser stores as money out"
+)
+
+
+class AmountFormValues(BaseModel):
+    amount_from: AmountFromLiteral
+    estimate_from: EstimateFromLiteral | None
+    estimate_count: int | None
+    amount: PlainDecimal | None = Field(description="positive on a payment to a credit card")
+    statement_close_day: int | None
+
+
+class EstimateChoiceOut(BaseModel):
+    value: EstimateFromLiteral
+    label: str
+    fields: list[FormField] = Field(description="the fields shown with this choice, in order")
+    unit: str | None = Field(default=None, description="what estimate_count counts")
+    count_default: int | None = None
+    amount_label: str | None = None
+    amount_help: str | None = None
+    amount_sign: AmountSignLiteral | None = Field(default=None, description=_SIGN)
+
+
+class AmountChoiceOut(BaseModel):
+    value: AmountFromLiteral
+    label: str
+    amount_match: AmountMatchLiteral = Field(description="the amount option this choice starts at")
+    fields: list[FormField] = Field(description="the fields shown with this choice, in order")
+    estimate_choices: list[EstimateChoiceOut] = Field(
+        description="what Estimate from lists; empty where it does not apply"
+    )
+    estimate_choices_without_close_day: list[EstimateChoiceOut] | None = Field(
+        default=None,
+        description="a payment to a credit card: what Estimate from lists while the card has no "
+        "closing day, saved or typed in this form. The estimate then reads this schedule's past "
+        "payments, not the card's statements",
+    )
+    amount_label: str | None = None
+    amount_required: bool | None = None
+    amount_help: str | None = Field(default=None, description="a line to show under the field")
+    amount_sign: AmountSignLiteral | None = Field(default=None, description=_SIGN)
+    estimate_from_when_amount_empty: bool | None = Field(
+        default=None, description="true: estimate_from shows only while the amount is empty"
+    )
+
+
+class AmountFromOut(BaseModel):
+    label: str
+    choices: list[AmountChoiceOut]
+
+
+class FormLabel(BaseModel):
+    label: str
+
+
+class FirstAmountOut(FormLabel):
+    help: str | None = None
+    sign: AmountSignLiteral = Field(description=_SIGN)
+
+
+class CloseDayFormOut(BaseModel):
+    label: str
+    suggested: int | None = Field(description="a day worked out from the card's payments")
+    suggestion: str | None = Field(description="the suggested day with what supports it")
+    without: str = Field(description="what happens while no day is set")
+
+
+class AmountForm(BaseModel):
+    kind: Literal["bill", "transfer", "loan_payment", "card_payment"]
+    values: AmountFormValues
+    amount_from: AmountFromOut
+    estimate_from: FormLabel
+    first_amount: FirstAmountOut = Field(
+        description="where amount is typed when an estimate has nothing to go on yet"
+    )
+    statement_close_day: CloseDayFormOut | None = Field(
+        default=None, description="a payment to a credit card only"
+    )
+
+
+@router.get("/amount-form", dependencies=[disclose(Emits(amount=("values.amount",)))])
+@live(SCHEDULES, LEDGER)
+def amount_form(
+    token: ReadToken,
+    session: DbSession,
+    counterparty_account: Annotated[
+        str | None, Query(description="a transfer's other account, id or path; none = a bill")
+    ] = None,
+    schedule_id: Annotated[
+        uuid.UUID | None, Query(description="the schedule being edited: its values are the start")
+    ] = None,
+) -> AmountForm:
+    """The amount fields of a scheduled-transaction form (read scope): the
+    choices a bill, a transfer or a payment to a credit card offers, the
+    fields each shows with their labels, and the values to start from. Read it
+    when the form opens and when the other account changes; it carries every
+    branch, so changing a choice needs no request."""
+    try:
+        answer = schedule_form.amount_form(
+            session, counterparty_ref=counterparty_account, schedule_id=schedule_id
+        )
+    except LedgerError as exc:
+        raise _handle(exc) from exc
+    return AmountForm(**answer)
+
+
+def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
+    base = _outs(session, [schedule])[0]
+    live, matched = (
+        [
+            InstanceOut(**{**row, "tags": TagBrief.many(row["tags"])})
+            for row in service.list_instances(session, schedule, matched=matched)
+        ]
+        for matched in (False, True)
+    )
+    return ScheduleDetail(**base.model_dump(), instances=live, matched_instances=matched)
 
 
 @router.get(
@@ -946,6 +1431,8 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
                     "memo",
                     "lines[].memo",
                     "payee_match_texts[].text",
+                    "instances[].change_note",
+                    "matched_instances[].change_note",
                     "instances[].certainty.amount.note",
                     "instances[].certainty.date.note",
                     "matched_instances[].certainty.amount.note",
@@ -953,16 +1440,24 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
                 ),
                 amount=(
                     "amount",
+                    "next_amount",
+                    "next_amount_source",
                     "lines[].amount",
                     "instances[].amount",
                     "matched_instances[].amount",
+                    "history.amount.min",
+                    "history.amount.max",
+                    "instances[].change_note",
+                    "matched_instances[].change_note",
                     "instances[].certainty.amount.value",
                     "instances[].certainty.amount.evidence_value",
+                    "instances[].certainty.amount_source",
                     "instances[].certainty.original.amount",
                     "instances[].certainty.actual.amount",
                     "instances[].certainty.actual.variance.amount",
                     "matched_instances[].certainty.amount.value",
                     "matched_instances[].certainty.amount.evidence_value",
+                    "matched_instances[].certainty.amount_source",
                     "matched_instances[].certainty.original.amount",
                     "matched_instances[].certainty.actual.amount",
                     "matched_instances[].certainty.actual.variance.amount",
@@ -978,32 +1473,40 @@ def _detail(session: Session, schedule: Schedule) -> ScheduleDetail:
     ],
 )
 @live(SCHEDULES, LEDGER)
-def get_schedule(schedule_id: uuid.UUID, token: ReadToken, session: DbSession) -> ScheduleDetail:
+def get_schedule(schedule_id: uuid.UUID, token: ReadToken, session: DbSession) -> ScheduleRead:
     """The rule plus its live instances (oldest first; overdue flagged)."""
     try:
         schedule = service.get_schedule(session, schedule_id)
     except LedgerError as exc:
         raise _handle(exc) from exc
-    return _detail(session, schedule)
+    return ScheduleRead(
+        **_detail(session, schedule).model_dump(),
+        history=ScheduleHistory.model_validate(service.payment_history(session, schedule)),
+    )
 
 
 @router.patch("/{schedule_id}")
 def update_schedule(
     schedule_id: uuid.UUID, body: ScheduleUpdate, token: WriteToken, session: DbSession
-) -> ScheduleDetail:
+) -> ScheduleDetail | SuggestionRef:
     """Edit the rule. Live un-pinned instances follow (slots the new rule no
     longer produces are voided and released, amounts re-estimated, missing
     slots materialized); pinned instances keep their amounts and dates. A new
     `payee` or `memo` relabels every live instance — pinned ones too — whose
     description or payee still equals the old one; labels you changed stay.
-    `lines` (or `lines_from`) replaces the split lines, `[]` clears them."""
+    `lines` (or `lines_from`) replaces the split lines, `[]` clears them.
+    Send `propose=true` and an optional `note` to offer the edit in Needs attention."""
+    from purser import schedule_changes
+
     try:
-        current = service.get_schedule(session, schedule_id)
+        current = service.get_schedule(session, schedule_id, lock=True)
         lines = _requested_lines(session, str(current.account_id), body)
-        updated = service.update_schedule(
+        updated = schedule_changes.submit(
             session,
             schedule_id=schedule_id,
             token=token,
+            propose_only=body.propose is True,
+            note=body.note,
             name=body.name,
             rrule=body.rrule,
             dtstart=body.dtstart,
@@ -1017,7 +1520,11 @@ def update_schedule(
             payee_name=body.payee,
             memo=body.memo,
             autopost_policy=body.autopost_policy,
+            timing_varies=body.timing_varies,
             counterparty_account_ref=body.counterparty_account,
+            choice=_choice(body, body.amount, lines),
+            statement_close_day=body.statement_close_day,
+            statement_close_day_set="statement_close_day" in body.model_fields_set,
             payment_amount=body.payment_amount,
             later_estimate=body.later_estimate,
             later_window=body.later_window,
@@ -1038,10 +1545,19 @@ def update_schedule(
             on_difference=body.on_difference,
             difference_target=body.difference_target,
             difference_sent="difference_target" in body.model_fields_set,
+            tag_list=tags.resolve(session, body.tags) if body.tags is not None else None,
         )
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
+    if isinstance(updated, Suggestion):
+        return SuggestionRef(
+            id=updated.id,
+            suggestion_id=updated.id,
+            kind="schedule_update",
+            source=updated.source,
+            headline="Proposed schedule change",
+        )
     return _detail(session, updated.schedule)
 
 
@@ -1053,7 +1569,7 @@ def resume_schedule(schedule_id: uuid.UUID, token: WriteToken, session: DbSessio
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return ScheduleOut.from_model(schedule)
+    return _outs(session, [schedule])[0]
 
 
 @router.post("/{schedule_id}/pause")
@@ -1065,7 +1581,7 @@ def pause_schedule(schedule_id: uuid.UUID, token: WriteToken, session: DbSession
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return ScheduleOut.from_model(schedule)
+    return _outs(session, [schedule])[0]
 
 
 @router.post("/{schedule_id}/end")
@@ -1076,7 +1592,7 @@ def end_schedule(schedule_id: uuid.UUID, token: WriteToken, session: DbSession) 
     except LedgerError as exc:
         raise _handle(exc) from exc
     session.commit()
-    return ScheduleOut.from_model(schedule)
+    return _outs(session, [schedule])[0]
 
 
 @router.post("/materialize")
@@ -1216,14 +1732,13 @@ def record_statement_balance(
                     "days[].events[].label",
                     "days[].events[].certainty.amount.note",
                     "days[].events[].certainty.date.note",
+                    "schedules_ending[].name",
                 ),
                 amount=(
                     "days[].events[].amount",
-                    # The band's edges are the schedule's past amounts (#1446),
-                    # as the purser://forecast resource withholds them.
-                    "days[].events[].range",
                     "days[].events[].certainty.amount.value",
                     "days[].events[].certainty.amount.evidence_value",
+                    "days[].events[].certainty.amount_source",
                     "days[].events[].certainty.original.amount",
                     "days[].events[].certainty.actual.amount",
                     "days[].events[].certainty.actual.variance.amount",
@@ -1243,11 +1758,8 @@ def forecast(
     'checking goes negative on the 19th' is answerable in this one call.
     Instances beyond the materialized horizon are expanded from the rules
     (`projected`), so `days` is honoured up to 365; `coverage` says what the
-    line is made of. Every event names its `basis`; an estimated one carries
-    a `range` band (min/max of its schedule's newest matched amounts and its
-    own), and then each day carries `low`/`high` — the balance with every
-    ranged event at its worst / best — and `pessimistic_low`/`optimistic_low`
-    their minimums. `first_shortfall` stays on the point series."""
+    line is made of. Every event names its `basis`, and an estimated one
+    counts at its estimate."""
     try:
         start_forecast_snapshot(session)
         result = service.forecast_account(session, account_ref=account, horizon_days=days)
@@ -1260,10 +1772,6 @@ def forecast(
     except LedgerError as exc:
         raise _handle(exc) from exc
     fc = result["forecast"]
-
-    def point(p: core_forecasting.ForecastPoint | None) -> ForecastPointOut | None:
-        return ForecastPointOut(date=p.date, balance=p.balance) if p is not None else None
-
     return ForecastOut(
         account_id=result["account_id"],
         account_path=result["account_path"],
@@ -1275,14 +1783,11 @@ def forecast(
             ForecastDayOut(
                 date=d.date,
                 balance=d.balance,
-                low=d.low,
-                high=d.high,
                 events=[forecast_event_out(e) for e in d.events],
             )
             for d in fc.days
         ],
-        pessimistic_low=point(fc.pessimistic_low),
-        optimistic_low=point(fc.optimistic_low),
+        schedules_ending=[ScheduleEndingOut.model_validate(e) for e in result["schedules_ending"]],
         opening_shortfall=fc.opening_shortfall,
     )
 
@@ -1296,6 +1801,7 @@ def forecast(
                 amount=(
                     "amount.value",
                     "amount.evidence_value",
+                    "amount_source",
                     "original.amount",
                     "actual.amount",
                     "actual.variance.amount",
@@ -1359,6 +1865,7 @@ def update_occurrence_certainty(
                 amount=(
                     "amount.value",
                     "amount.evidence_value",
+                    "amount_source",
                     "original.amount",
                     "actual.amount",
                     "actual.variance.amount",

@@ -649,10 +649,38 @@ UNCLEARED_DOC = (
 )
 
 
+class ImportTag(BaseModel):
+    """A tag the file names (a QIF class, a Quicken for Mac tag) on what the
+    request adds to the ledger."""
+
+    name: str
+    transactions: int = Field(
+        description="The new transactions with it, on the transaction or on a line of its split."
+    )
+    created: bool = Field(
+        description="The import creates it. False: Purser has a tag of that name, in any case."
+    )
+
+
 NEW_TRANSACTIONS_DOC = (
     "The transactions this request adds to the ledger: each row, split row and opening balance "
     "once, each transfer once for both its sides. A promotion of an earlier expected row adds "
     "none. The preview and the commit give the same number for the same request."
+)
+
+
+class FileWarning(BaseModel):
+    """Something the reader met that a person should know before trusting the
+    import. The import goes ahead; the message says where to look."""
+
+    code: str
+    count: int
+    message: str
+
+
+_WARNINGS_DOC = (
+    "What a person should know before trusting the import; it goes ahead. "
+    "`category_map_unmatched`: entries of `category_map` that match no category in the file."
 )
 
 
@@ -703,6 +731,14 @@ class ImportPreviewResponse(BaseModel):
             "`category_map`, or leave its lines out, before committing."
         ),
     )
+    tags: list[ImportTag] = Field(
+        default=[],
+        description=(
+            "The tags the commit puts on the transactions it adds, by name. Transactions an "
+            "earlier import brought get none. Always empty for a CSV."
+        ),
+    )
+    warnings: list[FileWarning] = Field(default=[], description=_WARNINGS_DOC)
     # Decision 204: every file category in one shape, for every file type.
     category_details: list[ImportCategory] = []
     suggested_request: SuggestedRequest | None = Field(default=None, description=SUGGESTED_DOC)
@@ -816,6 +852,10 @@ class ImportResult(BaseModel):
         ),
     )
     categories_created: list[str]
+    tags: list[ImportTag] = Field(
+        default=[], description="The tags on the transactions it added, as the preview lists them."
+    )
+    warnings: list[FileWarning] = Field(default=[], description=_WARNINGS_DOC)
     per_account: dict[str, ImportCounts]
     # Issue #812: what each override decided, as the preview reported it.
     category_overrides: list[OverrideReport] = []

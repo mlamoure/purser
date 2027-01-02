@@ -1,10 +1,12 @@
 import { act, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail } from "../../test/api";
+import { shownText } from "../../test/a11y";
 import { accountOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { routeOverview, txRow } from "../../test/overview";
 import { RecentTransactions } from "./RecentTransactions";
+import { closeTip, focusTip } from "../../test/tooltip";
 
 const accounts = [
   accountOut({ id: "a-chk", name: "Checking", path: "assets.checking", type: "checking" }),
@@ -13,6 +15,24 @@ const accounts = [
 const categories = [accountOut({ id: "c-g", name: "Groceries", path: "expenses.groceries", type: "category_expense" })];
 
 describe("RecentTransactions", () => {
+  it("marks an entered payment whose amount is still an estimate ≈ (#1901)", async () => {
+    routeOverview({
+      accounts,
+      categories,
+      recent: [
+        txRow({ id: "t2", payee: "Example Water", status: "pending", amount: "-38.5000", amount_estimated: true, amount_source: "Average of the last 2 payments" }),
+        txRow({ id: "t1", payee: "Example Rent", status: "pending", amount: "-450.0000", amount_estimated: false }),
+      ],
+    });
+    renderWithProviders(<RecentTransactions />);
+    const row = async (name: string) => (await screen.findByRole("link", { name })).closest("tr")!;
+    expect(shownText(await row("Example Water"))).toContain("≈ −$38.50");
+    expect(shownText(await row("Example Rent"))).not.toContain("≈");
+    const amount = (await row("Example Water")).querySelector<HTMLElement>('span[tabindex="0"]')!;
+    expect(await focusTip(amount)).toHaveTextContent("Average of the last 2 payments");
+    await closeTip();
+  });
+
   it("lists the newest rows with names, each linking to its register at that row", async () => {
     routeOverview({
       accounts,

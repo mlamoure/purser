@@ -66,6 +66,8 @@ it("polls while the socket is down and reads through it once it opens", async ()
   expect(summary).toHaveBeenCalledTimes(1);
   await tick(30_001);
   expect(summary).toHaveBeenCalledTimes(2);
+  // Two attempts expired while the agent panel polled. The third is still connecting.
+  expect(live.sockets).toHaveLength(3);
 
   await act(async () => live.open());
   await tick(1);
@@ -75,12 +77,12 @@ it("polls while the socket is down and reads through it once it opens", async ()
 
   await act(async () => live.socket.onclose?.({ code: 1012 }));
   await tick(1_001);
-  expect(live.sockets).toHaveLength(2);
+  expect(live.sockets).toHaveLength(4);
   await act(async () => live.open());
   await tick(1);
   expect(summary).toHaveBeenCalledTimes(4);
   unmount();
-  expect(live.sockets[1].close).toHaveBeenCalledOnce();
+  expect(live.socket.close).toHaveBeenCalledOnce();
 });
 
 it("refreshes the open thread and ongoing change evidence while the socket is down", async () => {
@@ -396,4 +398,29 @@ it("glows a holding row its position's write names, and the rows whose figures m
   expect(row("ACME")).toHaveAttribute("data-agent-live");
   expect(row("ACME")).not.toHaveTextContent("Ledger Helper");
   expect(row("STILL")).not.toHaveAttribute("data-agent-live");
+});
+
+it("restores the original value on reconnect even if HTTP showed a different value in between", async () => {
+  const path = "/accounts/checking";
+  function Account() {
+    const { data } = useQuery({ queryKey: ["account"], queryFn: () => live.liveGet<string>(path) });
+    return <output aria-label="Account name">{data}</output>;
+  }
+  live.bodies.set(path, "Checking");
+  const { queryClient } = renderWithProviders(
+    <AgentProvider client={createMockAgentUi()} isAdmin live><Account /></AgentProvider>,
+  );
+  await open();
+  const name = screen.getByLabelText("Account name");
+  expect(name).toHaveTextContent("Checking");
+  await act(async () => live.socket.onclose?.({ code: 1012 }));
+  live.bodies.set(path, "Daily");
+  await act(async () => { await queryClient.invalidateQueries({ queryKey: ["account"] }); });
+  await tick(5);
+  expect(name).toHaveTextContent("Daily");
+  live.bodies.set(path, "Checking");
+  await tick(1_000);
+  await open();
+  expect(live.socket.sent).toContainEqual(expect.objectContaining({ path, etag: live.etag(path) }));
+  expect(name).toHaveTextContent("Checking");
 });

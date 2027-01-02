@@ -1,13 +1,15 @@
 """Payees over REST: completing one as it is typed (#1591, DESIGN §9)."""
 
+import uuid
 from datetime import date
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query, Response
+from pydantic import BaseModel, ConfigDict, Field
 
 from purser import ledger, payees
-from purser.admin.auth import ReadToken
+from purser.admin.auth import ReadToken, WriteToken
+from purser.admin.security import can_read
 from purser.api.disclosure import Emits, disclose
 from purser.db import DbSession
 from purser.live.topics import LEDGER, live
@@ -71,3 +73,59 @@ def list_payees(
             for c in found
         ]
     )
+
+
+class ManagedPayeeOut(BaseModel):
+    id: uuid.UUID
+    payee: str
+    corrected: bool
+    aliases: int
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class DisplayNameIn(BaseModel):
+    expected: str = Field(description="The current display name shown before confirming.")
+    payee: str | None = Field(description="The new display name, or null to restore the original.")
+
+    model_config = ConfigDict(extra="forbid")
+
+
+@router.get("/manage", dependencies=[disclose(Emits(payee=True))])
+@live(LEDGER)
+def manage_payees(
+    token: ReadToken,
+    session: DbSession,
+    q: Annotated[str, Query(max_length=200)] = "",
+    limit: Annotated[int, Query(ge=1, le=50)] = 20,
+) -> list[ManagedPayeeOut]:
+    """Find existing payees by their display name, original name or an alias."""
+    return [
+        ManagedPayeeOut.model_validate(item) for item in payees.manage(session, q=q, limit=limit)
+    ]
+
+
+@router.patch(
+    "/{payee_id}/display-name",
+    dependencies=[disclose(Emits(payee=True))],
+    response_model=ManagedPayeeOut,
+    responses={204: {"description": "Display name changed by a write-only token."}},
+)
+def correct_payee_display_name(
+    payee_id: uuid.UUID, body: DisplayNameIn, token: WriteToken, session: DbSession
+) -> ManagedPayeeOut | Response:
+    """Correct the name shown on this payee's past and future transactions and schedules."""
+    try:
+        result = payees.correct_display_name(
+            session, payee_id=payee_id, payee=body.payee, expected=body.expected, token=token
+        )
+    except payees.DisplayNameConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ledger.NotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except ledger.LedgerError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    session.commit()
+    if not can_read(token.scopes):
+        return Response(status_code=204)
+    return ManagedPayeeOut.model_validate(result)

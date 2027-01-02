@@ -7,10 +7,23 @@
 
 import { useId, useRef, useState, type ReactNode } from "react";
 import { useMutation } from "@tanstack/react-query";
+import { useSettledToday } from "../../lib/clock";
 import { api, errorDetail } from "../../lib/api";
 import type { components } from "../../api/schema";
 import CategorySelect from "../../components/CategorySelect";
 import { PayeeInput } from "../../components/PayeeInput";
+import { TagsField, tagsFinished } from "../../components/TagsField";
+import AmountFields, {
+  amountBody,
+  amountProblem,
+  type AmountValues,
+  chosen,
+  NextPayments,
+  type NextPaymentsRequest,
+  startValues,
+  useAmountForm,
+  useNextPayments,
+} from "./AmountFields";
 import { toUnits } from "../../components/SplitEditor";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import {
@@ -21,37 +34,23 @@ import {
   pickerParams,
   rruleParams,
   selectClass,
-  today,
   WEEKDAY_LABELS,
   WEEKDAYS,
   withUntil,
 } from "./cadence";
 import { moneyEditText, moneySign } from "../../lib/money";
+import { sameTags, tagIds, type TagBrief } from "../../lib/tags";
 import { cn } from "../../lib/utils";
 import MatchCriteria, { type Criteria, criteriaProblem, criteriaTexts, type PreviewRequest } from "./MatchCriteria";
-import ScheduleLines, { type LinesState, linesBody, linesProblem } from "./ScheduleLines";
+import ScheduleLines, { type LinesState, linesBody, linesProblem, scheduleLine } from "./ScheduleLines";
 
 type ScheduleOut = components["schemas"]["ScheduleOut"];
 type ScheduleCreate = components["schemas"]["ScheduleCreate"];
 type AccountOut = components["schemas"]["AccountOut"];
 
-/** Fixed or estimated, for the amount option (decision 197): a card payment
- * sized from its statement is estimated. */
-function amountKind(f: Pick<FormState, "amount_type" | "payment_amount">): "fixed" | "estimated" {
-  if (f.payment_amount && f.payment_amount !== "fixed") return "estimated";
-  return f.amount_type;
-}
-
-/** Whether later payments read past statements. */
-const averagesStatements = (f: Pick<FormState, "later_estimate">) =>
-  f.later_estimate !== "fixed" && f.later_estimate !== "none";
-
-/** Each kind's starting option: the server's DEFAULT_AMOUNT_MATCH. */
-function defaultAmountMatch(f: Pick<FormState, "amount_type" | "payment_amount">): FormState["amount_match"] {
-  return amountKind(f) === "fixed" ? "exact" : "any";
-}
-
-type FormState = Criteria & {
+type FormState = Omit<Criteria, "amount_match"> & {
+  /** Null while it follows the chosen Amount's own default (decision 197). */
+  amount_match: Criteria["amount_match"] | null;
   payee: string;
   memo: string;
   account: string;
@@ -66,19 +65,11 @@ type FormState = Criteria & {
   // The end (#1116, decision 211): the last day an occurrence can fall on.
   ends: "never" | "on";
   ends_on: string;
-  date_type: "fixed" | "estimated";
+  timingVaries: boolean;
   autoEnter: boolean;
-  amount_type: "fixed" | "estimated";
-  estimate_basis: "last" | "rolling_avg_3" | "rolling_avg_12" | "counterparty_balance";
-  amount: string;
-  // A payment to a credit card sized from its statement cycle (#674); "" = by the
-  // estimate basis, as before.
-  payment_amount: "" | "statement_balance" | "cycle_to_date" | "minimum_due" | "fixed" | "current_balance";
-  later_estimate: "statement_average" | "same_cycle_last_year" | "fixed" | "none";
-  later_window: number;
 };
 
-function initialForm(accounts: AccountOut[], existing?: ScheduleOut, accountPath?: string): FormState {
+function initialForm(today: string, accounts: AccountOut[], existing?: ScheduleOut, accountPath?: string): FormState {
   const p = existing ? rruleParams(existing.rrule) : {};
   const bymonthday = p.BYMONTHDAY?.split(",").map(Number) ?? [];
   let cadence: Cadence = "monthly";
@@ -95,9 +86,9 @@ function initialForm(accounts: AccountOut[], existing?: ScheduleOut, accountPath
     : undefined;
   const picker = {
     weekday: p.BYDAY ?? "FR",
-    day: bymonthday[0] ?? Number(today().slice(8, 10)),
+    day: bymonthday[0] ?? Number(today.slice(8, 10)),
     day2: bymonthday[1] ?? 20,
-    month: Number(p.BYMONTH ?? today().slice(5, 7)),
+    month: Number(p.BYMONTH ?? today.slice(5, 7)),
     custom: existing?.rrule ?? "",
   };
   // The picker shows a rule only when it writes exactly that rule (its end
@@ -119,24 +110,18 @@ function initialForm(accounts: AccountOut[], existing?: ScheduleOut, accountPath
     target: counterparty ? `[${counterparty}]` : (existing?.category_path ?? ""),
     cadence,
     ...picker,
-    dtstart: existing?.dtstart ?? today(),
+    dtstart: existing?.dtstart ?? today,
     ends: existing?.ends_on ? "on" : "never",
     ends_on: existing?.ends_on ?? "",
-    date_type: existing?.date_type ?? "fixed",
+    timingVaries: existing?.timing_varies ?? false,
     autoEnter: existing?.autopost_policy !== "wait_for_match",
-    amount_type: (existing?.amount_type as "fixed" | "estimated") ?? "fixed",
-    estimate_basis: (existing?.estimate_basis as FormState["estimate_basis"]) ?? "rolling_avg_3",
-    amount: existing?.amount ? moneyEditText(existing.amount) : "",
-    amount_match: existing?.amount_match ?? "exact", // a new schedule starts fixed
+    amount_match: existing?.amount_match ?? null,
     within_amount: existing?.within_amount ? moneyEditText(existing.within_amount) : "",
     within_percent: existing?.within_percent ?? "",
     match_days: existing?.match_days ?? 3,
     payee_match: existing?.payee_match ?? "automatic",
     texts: existing?.payee_match === "contains" ? (existing.payee_match_texts ?? []) : [],
     exact_text: existing?.payee_match === "equals" ? (existing.payee_match_texts?.[0]?.text ?? "") : "",
-    payment_amount: existing?.payment_amount ?? "",
-    later_estimate: existing?.later_estimate ?? "statement_average",
-    later_window: existing?.later_window ?? 6,
   };
 }
 
@@ -169,20 +154,10 @@ const Help = ({ children }: { children: ReactNode }) => (
   <p className="mt-1 text-xs text-muted-foreground">{children}</p>
 );
 
-/** A typed figure the server can read, null while it is not one yet ("-"). */
-const typedAmount = (value: string) => (toUnits(value) === null ? null : value.trim());
-
 /** A typed tolerance above zero, null while it is not one yet. */
 const typedTolerance = (value: string) => ((toUnits(value) ?? 0n) > 0n ? value.trim() : null);
 
-export default function ScheduleForm({
-  accounts,
-  existing,
-  name,
-  defaultAccount,
-  onDone,
-  onCancel,
-}: {
+type ScheduleFormProps = {
   accounts: AccountOut[];
   existing?: ScheduleOut;
   /** New only: the account the form starts on (the forecast's account). */
@@ -192,22 +167,42 @@ export default function ScheduleForm({
   name?: string | null;
   onDone: () => void;
   onCancel: () => void;
-}) {
+};
+
+export default function ScheduleForm(props: ScheduleFormProps) {
+  // A state initializer runs once. Wait for the household day on a cold cache.
+  const today = useSettledToday();
+  if (!today && !props.existing) return null;
+  return <ScheduleFields {...props} today={today ?? props.existing!.dtstart} />;
+}
+
+function ScheduleFields({
+  today,
+  accounts,
+  existing,
+  name,
+  defaultAccount,
+  onDone,
+  onCancel,
+}: ScheduleFormProps & { today: string }) {
   const id = useId();
+  const card = useRef<HTMLDivElement>(null);
   const [form, setForm] = useState<FormState>(() => {
     const accountPath = existing
       ? accounts.find((a) => a.id === existing.account_id)?.path
       : defaultAccount || undefined;
-    return initialForm(accounts, existing, accountPath);
+    return initialForm(today, accounts, existing, accountPath);
   });
+  const [tags, setTags] = useState<readonly TagBrief[]>(existing?.tags ?? []);
   const [error, setError] = useState<string | null>(null);
   // Split lines (#1079): kept beside the form's fields, sent with them.
   const [lines, setLines] = useState<LinesState>(() => ({
-    lines: (existing?.lines ?? []).map((l, index, all) => ({
+    lines: (existing?.lines ?? []).map((l, index, all) => scheduleLine({
       category: l.category ?? "",
       amount: moneyEditText(l.amount),
       memo: l.memo ?? "",
       fromLoanTerms: l.from_loan_terms,
+      tags: l.tags,
       takesDifference: l.takes_difference || (
         existing?.on_difference === "line" &&
         !!existing.difference_target &&
@@ -216,29 +211,28 @@ export default function ScheduleForm({
         index === all.findIndex((item) => item.category === existing.difference_target)
       ),
     })),
-    on_difference: existing?.on_difference ?? "line",
+    on_difference: existing?.lines?.length ? (existing.on_difference ?? "line") : "",
     difference_target: existing?.difference_target ?? "",
   }));
   const originalLines = useRef(lines);
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((f) => {
       const next = { ...f, [key]: value };
-      // A payment of what is owed so far plans nothing after it unless asked
-      // (#1675); any other needs an estimate again.
-      if (key === "payment_amount" && value !== f.payment_amount) {
-        if (value === "cycle_to_date") next.later_estimate = "none";
-        else if (f.later_estimate === "none") next.later_estimate = "statement_average";
-      }
-      // Switching the amount's kind proposes the new kind's option (decision
-      // 197): fixed matches only its amount on its own, estimated any amount.
-      if ((key === "amount_type" || key === "payment_amount") && amountKind(next) !== amountKind(f))
-        return { ...next, amount_match: defaultAmountMatch(next) };
       // Made one-time, an existing schedule happens on its next due date (or
       // today), never on its original start date (decision 211).
       if (key === "cadence" && value === "once" && f.cadence !== "once" && existing && !existing.once)
-        return { ...next, dtstart: existing.next_due ?? today() };
+        return { ...next, dtstart: existing.next_due ?? today };
       return next;
     });
+  const isCard = (target: string) =>
+    accounts.some((a) => `[${a.path}]` === target && a.type === "credit_card");
+  const chooseTarget = (target: string) =>
+    setForm((f) => ({
+      ...f,
+      target,
+      // A payment to a card has its own amounts, so the option starts over.
+      ...(isCard(target) !== isCard(f.target) ? { amount_match: null } : {}),
+    }));
   const rrule = buildRrule(form);
   const once = form.cadence === "once";
   const endsOn = !once && form.ends === "on" ? form.ends_on : null;
@@ -247,9 +241,26 @@ export default function ScheduleForm({
   // only when they changed it (#1116).
   const [opened] = useState(() => ({ rrule, endsOn }));
   const isTransfer = form.target.startsWith("[");
-  const card = isTransfer
-    ? accounts.find((a) => a.path === form.target.slice(1, -1) && a.type === "credit_card")
-    : undefined;
+  const counterparty = isTransfer ? form.target.slice(1, -1) : null;
+  const amountForm = useAmountForm(counterparty, existing?.id);
+  // The person's own values; until they change one, the server's.
+  const [typedAmounts, setTypedAmounts] = useState<AmountValues | null>(null);
+  const amounts = !amountForm.data
+    ? null
+    : typedAmounts?.kind === amountForm.data.kind
+      ? typedAmounts
+      : startValues(amountForm.data, typedAmounts ?? undefined);
+  const amountChoice = amountForm.data && amounts ? chosen(amountForm.data, amounts) : null;
+  const amountMatch = form.amount_match ?? amountChoice?.amount.amount_match ?? "exact";
+  const changeAmounts = (change: Partial<AmountValues>) => {
+    if (!amountForm.data || !amounts) return;
+    const next = { ...amounts, ...change };
+    setTypedAmounts(next);
+    // Another kind of amount starts at its own option (decision 197).
+    if (chosen(amountForm.data, next).amount.amount_match !== amountChoice?.amount.amount_match)
+      setForm((f) => ({ ...f, amount_match: null, within_amount: "", within_percent: "" }));
+  };
+  const criteria: Criteria = { ...form, amount_match: amountMatch };
   const needsPayee = !isTransfer && form.payee.trim() === "" && form.memo.trim() === "";
   // A transfer's payee is not on the form; one an agent set stays (below).
   const payeeWords = isTransfer ? (existing?.payee ?? "") : form.payee.trim() || form.memo.trim();
@@ -265,44 +276,44 @@ export default function ScheduleForm({
           ? "Enter the date to save."
           : form.ends === "on" && !once && form.ends_on === ""
             ? "Enter the last date to save."
-            : criteriaProblem(form, namesAccount);
+            : !amountForm.data || !amounts
+              ? "Loading the amount…"
+              : (amountProblem(amountForm.data, amounts, !isTransfer && lines.lines.length > 0) ??
+                criteriaProblem(criteria, namesAccount));
 
   // What the edit writes for the rule: a custom rule is the whole rule as
   // typed; a picked cadence keeps the end and the extra dates the picker
   // does not edit.
   const editedRule = existing && form.cadence !== "custom" ? carryRuleExtras(rrule, existing.rrule) : rrule;
-  // Statement-cycle sizing (#674), only on a payment to a card.
-  const cardPayment =
-    card && form.payment_amount
-      ? {
-          payment_amount: form.payment_amount,
-          later_estimate: form.later_estimate,
-          ...(form.later_estimate === "none" ? {} : { later_window: form.later_window }),
-        }
-      : null;
+  const amountFields = amountForm.data && amounts ? amountBody(amountForm.data, amounts) : null;
   const previewRule = existing && rrule === opened.rrule ? existing.rrule : editedRule;
-  const preview: PreviewRequest | null =
-    !rrule || !form.account || (once && !form.dtstart)
+  /** What both reads of the unsaved form need. */
+  const unsaved: NextPaymentsRequest | null =
+    !rrule || !form.account || !amountFields || (once && !form.dtstart)
       ? null
       : {
           account: form.account,
           ...(existing ? { schedule_id: existing.id } : {}),
           ...(once ? { once } : { once, rrule: withUntil(previewRule, endsOn) }),
           dtstart: form.dtstart || null,
-          payee: isTransfer ? (existing?.payee ?? null) : form.payee.trim() || null,
-          memo: form.memo.trim() || null,
-          counterparty_account: isTransfer ? form.target.slice(1, -1) : null,
-          amount_type: form.amount_type,
-          amount: typedAmount(form.amount),
-          estimate_basis: form.amount_type === "estimated" ? form.estimate_basis : null,
-          ...cardPayment,
-          amount_match: form.amount_match,
-          within_amount: form.amount_match === "within" ? typedTolerance(form.within_amount) : null,
-          within_percent: form.amount_match === "within" ? typedTolerance(form.within_percent) : null,
-          match_days: form.match_days,
-          payee_match: form.payee_match,
-          payee_match_texts: criteriaTexts(form),
+          counterparty_account: counterparty,
+          timing_varies: form.timingVaries,
+          ...amountFields,
         };
+  const next = useNextPayments(unsaved);
+  const preview = unsaved && ({
+    ...unsaved,
+    payee: isTransfer ? (existing?.payee ?? null) : form.payee.trim() || null,
+    memo: form.memo.trim() || null,
+    amount_match: amountMatch,
+    within_amount: amountMatch === "within" ? typedTolerance(form.within_amount) : null,
+    within_percent: amountMatch === "within" ? typedTolerance(form.within_percent) : null,
+    match_days: form.match_days,
+    payee_match: form.payee_match,
+    payee_match_texts: criteriaTexts(criteria),
+    // The generated type wants every field with a default, the older amount
+    // names included; the server refuses those beside the new ones.
+  } as PreviewRequest);
 
   const save = useMutation({
     mutationFn: async () => {
@@ -323,49 +334,49 @@ export default function ScheduleForm({
       const shared = {
         ...cadence,
         dtstart: form.dtstart || null,
-        date_type: form.date_type,
+        ...(form.timingVaries !== (existing?.timing_varies ?? false) && {
+          timing_varies: form.timingVaries,
+        }),
         autopost_policy: form.autoEnter ? "auto_post" as const : "wait_for_match" as const,
-        amount_type: form.amount_type,
-        amount: form.amount === "" ? null : form.amount,
+        ...amountFields,
         category: isTransfer || form.target === "" ? null : form.target,
-        counterparty_account: isTransfer ? form.target.slice(1, -1) : null,
-        estimate_basis: form.amount_type === "estimated" ? form.estimate_basis : null,
-        amount_match: form.amount_match,
+        counterparty_account: counterparty,
+        amount_match: amountMatch,
         within_amount:
-          form.amount_match === "within" && form.within_amount.trim() !== ""
+          amountMatch === "within" && form.within_amount.trim() !== ""
             ? form.within_amount.trim()
             : null,
         within_percent:
-          form.amount_match === "within" && form.within_percent.trim() !== ""
+          amountMatch === "within" && form.within_percent.trim() !== ""
             ? form.within_percent.trim()
             : null,
         match_days: form.match_days,
         payee_match: form.payee_match,
-        payee_match_texts: criteriaTexts(form),
+        payee_match_texts: criteriaTexts(criteria),
         // An unrelated edit can keep the lines already saved on the schedule.
         ...(isTransfer || (existing && lines === originalLines.current) ? {} : linesBody(lines)),
-        // All three null turns an existing schedule's sizing off.
-        ...(cardPayment ??
-          (card && existing?.payment_amount
-            ? { payment_amount: null, later_estimate: null, later_window: null }
-            : {})),
       };
       if (existing) {
         // "" clears a payee or memo on the server; a transfer's payee is not ours to touch.
         const { error: err } = await api.PATCH("/schedules/{schedule_id}", {
           params: { path: { schedule_id: existing.id } },
-          body: { ...shared, payee, memo },
+          body: {
+            ...shared, payee, memo,
+            ...(sameTags(tags, existing.tags ?? []) ? {} : { tags: tagIds(tags) }),
+          },
         });
         if (err) throw new Error(errorDetail(err));
       } else {
-        const body: ScheduleCreate = {
+        const body = {
           ...shared,
+          timing_varies: form.timingVaries,
           once,
           account: form.account,
           payee: payee || null,
           memo: memo || null,
+          tags: tagIds(tags),
           propose: false,
-        };
+        } as ScheduleCreate; // without the older amount names, as in the preview
         const { error: err } = await api.POST("/schedules", { body });
         if (err) throw new Error(errorDetail(err));
       }
@@ -374,19 +385,19 @@ export default function ScheduleForm({
     onError: (e) => setError(e.message),
   });
 
+  const currency = accounts.find((a) => a.path === form.account)?.currency;
   const realAccounts = accounts.filter((a) => !a.is_virtual && !a.closed_at);
   const field = (name: string) => `${id}-${name}`;
 
-  const amountLabel = form.amount_type === "fixed" ? "Amount (negative = money out)" : "Fallback amount";
   const monthDay = ["monthly", "quarterly", "yearly", "semimonthly"].includes(form.cadence);
 
   return (
-    <Card className="mt-4">
+    <Card ref={card} className="mt-4">
       <CardTitle>{existing ? `Edit ${name ?? "scheduled transaction"}` : "New scheduled transaction"}</CardTitle>
       <Group
         heading="What it is"
         about={
-          card
+          amountForm.data?.kind === "card_payment"
             ? "A payment from one of your accounts to a credit card."
             : "The account, what it is called and how much."
         }
@@ -415,8 +426,8 @@ export default function ScheduleForm({
               className="h-9 text-sm"
               value={form.target}
               currentAccountPath={form.account}
-              direction={moneySign(form.amount) > 0 ? "credit" : "debit"}
-              onChange={(v) => set("target", v)}
+              direction={amounts?.kind !== "card_payment" && moneySign(amounts?.amount ?? "") > 0 ? "credit" : "debit"}
+              onChange={chooseTarget}
             />
           </div>
           {!isTransfer && (
@@ -443,108 +454,34 @@ export default function ScheduleForm({
               placeholder="optional note, e.g. family plan"
             />
           </div>
-        </Fields>
-        {card && (
-          <Fields>
-            <div>
-              <Label htmlFor={field("payment_amount")}>Card payment</Label>
-              <select
-                id={field("payment_amount")}
-                className={`${selectClass} w-full`}
-                value={form.payment_amount}
-                onChange={(e) => set("payment_amount", e.target.value as FormState["payment_amount"])}
-              >
-                <option value="">By the amount settings</option>
-                <option value="statement_balance">Statement balance</option>
-                <option value="cycle_to_date">Spending so far</option>
-                <option value="minimum_due">Minimum due</option>
-                <option value="fixed">Fixed amount</option>
-                <option value="current_balance">Current balance</option>
-              </select>
-              <Help>
-                {card.statement_close_day != null
-                  ? `Sized from the statement that closes on day ${card.statement_close_day}.`
-                  : "Set the card's statement closing day for this to take effect."}
-              </Help>
-            </div>
-            {form.payment_amount !== "" && (
-              <div>
-                <Label htmlFor={field("later_estimate")}>Later payments</Label>
-                <select
-                  id={field("later_estimate")}
-                  className={`${selectClass} w-full`}
-                  value={form.later_estimate}
-                  onChange={(e) => set("later_estimate", e.target.value as FormState["later_estimate"])}
-                >
-                  <option value="statement_average">Average of past statements</option>
-                  <option value="same_cycle_last_year">Same statement last year</option>
-                  <option value="fixed">Fixed amount</option>
-                  <option value="none">No estimate</option>
-                </select>
-              </div>
-            )}
-            {form.payment_amount !== "" && averagesStatements(form) && (
-              <div>
-                <Label htmlFor={field("later_window")}>Statements to average</Label>
-                <Input
-                  id={field("later_window")}
-                  type="number"
-                  min={1}
-                  max={24}
-                  value={form.later_window}
-                  onChange={(e) => set("later_window", Number(e.target.value))}
-                />
-              </div>
-            )}
-          </Fields>
-        )}
-        <Fields wide={form.amount_type === "fixed"}>
-          <div>
-            <Label htmlFor={field("amount_type")}>Amount</Label>
-            <select
-              id={field("amount_type")}
-              className={`${selectClass} w-full`}
-              value={form.amount_type}
-              onChange={(e) => set("amount_type", e.target.value as FormState["amount_type"])}
-            >
-              <option value="fixed">Fixed</option>
-              <option value="estimated">Estimated from history</option>
-            </select>
-          </div>
-          {form.amount_type === "estimated" && (
-            <div>
-              <Label htmlFor={field("estimate_basis")}>Estimate basis</Label>
-              <select
-                id={field("estimate_basis")}
-                className={`${selectClass} w-full`}
-                value={form.estimate_basis}
-                onChange={(e) => set("estimate_basis", e.target.value as FormState["estimate_basis"])}
-              >
-                <option value="last">Last matched amount</option>
-                <option value="rolling_avg_3">Average of last 3</option>
-                <option value="rolling_avg_12">Average of last 12</option>
-                {isTransfer && <option value="counterparty_balance">Pay the other account's balance</option>}
-              </select>
-            </div>
-          )}
-          <div>
-            <Label htmlFor={field("amount")}>{amountLabel}</Label>
-            <Input
-              id={field("amount")}
-              value={form.amount}
-              onChange={(e) => set("amount", e.target.value)}
-              placeholder="-1500.00"
+          <div className="sm:col-span-2">
+            <TagsField
+              label="Tags"
+              className="gap-0 [&>label]:text-sm [&>label]:font-medium [&>label]:text-foreground"
+              value={tags}
+              onChange={setTags}
             />
+            <Help>Put on each transaction this schedule enters or is matched to.</Help>
           </div>
         </Fields>
+        {amountForm.error && <ErrorText>{`Could not load the amount: ${amountForm.error.message}`}</ErrorText>}
+        {amountForm.data && amounts && (
+          <AmountFields form={amountForm.data} values={amounts} onChange={changeAmounts} />
+        )}
+        {amounts && <NextPayments query={next.query} current={next.current} currency={currency} />}
         {!isTransfer && (
           <ScheduleLines
             state={lines}
             onChange={setLines}
             account={form.account}
             payee={form.payee}
-            amount={form.amount}
-            amountType={form.amount_type}
+            amount={
+              // An estimate worked out from past payments has no field to read.
+              amountChoice?.fields.some((f) => f === "amount" || f === "first_amount")
+                ? (amounts?.amount ?? "")
+                : (next.query.data?.[0]?.amount ?? "")
+            }
+            amountType={amounts?.amount_from === "fixed" ? "fixed" : "estimated"}
           />
         )}
       </Group>
@@ -685,28 +622,32 @@ export default function ScheduleForm({
               />
             </div>
           )}
-          <div>
-            <Label htmlFor={field("date_type")}>Date certainty</Label>
-            <select
-              id={field("date_type")}
-              className={`${selectClass} w-full`}
-              value={form.date_type}
-              onChange={(e) => set("date_type", e.target.value as FormState["date_type"])}
-            >
-              <option value="fixed">Known recurring date</option>
-              <option value="estimated">Estimated arrival date</option>
-            </select>
-          </div>
         </Fields>
         <label className="flex items-center gap-2 text-sm">
           <input
             type="checkbox"
             className="size-4"
-            checked={form.autoEnter}
+            checked={form.timingVaries}
+            onChange={(e) => set("timingVaries", e.target.checked)}
+            aria-describedby={form.timingVaries ? field("timing-help") : undefined}
+          />
+          Timing varies
+        </label>
+        <label className="flex items-center gap-2 text-sm">
+          <input
+            type="checkbox"
+            className="size-4"
+            checked={!form.timingVaries && form.autoEnter}
+            disabled={form.timingVaries}
             onChange={(e) => set("autoEnter", e.target.checked)}
           />
           Enter automatically on the due date
         </label>
+        {form.timingVaries && (
+          <p id={field("timing-help")} className="text-xs text-muted-foreground">
+            Purser waits for the bank transaction.{!once && " Future dates follow the last payment."}
+          </p>
+        )}
       </Group>
 
       <Group
@@ -714,19 +655,23 @@ export default function ScheduleForm({
         about="A bank transaction is matched to this on its own only when all three agree."
       >
         <MatchCriteria
-          value={form}
+          value={criteria}
           onChange={(change) => setForm((f) => ({ ...f, ...change }))}
           request={preview}
+          timingVaries={form.timingVaries}
           payee={payeeWords}
           transfer={namesAccount}
-          estimated={amountKind(form) === "estimated"}
-          currency={accounts.find((a) => a.path === form.account)?.currency}
+          estimated={amounts?.amount_from !== "fixed"}
+          currency={currency}
         />
       </Group>
 
       <div className="border-t border-border pt-4">
         <div className="flex flex-wrap items-center gap-2">
-          <Button disabled={save.isPending || missing !== null} onClick={() => save.mutate()}>
+          <Button
+            disabled={save.isPending || missing !== null}
+            onClick={() => tagsFinished(card.current) && save.mutate()}
+          >
             {existing ? "Save" : "Create"}
           </Button>
           <Button variant="ghost" onClick={onCancel}>

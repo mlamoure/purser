@@ -19,6 +19,7 @@ import { selectClass } from "./cadence";
 
 export type PreviewRequest = components["schemas"]["MatchPreviewRequest"];
 type Preview = components["schemas"]["MatchPreview"];
+type TimingWindow = components["schemas"]["TimingWindowOut"];
 type PreviewRow = components["schemas"]["MatchPreviewRow"];
 export type BankText = components["schemas"]["BankTextIn"];
 
@@ -40,6 +41,15 @@ const MAX_TEXT_LENGTH = 200;
 const INSIDE_WORD_MIN = 4;
 // The preview asks once typing pauses this long.
 const PREVIEW_DEBOUNCE_MS = 300;
+
+export function timingWindowText(window: TimingWindow): string {
+  const early = window.early_days;
+  const late = window.late_days;
+  return [
+    early > 0 ? `${early} ${early === 1 ? "day" : "days"} early` : null,
+    late > 0 ? `${late} ${late === 1 ? "day" : "days"} late` : null,
+  ].filter(Boolean).join(" · ") || "On the due date";
+}
 
 const AMOUNT_LABELS: Record<Criteria["amount_match"], string> = {
   exact: "Exactly the amount above",
@@ -91,8 +101,9 @@ export function verdictText(row: Pick<PreviewRow, "bank_text_agrees" | "amount_a
  * what is typed. `request` is null while there is no date rule to compare
  * with; the last answer stays while the next one loads. */
 function useMatchPreview(request: PreviewRequest | null) {
-  const body = useDebouncedValue(request ? JSON.stringify(request) : "", PREVIEW_DEBOUNCE_MS);
-  return useQuery({
+  const draft = request ? JSON.stringify(request) : "";
+  const body = useDebouncedValue(draft, PREVIEW_DEBOUNCE_MS);
+  const query = useQuery({
     queryKey: ["schedules", "match-preview", body],
     queryFn: async () => {
       const { data, error } = await api.POST("/schedules/match-preview", {
@@ -104,6 +115,7 @@ function useMatchPreview(request: PreviewRequest | null) {
     enabled: body !== "",
     placeholderData: keepPreviousData,
   });
+  return { query, current: body === draft && !query.isPlaceholderData };
 }
 
 /** One criterion: its name at the left, its controls beside it. */
@@ -162,6 +174,7 @@ export default function MatchCriteria({
   value,
   onChange,
   request,
+  timingVaries,
   payee,
   transfer,
   estimated,
@@ -170,6 +183,7 @@ export default function MatchCriteria({
   value: Criteria;
   onChange: (change: Partial<Criteria>) => void;
   request: PreviewRequest | null;
+  timingVaries?: boolean;
   /** The words "Looks like the payee" looks for: the payee, else the memo. */
   payee: string;
   /** A transfer with no payee: its bank text names the other account. */
@@ -178,7 +192,8 @@ export default function MatchCriteria({
   currency?: string;
 }) {
   const id = useId();
-  const preview = useMatchPreview(request);
+  const { query: preview, current } = useMatchPreview(request);
+  const window = current ? preview.data?.timing_window : undefined;
   const words = preview.data?.transfer_text;
   const setText = (i: number, change: Partial<BankText>) =>
     onChange({ texts: value.texts.map((t, j) => (j === i ? { ...t, ...change } : t)) });
@@ -321,20 +336,26 @@ export default function MatchCriteria({
       </Criterion>
 
       <Criterion name="Date" htmlFor={`${id}-days`}>
-        <div className="flex flex-wrap items-center gap-2 text-sm">
-          Within
-          <Input
-            id={`${id}-days`}
-            className="w-16"
-            type="number"
-            min={0}
-            max={5}
-            aria-describedby={`${id}-days-unit`}
-            value={value.match_days}
-            onChange={(e) => onChange({ match_days: Number(e.target.value) })}
-          />
-          <span id={`${id}-days-unit`}>days of the due date</span>
-        </div>
+        {timingVaries ? (
+          <output id={`${id}-days`} className="text-sm tabular-nums">
+            {window ? timingWindowText(window) : "—"}
+          </output>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            Within
+            <Input
+              id={`${id}-days`}
+              className="w-16"
+              type="number"
+              min={0}
+              max={5}
+              aria-describedby={`${id}-days-unit`}
+              value={value.match_days}
+              onChange={(e) => onChange({ match_days: Number(e.target.value) })}
+            />
+            <span id={`${id}-days-unit`}>days of the due date</span>
+          </div>
+        )}
       </Criterion>
 
       <PreviewTable query={preview} currency={currency} />
@@ -342,7 +363,7 @@ export default function MatchCriteria({
   );
 }
 
-function PreviewTable({ query, currency }: { query: ReturnType<typeof useMatchPreview>; currency?: string }) {
+function PreviewTable({ query, currency }: { query: ReturnType<typeof useMatchPreview>["query"]; currency?: string }) {
   const id = useId();
   const { data, error, isLoading } = query;
   return (

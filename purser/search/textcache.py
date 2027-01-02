@@ -31,9 +31,9 @@ worker`` process writes are seen too):
   postings' ``xmin`` and ``ctid``, which change on every update, even twice
   in one transaction) and re-read when it moves; a row seen posted or void
   is frozen for good.
-- **Payees** are only ever inserted, never renamed or deleted; new ones are
-  picked up by id when the table's (count, newest ``xmin``) moves. Their names
-  are kept as spelled too, to complete one as it is typed (``purser.payees``).
+- **Payees** keep their display labels apart from the transaction slots. When
+  the payee table changes, re-read the labels, including corrections inherited
+  from an alias target. The existing slots keep their payee indexes.
 - **Row memos** (``transaction_memos``, decision 413) change on posted rows
   too, so they are held apart from the rows: a folded memo per public
   identity (``stable_id``), with the slots of the rows that carry it. The
@@ -60,7 +60,7 @@ import time
 import uuid
 from array import array
 from bisect import bisect_right
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -80,6 +80,7 @@ from purser.core.search_query import (
     within_one_edit,
     word_start,
 )
+from purser.ledger.payees import displayed_names
 from purser.logging import get_logger
 
 log = get_logger(__name__)
@@ -240,7 +241,8 @@ SELECT statement_timestamp() AS now,
          WHERE datname = current_database() AND backend_type = 'client backend'
            AND state IS NULL) AS hidden,
        (SELECT count(*) FROM payees) AS payee_count,
-       (SELECT max(xmin::text::bigint) FROM payees) AS payee_xmin,
+       (SELECT sum(hashtextextended(xmin::text || ':' || ctid::text, 0))
+          FROM payees) AS payee_sum,
        (SELECT count(*) FROM transaction_memos) AS note_count,
        (SELECT sum(hashtextextended(xmin::text || ':' || ctid::text, 0))
           FROM transaction_memos) AS note_sum
@@ -277,7 +279,7 @@ class SearchText:
         self._payee_names: list[str] = []
         self._payee_spelled: list[str] = []  # the name as stored, for payee_starts
         self._payee_slots: list[array[int]] = []
-        self._payee_state: tuple[int, int | None] = (0, None)
+        self._payee_state: tuple[int, Any] = (0, None)
         self._payee_refs: dict[str, uuid.UUID] = {}  # py_ reference -> id
         # Every word (no digits) of the cached text, for typo tolerance.
         self._vocabulary: dict[int, set[str]] = {}
@@ -300,27 +302,29 @@ class SearchText:
         return watermark, row
 
     def _load_payees(self, db: Session | Connection, ids: Iterable[uuid.UUID] | None) -> None:
-        """Add payees by id (``None``: every payee not yet known)."""
-        if ids is None:
-            rows = db.execute(text("SELECT id, name_enc FROM payees")).all()
-        else:
-            wanted = [i for i in set(ids) if i not in self._payee_index]
+        """Refresh all names, or add just the missing payees referenced by new rows."""
+        stmt = displayed_names()
+        if ids is not None:
+            wanted = set(ids) - self._payee_index.keys()
             if not wanted:
                 return
-            rows = db.execute(
-                text("SELECT id, name_enc FROM payees WHERE id = ANY(:ids)"), {"ids": wanted}
-            ).all()
-        for payee_id, name_enc in rows:
-            if payee_id in self._payee_index:
-                continue
-            self._payee_index[payee_id] = len(self._payee_names)
-            self._payee_refs[crypto.payee_ref(payee_id)] = payee_id
-            spelled = crypto.decrypt(name_enc) if name_enc else ""
+            from purser.models import Payee
+
+            stmt = stmt.where(Payee.id.in_(wanted))
+        for payee_id, spelled in db.execute(stmt):
             name = form(spelled)
-            self._payee_names.append(name)
-            self._payee_spelled.append(spelled)
-            self._learn(name)
-            self._payee_slots.append(array("I"))
+            index = self._payee_index.get(payee_id)
+            if index is None:
+                self._payee_index[payee_id] = len(self._payee_names)
+                self._payee_refs[crypto.payee_ref(payee_id)] = payee_id
+                self._payee_names.append(name)
+                self._payee_spelled.append(spelled)
+                self._payee_slots.append(array("I"))
+                self._learn(name)
+            elif self._payee_spelled[index] != spelled:
+                self._payee_names[index] = name
+                self._payee_spelled[index] = spelled
+                self._learn(name)
 
     def _memos(
         self, db: Session | Connection, ids: Sequence[uuid.UUID] | None
@@ -449,7 +453,7 @@ class SearchText:
         started = time.perf_counter()
         watermark, guard = self._guard(conn)
         self._load_payees(conn, None)
-        self._payee_state = (guard.payee_count, guard.payee_xmin)
+        self._payee_state = (guard.payee_count, guard.payee_sum)
         self._load_notes(conn)
         self._notes_state = (guard.note_count, guard.note_sum)
         memos = self._memos(conn, None)
@@ -476,11 +480,9 @@ class SearchText:
         old = self.watermark
         assert old is not None, "refresh before build"
         watermark, guard = self._guard(session)
-        if (guard.payee_count, guard.payee_xmin) != self._payee_state:
-            # Payees are only ever inserted (resolve_payee), never renamed:
-            # the new ones are the ids not known yet.
-            self._load_payees(session, session.execute(text("SELECT id FROM payees")).scalars())
-            self._payee_state = (guard.payee_count, guard.payee_xmin)
+        if (guard.payee_count, guard.payee_sum) != self._payee_state:
+            self._load_payees(session, None)
+            self._payee_state = (guard.payee_count, guard.payee_sum)
         if (guard.note_count, guard.note_sum) != self._notes_state:
             self._load_notes(session)
             self._notes_state = (guard.note_count, guard.note_sum)
@@ -731,7 +733,9 @@ def ready() -> SearchText | None:
 
 
 @contextmanager
-def consistent_search(session: Session, q: str | None) -> Iterator[SearchText | None]:
+def consistent_search(
+    session: Session, q: str | None, *, start: Callable[[Session], None] | None = None
+) -> Iterator[SearchText | None]:
     """Take the database snapshot after the cache lock, before any query.
 
     Another request cannot freeze a newer version of a pending row while
@@ -742,7 +746,7 @@ def consistent_search(session: Session, q: str | None) -> Iterator[SearchText | 
 
     store = ready() if q else None
     with store._lock if store is not None else nullcontext():
-        consistent_read(session)
+        (start or consistent_read)(session)
         yield store
 
 

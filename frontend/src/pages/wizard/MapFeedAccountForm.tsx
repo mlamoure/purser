@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import type { components } from "../../api/schema";
+import { BankFeedHistory, historyChoice, historyWarning, type HistoryChoice } from "../../components/register/BankFeedHistory";
 import { Button, ErrorText, Input, Label } from "../../components/ui";
 import { api, errorDetail } from "../../lib/api";
 import { formatDate } from "../../lib/dates";
@@ -22,6 +23,7 @@ export type MapTarget = (
   /** Import only rows dated on or after this day (the account's feed start,
    * decision 207). */
   feed_start?: string;
+  use_available_history?: boolean;
 };
 
 /** The real (non-category) account types the ledger accepts, in the order a
@@ -169,12 +171,12 @@ export function MapFeedAccountForm({
   // from the day after its last posted row, since a new connection may name
   // the bank account differently and bring that history in again (decision
   // 207). An account whose own start date is already later keeps it.
-  const [feedStart, setFeedStart] = useState<{ accountId: string; value: string } | null>(null);
-  const proposedStart = chosen?.proposed_feed_start ?? null;
-  const startValue =
-    feedStart && feedStart.accountId === accountId ? feedStart.value : (proposedStart ?? "");
-  const startField = mode === "existing" && proposedStart !== null;
-  const fromDay = startField && startValue ? { feed_start: startValue } : {};
+  const [feedStart, setFeedStart] = useState<{ target: string; value: HistoryChoice } | null>(null);
+  const proposedStart = chosen?.proposed_feed_start ?? chosen?.feed_start ?? null;
+  const historyTarget = mode === "existing" ? accountId : "new";
+  const history = feedStart?.target === historyTarget ? feedStart.value : historyChoice(proposedStart);
+  const fromDay = history.mode === "specific" ? { feed_start: history.date } :
+    chosen?.feed_start ? { use_available_history: true } : {};
   const canStartFromBank = targetType !== undefined && STARTING_BALANCE_TYPES.has(targetType);
   const starting = canStartFromBank && startFromBank ? { starting_balance: true } : {};
 
@@ -189,9 +191,11 @@ export function MapFeedAccountForm({
             currency: account.currency,
           },
           ...starting,
+          ...fromDay,
         };
 
-  const ready = mode === "existing" ? accountId !== "" : path.trim() !== "";
+  const ready = (mode === "existing" ? accountId !== "" : path.trim() !== "") &&
+    (history.mode === "available" || history.date !== "");
 
   return (
     <form
@@ -294,32 +298,15 @@ export function MapFeedAccountForm({
               </option>
             ))}
           </select>
-          {startField && (
-            <div className="space-y-1 pt-2">
-              <Label htmlFor={`${id}-feed-start`}>Import transactions from</Label>
-              <Input
-                id={`${id}-feed-start`}
-                type="date"
-                className="w-48"
-                value={startValue}
-                aria-describedby={`${id}-feed-start-help`}
-                onChange={(e) => setFeedStart({ accountId, value: e.target.value })}
-              />
-              <p id={`${id}-feed-start-help`} className="text-xs text-muted-foreground">
-                Proposed: {formatDate(proposedStart)}, the day after this account&apos;s last posted transaction.
-                A new connection can name the bank account differently, so an earlier day can bring the same
-                transactions in twice.
-              </p>
-            </div>
-          )}
-          {chosen?.feed_start && !startField && (
-            <p className="pt-2 text-xs text-muted-foreground">
-              Transactions import from {formatDate(chosen.feed_start)}, this account&apos;s own start date.
-            </p>
-          )}
         </div>
       )}
 
+      <BankFeedHistory value={history} disabled={busy}
+        onChange={(value) => setFeedStart({ target: historyTarget, value })} />
+      {proposedStart && (
+        <p className="text-xs text-muted-foreground">Suggested start date: {formatDate(proposedStart)}.</p>
+      )}
+      <p className="text-xs text-muted-foreground">{historyWarning}</p>
       {mode === "create" && (
         <p className="text-xs text-muted-foreground">
           After mapping, the type can change only among checking, savings and cash.
@@ -356,13 +343,16 @@ export function MapFeedAccountForm({
       </p>
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy || !ready}>
-          Map account
+          {busy ? "Verifying…" : error === "Unable to verify this account" ? "Retry" : "Map account"}
         </Button>
         <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
       </div>
       <ErrorText>{error}</ErrorText>
+      {error === "Unable to verify this account" && (
+        <Button type="button" size="sm" variant="outline" onClick={onCancel}>Choose another account</Button>
+      )}
     </form>
   );
 }

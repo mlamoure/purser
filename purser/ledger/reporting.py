@@ -2,10 +2,13 @@
 summaries and spending baselines."""
 
 import calendar
+import re
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date as date_type
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 from sqlalchemy import func, select, text
@@ -30,6 +33,28 @@ _CATEGORY_ONLY = "a.type IN ({})".format(", ".join(f"'{t}'" for t in sorted(CATE
 # the ones a person reads it beside show it on its own line
 # (``balance_adjustments``), never silently dropped.
 _NOT_BALANCE = f"NOT (a.path <@ CAST('{BALANCE_ADJUSTMENTS_PATH}' AS ltree))"
+
+
+# How a tag adds up (decision 515): one on the transaction covers every line,
+# one on a split's line covers that line. Each of these is ``(posting_id,
+# tag_id)``, once per pair, also when a line and its transaction have the same
+# tag.
+_TAGGED = (
+    "(SELECT own.id AS posting_id, tt.tag_id FROM transaction_tags tt "
+    "JOIN transactions row ON row.stable_id = tt.stable_id "
+    "JOIN postings own ON own.transaction_id = row.id {where} "
+    "UNION SELECT pt.posting_id, pt.tag_id FROM posting_tags pt {line_where})"
+)
+_TAGGED_ANY = _TAGGED.format(where="", line_where="")
+_TAGGED_ONE = _TAGGED.format(where="WHERE tt.tag_id = :tag", line_where="WHERE pt.tag_id = :tag")
+# A corrected row and its reversal cancel in every total, but only the row's
+# current revision has its lines' tags, so a report by tag reads that one
+# alone. The sum is the same, and a transaction counts once. A voided row's
+# current revision is its zero legs.
+_CURRENT = (
+    "NOT t.is_reversal AND t.superseded_by IS NULL AND p.amount <> 0 "
+    "AND NOT EXISTS (SELECT 1 FROM transactions later WHERE later.reverses_id = t.id)"
+)
 
 
 @dataclass(frozen=True)
@@ -85,7 +110,7 @@ class PostingAccountFilters:
         conditions.append(f"EXISTS (SELECT 1 FROM accounts owner WHERE {' AND '.join(matches)})")
 
 
-def _within_balance(subtree: str | None) -> bool:
+def within_balance(subtree: str | None) -> bool:
     """Whether a report limited to ``subtree`` asks for the balance-
     adjustments category itself (or a part of it)."""
     return subtree is not None and (
@@ -106,34 +131,26 @@ def balance_adjustments(
     end: date_type | None = None,
     subtree: str | None = None,
     account_filters: PostingAccountFilters = PostingAccountFilters(),
+    tag_id: uuid.UUID | None = None,
 ) -> dict[str, Any] | None:
     """The balance-adjustments category's own line beside a report over
     ``subtree`` (None: spending as a whole) in [start, end]: ``category``,
     ``total`` (raw posting sign, expense-positive like the report) and
     ``transaction_count``. None when the report's subtree could not hold it
     or names it itself (then it is the report)."""
-    if not _covers_balance(subtree) or _within_balance(subtree):
+    if not _covers_balance(subtree) or within_balance(subtree):
         return None
-    conditions = [
-        "a.is_virtual",
-        _CATEGORY_ONLY,
-        f"a.path <@ CAST('{BALANCE_ADJUSTMENTS_PATH}' AS ltree)",
-        "t.status IN ('pending', 'posted')",
-    ]
-    params: dict[str, Any] = {}
-    if start is not None:
-        conditions.append("t.date >= :start")
-        params["start"] = start
-    if end is not None:
-        conditions.append("t.date <= :end")
-        params["end"] = end
-    account_filters.add_conditions(conditions, params)
+    from_where, params = category_legs(
+        subtree=BALANCE_ADJUSTMENTS_PATH,
+        start=start,
+        end=end,
+        account_filters=account_filters,
+        tag_id=tag_id,
+    )
     row = session.execute(
         text(
             "SELECT COALESCE(SUM(p.amount), 0) AS total, COUNT(DISTINCT t.id) AS tx_count "
-            "FROM postings p JOIN accounts a ON a.id = p.account_id "
-            "JOIN transactions t ON t.id = p.transaction_id "
-            f"WHERE {' AND '.join(conditions)}"
+            f"{from_where}"
         ),
         params,
     ).one()
@@ -166,6 +183,8 @@ def category_legs(
     end: date_type | None = None,
     expense_only: bool = False,
     account_filters: PostingAccountFilters = PostingAccountFilters(),
+    tag_id: uuid.UUID | None = None,
+    by_tag: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     """The ONE definition of "category activity" every spending report reads
     (``category_rollup``, ``spending_summary``, budget actuals, #706): the
@@ -179,13 +198,17 @@ def category_legs(
     category leg, so it never counts. Expense legs read positive for
     spending, income legs negative for money received. The balance-
     adjustments category is left out (decision 182) unless ``subtree`` is
-    that category or inside it."""
+    that category or inside it.
+
+    ``tag_id`` limits to the legs that tag covers (``_TAGGED``). ``by_tag``
+    lists each tagged leg once per tag, as ``g.tag_id``; an untagged leg is
+    not listed."""
     conditions = [
         "a.is_virtual",
         "a.type = 'category_expense'" if expense_only else _CATEGORY_ONLY,
         "t.status IN ('pending', 'posted')",
     ]
-    if not _within_balance(subtree):
+    if not within_balance(subtree):
         conditions.append(_NOT_BALANCE)
     params: dict[str, Any] = {}
     if subtree is not None:
@@ -198,10 +221,19 @@ def category_legs(
         conditions.append("t.date <= :end")
         params["end"] = end
     account_filters.add_conditions(conditions, params)
+    tagged = ""
+    if tag_id is not None:
+        tagged += f"JOIN {_TAGGED_ONE} one ON one.posting_id = p.id "
+        params["tag"] = tag_id
+    if by_tag:
+        tagged += f"JOIN {_TAGGED_ANY} g ON g.posting_id = p.id "
+    if tagged:
+        conditions.append(_CURRENT)
     from_where = (
         "FROM postings p "
         "JOIN accounts a ON a.id = p.account_id "
         "JOIN transactions t ON t.id = p.transaction_id "
+        f"{tagged}"
         f"WHERE {' AND '.join(conditions)}"
     )
     return from_where, params
@@ -279,6 +311,7 @@ def _payee_labels(session: Session, payee_ids: list[uuid.UUID | None]) -> dict[u
 
 # The most groups one spending summary lists (the routes' cap).
 SPENDING_GROUPS_MAX = 200
+SPENDING_GROUPS = ("category", "payee", "month", "tag")
 
 
 def spending_summary(
@@ -288,11 +321,12 @@ def spending_summary(
     start: date_type | None = None,
     end: date_type | None = None,
     category_subtree: str | None = None,
-    limit: int = 20,
+    limit: int | None = 20,
     rollup: bool = False,
     account_filters: PostingAccountFilters = PostingAccountFilters(),
     previous: tuple[date_type | None, date_type | None] | None = None,
     with_adjustments: bool = True,
+    tag_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Server-side group-by so agents never sum rows in-context (DESIGN §10).
 
@@ -300,7 +334,7 @@ def spending_summary(
     a caller that reads it from another summary (the spending chart read).
 
     Sums category-leg postings (expense categories positive by convention)
-    grouped by category path, payee, or month. Returns the top `limit` groups
+    grouped by category path, payee, month or tag. Returns the top `limit` groups
     plus `grand_total` (SUM over ALL matching postings, never truncated) and
     `truncated` — so callers never sum groups themselves.
 
@@ -323,41 +357,59 @@ def spending_summary(
     the result's ``previous`` is that period's own summary: its largest
     ``SPENDING_GROUPS_MAX`` groups. A group that list lacks was zero when the
     list is complete, and is unknown (None) when it was cut short. A month
-    has no earlier self, so grouping by month compares nothing.
+    has no earlier self, so grouping by month compares nothing. ``limit=None``
+    lists every group of both periods.
+
+    ``tag_id`` makes it that tag's report: only what the tag covers counts,
+    in every group and total. Grouped by tag, a leg with two tags counts
+    under each, so a group is a ``Tag`` (``tag``, its id the ``key``) and the
+    result says how the groups relate to ``grand_total``: ``no_tag`` is the
+    rest, and ``overlap`` the transactions under more than one tag and what
+    they add beyond the total. The groups (all of them) plus ``no_tag``, less
+    ``overlap``, are ``grand_total``. Each is None in every other grouping,
+    and ``no_tag`` in one tag's report, which has none.
     """
-    if group_by not in ("category", "payee", "month"):
-        raise LedgerError("group_by must be category | payee | month")
+    if group_by not in SPENDING_GROUPS:
+        raise LedgerError(f"group_by must be {' | '.join(SPENDING_GROUPS)}")
     if category_subtree is not None:
         check_path(category_subtree)
-    by_payee = group_by == "payee"
+    by_payee, by_tag = group_by == "payee", group_by == "tag"
     if by_payee:
         key_expr = "t.payee_id"
         # NULL payee_id is one '(none)' group — COUNT(DISTINCT payee_id) would
         # drop it, so coalesce to a sentinel string for the group count.
         group_count_expr = "COUNT(DISTINCT COALESCE(t.payee_id::text, '(none)'))"
+    elif by_tag:
+        key_expr, group_count_expr = "g.tag_id", "0"  # counted with the overlap, below
     else:
         if group_by == "category" and rollup:
             key_expr = _child_key_expr(session, category_subtree)
         else:
             key_expr = {"category": "a.path::text", "month": "to_char(t.date, 'YYYY-MM')"}[group_by]
         group_count_expr = f"COUNT(DISTINCT {key_expr})"
-    from_where, params = category_legs(
+    legs = partial(
+        category_legs,
         subtree=category_subtree,
         start=start,
         end=end,
         expense_only=category_subtree is None,
         account_filters=account_filters,
+        tag_id=tag_id,
     )
+    from_where, params = legs()
     # Grand total over ALL matching postings — same conditions, no limit — so
     # a truncated group list never yields a wrong "how much did I spend" sum.
     grand = session.execute(
         text(
             "SELECT COALESCE(SUM(p.amount), 0) AS grand_total, "
-            f"{group_count_expr} AS group_count {from_where}"
+            f"{group_count_expr} AS group_count, "
+            f"{'COUNT(DISTINCT t.id)' if tag_id is not None else 'NULL'} AS tx_count {from_where}"
         ),
         params,
     ).one()
-    order = "1" if group_by == "month" else "2 DESC"
+    if by_tag:
+        from_where, params = legs(by_tag=True)
+    order = {"month": "1", "tag": "2 DESC, 1"}.get(group_by, "2 DESC")
     rows = session.execute(
         text(
             f"SELECT {key_expr} AS key, SUM(p.amount) AS total, COUNT(DISTINCT t.id) AS tx_count "
@@ -375,11 +427,16 @@ def spending_summary(
             }
             for r in rows
         ]
+    elif by_tag:
+        groups = _tag_groups(session, rows)
     else:
         groups = [
             {"key": r.key, "total": Decimal(r.total), "transaction_count": r.tx_count} for r in rows
         ]
-    grand_total = Decimal(grand.grand_total)
+    grand_total, group_count = Decimal(grand.grand_total), grand.group_count
+    spread = _tag_spread(session, from_where, params) if by_tag else None
+    if spread is not None:
+        group_count = spread.tags
     before = None
     if previous is not None and group_by != "month":
         before = spending_summary(
@@ -388,24 +445,39 @@ def spending_summary(
             start=previous[0],
             end=previous[1],
             category_subtree=category_subtree,
-            limit=SPENDING_GROUPS_MAX,
+            limit=None if limit is None else SPENDING_GROUPS_MAX,
             rollup=rollup,
             account_filters=account_filters,
             with_adjustments=False,
+            tag_id=tag_id,
         )
     earlier = {g["key"]: g["total"] for g in before["groups"]} if before is not None else {}
     unlisted = Decimal(0) if before is not None and not before["truncated"] else None
-    for g in groups:
-        was = earlier.get(g["key"], unlisted)
+
+    def compared(g: dict[str, Any], was: Decimal | None) -> dict[str, Any]:
         g["share_pct"] = whole_percent(max(g["total"], Decimal(0)), grand_total)
         g["previous"] = was
         g["change"] = g["total"] - was if was is not None else None
+        return g
+
+    for g in groups:
+        compared(g, earlier.get(g["key"], unlisted))
+    no_tag = None
+    if spread is not None and tag_id is None:
+        no_tag = compared(
+            {"total": grand_total - spread.covered},
+            before["no_tag"]["total"] if before is not None else None,
+        )
     return {
         "groups": groups,
         "previous": before,
         "grand_total": grand_total,
-        "group_count": grand.group_count,
-        "truncated": grand.group_count > len(groups),
+        "group_count": group_count,
+        # One tag's only: every row's, however many groups it is in.
+        "transaction_count": grand.tx_count,
+        "truncated": group_count > len(groups),
+        "no_tag": no_tag,
+        "overlap": spread.overlap if spread is not None else None,
         # Not spending (decision 182): on its own line, outside grand_total.
         "balance_adjustments": (
             balance_adjustments(
@@ -414,11 +486,59 @@ def spending_summary(
                 end=end,
                 subtree=category_subtree,
                 account_filters=account_filters,
+                tag_id=tag_id,
             )
             if with_adjustments
             else None
         ),
     }
+
+
+def _tag_groups(session: Session, rows: Sequence[Any]) -> list[dict[str, Any]]:
+    from purser.tags import by_ids
+
+    found = {tag.id: tag for tag in by_ids(session, [r.key for r in rows])}
+    return [
+        {
+            "key": str(r.key),
+            "tag": found[r.key],
+            "total": Decimal(r.total),
+            "transaction_count": r.tx_count,
+        }
+        for r in rows
+    ]
+
+
+@dataclass(frozen=True)
+class _TagSpread:
+    tags: int  # how many have an amount here
+    covered: Decimal  # the legs with a tag, each once
+    overlap: dict[str, Any] | None  # None when no leg counts under two tags
+
+
+def _tag_spread(session: Session, from_where: str, params: dict[str, Any]) -> _TagSpread:
+    """What the groups by tag cover together. ``from_where`` is
+    ``category_legs``'s with ``by_tag``: a leg once per tag."""
+    row = session.execute(
+        text(
+            "WITH tagged AS MATERIALIZED (SELECT p.id AS leg, p.amount AS amount, t.id AS tx, "
+            f"g.tag_id AS tag_id {from_where}), "
+            "per_leg AS (SELECT amount, tx, COUNT(*) AS tags FROM tagged GROUP BY leg, amount, tx) "
+            "SELECT (SELECT COUNT(DISTINCT tag_id) FROM tagged) AS tags, "
+            "COALESCE(SUM(amount), 0) AS covered, "
+            "COUNT(DISTINCT tx) FILTER (WHERE tags > 1) AS several, "
+            "COALESCE(SUM(amount * (tags - 1)), 0) AS extra, MAX(tags) AS most FROM per_leg"
+        ),
+        params,
+    ).one()
+    overlap = None
+    if row.several:
+        overlap = {
+            "transaction_count": row.several,
+            "most_tags": row.most,
+            "total": Decimal(row.extra),
+        }
+    return _TagSpread(row.tags, Decimal(row.covered), overlap)
 
 
 def _child_key_expr(session: Session, category_subtree: str | None) -> str:
@@ -464,6 +584,48 @@ def _month_bounds(period: str) -> tuple[date_type, date_type]:
     return start, date_type(year, month, last_day)
 
 
+PERIODS = ("this-month", "last-month", "this-quarter", "this-year", "last-12-months")
+
+
+def report_period(period: str, today: date_type | None = None) -> tuple[date_type, date_type]:
+    """The first and last day ``period`` counts: a month ``YYYY-MM``, a year
+    ``YYYY`` or one of the Spending page's own (``PERIODS``), which run
+    through today."""
+    today = today or clock.ledger_today()
+    month = today.replace(day=1)
+    if period == "last-month":
+        last = _shift_month(month, 1)
+        return _month_bounds(f"{last:%Y-%m}")
+    starts = {
+        "this-month": month,
+        "this-quarter": _shift_month(month, (today.month - 1) % 3),
+        "this-year": date_type(today.year, 1, 1),
+        "last-12-months": _shift_month(month, 11),
+    }
+    if period in starts:
+        return starts[period], today
+    try:
+        if re.fullmatch(r"\d{4}", period):
+            return date_type(int(period), 1, 1), date_type(int(period), 12, 31)
+        if re.fullmatch(r"\d{4}-\d{2}", period):
+            return _month_bounds(period)
+    except ValueError:
+        pass
+    raise LedgerError(f"period is YYYY-MM, YYYY or {', '.join(PERIODS)}, got {period!r}")
+
+
+def year_before(start: date_type, end: date_type) -> tuple[date_type, date_type]:
+    """The same dates one year earlier; a month's last day stays its last."""
+    last = _shift_month(end.replace(day=1), 12)
+    length = calendar.monthrange(last.year, last.month)[1]
+    whole = end.day == calendar.monthrange(end.year, end.month)[1]
+    first = _shift_month(start.replace(day=1), 12)
+    return (
+        first.replace(day=min(start.day, calendar.monthrange(first.year, first.month)[1])),
+        last.replace(day=length if whole else min(end.day, length)),
+    )
+
+
 def _shift_month(anchor: date_type, months_back: int) -> date_type:
     total = anchor.year * 12 + (anchor.month - 1) - months_back
     return date_type(total // 12, total % 12 + 1, 1)
@@ -479,6 +641,7 @@ def spending_baseline(
     limit: int = _BASELINE_ROW_CAP,
     today: date_type | None = None,
     account_filters: PostingAccountFilters = PostingAccountFilters(),
+    tag_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Spending for one month against the user's own baseline (issue #76).
 
@@ -494,7 +657,10 @@ def spending_baseline(
     if baseline not in SPENDING_BASELINES:
         raise LedgerError(f"baseline must be one of {' | '.join(SPENDING_BASELINES)}")
     if group_by not in ("category", "payee"):
-        raise LedgerError("group_by must be category | payee in baseline mode")
+        raise LedgerError(
+            f"group_by must be category | payee with baseline={baseline}; "
+            "the other groups compare with baseline=last_year"
+        )
     try:
         period_start, period_end = _month_bounds(period)
     except (ValueError, IndexError) as exc:
@@ -521,6 +687,7 @@ def spending_baseline(
         subtree=category_subtree,
         expense_only=category_subtree is None,
         account_filters=account_filters,
+        tag_id=tag_id,
     )
 
     def window_conditions(*, is_baseline: bool) -> tuple[str, dict[str, Any]]:
@@ -571,7 +738,10 @@ def spending_baseline(
                 "delta": str(cents(amount - base_avg)),
             }
         )
-    rows_out.sort(key=lambda r: Decimal(r["amount"]), reverse=True)
+    # By the larger of the two, so what was spent before and is not now is listed.
+    rows_out.sort(
+        key=lambda r: max(abs(Decimal(r["amount"])), abs(Decimal(r["baseline"]))), reverse=True
+    )
     truncated = len(rows_out) > limit
     rows_out = rows_out[:limit]
 

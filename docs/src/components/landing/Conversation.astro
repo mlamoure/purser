@@ -1,40 +1,28 @@
 ---
-// The example conversation in the hero. The questions, figures and tool names
-// are the ones in docs/public/screenshots/conversation.png, which was captured
-// from an agent connected to demo data: the built-in set plus the accounts
-// tests/e2e/readme_screenshots.py adds (#1212). Change them together.
+// A skill example using the same tabs as the feature panels. Keep the
+// prompt and reply in index.mdx so the Markdown export includes both.
+interface Props {
+	id: string;
+	label: string;
+}
+const { id, label } = Astro.props;
 ---
 
-<figure class="lp-chat">
-	<div class="lp-chat-thread">
-		<p class="lp-ask">What's our net worth?</p>
-		<div class="lp-answer">
-			<p>
-				<strong>$211,417.47</strong> as of Dec 13: $495,623.75 in assets and $284,206.28 in
-				liabilities.
-			</p>
-			<p class="lp-receipt">Purser · net_worth</p>
-		</div>
-		<p class="lp-ask">Will checking stay above $500 for the next month?</p>
-		<div class="lp-answer">
-			<p>
-				<strong>Yes.</strong> Its lowest projected balance over the next 30 days is $6,542.43, and
-				it ends the period at $7,114.53. That counts 7 expected transactions.
-			</p>
-			<p class="lp-receipt">Purser · forecast_balance</p>
-		</div>
-		<p class="lp-ask">Does anything need a decision from me?</p>
-		<div class="lp-answer">
-			<p>1 problem to settle and 1 recommendation:</p>
-			<ul>
-				<li>A $4.17 reconciliation adjustment on Checking to accept or categorize.</li>
-				<li>Spotify has charged $11.99 monthly 4 times since Aug 24. Add it to your forecast?</li>
-			</ul>
-			<p class="lp-receipt">Purser · needs_attention · list_suggestions</p>
-		</div>
-	</div>
-	<figcaption>
-		An example on demo data. The figures are the ones Purser's tools returned; your agent words
-		the answers its own way.
-	</figcaption>
-</figure>
+<div class="lp-tour-panel lp-skill" id={`skill-${id}`} data-tour-panel={label}>
+	<slot />
+</div>
+
+<script>
+	// Wait until the conversation scrolls into view. Switching tabs replays the selected thread.
+	// The complete transcript stays visible without JS or motion support.
+	if ('IntersectionObserver' in window && matchMedia('(prefers-reduced-motion: no-preference)').matches) {
+		const observer = new IntersectionObserver((entries) => {
+			for (const { target, isIntersecting } of entries) {
+				if (!isIntersecting) continue;
+				target.setAttribute('data-play', '');
+				observer.unobserve(target);
+			}
+		});
+		document.querySelectorAll('.lp-skill .lp-chat-thread').forEach((thread) => observer.observe(thread));
+	}
+</script>

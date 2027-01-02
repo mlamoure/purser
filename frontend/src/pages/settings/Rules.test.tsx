@@ -2,7 +2,7 @@ import { screen, waitFor, within } from "@testing-library/react";
 import { Route, Routes } from "react-router-dom";
 import { describe, expect, it } from "vitest";
 import { apiMock, fail, mockApi, ok } from "../../test/api";
-import { accountOut } from "../../test/fixtures";
+import { accountOut, brief, tagOut } from "../../test/fixtures";
 import { renderWithProviders } from "../../test/render";
 import { rowAction, rowMenuItems } from "../../test/rowMenu";
 import Rules, { RulesTabs } from "./Rules";
@@ -67,7 +67,7 @@ describe("Settings, Rules: grouped, transfer rules as sentences (decision 241)",
         rule({}),
         rule({ id: "r-3", predicate: 'description contains "CLEANING SVC"', action: "-> expenses.fitness" }),
         rule({ id: "r-4", state: "archived", predicate: 'payee contains "old gym"' }),
-        rule({ id: "r-5", type: "rename", predicate: 'payee prefix "AMZN"', action: "rename -> Amazon" }),
+        rule({ id: "r-5", type: "rename", predicate: 'payee prefix "AMZN"', action: '-> payee "Amazon"', payee_name: "Amazon" }),
         transferRule(),
       ]),
       "GET /categories": ok([
@@ -83,7 +83,7 @@ describe("Settings, Rules: grouped, transfer rules as sentences (decision 241)",
     await waitFor(() =>
       expect(within(tabs).getAllByRole("link").map((l) => l.textContent)).toEqual([
         "Categorize 2",
-        "Rename 1",
+        "Rename & tag 1",
         "Transfers 1",
       ]),
     );
@@ -92,7 +92,7 @@ describe("Settings, Rules: grouped, transfer rules as sentences (decision 241)",
     // Categorize's card alone, unchanged.
     expect(screen.getByRole("heading", { name: "Categorize" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Transfers" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Rename" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "Rename & tag" })).not.toBeInTheDocument();
     const row = (await screen.findByText('On Checking, payee contains "acme"')).closest("tr")!;
     expect(await within(row).findByText("Category Fitness")).toBeInTheDocument();
     const stored = within(row).getByText("As stored").closest("details")!;
@@ -110,9 +110,33 @@ describe("Settings, Rules: grouped, transfer rules as sentences (decision 241)",
     expect(await rowMenuItems(user, item)).toEqual(["Edit…", "Pause", "Show its links", "Delete…"]);
     expect(screen.queryByRole("heading", { name: "Categorize" })).not.toBeInTheDocument();
     expect(within(tabs).getByRole("link", { name: "Transfers 1" })).toHaveAttribute("aria-current", "page");
-    await user.click(within(tabs).getByRole("link", { name: "Rename 1" }));
-    expect(await screen.findByRole("heading", { name: "Rename" })).toBeInTheDocument();
+    await user.click(within(tabs).getByRole("link", { name: "Rename & tag 1" }));
+    expect(await screen.findByRole("heading", { name: "Rename & tag" })).toBeInTheDocument();
     expect(screen.queryByText("transfer_link")).not.toBeInTheDocument();
+  });
+
+  it("says what a rename rule does: a name, tags, or both (#1728)", async () => {
+    const [lake, work] = [brief(tagOut("Lake house")), brief(tagOut("Work expense", { color: "amber" }))];
+    const rename = (id: string, over: Record<string, unknown>) =>
+      rule({ id, type: "rename", predicate: `payee contains "${id}"`, ...over });
+    mockApi({
+      "GET /rules": ok([
+        rename("blue", { action: '-> payee "Blue Bottle"', payee_name: "Blue Bottle", tags: [] }),
+        rename("inn", { action: '-> payee "Harbor Inn", tags "Work expense"', payee_name: "Harbor Inn", tags: [work] }),
+        rename("power", { action: '-> tags "Lake house", "Work expense"', payee_name: null, tags: [lake, work] }),
+        rename("old", { action: "-> a deleted tag", payee_name: null, tags: [], state: "archived" }),
+      ]),
+      "GET /categories": ok([]),
+      "GET /accounts": ok(ACCOUNTS),
+    });
+    renderRules("/settings/rules/rename");
+    expect(await screen.findByText(/every rule that matches adds its tags\.$/)).toBeInTheDocument();
+    const then = (id: string) =>
+      within(screen.getByText(`Payee contains "${id}"`).closest("tr")!).getAllByRole("cell")[2].textContent;
+    expect(then("blue")).toMatch(/^Rename the payee to "Blue Bottle"As stored/);
+    expect(then("inn")).toMatch(/^Rename the payee to "Harbor Inn"Add the tagWork expenseAs stored/);
+    expect(then("power")).toMatch(/^Add the tagsLake houseWork expenseAs stored-?/);
+    expect(then("old")).toMatch(/^Add a deleted tagAs stored/);
   });
 
   it("keeps a draft's Activate visible and puts the rest of a rule's actions in its ⋯ menu (#1498)", async () => {

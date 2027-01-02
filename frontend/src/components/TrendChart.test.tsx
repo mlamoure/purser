@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { useState, type ReactElement } from "react";
 import { fireEvent, render as rtlRender, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
@@ -6,7 +6,7 @@ import type { ChartPoint } from "../lib/balanceChart";
 import { openTip } from "../test/tooltip";
 import { TooltipProvider } from "./Tooltip";
 import css from "../index.css?raw";
-import { TrendChart } from "./TrendChart";
+import { TrendChart, type ChartDays } from "./TrendChart";
 
 const render = (ui: ReactElement) => rtlRender(ui, { wrapper: TooltipProvider });
 
@@ -129,7 +129,7 @@ describe("TrendChart (#818)", () => {
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
   });
 
-  it("draws the projected part as dashed steps without fill, a band, one mark per scheduled day under the axis (#1143)", () => {
+  it("draws the projected part as dashed steps without fill, one mark per scheduled day under the axis (#1143)", () => {
     render(
       <TrendChart
         points={POINTS}
@@ -138,11 +138,6 @@ describe("TrendChart (#818)", () => {
         drawKey="f"
         nowIndex={0}
         dashFrom={1}
-        band={[
-          { low: "160600.00", high: "160600.00" },
-          { low: "140000.00", high: "151000.00" },
-          { low: "170000.00", high: "190000.00" },
-        ]}
         scheduled={[1, 2]}
         marks={[{ index: 2, label: "High" }]}
       />,
@@ -156,11 +151,7 @@ describe("TrendChart (#818)", () => {
     const fill = screen.getByTestId("chart-area").getAttribute("d")!;
     const dashX = projected.getAttribute("d")!.match(/^M([\d.]+),/)![1];
     expect(fill).toContain(`L${dashX},`);
-    // The band widens the scale: its own extremes label the gridlines.
-    expect(screen.getByTestId("chart-band")).toHaveAttribute("fill", "var(--chart-band)");
     const chart = screen.getByRole("img", { name: "Forecast" });
-    expect(chart).toHaveTextContent("$190k");
-    expect(chart).toHaveTextContent("$140k");
     // Each scheduled day is marked in the row, never on the line (#1569).
     expect(screen.getAllByTestId("chart-scheduled-target")).toHaveLength(2);
     expect(screen.queryByTestId("chart-dot")).toBeNull();
@@ -330,11 +321,9 @@ describe("TrendChart (#818)", () => {
     ]);
   });
 
-  it("draws no dashed part or band unless asked", () => {
-    render(<TrendChart points={POINTS} currency="USD" label="Plain" drawKey="p" band={[{ low: "1", high: "2" }]} />);
+  it("draws no dashed part unless asked", () => {
+    render(<TrendChart points={POINTS} currency="USD" label="Plain" drawKey="p" />);
     expect(screen.queryByTestId("chart-projected")).toBeNull();
-    // A band that does not cover every point is left out.
-    expect(screen.queryByTestId("chart-band")).toBeNull();
     expect(screen.getByTestId("chart-line").getAttribute("d")).toMatch(/C/);
   });
 });
@@ -356,7 +345,7 @@ describe("TrendChart for history and forecast in one (#1144)", () => {
     expect(Math.abs(start - x)).toBeLessThan(0.1);
   });
 
-  it("shades a band that starts at the forecast, in steps, and leaves a reference unshaded when asked", () => {
+  it("leaves a reference unshaded when asked", () => {
     render(
       <TrendChart
         points={JOINED}
@@ -365,25 +354,10 @@ describe("TrendChart for history and forecast in one (#1144)", () => {
         drawKey="j"
         nowIndex={1}
         dashFrom={1}
-        band={[null, { low: "120.00", high: "120.00" }, { low: "80.00", high: "95.00" }, { low: "40.00", high: "70.00" }]}
         references={[{ id: "floor", value: "70.00", label: "Minimum", shade: false }]}
       />,
     );
-    expect(screen.getByTestId("chart-band").getAttribute("d")).toMatch(/^M[\d.]+,[\d.]+H/);
     expect(screen.queryByTestId("chart-shortfall")).toBeNull();
-  });
-
-  it("leaves out a band with a gap after its start", () => {
-    render(
-      <TrendChart
-        points={JOINED}
-        currency="USD"
-        label="Joined"
-        drawKey="j"
-        band={[null, { low: "1", high: "2" }, null, { low: "1", high: "2" }]}
-      />,
-    );
-    expect(screen.queryByTestId("chart-band")).toBeNull();
   });
 });
 
@@ -405,7 +379,6 @@ describe("TrendChart draw-in: one reveal (#1152)", () => {
       dashFrom={1}
       nowIndex={1}
       todayLine
-      band={[null, { low: "800.00", high: "800.00" }, { low: "0.00", high: "90.00" }, { low: "200.00", high: "400.00" }]}
       references={[{ id: "floor", value: "100.00", label: "Minimum" }]}
       marks={[{ index: 2, label: "Low", direct: true }]}
       scheduled={[2, 3]}
@@ -420,7 +393,7 @@ describe("TrendChart draw-in: one reveal (#1152)", () => {
     expect(rects).toHaveLength(1);
     const clipId = rects[0].closest("clipPath")!.id;
     expect(clipId).not.toBe("");
-    for (const id of ["chart-line", "chart-area", "chart-projected", "chart-band", "chart-shortfall", "chart-today", "chart-mark-label"]) {
+    for (const id of ["chart-line", "chart-area", "chart-projected", "chart-shortfall", "chart-today", "chart-mark-label"]) {
       const clipped = screen.getByTestId(id).closest("[clip-path]");
       expect(clipped, id).not.toBeNull();
       expect(clipped!.getAttribute("clip-path"), id).toBe(`url(#${clipId})`);
@@ -431,7 +404,7 @@ describe("TrendChart draw-in: one reveal (#1152)", () => {
     // days' marks pop instead.
     for (const id of ["chart-floor", "chart-axis"]) expect(screen.getByTestId(id).closest("[clip-path]"), id).toBeNull();
     for (const target of screen.getAllByTestId("chart-scheduled-target")) {
-      expect(target.querySelector("circle")).toHaveClass("chart-pop");
+      expect(target.querySelector("[data-testid=chart-scheduled-tick]")).toHaveClass("chart-pop");
       expect(target.closest("[clip-path]")).toBeNull();
     }
   });
@@ -568,24 +541,32 @@ describe("TrendChart scheduled days (#1442)", () => {
     expect(header()).toHaveTextContent("2026-12-04");
   });
 
-  it("draws no ring on the line, a row of targets at least 24 px wide, and a guide line through the row (#1569)", () => {
+  it("draws no ring on the line, and a thin tick per scheduled day directly under the plot (#1569, #1902)", () => {
     const svg = chart();
     expect(screen.queryByTestId("chart-dot")).toBeNull();
-    // Above the row only today's dot (and its pulse) is drawn.
-    const row = screen.getByTestId("chart-scheduled-row");
-    expect([...svg.querySelectorAll("circle")].filter((c) => !row.contains(c))).toHaveLength(2);
+    // On the plot only today's dot (and its pulse) is drawn.
+    expect(svg.querySelectorAll("circle")).toHaveLength(2);
     const targets = screen.getAllByTestId("chart-scheduled-target");
     expect(targets.map((t) => t.getAttribute("data-date"))).toEqual(["2026-12-11", "2026-12-21"]);
     for (const t of targets) expect(Number(t.querySelector("rect")!.getAttribute("width"))).toBeGreaterThanOrEqual(24);
-    // The row sits under the date axis' labels.
-    const axisY = Number(screen.getByTestId("chart-axis").querySelector("text")!.getAttribute("y"));
-    const rowY = Number(targets[0].querySelector("rect")!.getAttribute("y"));
-    expect(rowY).toBeGreaterThan(axisY);
+    // Each tick is centred on its day, between the plot's bottom edge and the dates.
+    const ticks = screen.getAllByTestId("chart-scheduled-tick");
+    const box = (el: Element, name: string) => Number(el.getAttribute(name));
+    const baseline = 220 - 26;
+    const axisY = box(screen.getByTestId("chart-axis").querySelector("text")!, "y");
+    ticks.forEach((tick, i) => {
+      expect(box(tick, "x") + box(tick, "width") / 2).toBeCloseTo(x([10, 20][i]), 5);
+      expect(box(tick, "width")).toBeLessThanOrEqual(4);
+      expect(box(tick, "y")).toBeGreaterThanOrEqual(baseline);
+      expect(box(tick, "y")).toBeLessThanOrEqual(baseline + 4);
+      // The dates' 10 px letters start below the tick.
+      expect(box(tick, "y") + box(tick, "height")).toBeLessThan(axisY - 10);
+    });
 
     fireEvent.pointerMove(svg, { pointerType: "mouse", clientX: x(10) });
     const guide = screen.getByTestId("chart-guide");
-    expect(Number(guide.getAttribute("y2"))).toBeGreaterThan(rowY);
-    // The active point shows on the line, and its row mark fills.
+    expect(box(guide, "y2")).toBeGreaterThan(baseline);
+    // The active point shows on the line, and its tick stands out.
     expect(screen.getByTestId("chart-active-point")).toHaveAttribute("r", "6");
     expect(targets[0]).toHaveAttribute("data-active", "true");
   });
@@ -720,5 +701,228 @@ describe("TrendChart scheduled days (#1442)", () => {
     expect(screen.getByTestId("chart-day-card")).not.toHaveAttribute("data-pinned");
     fireEvent.pointerLeave(svg, { pointerType: "mouse" });
     expect(screen.getByTestId("chart-header")).toHaveTextContent("");
+  });
+});
+
+describe("TrendChart choosing days (#1902)", () => {
+  // The scheduled-days chart above: day i at x = 12 + 23.2 i, 10 and 20 scheduled.
+  const DAYS: ChartPoint[] = Array.from({ length: 31 }, (_, i) => ({
+    date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+    balance: `${1000 + i}.00`,
+  }));
+  const STEP = 696 / 30;
+  const x = (i: number) => 12 + STEP * i;
+  const card = (point: ChartPoint) => (point.date === "2026-12-11" ? "Card" : null);
+
+  /** The chart beside a filter that holds what it chooses, as the register does. */
+  function Held({ initial, onChoose }: { initial: ChartDays | null; onChoose: (days: ChartDays | null) => void }) {
+    const [chosen, setChosen] = useState(initial);
+    return (
+      <>
+        <button type="button" onClick={() => setChosen(null)}>Clear dates</button>
+        <TrendChart
+          points={DAYS}
+          currency="USD"
+          label="Forecast"
+          drawKey="d"
+          nowIndex={0}
+          dashFrom={0}
+          scheduled={[10, 20]}
+          header={(p) => (p ? p.date : "At rest")}
+          dayCard={card}
+          chosen={chosen}
+          onChoose={(days) => {
+            onChoose(days);
+            setChosen(days);
+          }}
+        />
+      </>
+    );
+  }
+  const chart = (initial: ChartDays | null = null) => {
+    const onChoose = vi.fn();
+    render(<Held initial={initial} onChoose={onChoose} />);
+    return { svg: screen.getByRole("img", { name: "Forecast" }), onChoose };
+  };
+  const header = () => screen.getByTestId("chart-header");
+  const band = () => {
+    const el = screen.queryByTestId("chart-chosen");
+    if (!el) return null;
+    const rect = el.querySelector("rect")!;
+    const left = Number(rect.getAttribute("x"));
+    return [left, left + Number(rect.getAttribute("width"))];
+  };
+  const near = (got: number[] | null, want: number[]) => {
+    expect(got).not.toBeNull();
+    got!.forEach((v, i) => expect(v).toBeCloseTo(want[i], 5));
+  };
+  const mouse = (clientX: number) => ({ pointerType: "mouse", button: 0, clientX });
+  const click = (svg: Element, clientX: number) => {
+    fireEvent.pointerDown(svg, mouse(clientX));
+    fireEvent.pointerUp(svg, mouse(clientX));
+    fireEvent.click(svg, { clientX });
+  };
+
+  it("chooses the day clicked, drawn as a band, and clears it on a second click", () => {
+    const { svg, onChoose } = chart();
+    expect(band()).toBeNull();
+    click(svg, x(10) + 5);
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-11", end: "2026-12-11" });
+    near(band(), [x(9.5), x(10.5)]);
+    expect(screen.getByTestId("chart-day-card")).toHaveAttribute("data-pinned", "true");
+
+    click(svg, x(10));
+    expect(onChoose).toHaveBeenLastCalledWith(null);
+    expect(band()).toBeNull();
+    // The kept card lets go and the pointer reads again.
+    expect(screen.getByTestId("chart-day-card")).not.toHaveAttribute("data-pinned");
+    fireEvent.pointerMove(svg, mouse(x(4)));
+    expect(header()).toHaveTextContent("2026-12-05");
+  });
+
+  it("chooses a range by dragging, either way, applied once on release", () => {
+    const { svg, onChoose } = chart();
+    fireEvent.pointerDown(svg, mouse(x(4)));
+    fireEvent.pointerMove(svg, mouse(x(6)));
+    // One day off the scheduled day 10: a drag reads the day itself.
+    fireEvent.pointerMove(svg, mouse(x(11) - 11));
+    expect(onChoose).not.toHaveBeenCalled();
+    near(band(), [x(3.5), x(11.5)]);
+    expect(header()).toHaveTextContent("Dec 5, 2026 to Dec 12, 2026");
+    fireEvent.pointerUp(svg, mouse(x(11) - 11));
+    // The click a browser sends after the release is not another choice.
+    fireEvent.click(svg, { clientX: x(11) - 11 });
+    expect(onChoose).toHaveBeenCalledTimes(1);
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-05", end: "2026-12-12" });
+    near(band(), [x(3.5), x(11.5)]);
+    expect(screen.getByTestId("chart-day-card")).not.toHaveAttribute("data-pinned");
+
+    // Right to left, past the chart's edge: held at the first day.
+    fireEvent.pointerDown(svg, mouse(x(2)));
+    fireEvent.pointerMove(svg, mouse(-40));
+    fireEvent.pointerUp(svg, mouse(-40));
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-01", end: "2026-12-03" });
+    near(band(), [x(0), x(2.5)]);
+
+    // The next click chooses one day again.
+    click(svg, x(15));
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-16", end: "2026-12-16" });
+  });
+
+  it("is a click while the pointer stays on its day, and drops a drag on Escape", () => {
+    const { svg, onChoose } = chart();
+    fireEvent.pointerDown(svg, mouse(x(4) - 5));
+    fireEvent.pointerMove(svg, mouse(x(4) + 5));
+    fireEvent.pointerUp(svg, mouse(x(4) + 5));
+    fireEvent.click(svg, { clientX: x(4) + 5 });
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-05", end: "2026-12-05" });
+
+    onChoose.mockClear();
+    fireEvent.pointerDown(svg, mouse(x(14)));
+    fireEvent.pointerMove(svg, mouse(x(18)));
+    fireEvent.keyDown(svg, { key: "Escape" });
+    near(band(), [x(3.5), x(4.5)]);
+    fireEvent.pointerUp(svg, mouse(x(18)));
+    fireEvent.click(svg, { clientX: x(18) });
+    expect(onChoose).not.toHaveBeenCalled();
+
+    // Another button never drags.
+    fireEvent.pointerDown(svg, { pointerType: "mouse", button: 2, clientX: x(14) });
+    fireEvent.pointerMove(svg, mouse(x(18)));
+    near(band(), [x(3.5), x(4.5)]);
+  });
+
+  it("chooses one day by touch and leaves a drag to scrolling", () => {
+    const { svg, onChoose } = chart();
+    fireEvent.pointerDown(svg, { pointerType: "touch", button: 0, clientX: x(4) });
+    fireEvent.pointerMove(svg, { pointerType: "touch", clientX: x(8) });
+    expect(band()).toBeNull();
+    fireEvent.pointerCancel(svg, { pointerType: "touch" });
+    expect(onChoose).not.toHaveBeenCalled();
+    fireEvent.pointerDown(svg, { pointerType: "touch", button: 0, clientX: x(4) });
+    fireEvent.pointerUp(svg, { pointerType: "touch", clientX: x(4) });
+    fireEvent.click(svg, { clientX: x(4) });
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-05", end: "2026-12-05" });
+  });
+
+  it("extends with Shift and the arrow keys, applied when Shift is released", () => {
+    const { svg, onChoose } = chart();
+    fireEvent.keyDown(svg, { key: "Home" });
+    fireEvent.keyDown(svg, { key: "PageDown" }); // a week
+    expect(header()).toHaveTextContent("2026-12-08");
+    fireEvent.keyDown(svg, { key: "ArrowRight", shiftKey: true });
+    fireEvent.keyDown(svg, { key: "ArrowRight", shiftKey: true });
+    expect(header()).toHaveTextContent("Dec 8, 2026 to Dec 10, 2026");
+    near(band(), [x(6.5), x(9.5)]);
+    expect(onChoose).not.toHaveBeenCalled();
+    fireEvent.keyUp(svg, { key: "Shift" });
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-08", end: "2026-12-10" });
+
+    // Again: the same end keeps moving, back over the first day too.
+    for (let i = 0; i < 4; i++) fireEvent.keyDown(svg, { key: "ArrowLeft", shiftKey: true });
+    fireEvent.keyUp(svg, { key: "Shift" });
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-06", end: "2026-12-08" });
+
+    // Escape clears the dates; Enter chooses the day being read, and again clears it.
+    fireEvent.keyDown(svg, { key: "Escape" });
+    fireEvent.keyDown(svg, { key: "Escape" });
+    expect(onChoose).toHaveBeenLastCalledWith(null);
+    expect(band()).toBeNull();
+    fireEvent.keyDown(svg, { key: "End" });
+    fireEvent.keyDown(svg, { key: "Enter" });
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-31", end: "2026-12-31" });
+    fireEvent.keyDown(svg, { key: "Enter" });
+    expect(onChoose).toHaveBeenLastCalledWith(null);
+  });
+
+  it("draws the filter it is given: a range, an open end, days outside the period, and none", () => {
+    const { unmount } = render(<Held initial={{ start: "2026-12-05", end: "2026-12-09" }} onChoose={vi.fn()} />);
+    near(band(), [x(3.5), x(8.5)]);
+    // A keyboard's Shift extends the days already chosen.
+    const svg = screen.getByRole("img", { name: "Forecast" });
+    fireEvent.keyDown(svg, { key: "ArrowRight", shiftKey: true });
+    near(band(), [x(3.5), x(9.5)]);
+    unmount();
+    for (const [chosen, want] of [
+      [{ start: "2026-12-21", end: "" }, [x(19.5), x(30)]],
+      [{ start: "", end: "2026-12-03" }, [x(0), x(2.5)]],
+      [{ start: "2026-11-01", end: "2026-12-03" }, [x(0), x(2.5)]],
+      [{ start: "2026-10-01", end: "2026-10-31" }, null],
+      [{ start: "2026-12-09", end: "2026-12-05" }, null],
+    ] as const) {
+      const view = render(<Held initial={chosen} onChoose={vi.fn()} />);
+      if (want) near(band(), [...want]);
+      else expect(band()).toBeNull();
+      view.unmount();
+    }
+  });
+
+  it("lets go of a kept day when the dates are cleared elsewhere, and keeps the dates on a click elsewhere", () => {
+    const { svg, onChoose } = chart();
+    click(svg, x(10));
+    const dayCard = screen.getByTestId("chart-day-card");
+    expect(dayCard).toHaveAttribute("data-pinned", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Clear dates" }));
+    expect(dayCard).not.toHaveAttribute("data-pinned");
+    expect(band()).toBeNull();
+
+    click(svg, x(10));
+    fireEvent.pointerDown(document.body);
+    expect(dayCard).not.toHaveAttribute("data-pinned");
+    near(band(), [x(9.5), x(10.5)]);
+    expect(onChoose).toHaveBeenLastCalledWith({ start: "2026-12-11", end: "2026-12-11" });
+  });
+
+  it("keeps a narrow day's band wide enough to see", () => {
+    const year = Array.from({ length: 366 }, (_, i) => ({
+      date: new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10),
+      balance: "10.00",
+    }));
+    render(
+      <TrendChart points={year} currency="USD" label="Year" drawKey="y" onChoose={vi.fn()}
+        chosen={{ start: "2026-07-01", end: "2026-07-01" }} />,
+    );
+    const [left, right] = band()!;
+    expect(right - left).toBeCloseTo(6, 5);
   });
 });

@@ -9,9 +9,11 @@ answer: under the same id nothing comes in twice; under a new id everything
 does, so mapping onto an account that already has rows proposes a feed start
 the day after its last row."""
 
+import base64
 import uuid
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import Engine, text
 
@@ -415,3 +417,59 @@ def test_a_pending_before_the_start_is_replaced_by_a_copy_posted_after_it(
         ("posted", "-15.0000"),
         ("posted", "-20.0000"),
     ]
+
+
+def test_two_simplefin_connections_share_a_joint_account(
+    harness: FeedHarness, migrated_engine: Engine
+) -> None:
+    """Each Bridge access has its own accounts, mapping and daily budget (#1716)."""
+    joint = test_feed.account_of(ROWS, account_id="Joint")
+    personal = test_feed.account_of([LATER], account_id="Personal")
+    feeds = {"first": [joint], "second": [joint, personal]}
+
+    def bridge(request: httpx.Request) -> httpx.Response:
+        for key, accounts in feeds.items():
+            if request.url.path == f"/claim/{key}":
+                return httpx.Response(200, text=f"{test_feed.ACCESS_URL}/{key}")
+            if request.url.path == f"/simplefin/{key}/accounts":
+                return httpx.Response(200, json=test_feed.multi_payload_of(accounts))
+        return httpx.Response(404)
+
+    harness.use_transport(httpx.MockTransport(bridge))
+
+    def add(key: str) -> str:
+        token = base64.b64encode(f"https://bridge.example.com/claim/{key}".encode()).decode()
+        result = harness.client.post("/connections", json={"setup_token": token})
+        assert result.status_code == 201, result.text
+        cid = result.json()["id"]
+        harness.sync(cid)
+        return cid
+
+    first = add("first")
+    shared = harness.map_new(first, "Joint", "assets.joint")["account_id"]
+    second = add("second")
+    assert second != first
+    discovered = harness.client.get(f"/connections/{second}/discovered").json()
+    assert {d["external_id"]: d["mapped_account_id"] for d in discovered} == {
+        "Joint": None,
+        "Personal": None,
+    }
+    ignored = harness.client.post(
+        f"/connections/{second}/ignore", json={"external_id": "Joint", "ignored": True}
+    )
+    assert ignored.is_success, ignored.text
+    own = harness.map_new(second, "Personal", "assets.personal")["account_id"]
+    assert _rows(migrated_engine, own) == 1
+    assert _rows(migrated_engine, shared) == len(ROWS)
+
+    for _ in range(24 - harness.health_of(second)["fetches_today"]):
+        harness.sync(second)
+    refused = harness.client.post(f"/connections/{second}/sync")
+    assert refused.status_code == 422 and "rate limit" in refused.text
+    harness.sync(first)
+
+    assert _remove(harness, second)["unmapped_accounts"] == ["assets.personal"]
+    assert _rows(migrated_engine, own) == 1
+    joint["transactions"] = [*ROWS, LATER]
+    harness.sync(first)
+    assert _rows(migrated_engine, shared) == len(ROWS) + 1

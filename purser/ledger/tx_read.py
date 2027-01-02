@@ -3,7 +3,7 @@
 import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date as date_type
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -16,6 +16,7 @@ from sqlalchemy import (
     any_,
     bindparam,
     cast,
+    false,
     func,
     not_,
     or_,
@@ -29,18 +30,19 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Session, aliased, selectinload
 
 from purser import balances, clock, crypto, hand_entries
-from purser.core import ledger as core
 from purser.core import search_query
 from purser.db import id_in, id_not_in
-from purser.ledger.accounts import CATEGORY_TYPES, resolve_account
-from purser.ledger.errors import LedgerError, NotFoundError, check_path
-from purser.ledger.reporting import PostingAccountFilters, category_legs
+from purser.ledger.accounts import BALANCE_ADJUSTMENTS_PATH, CATEGORY_TYPES, resolve_account
+from purser.ledger.errors import HistoryPageNotFull, LedgerError, NotFoundError, check_path
+from purser.ledger.payees import displayed_names, named_payees
+from purser.ledger.reporting import PostingAccountFilters, category_legs, within_balance
 from purser.ledger.tx_sort import RegisterOrder, SortDirection, SortKey, register_order
 from purser.lineage import chain_head_clause
 from purser.models import Account, ClearedMark, Payee, Posting, Transaction, TransactionMemo
 
 if TYPE_CHECKING:
     from purser import merges
+    from purser.ledger.register import Activity
     from purser.search.textcache import SearchText
 
 
@@ -53,7 +55,7 @@ if TYPE_CHECKING:
 # decrypt, was the measured cost of search (#141).
 _EAGER = (
     selectinload(Transaction.postings).selectinload(Posting.account),
-    selectinload(Transaction.payee),
+    selectinload(Transaction.payee).selectinload(Payee.alias_target),
 )
 # Rows per fetch of the q path's (id, text) probe.
 _PROBE_BATCH = 2000
@@ -63,7 +65,10 @@ _UUID_ARRAY = ARRAY(PG_UUID(as_uuid=True))
 def get_transaction(session: Session, tx_id: uuid.UUID) -> Transaction:
     tx = session.execute(
         select(Transaction)
-        .options(selectinload(Transaction.postings), selectinload(Transaction.payee))
+        .options(
+            selectinload(Transaction.postings),
+            selectinload(Transaction.payee).selectinload(Payee.alias_target),
+        )
         .where(Transaction.id == tx_id)
     ).scalar_one_or_none()
     if tx is None:
@@ -80,6 +85,7 @@ class _Selected:
     text: tuple[search_query.Text, ...]
     store: "SearchText | None"
     perspective: Account | None
+    history: Any = None
 
 
 def _selected(
@@ -88,6 +94,8 @@ def _selected(
     account_ref: str | None = None,
     category_subtree: str | None = None,
     payee: str | None = None,
+    tag: str | None = None,
+    untagged: bool = False,
     q: str | None = None,
     start: date_type | None = None,
     end: date_type | None = None,
@@ -98,11 +106,12 @@ def _selected(
     today: date_type | None = None,
     snapshot_read: bool = False,
     text_store: SearchText | None = None,
+    activity: Activity | None = None,
 ) -> _Selected | None:
     """The one reading of the register's filters: the list and the totals of
     a selection (#1590) both build on it. None selects nothing."""
     today = today if today is not None else clock.ledger_today()
-    all_activity = set(statuses or ()) == {"pending", "posted", UNMATCHED}
+    all_activity = activity is None and set(statuses or ()) == {"pending", "posted", UNMATCHED}
     query = None
     if q is not None:
         try:
@@ -124,16 +133,48 @@ def _selected(
             needs_review = query.needs_review
 
     perspective: Account | None = None
-    if account_ref is not None:
+    if activity is not None:
+        perspective = activity.account
+    elif account_ref is not None:
         perspective = resolve_account(session, account_ref)
-    live: Any = _status_clause(session, statuses, perspective, today=today)
+    history = None
+    if activity is None:
+        live: Any = _status_clause(session, statuses, perspective, today=today)
+    else:
+        history = activity_history_clause(session, perspective, today)
+        live = history
+        if activity.section != "history":
+            expected = Transaction.date <= activity.end if activity.days else false()
+            ahead = and_(
+                ~history,
+                _status_clause(session, [UPCOMING], perspective, today=today),
+                or_(Transaction.status != "expected", expected),
+            )
+            live = ahead if activity.section == "ahead" else or_(history, ahead)
+        if statuses:
+            live = and_(live, _status_clause(session, statuses, perspective, today=today))
     if include_voided:
         # A pending a person voided is a void row: listed with the voided
         # rows, so it can be seen and restored (decision 174).
         from purser.voids import voided_clause
 
-        live = or_(live, and_(Transaction.status == "void", voided_clause()))
+        voids = and_(Transaction.status == "void", voided_clause())
+        if activity is not None and activity.section == "ahead":
+            voids = and_(voids, Transaction.date > today)
+        elif activity is not None:
+            assert history is not None
+            history = or_(history, and_(voids, Transaction.date <= today))
+        if activity is not None and activity.section == "history":
+            voids = and_(voids, Transaction.date <= today)
+        live = or_(live, voids)
     stmt: Select[Transaction] = select(Transaction).where(live)
+    if activity is not None and activity.section == "ahead":
+        # Upcoming consists of expected rows and recorded future rows.
+        # Give the planner the indexed bounds before the clearing predicates.
+        future = Transaction.date > today
+        stmt = stmt.where(
+            or_(future, Transaction.status == "expected") if activity.days else future
+        )
     if all_activity:
         stmt = stmt.where(Transaction.date <= today)
 
@@ -184,9 +225,38 @@ def _selected(
             )
         )
     if payee is not None:
-        # Equality on the blind index (payees.name is encrypted, #137).
-        bidx = crypto.blind_index(core.normalize_payee(payee))
-        stmt = stmt.where(Transaction.payee_id.in_(select(Payee.id).where(Payee.name_bidx == bidx)))
+        named = named_payees(payee).with_only_columns(func.coalesce(Payee.merged_into_id, Payee.id))
+        group = select(Payee.id).where(func.coalesce(Payee.merged_into_id, Payee.id).in_(named))
+        stmt = stmt.where(Transaction.payee_id.in_(group))
+    if tag is not None or untagged:
+        from purser import tags
+
+        # Which of a row's postings the tag has to cover: those a report by
+        # tag counts under the category, so its figure and this list agree.
+        legs: Any = None
+        if category_subtree is not None:
+            legs = text("accounts.path <@ CAST(:tagged_in AS ltree)").bindparams(
+                tagged_in=category_subtree
+            )
+        elif posting_accounts is not None and posting_accounts.active:
+            legs = Account.type == "category_expense"
+        if legs is not None and not within_balance(category_subtree):
+            # Never spending (decision 182), so in no figure by tag either.
+            legs = and_(
+                legs,
+                text("NOT accounts.path <@ CAST(:balance AS ltree)").bindparams(
+                    balance=BALANCE_ADJUSTMENTS_PATH
+                ),
+            )
+        if (wanted_tag := tags.find(session, tag)) is not None:
+            stmt = stmt.where(
+                tags.tagged_clause([wanted_tag.id])
+                if legs is None
+                else tags.leg_clause(wanted_tag.id, legs)
+            )
+        if untagged:
+            own_leg = Account.id.is_not_distinct_from(Transaction.split_account_id)
+            stmt = stmt.where(tags.leg_clause(None, ~own_leg if legs is None else legs))
     if start is not None:
         stmt = stmt.where(Transaction.date >= start)
     if end is not None:
@@ -218,7 +288,7 @@ def _selected(
 
         store = text_store if snapshot_read else textcache.ready()
         stmt = _structured(session, stmt, query, perspective, store)
-    return _Selected(stmt, query.text if query is not None else (), store, perspective)
+    return _Selected(stmt, query.text if query is not None else (), store, perspective, history)
 
 
 def search_transactions(
@@ -227,6 +297,8 @@ def search_transactions(
     account_ref: str | None = None,
     category_subtree: str | None = None,
     payee: str | None = None,
+    tag: str | None = None,
+    untagged: bool = False,
     q: str | None = None,
     start: date_type | None = None,
     end: date_type | None = None,
@@ -234,7 +306,7 @@ def search_transactions(
     needs_review: bool | None = None,
     include_voided: bool = False,
     posting_accounts: PostingAccountFilters | None = None,
-    limit: int = 50,
+    limit: int | None = 50,
     offset: int = 0,
     today: date_type | None = None,
     snapshot_read: bool = False,
@@ -243,6 +315,8 @@ def search_transactions(
     sort: SortKey = "date",
     direction: SortDirection = "desc",
     after: balances.RegisterPosition | None = None,
+    activity: Activity | None = None,
+    history_probe: bool = False,
 ) -> tuple[list[Transaction], int | None]:
     """Flat view: reversal chains collapsed, void hidden, and the zero head
     of a live void hidden too (it moves nothing, decision 174) unless
@@ -266,34 +340,103 @@ def search_transactions(
             "after pages the default order only (sort=date, direction=desc); "
             "use offset with another sort"
         )
-    selected = _selected(
-        session,
-        account_ref=account_ref,
-        category_subtree=category_subtree,
-        payee=payee,
-        q=q,
-        start=start,
-        end=end,
-        statuses=statuses,
-        needs_review=needs_review,
-        include_voided=include_voided,
-        posting_accounts=posting_accounts,
-        today=today,
-        snapshot_read=snapshot_read,
-        text_store=text_store,
-    )
+
+    def select_rows(view: Activity | None) -> _Selected | None:
+        return _selected(
+            session,
+            account_ref=account_ref,
+            category_subtree=category_subtree,
+            payee=payee,
+            tag=tag,
+            untagged=untagged,
+            q=q,
+            start=start,
+            end=end,
+            statuses=statuses,
+            needs_review=needs_review,
+            include_voided=include_voided,
+            posting_accounts=posting_accounts,
+            today=today,
+            snapshot_read=snapshot_read,
+            text_store=text_store,
+            activity=view,
+        )
+
+    if history_probe and activity is not None:
+        # A full page including its lookahead fits entirely in history. Use
+        # the indexed date order without sorting the union into two blocks.
+        history_rows, history_total = _search_page(
+            session,
+            select_rows(replace(activity, section="history")),
+            limit=limit,
+            offset=offset,
+            with_total=with_total,
+            order=RegisterOrder("date", "asc"),
+            require_full=True,
+        )
+        if not with_total:
+            return history_rows, None
+        _, ahead_total = _search_page(
+            session,
+            select_rows(replace(activity, section="ahead")),
+            limit=0,
+            offset=0,
+            with_total=True,
+            order=RegisterOrder("date", "desc"),
+        )
+        assert history_total is not None and ahead_total is not None
+        return history_rows, history_total + ahead_total
+
+    selected = select_rows(activity)
     if selected is None:
+        return [], 0
+    history = None
+    if activity is not None and activity.section is None and sort == "date":
+        history = func.coalesce(selected.history, false())
+    ahead = activity is not None and activity.section == "ahead" and sort == "date"
+    order = register_order(
+        session, sort, "desc" if ahead else direction, perspective=selected.perspective, today=today
+    )
+    return _search_page(
+        session,
+        selected,
+        limit=limit,
+        offset=offset,
+        with_total=with_total,
+        order=order,
+        history=history,
+        after=after,
+    )
+
+
+def _search_page(
+    session: Session,
+    selected: _Selected | None,
+    *,
+    limit: int | None,
+    offset: int,
+    with_total: bool,
+    order: RegisterOrder,
+    history: Any = None,
+    after: balances.RegisterPosition | None = None,
+    require_full: bool = False,
+) -> tuple[list[Transaction], int | None]:
+    if selected is None:
+        if require_full:
+            raise HistoryPageNotFull()
         return [], 0
     stmt, store = selected.stmt, selected.store
     if after is not None:
-        stmt = stmt.where(balances.after_position(Transaction, after))
+        follows = balances.after_position(Transaction, after)
+        if history is not None and after.in_history is not None:
+            follows = and_(history, follows) if after.in_history else or_(history, follows)
+        stmt = stmt.where(follows)
 
     # The balance total order (decision 37), newest first — from the same
     # place the stored running sum takes it, so page order and the Balance
     # column can never disagree. id is the final tiebreak: created_at is
     # transaction_timestamp, identical across an import batch.
-    order = register_order(session, sort, direction, perspective=selected.perspective, today=today)
-    ordered = order.apply(stmt, Transaction)
+    ordered = order.apply(stmt, Transaction, history=history)
 
     if selected.text:
         # Descriptions, memos and payee names are encrypted (decision 36):
@@ -304,14 +447,24 @@ def search_transactions(
             # other filter, the order, the exact total and the page.
             ids, excluded = store.match(session, selected.text)
             if ids is not None:
-                return _page_of(session, stmt, ids, limit, offset, order)
+                return _page_of(session, stmt, ids, limit, offset, order, history=history)
             stmt = _without(stmt, excluded)
-            ordered = order.apply(stmt, Transaction)
+            ordered = order.apply(stmt, Transaction, history=history)
         else:
             # Cold path, until the cache is built (and in processes that
             # never build one), in two phases (#141): stream the narrowed,
             # ordered set's text, match it, then load the page's rows.
             return _cold_page(session, ordered, selected.text, limit, offset)
+
+    page_ids = None
+    if not order.is_default and limit != 0:
+        # Sort the ids first. The history probe can miss before counting or
+        # loading the full rows the mixed read would have to fetch again.
+        page_ids = session.scalars(
+            ordered.with_only_columns(Transaction.id).limit(limit).offset(offset)
+        ).all()
+        if require_full and len(page_ids) != limit:
+            raise HistoryPageNotFull()
 
     # ``with_total=False`` (a register page that does not show the count,
     # #1434) skips the COUNT: on a 50,000-row account it was most of the read.
@@ -322,11 +475,9 @@ def search_transactions(
         if with_total
         else None
     )
-    if not order.is_default:
-        # Sort ids, not whole rows, then load the page.
-        page_ids = session.scalars(
-            ordered.with_only_columns(Transaction.id).limit(limit).offset(offset)
-        ).all()
+    if limit == 0:
+        return [], total
+    if page_ids is not None:
         return _load_page(session, page_ids), total
     rows = session.execute(ordered.options(*_EAGER).limit(limit).offset(offset)).scalars().all()
     return list(rows), total
@@ -388,6 +539,14 @@ def _actual_hand_entry_clause(today: date_type) -> Any:
 def _register_account(perspective: Account | None) -> Account | None:
     """A category or an unscoped read asks about every account."""
     return None if perspective is None or perspective.is_virtual else perspective
+
+
+def activity_history_clause(session: Session, perspective: Account | None, today: date_type) -> Any:
+    """The transaction selection the register has always shown through today."""
+    return and_(
+        Transaction.date <= today,
+        _status_clause(session, ["pending", "posted", UNMATCHED], perspective, today=today),
+    )
 
 
 def _status_clause(
@@ -638,14 +797,23 @@ def _structured(
     perspective: Account | None,
     store: Any,
 ) -> Select[Transaction]:
-    """The query's clauses SQL can answer: payee references, account and
-    category names, amounts and direction."""
+    """The query's clauses SQL can answer: payee references, account,
+    category and tag names, amounts and direction."""
     for ref, negated in query.payee_refs:
         payee_id = _payee_for_ref(session, ref, store)
-        if negated:
-            stmt = stmt.where(or_(Transaction.payee_id.is_(None), Transaction.payee_id != payee_id))
-        else:
-            stmt = stmt.where(Transaction.payee_id == payee_id)
+        # A withheld corrected label is the survivor's reference on every row that shows it.
+        referenced = session.get(Payee, payee_id)
+        by_ref = Transaction.payee_id == payee_id
+        if (
+            referenced is not None
+            and referenced.display_name is not None
+            and referenced.merged_into_id is None
+        ):
+            by_ref = or_(
+                by_ref,
+                Transaction.payee_id.in_(select(Payee.id).where(Payee.merged_into_id == payee_id)),
+            )
+        stmt = stmt.where(or_(Transaction.payee_id.is_(None), ~by_ref) if negated else by_ref)
     for name, negated in query.accounts:
         named = select(Account.id).where(
             ~Account.is_virtual,
@@ -671,6 +839,11 @@ def _structured(
             select(Posting.transaction_id).where(Posting.account_id.in_(under))
         )
         stmt = stmt.where(not_(rows) if negated else rows)
+    for name, negated in query.tags:
+        from purser import tags
+
+        tagged = tags.tagged_clause(tags.named(session, name))
+        stmt = stmt.where(not_(tagged) if negated else tagged)
     if query.amounts or query.direction is not None:
         if perspective is not None and not perspective.is_virtual:
             # Use the same net movement the register displays. Each settled
@@ -725,13 +898,14 @@ def _cold_page(
     session: Session,
     ordered: Select[Transaction],
     clauses: tuple[search_query.Text, ...],
-    limit: int,
+    limit: int | None,
     offset: int,
 ) -> tuple[list[Transaction], int]:
     """Decrypt-and-filter in two phases: the ids of the narrowed, ordered set
     whose text matches (``_cold_ids``), then full rows for the page alone."""
     hits = _cold_ids(session, ordered, clauses)
-    return _load_page(session, hits[offset : offset + limit]), len(hits)
+    stop = None if limit is None else offset + limit
+    return _load_page(session, hits[offset:stop]), len(hits)
 
 
 def _cold_ids(
@@ -761,23 +935,11 @@ def _cold_ids(
             .where(TransactionMemo.__table__.c.stable_id == Transaction.stable_id)
             .scalar_subquery()
         )
-    payee_enc: dict[uuid.UUID, bytes] = {}
-    payee_names: dict[uuid.UUID, str] = {}
-    if want_payee:
-        payee_enc = {
-            row[0]: row[1]
-            for row in session.execute(
-                select(Payee.id, type_coerce(Payee.__table__.c.name_enc, LargeBinary))
-            )
-        }
-
-    def payee_name(payee_id: uuid.UUID | None) -> str:
-        if payee_id is None or payee_id not in payee_enc:
-            return ""
-        if payee_id not in payee_names:
-            enc = payee_enc[payee_id]
-            payee_names[payee_id] = search_query.fold(crypto.decrypt(enc)) if enc else ""
-        return payee_names[payee_id]
+    payee_names = (
+        {pid: search_query.fold(name) for pid, name in session.execute(displayed_names())}
+        if want_payee
+        else {}
+    )
 
     hits = []
     probe = stmt.with_only_columns(*columns).execution_options(yield_per=_PROBE_BATCH)
@@ -789,7 +951,7 @@ def _cold_ids(
         )
         if search_query.text_matches(
             clauses,
-            payee=payee_name(row[2]) if want_payee else "",
+            payee=payee_names.get(row[2], ""),
             description=search_query.fold(row[1]) if row[1] else "",
             memos=memos,
         ):
@@ -812,9 +974,11 @@ def _page_of(
     session: Session,
     stmt: Select[Transaction],
     ids: list[uuid.UUID],
-    limit: int,
+    limit: int | None,
     offset: int,
     order: RegisterOrder,
+    *,
+    history: Any = None,
 ) -> tuple[list[Transaction], int]:
     """One page of ``stmt`` restricted to ``ids``, in ``order``, with
     the exact total: one id query with a window count, then full rows for
@@ -832,27 +996,35 @@ def _page_of(
         .table_valued("id")
         .render_derived(name="search_ids")
     )
+    columns = (
+        Transaction.id,
+        Transaction.date,
+        Transaction.created_at,
+        Transaction.payee_id,
+        Transaction.split_account_id,
+    )
     hit = (
         stmt.where(Transaction.id == matched_ids.c.id)
         .with_only_columns(
-            Transaction.id,
-            Transaction.date,
-            Transaction.created_at,
-            Transaction.payee_id,
-            Transaction.split_account_id,
+            *columns,
+            *([history.label("in_history")] if history is not None else []),
         )
         .limit(1)
         .lateral("hit")
     )
     matched = select(hit.c.id).select_from(matched_ids).join(hit, true())
     page = session.execute(
-        order.apply(matched.add_columns(func.count().over().label("total")), hit.c)
+        order.apply(
+            matched.add_columns(func.count().over().label("total")),
+            hit.c,
+            history=hit.c.in_history if history is not None else None,
+        )
         .limit(limit)
         .offset(offset)
     ).all()
     if not page:
         total = 0
-        if offset:
+        if offset or limit == 0:
             total = session.execute(
                 select(func.count()).select_from(matched.subquery())
             ).scalar_one()

@@ -1,3 +1,4 @@
+import { sessionOut } from "../../test/fixtures";
 import { screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { components } from "../../api/schema";
@@ -276,7 +277,7 @@ describe("Users", () => {
         <Where />
       </>,
     );
-    queryClient.setQueryData(meQuery.queryKey, { user: { id: "u-1" }, scopes: ["read", "write", "admin"] });
+    queryClient.setQueryData(meQuery.queryKey, sessionOut());
 
     const own = (await screen.findByText("admin@example.test")).closest("tr")!;
     await waitFor(async () => expect(await rowMenuItems(user, own)).toEqual(["Change password…"]));
@@ -299,7 +300,7 @@ describe("Users", () => {
   });
 
   describe("disabling and enabling (#1711)", () => {
-    const me = { user: { id: "u-1" }, scopes: ["read", "write", "admin"] };
+    const me = sessionOut();
 
     /** The page as the signed-in admin sees it, beside one other person. The
      * confirmation is accepted; its words are what `confirm` was given. */

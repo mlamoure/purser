@@ -16,17 +16,20 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import date
 
-from sqlalchemy import ColumnElement, and_, exists, func, select, union_all
+from sqlalchemy import ColumnElement, and_, exists, func, select, text, union_all
 from sqlalchemy.orm import Session
 
-from purser import categorize, clock, hand_entries, voids
+from purser import audit, categorize, clock, hand_entries, ledger, rules, voids
+from purser.core.ledger import normalize_payee
 from purser.core.search_query import fold, word_start
 from purser.db import id_in
 from purser.ledger import CAPITAL_PATH, OPENING_PATH, REVALUATION_PATH, resolve_account
+from purser.ledger.payees import displayed_names, name_index, named_payees
 from purser.lineage import chain_head_clause
 from purser.models import (
     Account,
     AccountReconciliation,
+    ApiToken,
     BrokerageTrueUp,
     Payee,
     Posting,
@@ -55,7 +58,7 @@ def _names(session: Session, typed: str) -> dict[uuid.UUID, tuple[str, int]]:
         return store.payee_starts(session, typed)
     return {
         payee_id: (name, at)
-        for payee_id, name in session.execute(select(Payee.id, Payee.name))
+        for payee_id, name in session.execute(displayed_names())
         if (at := word_start(fold(name), typed)) is not None
     }
 
@@ -188,3 +191,86 @@ def complete(
             latest = [chosen[i] for i in completion.ids if i in chosen]
             completion.category = max(latest)[1] if latest else None
     return page
+
+
+class DisplayNameConflict(ledger.LedgerError):
+    """The current spelling changed or the proposed spelling belongs to another payee."""
+
+
+@dataclass(frozen=True)
+class ManagedPayee:
+    id: uuid.UUID
+    payee: str
+    corrected: bool
+    aliases: int
+
+
+def _managed(payee: Payee, aliases: int) -> ManagedPayee:
+    return ManagedPayee(payee.id, payee.label, payee.display_name is not None, aliases)
+
+
+def manage(session: Session, *, q: str, limit: int) -> list[ManagedPayee]:
+    """Find existing payees by display or original name, including their aliases."""
+    typed = fold(q)
+    if q.strip() and not typed:
+        return []
+    rows = list(session.scalars(select(Payee)))
+    targets = {p.id: p for p in rows if p.merged_into_id is None}
+    counts: dict[uuid.UUID, int] = {}
+    matches: set[uuid.UUID] = set()
+    for row in rows:
+        target_id = row.merged_into_id or row.id
+        if row.merged_into_id is not None:
+            counts[target_id] = counts.get(target_id, 0) + 1
+        if target_id in targets and any(
+            word_start(fold(name), typed) is not None
+            for name in (row.name, targets[target_id].label)
+        ):
+            matches.add(target_id)
+    ordered = sorted(matches, key=lambda id_: (targets[id_].label.casefold(), id_))
+    return [_managed(targets[id_], counts.get(id_, 0)) for id_ in ordered[:limit]]
+
+
+def correct_display_name(
+    session: Session,
+    *,
+    payee_id: uuid.UUID,
+    payee: str | None,
+    expected: str,
+    token: ApiToken | None,
+) -> ManagedPayee:
+    """Change only the surviving payee's display spelling. Null clears the correction."""
+    if payee is not None:
+        payee = payee.strip()
+        if not 1 <= len(payee) <= 200 or not normalize_payee(payee):
+            raise ledger.LedgerError("Enter a payee name of 1 to 200 characters.")
+    # Serialize the ownership check with payee creation, aliasing and other corrections.
+    session.execute(text("LOCK TABLE payees IN SHARE ROW EXCLUSIVE MODE"))
+    target_id = rules.resolve_payee_id(session, payee_id)
+    target = session.get(Payee, target_id) if target_id is not None else None
+    if target is None:
+        raise ledger.NotFoundError("Payee not found.")
+    group = rules.alias_group(session, target.id)
+    display_name = payee if payee != target.name else None
+    if target.display_name != display_name:
+        if target.label != expected:
+            raise DisplayNameConflict("The payee name changed. Look it up again before saving.")
+        if display_name is not None and any(
+            p.id not in group for p in session.scalars(named_payees(display_name))
+        ):
+            raise DisplayNameConflict(
+                "Another payee already uses that name. Choose a different name."
+            )
+        before = {"payee": target.label, "corrected": target.display_name is not None}
+        target.display_name = display_name
+        target.display_name_bidx = name_index(display_name) if display_name is not None else None
+        audit.record(
+            session,
+            actor_token_id=token.id if token else None,
+            action="payee.display_name",
+            entity_type="payee",
+            entity_id=target.id,
+            before=before,
+            after={"payee": target.label, "corrected": display_name is not None},
+        )
+    return _managed(target, len(group) - 1)

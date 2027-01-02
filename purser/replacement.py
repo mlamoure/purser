@@ -522,13 +522,15 @@ def preview(
     pairs: Collection[tuple[Transaction, Transaction]],
     *,
     described: dict[uuid.UUID, list[dict[str, Any]]],
+    difference: Account | None = None,
 ) -> "list[tuple[Account | None, Placement | None]]":
     """What confirming a proposed match of each (entry, bank row) makes of its
     bank row now (decision 426), writing and locking nothing: the category it
     is recorded in, or the lines of its split. With ``Placement.ask`` both:
     the row takes the category and its split card proposes the lines. Neither
     when the match changes no category (a transfer, a row already split).
-    ``described``: the split entries' ``splits.describe_lines_many``."""
+    ``described``: the split entries' ``splits.describe_lines_many``.
+    ``difference``: the category named for the difference (decision 493)."""
     from purser import schedule_lines
     from purser.categorize import UNCATEGORIZED_PATHS
 
@@ -551,7 +553,13 @@ def preview(
         and taking.chosen is None
         and (entry.schedule_id is not None or taking.explicit_split)
     }
-    made = dict(zip(with_lines, schedule_lines.preview(session, with_lines.values()), strict=True))
+    made = dict(
+        zip(
+            with_lines,
+            schedule_lines.preview(session, with_lines.values(), chosen=difference),
+            strict=True,
+        )
+    )
 
     def previewed(
         key: tuple[uuid.UUID, uuid.UUID],
@@ -609,11 +617,18 @@ def take(
             "a replacement applies only to the bank transaction of its confirmed match"
         )
     if match is not None:
-        from purser import clearing, memos
+        from purser import clearing, memos, tags
 
         # The bank row keeps its identity and takes the entry's memo (its own,
         # else its schedule's) when it has none (decision 413); undo gives it back.
         memos.carry(
+            session,
+            source=entry,
+            survivor=bank_row,
+            token_id=match.decided_by,
+            reason={"match_id": str(match.id)},
+        )
+        tags.carry(
             session,
             source=entry,
             survivor=bank_row,
@@ -749,6 +764,11 @@ def take(
             token=token,
             provenance=provenance,
             payee=payee,
+            chosen=(
+                session.get(Account, match.difference_account_id)
+                if match is not None and match.difference_account_id is not None
+                else None
+            ),
         )
         if isinstance(split, Transaction):
             return split

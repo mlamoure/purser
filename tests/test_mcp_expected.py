@@ -119,18 +119,23 @@ def test_an_agent_finds_the_payment_and_matches_it(
     assert (skip["label"], skip["tool"]) == ("Skip this payment", "skip_instance")
     assert (remind["label"], remind["tool"]) == ("Remind me tomorrow", "remind_tomorrow")
 
-    first, wider = _mcp_call(
+    first, narrow = _mcp_call(
         live_server.url,
         tokens["my-reader"],
         [
             ("payment_candidates", {"transaction_id": schedule["late"]}),
-            ("payment_candidates", {"transaction_id": schedule["late"], "days": 30}),
+            ("payment_candidates", {"transaction_id": schedule["late"], "days": 3}),
         ],
     )
-    # Nothing inside the dates Purser checks on its own; the answer names
-    # the wider search.
-    assert (first["rows"], first["automatic_days"], first["wider_days"]) == ([], 3, 30)
-    (row,) = wider["rows"]
+    rest = _ok(seeded.get(f"/expected/{schedule['late']}/candidates"))
+    for key in ("days", "automatic_days", "wider_days", "truncated"):
+        assert first[key] == rest[key]
+    assert (first["days"], first["automatic_days"], first["wider_days"]) == (30, 3, 90)
+    assert (narrow["rows"], narrow["days"], narrow["wider_days"]) == ([], 3, 30)
+    assert [r["transaction_id"] for r in first["rows"]] == [
+        r["transaction_id"] for r in rest["rows"]
+    ]
+    (row,) = first["rows"]
     assert (row["transaction_id"], row["days_apart"]) == (bank, 25)
     assert Decimal(row["amount_difference"]) == Decimal("-11.50")
     assert row["outside_automatic_window"] is True

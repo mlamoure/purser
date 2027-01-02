@@ -40,6 +40,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -699,18 +700,26 @@ def run_scenario(pinned_clock: PinnedClock) -> dict[str, Any]:
             if label == "f2_v2":
                 # Map the savings account after the fact: the archive is
                 # re-imported for it.
-                mapped = service.map_account(
-                    session,
-                    connection_id=connection.id,
-                    external_id="SEAM-SAV",
-                    create={
-                        "name": "Seam Reserve Savings",
-                        "type": "savings",
-                        "path": "assets.seam_savings",
-                    },
-                    starting_balance=True,
-                    actor_token_id=None,
-                )
+                def verify(
+                    request: httpx.Request, account_set: dict[str, Any] = payload
+                ) -> httpx.Response:
+                    assert request.url.params["balances-only"] == "1"
+                    return httpx.Response(200, json={**account_set, "errlist": []})
+
+                with httpx.Client(transport=httpx.MockTransport(verify)) as client:
+                    mapped = service.map_account(
+                        session,
+                        connection_id=connection.id,
+                        external_id="SEAM-SAV",
+                        create={
+                            "name": "Seam Reserve Savings",
+                            "type": "savings",
+                            "path": "assets.seam_savings",
+                        },
+                        starting_balance=True,
+                        actor_token_id=None,
+                        client=client,
+                    )
                 labels.add(mapped.id, "account:assets.seam_savings")
                 session.commit()
                 step["mapped"] = mapped.path

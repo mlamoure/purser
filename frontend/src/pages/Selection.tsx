@@ -14,6 +14,7 @@ import {
 import { formatMoney, moneySign } from "../lib/money";
 import { formatDate } from "../lib/dates";
 import type { PathName } from "../lib/names";
+import { registerRowTiming } from "../lib/registerViews";
 import { Hint } from "../components/Tooltip";
 import { Button, Card, ErrorText, Table, Td, Th } from "../components/ui";
 import { PageHeader } from "../components/PageHeader";
@@ -44,7 +45,7 @@ export default function Selection() {
     enabled: ids.length > 0,
     queryFn: async () => {
       const { data, error } = await api.GET("/transactions/selection", {
-        params: { query: { id: ids } },
+        params: { query: { id: ids, register_view: "annotated" } },
       });
       if (error) throw new Error(errorDetail(error));
       return data;
@@ -122,11 +123,19 @@ export default function Selection() {
               <tbody>
                 {data.map((t) => {
                   const answer = answers?.byId[t.id];
+                  const timing = registerRowTiming(t.register_state);
                   return (
-                    <tr key={t.id}>
-                      <Td className="whitespace-nowrap">{formatDate(t.date)}</Td>
+                    <Hint key={t.id} text={timing?.message} announced>
+                    <tr className={timing?.shaded ? "bg-muted/35" : undefined}>
+                      <Td className="whitespace-nowrap">
+                        {formatDate(t.date)}
+                        {t.register_state === "late" && t.schedule_id && <span className="block text-xs">Late</span>}
+                      </Td>
                       <Td>{t.account_path ?? "—"}</Td>
-                      <Td>{t.payee ?? "—"}</Td>
+                      <Td>
+                        {t.payee ?? "—"}
+                        {timing && <span className="sr-only">. {timing.message}</span>}
+                      </Td>
                       <Td>{t.description ?? ""}</Td>
                       <Td>
                         {t.category_path ?? "—"}
@@ -142,6 +151,7 @@ export default function Selection() {
                       </Td>
                       <Td className="text-right">{formatMoney(t.amount)}</Td>
                     </tr>
+                    </Hint>
                   );
                 })}
               </tbody>

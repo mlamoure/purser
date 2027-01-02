@@ -7,8 +7,8 @@ import type { AgentMode, Filters } from "../../agent-ui/types";
 import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
 /* One row of a register (#112, restyled in #824): date, payee (a transfer
  * reads "Transfer to X" / "Transfer from X", its payee or memo under
- * it, #1186) with what is worth knowing about the row as tags under it, the
- * category cell with the
+ * it, #1186) with what is worth knowing about the row as badges under it, the
+ * category cell with the row's tags (#1728) and the
  * decisions the row is waiting for, the amount, the balance (or, in a list
  * across every account, the account), the row's History (#981) and a "more
  * actions" menu. Panels a row
@@ -21,7 +21,7 @@ import { useLiveHighlight } from "../../agent-ui/useLiveHighlight";
 
 import { Fragment, useEffect, useId, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { dropSavedTransferPair } from "../../lib/savedTransferPairs";
 import { RowTransferFinder, sideOf } from "./RowTransferFinder";
 import { CalendarClock, MoreHorizontal } from "lucide-react";
@@ -30,10 +30,11 @@ import { api, errorDetail } from "../../lib/api";
 import { invalidateBalanceChart } from "../../lib/accountChart";
 import { askAi, askResultText, type AskResult } from "../../lib/categorize";
 import { formatDate } from "../../lib/dates";
-import { formatMoney, moneyEditText, moneySign } from "../../lib/money";
-import { categoryValueLabel, transferLabel, usePathNames } from "../../lib/names";
-import { isHandEntry } from "../../lib/registerViews";
-import { splitCard, splitSummary } from "../../lib/splits";
+import { compareMoney, formatEstimate, formatMoney, moneyEditText, moneySign, negateMoney } from "../../lib/money";
+import { accountNamesQuery, categoryValueLabel, transferLabel, usePathNames } from "../../lib/names";
+import { isHandEntry, registerRowTiming } from "../../lib/registerViews";
+import { splitCard, splitSummary, type SplitPresentationLine } from "../../lib/splits";
+import { sameTags, tagIds, type TagBrief } from "../../lib/tags";
 import { transferSecondLine } from "../../lib/transfers";
 import { cn, overrideBody } from "../../lib/utils";
 import CategorySelect, { SECURITIES_TRADE_VALUE } from "../CategorySelect";
@@ -42,11 +43,14 @@ import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from "../Menu
 import { PayeeInput } from "../PayeeInput";
 import type { BankTextAnswer } from "../BankTextOffer";
 import PaidPicker from "../PaidPicker";
+import { differenceBody, MatchDecision, useChoicePreview, useDifferenceChoice } from "../MatchDecision";
 import {
+  MatchFigures,
   RecommendedChip,
   RecommendedMatchBody,
   RecommendedSplitBody,
   RecommendedTransferBody,
+  matchSubject,
   matchWords,
   splitWords,
   transferWords,
@@ -58,8 +62,12 @@ import { Badge, Button, ErrorText, Input, Td } from "../ui";
 import { EditPosted, type EditReceipt } from "./EditPosted";
 import { ClearingIndicator } from "./ClearingIndicator";
 import { MergeRecordCell, SPLIT_ENTRY_STATES } from "./Merge";
+import { EstimatedAmount } from "../EstimatedAmount";
+import { TagLabels } from "../TagLabels";
+import { TagsField } from "../TagsField";
 import { RowHistoryButton } from "./RowHistory";
 import { SplitCardPanel } from "./SplitCardPanel";
+import { TransferClearingBadge, TransferClearingDetails } from "./TransferClearing";
 import { VoidForm, canVoid } from "./VoidForm";
 
 type TransactionOut = components["schemas"]["TransactionOut"];
@@ -108,9 +116,25 @@ export function SplitCell({
   onToggle: () => void;
 }) {
   const pathName = usePathNames();
+  const accounts = useQuery(accountNamesQuery).data;
   const elsewhere = !!t.split_account_path && t.split_account_path !== accountPath;
-  const summary = splitSummary(t, pathName, currency);
-  const card = splitCard(t, pathName, elsewhere ? accountPath : null);
+  const sides = t.transfer_clearing?.sides.filter((side) => side.line != null);
+  const names = new Map<string, string>();
+  const stateWords = { cleared: "Cleared", waiting: "Waiting", not_tracked: "Not tracked" } as const;
+  const lines: SplitPresentationLine[] | undefined = sides && t.split_brief?.length
+    ? [
+      ...t.split_brief.filter((line) => !line.target.startsWith("[")),
+      ...sides.map((side) => {
+        const path = accounts?.find((account) => account.id === side.account_id)?.path ?? side.account_id;
+        names.set(path, side.account_name);
+        const amount = negateMoney(side.amount);
+        const line = t.split_brief?.find((l) => l.target === `[${path}]` && compareMoney(l.amount, amount) === 0);
+        return { target: `[${path}]`, amount, unbacked: false, confirmation: stateWords[side.state], tags: line?.tags };
+      }),
+    ] : t.split_brief;
+  const name = (path: Parameters<typeof pathName>[0]) => path && names.get(path) || pathName(path);
+  const summary = splitSummary({ ...t, split_brief: lines }, name, currency);
+  const card = splitCard({ ...t, split_brief: lines }, name, elsewhere ? accountPath : null);
   const button = (
     <Button size="sm" variant="outline" className="h-7 px-2.5" aria-expanded={open} onClick={onToggle}>
       {elsewhere ? `Split from ${pathName(t.split_account_path)}` : summary.label}
@@ -142,12 +166,12 @@ export function SplitCell({
   // An account line whose bank row has not arrived a week after the split
   // (#627, decision 180): the line's leg is still Purser's own.
   // Seen from the destination, the row says its split entry's state instead
-  // (a tag under the payee, #1042).
-  if (!t.split_unbacked || t.split_entry) return cell;
+  // (a badge under the payee, #1042).
+  if (t.transfer_clearing !== undefined || !t.split_unbacked || t.split_entry) return cell;
   return (
     <span className="inline-flex flex-wrap items-center gap-1">
       {cell}
-      <ExplainedTag
+      <ExplainedBadge
         variant="amber"
         label="no bank transaction yet"
         why="An account line of this split is a split entry still waiting for its account's bank transaction."
@@ -236,11 +260,11 @@ export function categoryBody(
 
 export { isHandEntry };
 
-/** A quiet tag whose meaning is its tooltip (an Explainer: `name`, which
+/** A quiet badge whose meaning is its tooltip (an Explainer: `name`, which
  * defaults to the label, `why` and the optional `action`; a Hint with
  * `hint`) and, for a screen reader, part of its name (as "Needs review"
  * carries its reason). Tab reaches it, so a keyboard opens the tooltip. */
-function ExplainedTag({
+function ExplainedBadge({
   label,
   why,
   name,
@@ -347,7 +371,7 @@ const REVIEW_REASONS: Record<
 
 /** "Needs review", its reason the tooltip (decision 141, an Explainer) and,
  * for a screen reader, part of its name. */
-export function ReviewTag({ reason }: { reason?: TransactionOut["review_reason"] }) {
+export function ReviewBadge({ reason }: { reason?: TransactionOut["review_reason"] }) {
   const why = reason ? REVIEW_REASONS[reason] : null;
   if (!why) return <Badge variant="amber">Needs review</Badge>;
   return (
@@ -414,7 +438,7 @@ export type RegisterRowProps = {
 /** A match a person made in the register. */
 export type MatchedText = { posted_id: string; label: string; answer: BankTextAnswer };
 
-type Panel = "split" | "split-card" | "void" | "override" | "paid" | "find-payment" | "find-transfer" | "row-transfers" | "accept" | "edit" | "partners" | "link" | "posted-edit" | null;
+type Panel = "clearing" | "split" | "split-card" | "match" | "void" | "override" | "paid" | "find-payment" | "find-transfer" | "row-transfers" | "accept" | "edit" | "partners" | "link" | "posted-edit" | null;
 
 export function RegisterRow({
   t,
@@ -449,6 +473,7 @@ export function RegisterRow({
     setError(null);
     setPanel(next);
   };
+  const toggleClearing = () => (panel === "clearing" ? close() : open("clearing"));
   const close = () => {
     setError(null);
     setPanel(null);
@@ -595,8 +620,14 @@ export function RegisterRow({
       onError: (e: Error) => setError(e.message),
     });
 
+  // This match's difference, changed in the row's panel (#1836).
+  const [choice, setChoice] = useDifferenceChoice(panel === "match" ? (match?.id ?? null) : null);
+  const { current: choiceDrawn } = useChoicePreview(match?.id, choice);
   const confirmMatch = useAction(async () => {
-    const res = await api.POST("/matching/{match_id}/confirm", { params: { path: { match_id: match?.id ?? "" } } });
+    const res = await api.POST("/matching/{match_id}/confirm", {
+      params: { path: { match_id: match?.id ?? "" } },
+      ...(choice.category ? { body: differenceBody(choice) } : {}),
+    });
     if (!res.error)
       onMatched?.({ posted_id: t.id, label: match?.expected_payee || match?.schedule_name || name, answer: res.data?.bank_text });
     return res;
@@ -818,6 +849,8 @@ export function RegisterRow({
   if (t.status === "posted" && !voided && !t.value_change && !t.securities_trade &&
       !t.starting_balance && !t.opening_balance && !t.balance_adjustment && panel !== "posted-edit")
     actions.push({ key: "posted-edit", label: "Edit transaction…", onSelect: () => open("posted-edit") });
+  if (t.transfer_clearing)
+    actions.push({ key: "clearing", label: "Transfer details…", onSelect: () => open("clearing") });
   // A transfer made by hand that no bank row backs (#1186, decision 230) is
   // edited from either account's register, and both legs move together: in
   // place while it is expected or pending, through the reviewed correction
@@ -934,11 +967,13 @@ export function RegisterRow({
     });
   }
 
-  const tags: ReactNode[] = [];
-  if (t.status === "void" && !voided) tags.push(<Badge key="void">Void</Badge>);
+  const badges: ReactNode[] = [];
+  const late = t.register_state === "late" && !!t.schedule_id;
+  const timing = registerRowTiming(t.register_state);
+  if (t.status === "void" && !voided) badges.push(<Badge key="void">Void</Badge>);
   if (voided)
-    tags.push(
-      <ExplainedTag
+    badges.push(
+      <ExplainedBadge
         key="voided"
         label="VOID"
         name="Voided"
@@ -946,24 +981,19 @@ export function RegisterRow({
         action="Restore undoes it."
       />,
     );
-  if (isInstance && t.status === "expected")
-    tags.push(
-      <ExplainedTag key="expected" label="Expected" why="Expected from a scheduled transaction; not in the balance yet" />,
-    );
-  else if (t.status === "expected" && !handEntry)
-    tags.push(<ExplainedTag key="expected" label="Expected" why={noFeed || staysPending ? "Not in the balance yet" : "Not in the balance until the bank's transaction matches it"} />);
   // Who made a row, how its category was chosen and who linked a transfer
-  // are in its history (the History button, #981, #1484), not tags: a tag is
+  // are in its history (the History button, #981, #1484), not badges: a badge is
   // for what asks the person to act or changes the balance.
   // Whether a row needs review, and why, is the server's call (decision
   // 141): the same predicate as ?needs_review=true and the Overview's counts.
   // It clears when the reason is gone.
-  if (t.needs_review) tags.push(<ReviewTag key="review" reason={t.review_reason} />);
+  if (t.needs_review) badges.push(<ReviewBadge key="review" reason={t.review_reason} />);
   // A split row seen from an account its [Account] line books to (#1042):
   // what that split entry waits for, or why it waits for nothing.
-  const entryState = t.split_entry ? SPLIT_ENTRY_STATES[t.split_entry] : null;
+  const entryState = t.split_entry && (t.split_entry !== "waiting" || t.transfer_clearing === undefined)
+    ? SPLIT_ENTRY_STATES[t.split_entry] : null;
   if (entryState)
-    tags.push(<ExplainedTag key="split-entry" label={entryState.label} why={entryState.why} />);
+    badges.push(<ExplainedBadge key="split-entry" label={entryState.label} why={entryState.why} />);
 
   // A transfer is named by its other account, from this account's side
   // (#1186): "Transfer to Savings", its payee or memo under it. A
@@ -989,26 +1019,33 @@ export function RegisterRow({
     const item = pickElement.current && pickedItem(pickElement.current);
     if (agentUi?.canAsk && item) {
       openedAgentRequest.current = true;
-      agentUi.openPopover([item], mode, undefined, moreButton.current);
+      agentUi.startConversation([item], mode, undefined, moreButton.current);
     }
   };
   // The row's second line is the person's memo (decision 413); the bank's
   // text is in the row's History.
   const secondLine = transferName ? transferSecondLine(t, transferName) : t.memo || null;
+  // The transaction's own tags, then those only on its lines (#1728).
+  const tags = [...(t.tags ?? []), ...(t.line_tags ?? [])];
   const shownSplit = t.split_lines ? splitSummary(t, pathName, currency) : null;
   const shownCategory = shownSplit
     ? shownSplit.lines || shownSplit.label
     : uncategorized ? "Uncategorized" : categoryValueLabel(categoryValue, pathName, direction);
+  const amountOptions = { currency, signDisplay: credit ? "always" : "auto" } as const;
   const fields = {
     date: formatDate(t.date),
     name: shownName,
     description: secondLine,
     category: shownCategory,
-    amount: formatMoney(t.amount, { currency, signDisplay: credit ? "always" : "auto" }),
+    tags: tags.map((tag) => tag.name).join(", "),
+    amount: (t.amount_estimated ? formatEstimate : formatMoney)(t.amount, amountOptions),
     balance: t.balance == null ? null : formatMoney(t.balance, { currency }),
   };
   const highlight = useLiveHighlight("transaction", t.id, fields, pickElement);
   let category: ReactNode;
+  // A category select and a split's button start their text this far in, past
+  // their border and padding; the tags under them start in line with it.
+  let categoryInset = false;
   if (voided) {
     // A voided row counts zero and refuses edits until it is restored.
     const label = <span className="text-sm text-muted-foreground">Voided</span>;
@@ -1084,6 +1121,7 @@ export function RegisterRow({
       </Explainer>
     );
   } else if (t.split_lines > 0) {
+    categoryInset = true;
     category = (
       <SplitCell
         t={t}
@@ -1094,6 +1132,7 @@ export function RegisterRow({
       />
     );
   } else {
+    categoryInset = true;
     category = (
       <CategorySelect
         value={categoryValue}
@@ -1126,13 +1165,23 @@ export function RegisterRow({
       }
     : null;
 
-  return (
-    <>
+  const matchButtons = (
+    <span className="flex flex-wrap gap-1.5">
+      <DecisionButton primary disabled={confirmMatch.isPending || !choiceDrawn} onClick={() => confirmMatch.mutate()}>
+        Match
+      </DecisionButton>
+      <DecisionButton disabled={rejectMatch.isPending} onClick={() => rejectMatch.mutate()}>
+        Not this one
+      </DecisionButton>
+    </span>
+  );
+
+  const row = (
       <tr
         {...pickable}
         {...highlight?.props}
         id={`transaction-${t.id}`}
-        className={cn("group align-top", (t.status === "void" || voided) && "opacity-50", panel && "bg-background")}
+        className={cn("group relative align-top", (t.status === "void" || voided) && "opacity-50", timing?.shaded ? "bg-muted/35" : panel && "bg-background")}
       >
         {lead !== undefined && <Td className="py-3 pl-4 pr-0 sm:pl-6">{lead}</Td>}
         {showClearing && (
@@ -1142,28 +1191,37 @@ export function RegisterRow({
         )}
         <Td className={cn("whitespace-nowrap py-3 text-muted-foreground", !showClearing && lead === undefined && "pl-4 sm:pl-6")}>
           {fields.date}
+          {late && <span className="block text-xs font-medium text-muted-foreground">Late</span>}
           <PreviousValue previous={highlight?.previous("date")} current={fields.date} />
           {highlight?.agent && <div className="mt-1"><AgentLiveTag /></div>}
         </Td>
-        <Td className="py-3">
+        <Td className={cn("py-3", t.transfer_clearing?.label && "max-sm:pb-10")}>
           <div className="flex min-w-0 flex-col gap-0.5">
             <span className="font-medium">
               <ScheduleIcon t={t} />
               <TransactionPin threadId={threadPin} payee={shownName} />
               {shownName}
+              {timing && <span className="sr-only">. {timing.message}</span>}
             </span>
             <PreviousValue previous={highlight?.previous("name")} current={shownName} />
             {secondLine && <span className="text-[13px] text-muted-foreground">{secondLine}</span>}
             <PreviousValue previous={highlight?.previous("description")} current={secondLine} />
-            {tags.length > 0 && <span className="mt-0.5 flex flex-wrap gap-1">{tags}</span>}
+            {badges.length > 0 && <span className="mt-0.5 flex flex-wrap gap-1">{badges}</span>}
           </div>
         </Td>
-        <Td className="py-2">
+        <Td className={cn("py-2", t.transfer_clearing?.label && "max-sm:pb-10")}>
           <div className="flex min-w-0 flex-col items-start gap-1.5">
             <div className="flex max-w-full flex-wrap items-center gap-1.5">
               {category}
+              {t.transfer_clearing?.label && (
+                <span className="max-sm:absolute max-sm:bottom-2 max-sm:left-4">
+                  <TransferClearingBadge t={t} open={panel === "clearing"} onToggle={toggleClearing} />
+                </span>
+              )}
             </div>
             <PreviousValue previous={highlight?.previous("category")} current={fields.category} />
+            <TagLabels tags={tags} className={categoryInset ? "pl-[11px]" : undefined} />
+            <PreviousValue previous={highlight?.previous("tags")} current={fields.tags} />
 
             {t.split_card && splitSource && (
               <RecommendedChip
@@ -1213,6 +1271,11 @@ export function RegisterRow({
                 <RecommendedChip
                   label="Recommended match"
                   words={matchWords(match, t.amount ?? "0", pathName, currency)}
+                  expanded={panel === "match"}
+                  onClick={() => {
+                    if (panel === "match") close();
+                    else open("match");
+                  }}
                   card={
                     <RecommendedMatchBody
                       match={match}
@@ -1222,14 +1285,7 @@ export function RegisterRow({
                     />
                   }
                 />
-                <span className="flex flex-wrap gap-1.5">
-                  <DecisionButton primary disabled={confirmMatch.isPending} onClick={() => confirmMatch.mutate()}>
-                    Match
-                  </DecisionButton>
-                  <DecisionButton disabled={rejectMatch.isPending} onClick={() => rejectMatch.mutate()}>
-                    Not this one
-                  </DecisionButton>
-                </span>
+                {panel !== "match" && matchButtons}
               </div>
             )}
 
@@ -1309,7 +1365,7 @@ export function RegisterRow({
           </div>
         </Td>
         <Td className={cn("whitespace-nowrap py-3 text-right font-medium", credit && "text-success")}>
-          {fields.amount}
+          {t.amount_estimated ? <EstimatedAmount value={t.amount} source={t.amount_source} {...amountOptions} /> : fields.amount}
           <PreviousValue previous={highlight?.previous("amount")} current={fields.amount} />
           {voided && t.void?.amount != null && (
             <span className="block text-xs font-normal text-muted-foreground">
@@ -1371,7 +1427,11 @@ export function RegisterRow({
           </div>
         </Td>
       </tr>
+  );
 
+  return (
+    <>
+      <Hint text={timing?.message} announced>{row}</Hint>
       {isInstance && enter.data === "expected" && (
         <PanelRow columns={columns}>
           <p role="status" className="sticky left-4 w-fit max-w-[calc(100vw-4rem)] text-xs text-muted-foreground">
@@ -1459,12 +1519,32 @@ export function RegisterRow({
       )}
       {panel === "posted-edit" && (
         <PanelRow columns={columns}>
-          <EditPosted t={t} accountPath={accountPath} initialCategory={editCategory} onReload={() => { close(); refresh(); }} onDone={(receipt) => { onEditApplied?.(receipt); close(); refresh(); }} onMemoSaved={() => { close(); refresh(); }} onCancel={close} />
+          <EditPosted t={t} accountPath={accountPath} initialCategory={editCategory} onReload={() => { close(); refresh(); }} onDone={(receipt) => { onEditApplied?.(receipt); close(); refresh(); }} onNotesSaved={() => { close(); refresh(); }} onCancel={close} />
         </PanelRow>
       )}
       {panel === "edit" && (
         <PanelRow columns={columns}>
           <EditHandEntry t={t} accountPath={accountPath} onDone={() => { close(); refresh(); }} onCancel={close} />
+        </PanelRow>
+      )}
+      {panel === "match" && match && (
+        <PanelRow columns={columns}>
+          <div className="flex flex-col gap-3 text-sm">
+            <span className="text-muted-foreground">{matchSubject(match)}</span>
+            <MatchDecision
+              key={match.id}
+              match={match}
+              amount={t.amount ?? "0"}
+              currency={currency}
+              accountPath={t.account_path ?? accountPath}
+              choice={choice}
+              onChoice={setChoice}
+            />
+            <div className="max-w-lg">
+              <MatchFigures match={match} amount={t.amount ?? "0"} currency={currency} />
+            </div>
+            {matchButtons}
+          </div>
         </PanelRow>
       )}
       {panel === "split-card" && t.split_card_id && (
@@ -1476,6 +1556,11 @@ export function RegisterRow({
               refresh();
             }}
           />
+        </PanelRow>
+      )}
+      {panel === "clearing" && t.transfer_clearing && (
+        <PanelRow columns={columns}>
+          <TransferClearingDetails t={t} accountId={registerAccountId} canEditSplit={t.split_lines > 0} onEditSplit={() => open("split")} />
         </PanelRow>
       )}
       {panel === "split" && (
@@ -1680,7 +1765,7 @@ function PanelRow({ children, columns }: { children: ReactNode; columns: number 
 
 /** Edit a manual transaction before the bank's row arrives (#824), or a manual
  * transfer no bank row backs while it is expected or pending (#1186): its
- * date, payee, memo and amount, in place (DESIGN §4). Only what
+ * date, payee, memo, tags and amount, in place (DESIGN §4). Only what
  * changed is sent; an amount names this account, the side a transfer's
  * amount is, and both legs of a transfer move. The server refuses an amount
  * whose sign would reverse a transfer, and its words are shown. The
@@ -1702,6 +1787,7 @@ function EditHandEntry({
     memo: t.memo ?? "",
     amount: t.amount != null ? moneyEditText(t.amount) : "",
   });
+  const [tags, setTags] = useState<readonly TagBrief[]>(t.tags ?? []);
   const [error, setError] = useState<string | null>(null);
   const amountValid = /^-?\d{1,16}(\.\d{1,4})?$/.test(draft.amount.trim()) && moneySign(draft.amount.trim()) !== 0;
   const save = useMutation({
@@ -1710,6 +1796,7 @@ function EditHandEntry({
       if (draft.date && draft.date !== t.date) body.date = draft.date;
       if (draft.payee.trim() !== (t.payee ?? "")) body.payee = draft.payee.trim();
       if (draft.memo.trim() !== (t.memo ?? "")) body.memo = draft.memo.trim();
+      if (!sameTags(tags, t.tags ?? [])) body.tags = tagIds(tags);
       const amount = draft.amount.trim();
       if (t.amount == null || moneyEditText(t.amount) !== amount) {
         body.amount = amount;
@@ -1751,6 +1838,7 @@ function EditHandEntry({
           onChange={(e) => setDraft({ ...draft, memo: e.target.value })}
         />
       </label>
+      <TagsField label="Tags" className="w-64" boxClassName="min-h-8" value={tags} onChange={setTags} />
       <label className="flex flex-col gap-1 text-xs text-muted-foreground">
         Amount (negative is money out)
         <Input

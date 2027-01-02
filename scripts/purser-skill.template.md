@@ -6,10 +6,11 @@ description: >-
   "connect me to Purser", "check my finances via Purser", or wants their
   agent to answer money questions (spending, net worth, upcoming bills,
   forecasts, budgets) or record bills/transactions. Bootstraps agent access
-  with a read + write token — the agent acts with the user's authority, and
-  can request its own access but cannot mint or widen it with that token.
+  with a token whose scopes the user chooses — the agent acts with the user's
+  authority, and can request its own access but cannot mint or widen it with
+  that token.
 metadata:
-  version: "1.39.0"
+  version: "1.41.0"
 ---
 <!--
 Source of skills/purser/SKILL.md, which scripts/export_skills.py generates:
@@ -22,10 +23,13 @@ SKILL.md as <name>.md. A release bump updates the download URL below
 # Purser — agent operations skill
 
 Purser exposes a double-entry personal-finance ledger through MCP. Everything
-below flows through the same scoped-token security model: **request
-`read + write` scopes**. You act with the user's authority: write directly
-when carrying out the user's request, and propose instead when acting on
-your own initiative (see section 4). Every write is audited and reversible.
+below flows through the same scoped-token security model, and the user chooses
+your token's scopes. A `read` token lets you see their finances and answer
+requests from the Purser app; a `read + write` token, which Purser creates
+unless they change it, also lets you make changes. You act with the user's
+authority: write directly when carrying out the user's request, and propose
+instead when acting on your own initiative (see section 4). Every write is
+audited and reversible.
 
 ## 1. Install (when no instance exists)
 
@@ -50,7 +54,7 @@ Follow the guide for network access and keep setup on the home network.
 
    ```bash
    mkdir purser && cd purser
-   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2027.1.0/docker-compose.yml
+   curl -fsSLO https://raw.githubusercontent.com/mlamoure/purser/v2027.1.1/docker-compose.yml
    docker compose pull
    ```
 
@@ -121,13 +125,11 @@ docker compose logs --no-log-prefix purser | grep -o '"setup_code": "[^"]*"' | t
    `admin` scope.
 
 **Recommend a client after setup.** Base this on the person's desktop, which
-may differ from the server. On Linux, suggest [Purser for
-Linux](https://mlamoure.github.io/purser/how-to/clients/) if the desktop
-and browser both trust the server's HTTPS address. Otherwise offer the
-web app and the reverse proxy guide. Let the person sign in themselves. They don't need an agent
-token to pair the app. On Mac, recommend the web app and mention that Purser
-for Mac is in beta: the person can download it from its [GitHub
-releases](https://github.com/mlamoure/purser-desktop-mac/releases).
+may differ from the server. Suggest [Purser for Linux](https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-linux)
+or [Purser for Mac](https://mlamoure.github.io/purser/how-to/clients/#install-purser-for-mac)
+if the desktop and browser both trust the server's HTTPS address. Otherwise
+offer the web app and the reverse proxy guide. Let the person sign in
+themselves. They don't need an agent token to pair the app.
 Everyone can keep using the web app.
 
 `GET /auth/setup/status` returns `{"setup_needed":false}` once the admin
@@ -171,9 +173,9 @@ only when they mean it. Changing a known password is the human's too
 - The claude.ai and ChatGPT apps cannot reach a Purser at home: their
   connectors are called from the vendor's servers.
 - First call in every fresh session: `describe`. It returns the data model,
-  conventions, your scopes (`your_scopes` should be `["read", "write"]`), the
-  category tree, and the account list in one round-trip. Then verify with a
-  read call such as `list_accounts`. `GET /llms.txt` on the instance carries
+  conventions, your scopes (`your_scopes`: `["read", "write"]` unless the
+  human chose others), the category tree, and the account list in one
+  round-trip. Then verify with a read call such as `list_accounts`. `GET /llms.txt` on the instance carries
   the same guide.
 - `describe` also counts the transactions that need review. A row needs
   review only for a reason: a bank transaction with no category, or a
@@ -248,6 +250,16 @@ something they trust with everything.
   is the person's own note, the line under the payee in the register: pass
   `memo` to `create_transaction` / `update_transaction`, or call `set_memo` on
   any row. A memo makes no correction, even on a posted row.
+- **Tags.** A tag is a label for what no category says (a trip, a property,
+  what is to be reimbursed): a transaction has one category and any number of
+  `tags`, and a split line can have its own. What a tag adds up to comes from
+  `spending_summary(tag="Maine trip")`, and the tags side by side from
+  `spending_summary(group_by="tag")`, never from adding up the rows a search
+  lists. Find rows with `search_transactions(tag=...)`, and put tags on or
+  take them off with `set_tags`. For transactions still to come, give `tags` to
+  the schedule or to a `rename` rule (`propose_rule`). A name no tag has is refused with the nearest
+  ones: use the one the user meant, or ask. Only `create_tag` makes a tag, and
+  only when the user wants a new one.
 - Sync respects SimpleFIN Bridge limits (24 fetches/day); `trigger_sync`
   when the user asks for fresh data, not on every question. `trigger_sync` and
   `refetch_feed` are the only tools that reach the bank feed, and both use that

@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { configQuery } from "../../lib/config";
+import { cn } from "../../lib/utils";
 import { QueryState } from "../../components/QueryState";
 import { Button, Card, CardTitle, ErrorText, Input, Label } from "../../components/ui";
 import { Saved, selectClass, useSaveConfig, type ConfigOut } from "./saveConfig";
@@ -224,6 +225,43 @@ function LinksCard({ initial }: { initial: ConfigOut }) {
 }
 
 
+function UpdateChecksCard({ enabled }: { enabled: boolean }) {
+  const id = useId();
+  const [error, setError] = useState<string | null>(null);
+  const save = useSaveConfig(setError);
+
+  return (
+    <Card>
+      <CardTitle>Server updates</CardTitle>
+      <div className="flex items-center justify-between gap-3">
+        <Label htmlFor={id}>Check GitHub for new versions</Label>
+        <button
+          id={id}
+          type="button"
+          role="switch"
+          aria-checked={enabled}
+          aria-describedby={`${id}-help`}
+          disabled={save.isPending}
+          className={cn(
+            "inline-flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-70",
+            enabled ? "justify-end bg-primary" : "justify-start bg-muted-foreground",
+          )}
+          onClick={() => {
+            setError(null);
+            save.mutate({ update_checks_enabled: !enabled });
+          }}
+        >
+          <span aria-hidden="true" className="size-4 rounded-full bg-card" />
+        </button>
+      </div>
+      <p id={`${id}-help`} className="mt-2 text-sm text-muted-foreground">
+        Purser checks once a day. Administrators see a release notes link in the sidebar when a newer version is available.
+      </p>
+      <ErrorText>{error}</ErrorText>
+    </Card>
+  );
+}
+
 /** Settings -> General (#542): how Purser is reached (first: it decides who
  * can open Purser at all, #771), then how the household's ledger behaves and
  * how it is shown. Admin-only, like every GET/PUT /config section. */
@@ -236,6 +274,7 @@ export default function General() {
       {config.data ? (
         <>
           <TimeZoneCard initial={config.data} />
+          <UpdateChecksCard enabled={config.data.values.update_checks_enabled} />
           <MatchingCard initial={config.data} />
           <AttentionWindowCard initial={config.data} />
           <ScheduleWindowCard initial={config.data} />

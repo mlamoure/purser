@@ -7,6 +7,8 @@ import { formatMoney, moneyEditText } from "../../lib/money";
 import { usePathNames } from "../../lib/names";
 import CategorySelect from "../CategorySelect";
 import { PayeeInput } from "../PayeeInput";
+import { sameTags, tagIds, type TagBrief } from "../../lib/tags";
+import { TagsField } from "../TagsField";
 import { Button, ErrorText, Input } from "../ui";
 
 type Edit = components["schemas"]["HistoricalEditIn"];
@@ -52,21 +54,29 @@ function exactMoney(amount: string, currency: string, signed = false): string {
   return formatMoney(amount, { currency, places: Math.max(2, fraction.length), signDisplay: signed ? "always" : "auto" });
 }
 
-/** Save a row's memo (decision 413): an annotation, no correction. */
-async function saveMemo(txId: string, memo: string) {
-  const { error } = await api.PUT("/transactions/{tx_id}/memo", {
-    params: { path: { tx_id: txId } },
-    body: { memo: memo.trim() || null },
-  });
-  if (error) throw new Error(errorDetail(error));
+/** What a person puts beside a row: each only when it changed. */
+type Notes = { memo?: string; tags?: readonly TagBrief[] };
+
+/** Save a row's memo (decision 413) and tags (decision 510): annotations, no
+ * correction. */
+async function saveNotes(txId: string, { memo, tags }: Notes) {
+  const params = { path: { tx_id: txId } };
+  if (memo !== undefined) {
+    const { error } = await api.PUT("/transactions/{tx_id}/memo", { params, body: { memo: memo.trim() || null } });
+    if (error) throw new Error(errorDetail(error));
+  }
+  if (tags !== undefined) {
+    const { error } = await api.PUT("/transactions/{tx_id}/tags", { params, body: { tags: tagIds(tags) } });
+    if (error) throw new Error(errorDetail(error));
+  }
 }
 
-export function EditReview({ txId, body, preview, memo, onBack, onDone, onReload }: {
+export function EditReview({ txId, body, preview, notes = {}, onBack, onDone, onReload }: {
   txId: string;
   body: Edit;
   preview: Preview;
-  /** A changed memo, saved once the correction is applied; undefined when unchanged. */
-  memo?: string;
+  /** A changed memo and changed tags, saved once the correction is applied. */
+  notes?: Notes;
   onBack: () => void;
   onReload: () => void;
   onDone: (receipt: EditReceipt) => void;
@@ -81,7 +91,7 @@ export function EditReview({ txId, body, preview, memo, onBack, onDone, onReload
         body: { ...body, preview_token: preview.preview_token, retry_key: retryKey, remove_matches: breaksMatch },
       });
       if (error) throw editError(error, response);
-      if (memo !== undefined) await saveMemo(data.transaction_id, memo);
+      await saveNotes(data.transaction_id, notes);
       return data;
     },
     onSuccess: onDone,
@@ -122,15 +132,20 @@ export function EditReview({ txId, body, preview, memo, onBack, onDone, onReload
 }
 
 /** Edit a posted row (#1172): its ledger fields go through a reviewed
- * correction; its memo (decision 413) is an annotation, saved on its own with
- * no correction and no review. */
-export function EditPosted({ t, accountPath, initialCategory, onDone, onMemoSaved, onCancel, onReload }: {
+ * correction; its memo (decision 413) and its tags (decision 510) are
+ * annotations, saved on their own with no correction and no review. */
+export function EditPosted({ t, accountPath, initialCategory, onDone, onNotesSaved, onCancel, onReload }: {
   t: Transaction; accountPath: string; initialCategory?: string; onDone: (receipt: EditReceipt) => void;
-  onMemoSaved: () => void; onCancel: () => void; onReload: () => void;
+  onNotesSaved: () => void; onCancel: () => void; onReload: () => void;
 }) {
   const original = { amount: moneyEditText(t.amount ?? ""), date: t.date, payee: t.payee ?? "" };
   const [memo, setMemo] = useState(t.memo ?? "");
-  const memoChanged = memo.trim() !== (t.memo ?? "");
+  const [tags, setTags] = useState<readonly TagBrief[]>(t.tags ?? []);
+  const notes: Notes = {
+    ...(memo.trim() !== (t.memo ?? "") ? { memo } : {}),
+    ...(!sameTags(tags, t.tags ?? []) ? { tags } : {}),
+  };
+  const notesChanged = Object.keys(notes).length > 0;
   const originalCategory = t.is_transfer && t.transfer_account_path ? `[${t.transfer_account_path}]` : (t.category_path ?? "");
   const [category, setCategory] = useState(initialCategory ?? originalCategory);
   const [draft, setDraft] = useState(original);
@@ -142,17 +157,17 @@ export function EditPosted({ t, accountPath, initialCategory, onDone, onMemoSave
   const ledgerChanged = Object.keys(body).length > 1;
   const review = useMutation({
     mutationFn: async (edit: Edit) => {
-      // With a ledger change the memo is saved when the reviewed edit is applied.
+      // With a ledger change the memo and the tags are saved when the reviewed edit is applied.
       if (ledgerChanged) return { body: edit, preview: await previewEdit(t.id, edit) };
-      await saveMemo(t.id, memo);
+      await saveNotes(t.id, notes);
       return null;
     },
     onSuccess: (reviewed) => {
-      if (!reviewed) onMemoSaved();
+      if (!reviewed) onNotesSaved();
     },
   });
   if (review.data) return (
-    <EditReview txId={t.id} {...review.data} memo={memoChanged ? memo : undefined}
+    <EditReview txId={t.id} {...review.data} notes={notes}
       onBack={review.reset} onDone={onDone} onReload={onReload} />
   );
   return (
@@ -167,10 +182,11 @@ export function EditPosted({ t, accountPath, initialCategory, onDone, onMemoSave
         </label>}
         <label>Payee<PayeeInput account={t.split_account_path ?? accountPath} value={draft.payee} onChange={(payee) => setDraft({ ...draft, payee })} /></label>
         <label>Memo<Input maxLength={500} value={memo} onChange={(e) => setMemo(e.target.value)} /></label>
+        <TagsField label="Tags" className="w-72 gap-0 [&>label]:text-sm [&>label]:text-foreground" value={tags} onChange={setTags} />
       </fieldset>
       {review.error && <EditFailure error={review.error} onReload={onReload} />}
-      <Button size="sm" type="submit" disabled={review.isPending || (!ledgerChanged && !memoChanged)}>
-        {ledgerChanged ? "Review edit" : "Save memo"}
+      <Button size="sm" type="submit" disabled={review.isPending || (!ledgerChanged && !notesChanged)}>
+        {ledgerChanged ? "Review edit" : "Save"}
       </Button>
       <Button size="sm" variant="ghost" type="button" disabled={review.isPending} onClick={onCancel}>Cancel</Button>
     </form>

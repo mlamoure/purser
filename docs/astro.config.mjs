@@ -44,7 +44,7 @@ export default defineConfig({
         starlightLlmsTxt({
           projectName: 'Purser',
           description:
-            'Self-hosted personal finance software, built to work safely with your own AI agent. Use the web app or the Linux app, and connect your own agent over MCP or REST with permissions you choose.',
+            'Self-hosted personal finance software, built to work safely with your own AI agent. Use the web app, Purser for Linux or Purser for Mac, and connect your own agent over MCP or REST with permissions you choose.',
         }),
         starlightMdTxt({ format: '.md.txt' }),
         starlightLinksValidator({ errorOnRelativeLinks: false }),
@@ -54,7 +54,7 @@ export default defineConfig({
           label: 'Get started',
           items: [
             'tutorials/quickstart', 'tutorials/ai-setup', 'how-to/clients', 'how-to/connect-an-agent',
-            'how-to/connect-muse',
+            'how-to/connect-openclaw', 'how-to/connect-muse',
           ],
         },
         {
@@ -69,7 +69,7 @@ export default defineConfig({
           items: [
             'how-to/search-transactions', 'how-to/review-new-transactions', 'how-to/split-transactions',
             'how-to/transfers', 'how-to/rules', 'how-to/suggestions', 'how-to/reconcile-an-account',
-            'how-to/schedules-and-bills', 'how-to/budgets',
+            'how-to/schedules-and-bills', 'how-to/review-spending', 'how-to/budgets',
           ],
         },
         {
@@ -83,8 +83,25 @@ export default defineConfig({
         {
           label: 'Work with your agent',
           items: [
-            'how-to/agent-ui', 'how-to/decide-from-a-chat', 'how-to/agent-skills',
+            'how-to/agent-ui', 'how-to/decide-from-a-chat',
             'how-to/ask-before-writes', 'how-to/watch-for-events', 'how-to/openclaw-webhooks',
+          ],
+        },
+        {
+          label: 'AI skills',
+          collapsed: true,
+          items: [
+            { label: 'Overview', slug: 'how-to/agent-skills' },
+            'skills/orders-and-receipts',
+            'skills/budgets',
+            'skills/weekly-review',
+            'skills/bills-and-card-statements',
+            'skills/splits-and-paychecks',
+            'skills/brokerage-holdings',
+            'skills/hand-valued-assets',
+            'skills/watch-for-events',
+            'skills/purser-ui',
+            'how-to/amazon-orders',
           ],
         },
         {
@@ -94,17 +111,19 @@ export default defineConfig({
             'how-to/docker-compose', 'how-to/macos-uvx', 'how-to/kubernetes-helm',
             'how-to/reverse-proxy', 'how-to/tailscale', 'how-to/oidc', 'how-to/forgot-password',
             'how-to/disable-a-user',
-            'how-to/backup-restore', 'how-to/local-model', 'how-to/grafana',
+            'how-to/upgrade', 'how-to/backup-restore', 'how-to/local-model', 'how-to/grafana',
           ],
         },
         {
           label: 'Reference',
           items: [
             'reference/mcp-tools',
+            'reference/agent-tools',
             'reference/configuration',
             'reference/cli',
             'reference/events-webhooks',
             'reference/live',
+            'reference/changelog',
             ...openAPISidebarGroups,
           ],
         },

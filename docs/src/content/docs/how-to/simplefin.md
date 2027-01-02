@@ -19,15 +19,42 @@ in the ledger.
 
 ## Connect
 
-Get a **setup token** from your SimpleFIN Bridge account page and paste it into
-the first-run wizard, or later into **Settings -> Connections**. Setup tokens are
-one-time secrets — paste them only into Purser, never into a chat. Purser
-exchanges the token once for an encrypted access URL (stored encrypted at rest;
-it never appears in logs) and discovers the accounts the connection exposes.
+Get a **setup token** from your SimpleFIN Bridge account page. Paste it into
+the setup wizard or go to **Settings -> Connections** and select **Connect**
+after pasting it under **Add a SimpleFIN connection**. Setup tokens work once.
+Paste them only into Purser, never into a chat. Purser exchanges the token
+for an access URL and stores it encrypted. The wizard starts the first sync.
+In Settings, select **Sync now** on the connection to see its accounts.
 
-**Settings -> Connections** and the wizard's bank step list the bank-data
-providers: SimpleFIN, the one you can connect, and Plaid, shown as **Coming
-soon** with nothing to click.
+By default, the wizard and **Settings -> Connections** also list Plaid as
+**Coming soon**. Choose SimpleFIN for a SimpleFIN Bridge token.
+
+## Add a second connection for another person's accounts
+
+One SimpleFIN connection can include several banks. If your partner's
+accounts already appear under your connection, [map them there](#map-feed-accounts-to-ledger-accounts).
+If your partner uses a separate SimpleFIN Bridge account, you can connect
+both to the same Purser household. Keep the first connection in place.
+
+1. Get a fresh setup token from your partner's SimpleFIN Bridge account.
+2. As a Purser admin, open **Settings -> Connections**. Expand
+   **Maintenance and schedule** at the bottom of the page.
+3. Under **Add a SimpleFIN connection**, paste the token and select **Connect**.
+4. Go back up to **SimpleFIN**. Select **Sync now** on the new connection.
+   Check the banks and accounts it lists.
+5. Select **Map** beside each account you want to add. Choose its existing
+   Purser account or create a new one.
+
+**If both connections show a joint account**, map it only once. Purser lists
+the two copies separately, even if the first is already mapped. Select
+**Ignore** beside the second copy. Creating a second Purser account for it
+could count the same money twice.
+
+Each connection has its own **Fetches today** count. Using all 24 fetches
+in 24 hours on one connection leaves the other free to sync.
+To [remove one connection](#remove-a-connection), check the accounts listed
+under **Remove this SimpleFIN connection** before confirming. Those accounts
+keep their history and become manual. The other connection keeps syncing.
 
 ## Map feed accounts to ledger accounts
 
@@ -36,20 +63,39 @@ wizard's map step covers the accounts found at setup; an account your bank adds
 later shows as **not in Purser yet**, first under its bank, in **Settings -> Connections**.
 Select **Map** beside it (admins only) and either create a new Purser account
 (name, type and ledger path; cards and loans default under `liabilities.`) or
-pick an existing open account in the same currency. Picking an account that
-another feed account already feeds moves the feed onto the new one. An
-existing account that already holds transactions gets **Import transactions
-from**, set to the day after its last posted transaction: a new connection can
-name the bank account differently, so its copy of that history would otherwise
-come in a second time. Move the date earlier only if you know the history is
-missing; an earlier date can bring rows in twice. If the account already has
-its own start date (`feed_start`, below), the later of the two is proposed. The
-already-fetched transactions import as soon as you map. **Start from the
+pick an existing open account in the same currency. Confirm the destination
+and choose **Available history** or **Specific start date**. On an existing
+account, Purser proposes the day after its last posted transaction or the
+account's later start date. The date is inclusive. Choose an earlier day
+to fill a gap when the provider still has the history. Check for overlaps
+with entries already in the register.
+
+Purser verifies the selected account with SimpleFIN before it saves the link.
+An account with no activity or a zero balance can connect. If Purser says
+**Unable to verify this account**, retry, choose another account or cancel.
+Your prior link stays in place. Once the link is saved, previously fetched
+transactions within the cutoff can import. **Start from the
 bank's balance** (ticked for a new account) then adds one starting entry so
 the account matches the balance the bank reports:
 [Start an account from the bank's balance](../starting-balance/). Only mapped accounts
 sync. Closing a ledger account unmaps it, and the feed account reappears as
 unmapped — reopen and remap to resume.
+
+### Manage one bank link
+
+From the account, open **Account options → Account settings → Bank feed**.
+**Connection** shows **Connected**, **Sync problem** or **Manual**, with the
+provider, account and last successful update when available. **Resolve sync
+problem** opens the next step. A bank account that stops appearing stays linked
+until you replace or disconnect it. The notice in **Needs attention** opens
+that account's Bank feed.
+
+**Disconnect this account** stops updates for that account and keeps its
+register, recorded balances and the other bank links. **Connect to a bank**
+lets you select an available account. Under **Advanced**, **Change start date**
+sets an inclusive cutoff for future imports. An earlier date can bring in
+older transactions when SimpleFIN still has them. A later date can leave a
+gap. Pending entries dated before the new start date may need manual review.
 
 ### What Purser proposes
 
@@ -238,7 +284,7 @@ ledger totals.
 
 ## Bank errors and connection status
 
-Purser asks SimpleFIN for protocol version 2, which tags every error with a
+Purser asks SimpleFIN for protocol version 2, which gives every error a
 code and, where it applies, the bank login or account it concerns:
 
 | Code | Meaning | What to do |
@@ -326,7 +372,8 @@ every bank login with its status (ok, needs login, error) and each
 account it delivers with the Purser account it feeds (or "not in Purser yet"), its
 bank balance date and age (stale ones flagged), and what the latest sync
 carried. **Re-fetch a date range** runs the refetch described above for a range
-and the accounts you pick. **Stale after (days)** next to the sync schedule sets
+and the accounts you pick on that connection. Leave the selection empty to
+include all mapped accounts on that connection. **Stale after (days)** next to the sync schedule sets
 `feed_stale_days`. After **Sync now**, a note says what an outage repair
 recovered or why it was postponed.
 
@@ -573,9 +620,9 @@ Some feeds deliver an account's transactions with the signs flipped:
 deposits arrive as negative amounts (seen on some brokerage, HSA and
 retirement accounts). The symptoms are an asset account whose balance trends
 negative and transfers that never pair (both legs carry the same sign). On the
-account's page, open **Account options -> Bank feed settings…** and turn on
-**The bank sends amounts with the opposite sign** (admin; or set `feed_invert`
-with `PATCH /accounts/{id}`, like `feed_start`) and the importer negates every feed amount for that account
+account's page, open **Account options → Account settings → Bank feed**,
+choose **Reverse amounts** and save (admin; or set `feed_invert` with
+`PATCH /accounts/{id}`) and the importer negates every feed amount for that account
 from then on. The inversion happens after content hashing, so a row's
 identity stays exactly what the bank sent: flipping the setting never
 re-imports history, and rows already in the ledger are never rewritten.
@@ -695,23 +742,22 @@ A feed holding can carry a cost basis, and Purser stores it as the holding's
 
 1. With no `cost_basis`, the basis is the shares times the purchase price per
    share (`purchase_price`) when the feed sends both, else unknown. Under
-   **not to be used** (below) it is unknown too.
+   **Leave unknown** (below) it is unknown too.
 2. A `cost_basis` that matches the shares times the purchase price, allowing
    for the price and the total each being rounded to the cent, is the total
    and is kept as sent.
 3. Otherwise, a `cost_basis` equal to the purchase price is read as per share
    and multiplied by the shares.
-4. Otherwise the account's **Cost basis from the feed is** setting says what
-   `cost_basis` is: **the holding's total** (the default, SimpleFIN's
-   convention), **per share** (multiplied by the shares) or **not to be used**
+4. Otherwise the account's **Cost basis** setting says what
+   `cost_basis` is: **Total for all shares** (the default, SimpleFIN's
+   convention), **Per share** (multiplied by the shares) or **Leave unknown**
    (the basis is unknown, so the line shows no gain and the totals leave it
    out; a purchase price sent without a cost basis is not used either). A purchase price that is not the average cost (the price of the last
    buy, say) therefore never replaces the total the feed sent.
 
 Institutions differ: some send the cost per share where SimpleFIN expects the
 total, which shows as a basis far below the value and a gain near 100% on
-every line. Change the setting under **Account options -> Bank feed
-settings…** on the account's page (admin; or `feed_cost_basis` with
+every line. Change the setting under **Account options → Account settings → Bank feed** on the account's page (admin; or `feed_cost_basis` with
 `PATCH /accounts/{id}`, or `update_account` with an admin token). It applies
 from the next sync; to re-read the holdings already synced, run
 [`purser admin rederive-feed-basis`](../../reference/cli/#purser-admin-rederive-feed-basis)

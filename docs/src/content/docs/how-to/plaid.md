@@ -30,6 +30,12 @@ it works from a home network.
   even while an Item needs a new sign-in, and only removing the Item stops it.
   Plaid shows the price in its dashboard when you apply.
 
+**Account settings → Bank feed** shows the state of one brokerage
+account and when it last updated. Purser verifies the selected account with
+Plaid before saving the link. **Disconnect this account** stops imports into
+one account and keeps your Purser history. To remove the entire Plaid Item,
+use its separate control in **Settings → Connections**.
+
 ## Get your Plaid keys
 
 1. Sign up at the [Plaid Dashboard](https://dashboard.plaid.com/). When Plaid
@@ -285,7 +291,7 @@ a sync asked for past that is refused without calling Plaid. An answer Purser
 cannot read or store fails the sync like any other error: nothing from it is
 kept, the server log has the details, and the next sync tries again.
 A security Plaid names with no ticker and no name shows as `UNKNOWN` and a
-short tag, never Plaid's id for it. The client ID
+short code, never Plaid's id for it. The client ID
 and secret must be printable ASCII characters (Plaid's are).
 
 ## For agents

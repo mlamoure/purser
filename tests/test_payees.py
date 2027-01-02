@@ -390,3 +390,154 @@ def test_a_withheld_payee_is_a_reference(ledger: TestClient) -> None:
     assert answer["withheld"] == ["payee"]
     assert answer["items"][0]["payee"].startswith("py_")
     assert "Willow" not in str(answer)
+
+
+def test_correct_display_name_keeps_posted_history_and_matches_a_later_bank_row(
+    ledger: TestClient, db_session: Session
+) -> None:
+    import json
+
+    from purser import crypto, schedules
+    from purser.feed.importer import import_fetch
+    from purser.models import Connection, RawFetch, Schedule, Transaction
+    from tests.test_feed import _old_tx, payload_of
+
+    original = "Bay & Pine Supply"
+    corrected = "BayPine Supply"
+    alias = "POS BAY AND PINE 305"
+    pt = _add(ledger, original, days_ago=8)
+    at = _add(ledger, alias, days_ago=7)
+    _add(ledger, "North Bookshop")
+    raw, friendly = (resolve_payee(db_session, name) for name in (alias, original))
+    rules.alias_payee(db_session, source_id=raw.id, target_id=friendly.id, token=None)
+    connection = Connection(provider="simplefin", status="active")
+    db_session.add(connection)
+    db_session.flush()
+    account = ledger_service.resolve_account(db_session, CHECKING)
+    account.connection_id = connection.id
+    account.external_id = "Demo Checking"
+    db_session.commit()
+
+    def bank_row(days_ago: int) -> Transaction:
+        raw_fetch = RawFetch(
+            connection_id=connection.id,
+            content_hash=f"synthetic-bank-fetch-{days_ago}",
+            payload_enc=crypto.encrypt(json.dumps(payload_of([_old_tx(days_ago, desc=alias)]))),
+        )
+        db_session.add(raw_fetch)
+        db_session.flush()
+        stats = import_fetch(db_session, raw_fetch)
+        assert stats["imported"] == 1, stats
+        tx = db_session.scalars(
+            select(Transaction).where(Transaction.source_fetch_id == raw_fetch.id)
+        ).one()
+        db_session.commit()
+        return tx
+
+    bank = bank_row(6)
+    schedule = ledger.post(
+        "/schedules",
+        json={
+            "account": CHECKING,
+            "category": "expenses.dining",
+            "payee": alias,
+            "rrule": "FREQ=WEEKLY",
+            "amount": "-10.00",
+            "autopost_policy": "wait_for_match",
+            "dtstart": today().isoformat(),
+        },
+    )
+    assert schedule.status_code == 201, schedule.text
+    schedule_url = f"/schedules/{schedule.json()['id']}"
+
+    def history() -> list[tuple[Any, ...]]:
+        return [
+            tuple(row)
+            for row in db_session.execute(
+                select(
+                    Transaction.id,
+                    Transaction.stable_id,
+                    Transaction.payee_id,
+                    Transaction.description,
+                    Transaction.reverses_id,
+                )
+                .where(Transaction.status == "posted")
+                .order_by(Transaction.id)
+            )
+        ]
+
+    before = history()
+    db_session.commit()
+    [item] = ledger.get("/payees/manage", params={"q": "pos bay"}).json()
+    assert item == {"id": str(friendly.id), "payee": original, "aliases": 1, "corrected": False}
+    url = f"/payees/{item['id']}/display-name"
+    assert (
+        ledger.patch(url, json={"expected": original, "payee": "North Bookshop"}).status_code == 409
+    )
+    correction = {"expected": original, "payee": corrected}
+    change = ledger.patch(url, json=correction, params={"withhold": "payee"})
+    assert change.status_code == 200, change.text
+    assert change.json()["id"] == item["id"]
+    assert change.json()["payee"].startswith("py_")
+    retry = ledger.patch(url, json=correction)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["payee"] == corrected
+    assert history() == before
+    db_session.expire_all()
+    assert resolve_payee(db_session, original).id == friendly.id
+    assert resolve_payee(db_session, corrected).id == friendly.id
+    assert resolve_payee(db_session, alias).id == raw.id
+    db_session.commit()
+
+    for tx_id in (pt, at, str(bank.stable_id)):
+        assert ledger.get(f"/transactions/{tx_id}").json()["payee"] == corrected
+    assert ledger.get(f"/transactions/{bank.stable_id}").json()["description"] == alias
+    assert _names(ledger, q="baypine") == [corrected]
+    search = ledger.get("/transactions", params={"q": "payee:BayPine", "status": "posted"})
+    assert search.status_code == 200, search.text
+    ids = {pt, at, str(bank.stable_id)}
+    assert {row["id"] for row in search.json()["items"]} == ids
+    [redacted] = _items(ledger, q="baypine", withhold="payee")
+    ref_search = ledger.get(
+        "/transactions", params={"q": f"payee:{redacted['payee']}", "status": "posted"}
+    )
+    assert {row["id"] for row in ref_search.json()["items"]} == ids
+    s = ledger.get(schedule_url).json()
+    assert s["payee"] == s["name"] == corrected
+    assert schedules.schedule_payee(db_session.get(Schedule, uuid.UUID(s["id"]))) == alias
+    db_session.commit()
+    edited = ledger.patch(schedule_url, json={"payee": corrected, "memo": "Office supplies"})
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["name"] == "Office supplies"
+    assert edited.json()["payee"] == corrected
+    db_session.expire_all()
+    rule = db_session.get(Schedule, uuid.UUID(s["id"]))
+    assert rule is not None and rule.payee_id == raw.id
+    db_session.commit()
+    future = bank_row(4)
+    assert future.payee_id == raw.id
+    assert ledger.get(f"/transactions/{future.stable_id}").json()["payee"] == corrected
+    assert ledger.get(f"/transactions/{future.stable_id}").json()["description"] == alias
+
+    # Writing a variant on a single row never edits the group's label.
+    _add(ledger, "BAYPINE SUPPLY", days_ago=2)
+    assert _names(ledger, q="baypine") == [corrected]
+    assert ledger.patch(url, json={"expected": original, "payee": "Other Name"}).status_code == 409
+    restored = ledger.patch(url, json={"expected": corrected, "payee": None})
+    assert restored.status_code == 200, restored.text
+    assert restored.json()["payee"] == original
+    assert ledger.get(f"/transactions/{at}").json()["payee"] == alias
+    assert ledger.get(schedule_url).json()["payee"] == alias
+    assert _names(ledger, q="baypine") == []
+
+    changes = db_session.scalars(
+        select(AuditLog)
+        .where(AuditLog.entity_id == friendly.id, AuditLog.action == "payee.display_name")
+        .order_by(AuditLog.seq)
+    ).all()
+    assert len(changes) == 2
+    assert changes[0].before_after == {
+        "before": {"payee": original, "corrected": False},
+        "after": {"payee": corrected, "corrected": True},
+    }
+    assert all(change.actor_token_id for change in changes)

@@ -7,15 +7,15 @@ The items themselves are read where they live (``/suggestions``,
 for an agent, through MCP ``needs_attention``.
 """
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
-from purser import attention
+from purser import attention, ledger, transfer_alerts
 from purser.admin.auth import ReadToken, WriteToken
-from purser.api.disclosure import NOTHING, disclose
-from purser.db import DbSession
+from purser.api.disclosure import NOTHING, Emits, disclose
+from purser.db import DbSession, consistent_read
 from purser.ledger import LedgerError, NotFoundError
 from purser.live.topics import BUDGETS, FEEDS, FINANCE, SETTINGS, live
 
@@ -41,15 +41,18 @@ class AttentionKindOut(BaseModel):
 
 class AttentionTypeOut(BaseModel):
     key: str = Field(
-        description="late_bills · unmatched_entries · reconciliation_adjustments · "
+        description="late_bills · unmatched_entries · late_transfers · "
+        "reconciliation_adjustments · "
         "sign_changes · bank_connections · rules_to_closed_accounts · payment_variations · "
         "possible_transfers · split_entries · uncategorized · recommended_schedules · "
-        "category_rules · uncategorized_other · stale_prices · confirmed_automatically, "
+        "schedule_changes · category_rules · uncategorized_other · stale_prices · "
+        "confirmed_automatically, "
         "or a suggestion "
         "kind added later (its own type at level decide, titled from the kind)"
     )
     title: str
-    help: str = Field(description="one short line: what the type holds")
+    help: str = Field(description="the type's explanation")
+    short_help: str | None = Field(default=None, description="the words beside the type's heading")
     level: Level
     count: int = Field(description="every item of the type")
     counted: int = Field(
@@ -86,6 +89,33 @@ class AttentionSummaryOut(BaseModel):
     )
     levels: list[AttentionLevelOut] = Field(description="every level, in order")
     types: list[AttentionTypeOut] = Field(description="every type, in order, zero counts included")
+
+
+class LateTransfersOut(BaseModel):
+    items: list[transfer_alerts.LateTransfer]
+    total: int
+
+
+@router.get(
+    "/late-transfers",
+    dependencies=[disclose(Emits(payee=True, amount=("items[].amount", "items[].headline")))],
+)
+@live(*FINANCE, FEEDS, SETTINGS)
+def late_transfers(
+    token: ReadToken,
+    session: DbSession,
+    account: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> LateTransfersOut:
+    """Transfers waiting past their account's reminder setting, oldest first."""
+    consistent_read(session)
+    try:
+        account_id = ledger.resolve_account(session, account).id if account else None
+        items = transfer_alerts.late_items(session, account_id)
+    except NotFoundError as exc:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc)) from exc
+    return LateTransfersOut(items=items[offset : offset + limit], total=len(items))
 
 
 @router.get("/summary", dependencies=[disclose(NOTHING)])

@@ -116,7 +116,9 @@ Banks report one of two balances, so say which one the statement shows:
 
 A pending hold dated before the statement date counts in `pending_inclusive`
 and not in `posted`. On an account with no bank feed the choice changes
-nothing: the statement is compared with the whole balance.
+nothing: the statement is compared with the whole balance. On a loan or
+property, **Record balance** counts the whole register with or without a feed.
+A payment you entered can stay pending even after the lender counts it.
 
 ## Preview, then reconcile
 

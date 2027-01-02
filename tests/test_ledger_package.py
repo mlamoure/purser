@@ -98,8 +98,10 @@ PUBLIC = {
     "is_value_change",
     "revaluation_account",
     "reverse_and_replace_with_specs",
+    "rows_of_filter",
     "search_transactions",
     "securities_account",
+    "report_period",
     "spending_baseline",
     "spending_summary",
     "trade_cash_lineage_ids",
@@ -109,6 +111,7 @@ PUBLIC = {
     "update_account",
     "update_category",
     "update_transaction",
+    "year_before",
 }
 # Private helpers purser.transfers reaches through the package.
 PRIVATES = {"_flat_legs", "_persist_transaction", "_specs_of", "_tx_audit_shape"}
@@ -124,6 +127,7 @@ SUBMODULES = [
     "lifecycle",
     "tx_sort",
     "tx_read",
+    "register",
     "tx_totals",
     "tx_update",
 ]

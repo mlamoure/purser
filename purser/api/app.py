@@ -288,7 +288,9 @@ def create_app() -> FastAPI:
     from purser.api.schedules import router as schedules_router
     from purser.api.spending import router as spending_router
     from purser.api.suggestions import router as suggestions_router
+    from purser.api.tags import router as tags_router
     from purser.api.transactions import router as transactions_router
+    from purser.api.updates import router as updates_router
     from purser.api.webhooks import events_router
     from purser.api.webhooks import router as webhooks_router
 
@@ -311,6 +313,7 @@ def create_app() -> FastAPI:
     app.include_router(transactions_router)
     app.include_router(historical_edits_router)
     app.include_router(payees_router)
+    app.include_router(tags_router)
     app.include_router(feed_router)
     app.include_router(plaid_router)
     app.include_router(matching_router)
@@ -337,6 +340,7 @@ def create_app() -> FastAPI:
     app.include_router(categorize_router)
     app.include_router(rules_router)
     app.include_router(config_router)
+    app.include_router(updates_router)
     app.include_router(agent_requests_router)
     app.include_router(presentation_router)
     app.add_exception_handler(RequestError, request_error)

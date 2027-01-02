@@ -140,27 +140,6 @@ export const RULE_TYPE_LABELS: Record<string, string> = {
   transfer_link: "Link transfers",
 };
 
-/** Where a scheduled amount comes from (decision 80): the estimate bases a
- * schedule stores, plus the instance-only "override" and "statement". */
-export const AMOUNT_BASIS_LABELS: Record<string, string> = {
-  fixed: "fixed",
-  last: "last amount",
-  rolling_avg_3: "3-payment average",
-  rolling_avg_12: "12-payment average",
-  counterparty_balance: "current balance",
-  override: "your amount",
-  statement: "statement balance",
-  // A card payment sized from its statement cycle (#674, decision 136).
-  statement_close: "closed statement",
-  cycle_to_date: "spending so far",
-  cycle_projection: "next statement (projected)",
-  statement_average: "average statement",
-  same_cycle_last_year: "same statement last year",
-};
-
-export const amountBasisLabel = (basis: string | null | undefined) =>
-  basis ? (AMOUNT_BASIS_LABELS[basis] ?? humanize(basis).toLowerCase()) : "—";
-
 /** The last label of an ltree path, as words: the fallback name for a path
  * no list knows yet ("expenses.dining.coffee_shops" -> "Coffee shops"). */
 export function pathLeafLabel(path: string): string {

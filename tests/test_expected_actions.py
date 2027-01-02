@@ -96,6 +96,7 @@ def _monthly(
     payee: str = "City Power",
     category: str | None = UTILITIES,
     counterparty: str | None = None,
+    **criteria: Any,
 ) -> dict[str, Any]:
     """A monthly schedule whose first occurrence is ``late_days`` ago: made
     two days before that (materialization starts the day a schedule is
@@ -108,6 +109,7 @@ def _monthly(
         "autopost_policy": "wait_for_match",
         "dtstart": due.isoformat(),
         "amount": amount,
+        **criteria,
     }
     if counterparty is not None:
         body["counterparty_account"] = counterparty
@@ -269,45 +271,20 @@ class TestListedWhere:
             assert matching.late_expected_count(session, entries=True) == 1
 
     @pytest.mark.parametrize("accounts", [(CHECKING, SAVINGS), (CHECKING, WALLET)])
-    def test_a_late_pending_transfer_is_an_unmatched_entry(
+    def test_a_pending_transfer_does_not_enter_the_old_unmatched_entry_list(
         self, seeded: TestClient, accounts: tuple[str, str]
     ) -> None:
-        """A transfer recorded as pending is late from the day after its date
-        in the report, so Needs attention counts and lists it, and every read
-        says the same (#1609). It is already on both accounts, so what is
-        missing is its bank row, not a payment."""
-        c = seeded
-        late = _pending_transfer(c, *accounts, days_ago=1)
-        today_s = _pending_transfer(c, *accounts, days_ago=0)
-        rows = _unmatched(c)
-        assert (rows[late]["late"], rows[late]["attention"]) == (True, "unmatched_entry")
-        assert (rows[today_s]["late"], rows[today_s]["attention"]) == (False, None)
-        for tx_id, attention_type in ((late, "unmatched_entry"), (today_s, None)):
-            detail = _ok(c.get(f"/expected/{tx_id}"))
+        """The legacy late-bills report continues to read recorded transfers."""
+        for days in (1, 0):
+            identifier = _pending_transfer(seeded, *accounts, days_ago=days)
+            row = _unmatched(seeded)[identifier]
+            assert (row["late"], row["attention"]) == (False, None)
+            detail = _ok(seeded.get(f"/expected/{identifier}"))
             assert (detail["open"], detail["can_match"]) == (True, True)
-            assert (detail["attention"], detail["resolution"]) == (attention_type, None)
-        counts = _counts(c)
-        assert (counts["late_bills"], counts["unmatched_entries"]) == (0, 1)
-        assert _ok(c.get("/attention/summary"))["counted"] == 1
-        with purser.db.get_sessionmaker()() as session:
-            (group,) = attention.picture(session)["groups"]
-            assert group["key"] == "unmatched_entries"
-            assert [i["id"] for i in group["items"]] == [late]
-            assert [a["tool"] for a in group["items"][0]["actions"]] == ["match"]
-            # Counted on the account the report lists it on: the payer's side.
-            ids = {
-                path: session.execute(select(Account.id).where(Account.path == path)).scalar_one()
-                for path in accounts
-            }
-            assert [
-                matching.late_expected_count(session, account_id=ids[path], entries=True)
-                for path in accounts
-            ] == [1, 0]
-
-        # Remind me tomorrow leaves it out of the count, the list and the reads.
-        _ok(c.post(f"/expected/{late}/remind"))
-        assert _counts(c)["unmatched_entries"] == 0
-        assert _unmatched(c)[late]["attention"] is None
+            assert (detail["attention"], detail["resolution"]) == (None, None)
+        counts = _counts(seeded)
+        assert (counts["late_bills"], counts["unmatched_entries"]) == (0, 0)
+        assert _ok(seeded.get("/attention/summary"))["counted"] == 0
 
     def test_what_a_person_entered_where_no_bank_row_can_come_is_never_late(
         self, seeded: TestClient, pinned_clock: PinnedClock
@@ -371,11 +348,15 @@ class TestListedWhere:
             wallet = session.scalars(select(Account).where(Account.path == WALLET)).one()
             wallet.connection_id = connection.id
         rows = _unmatched(c)
-        assert {i for i in never - {after} if rows[i]["late"]} == never - {after}
-        assert rows[ticked]["attention"] == rows[transfer]["attention"] == "unmatched_entry"
+        assert {i for i in never - {after, transfer} if rows[i]["late"]} == never - {
+            after,
+            transfer,
+        }
+        assert rows[ticked]["attention"] == "unmatched_entry"
+        assert (rows[transfer]["late"], rows[transfer]["attention"]) == (False, None)
         assert rows[ahead]["attention"] == "late_bill"
 
-    def test_a_proposal_takes_a_late_pending_transfer_off_the_count(
+    def test_a_pending_transfer_proposal_is_still_in_the_report(
         self, seeded: TestClient, migrated_engine: Engine
     ) -> None:
         c = seeded
@@ -390,7 +371,7 @@ class TestListedWhere:
         }
         _ok(c.post("/matching/confirm-transfer", json=sides))
         _ok(c.put("/config", json={"auto_match": "recommend"}))
-        assert _counts(c)["unmatched_entries"] == 1
+        assert _counts(c)["unmatched_entries"] == 0
         _ok(c.post("/matching/run"))
         row = _unmatched(c)[late]
         assert (row["has_proposed_match"], row["attention"]) == (True, None)
@@ -761,6 +742,118 @@ class TestDescribe:
 
 
 class TestFindPayment:
+    def test_first_search_widens_once_and_ranks_by_text_and_amount(
+        self, seeded: TestClient, migrated_engine: Engine, pinned_clock: PinnedClock
+    ) -> None:
+        c = seeded
+        schedule = _monthly(c, pinned_clock, late_days=40, payee="Violet Kiln", amount="-70.00")
+        due = schedule["due"]
+        url = f"/expected/{schedule['late']}/candidates"
+
+        def bank(amount: str, days: int, payee: str) -> str:
+            return _imported(
+                c, migrated_engine, CHECKING, amount, due - timedelta(days=days), payee
+            )
+
+        similar = bank("-38.25", 0, "Violets Kilns")
+        closer = bank("-66.00", 2, "Maple Cart")
+        closest_date = bank("-74.00", 1, "Cedar Cart")
+        too_far = bank("-70.00", 31, "Violet Kiln")
+
+        weak = _ok(c.get(url))
+        assert (weak["days"], weak["automatic_days"], weak["wider_days"]) == (30, 3, 90)
+        assert [r["transaction_id"] for r in weak["rows"]] == [closest_date, closer, similar]
+
+        exact = bank("-70.00", 4, "Market Stall")
+        both = bank("-70.00", 7, "POS VIOLET KILN SAMPLE TOWN")
+        text_only = bank("-71.00", 15, "VIOLET POS")
+        full_name = bank("-75.00", 8, "POS VIOLET KILN")
+        first = _ok(c.get(url))
+        assert (first["days"], first["automatic_days"], first["wider_days"]) == (30, 3, 90)
+        assert first == _ok(c.get(url, params={"days": 30}))
+        assert [r["transaction_id"] for r in first["rows"]] == [
+            both,
+            exact,
+            text_only,
+            full_name,
+            closest_date,
+            closer,
+            similar,
+        ]
+        assert first["rows"][0]["in_automatic_window"] is False
+        assert first["rows"][-1]["in_automatic_window"] is True
+
+        narrow = _ok(c.get(url, params={"days": 0}))
+        assert (narrow["days"], narrow["automatic_days"], narrow["wider_days"]) == (0, 3, 30)
+        assert [r["transaction_id"] for r in narrow["rows"]] == [similar]
+        wider = _ok(c.get(url, params={"days": first["wider_days"]}))
+        assert (wider["days"], wider["wider_days"]) == (90, 365)
+        assert too_far in [r["transaction_id"] for r in wider["rows"]]
+        stats = _ok(c.post("/matching/run"))
+        assert (stats["auto_matched"], stats["proposed"]) == (0, 0)
+
+    @pytest.mark.parametrize(
+        ("bank_payee", "ranks_as_payee"),
+        [("SHOE OUTLET #1102 BRAMBLEMERE", False), ("BRAMBLEMERE BILL PAY", True)],
+        ids=["town-at-end", "first-word"],
+    )
+    def test_only_a_full_payee_match_can_keep_the_automatic_window(
+        self,
+        seeded: TestClient,
+        migrated_engine: Engine,
+        pinned_clock: PinnedClock,
+        bank_payee: str,
+        ranks_as_payee: bool,
+    ) -> None:
+        c = seeded
+        schedule = _monthly(c, pinned_clock, late_days=10, payee="Bramblemere Water")
+        due = schedule["due"]
+        named = _imported(c, migrated_engine, CHECKING, "-38.25", due, bank_payee)
+        closer = _imported(c, migrated_engine, CHECKING, "-76.00", due, "Maple Cart")
+        expected_order = [named, closer] if ranks_as_payee else [closer, named]
+        url = f"/expected/{schedule['late']}/candidates"
+
+        narrow = _ok(c.get(url, params={"days": 3}))
+        assert [r["transaction_id"] for r in narrow["rows"]] == expected_order
+
+        exact = _imported(
+            c, migrated_engine, CHECKING, "-80.00", due - timedelta(days=7), "Bramblemere Water"
+        )
+        first = _ok(c.get(url))
+        assert (first["days"], first["automatic_days"], first["wider_days"]) == (30, 3, 90)
+        assert [r["transaction_id"] for r in first["rows"]] == [exact, *expected_order]
+
+    @pytest.mark.parametrize(
+        ("amount", "text", "criteria"),
+        [
+            ("-80.00", "Maple Cart", {}),
+            ("-71.00", "TILL VIOLET KILN POS", {}),
+            (
+                "-71.00",
+                "PAY LR PRT 84",
+                {"payee_match": "contains", "payee_match_texts": [{"text": "LR PRT"}]},
+            ),
+        ],
+        ids=["exact-amount", "whole-payee", "schedule-text"],
+    )
+    def test_a_hit_keeps_the_first_search_in_the_automatic_window(
+        self,
+        seeded: TestClient,
+        migrated_engine: Engine,
+        pinned_clock: PinnedClock,
+        amount: str,
+        text: str,
+        criteria: dict[str, Any],
+    ) -> None:
+        c = seeded
+        schedule = _monthly(c, pinned_clock, late_days=10, payee="Violet Kiln", **criteria)
+        on = schedule["due"]
+        near = _imported(c, migrated_engine, CHECKING, amount, on, text)
+        _imported(c, migrated_engine, CHECKING, "-80.00", on - timedelta(days=7), "Violet Kiln")
+        first = _ok(c.get(f"/expected/{schedule['late']}/candidates"))
+        assert (first["days"], first["automatic_days"], first["wider_days"]) == (3, 3, 30)
+        assert [r["transaction_id"] for r in first["rows"]] == [near]
+
     def test_a_pending_authorization_is_not_a_posted_payment(
         self, seeded: TestClient, migrated_engine: Engine
     ) -> None:
@@ -955,16 +1048,25 @@ class TestFindPayment:
         assert "must be posted" in refused.json()["detail"]
         assert _ok(c.get(f"/expected/{late}"))["open"] is True
 
+    @pytest.mark.parametrize(("days_apart", "searched"), [(0, 3), (7, 30)])
     def test_a_transfer_is_found_on_either_account(
-        self, seeded: TestClient, migrated_engine: Engine, pinned_clock: PinnedClock
+        self,
+        seeded: TestClient,
+        migrated_engine: Engine,
+        pinned_clock: PinnedClock,
+        days_apart: int,
+        searched: int,
     ) -> None:
         c = seeded
         late = _monthly(c, pinned_clock, amount="-300.00", counterparty=SAVINGS)["late"]
-        due = today() - timedelta(days=4)
-        out_row = _imported(c, migrated_engine, CHECKING, "-300.00", due, payee="TRANSFER OUT")
-        in_row = _imported(c, migrated_engine, SAVINGS, "300.00", due, payee="TRANSFER IN")
-        rows = _ok(c.get(f"/expected/{late}/candidates"))["rows"]
-        assert {(r["transaction_id"], r["account_name"]) for r in rows} == {
+        posted_on = today() - timedelta(days=4 + days_apart)
+        out_row = _imported(
+            c, migrated_engine, CHECKING, "-300.00", posted_on, payee="TRANSFER OUT"
+        )
+        in_row = _imported(c, migrated_engine, SAVINGS, "300.00", posted_on, payee="TRANSFER IN")
+        found = _ok(c.get(f"/expected/{late}/candidates"))
+        assert found["days"] == searched
+        assert {(r["transaction_id"], r["account_name"]) for r in found["rows"]} == {
             (out_row, "Everyday"),
             (in_row, "Reserve"),
         }

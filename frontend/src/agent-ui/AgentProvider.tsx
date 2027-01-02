@@ -14,13 +14,13 @@ import { useLocation } from "react-router-dom";
 import { AgentBar } from "./AgentBar";
 import { revealTarget, targetElement, type Target } from "./AgentChip";
 import type { AgentPresence } from "./AgentGroup";
-import { AgentPanel, type PanelSelection, type PanelView } from "./AgentPanel";
-import { AskPopover } from "./AskPopover";
+import { AgentPanel, type PanelSelection } from "./AgentPanel";
+import type { Draft } from "./ConversationComposer";
 import { notifyUnauthorized } from "../lib/api";
 import { liveBridge, useLiveConnected, type Changed } from "../lib/live";
 import { captureChangedRows, refreshLedgerNotice, type HighlightRow } from "./liveHighlights";
 import { ConnectSteps } from "./ConnectSteps";
-import { ChangeRequestStatus } from "./ChangeRequestStatus";
+import { ChangeRequestStatus, type TrackedChange } from "./ChangeRequestStatus";
 import { pickItems, PickLayer, PickStrip } from "./PickLayer";
 import {
   MAX_ANCHORS,
@@ -28,7 +28,7 @@ import {
   type AgentMode,
   type AgentSettings,
   type Filters,
-  type OpenPopover,
+  type StartConversation,
   type PageView,
   type PickedItem,
   type SendRequest,
@@ -83,8 +83,8 @@ type AgentUi = {
   settingsError: Error | null;
   canAsk: boolean;
   startPick: (mode: AgentMode) => void;
-  openPopover: OpenPopover;
-  openPanel: (threadId?: string, view?: PanelView) => void;
+  startConversation: StartConversation;
+  openPanel: (threadId?: string) => void;
   closePanel: () => void;
   closePanelOnPhone: () => void;
   panel: PanelSelection | null;
@@ -187,9 +187,9 @@ export function AgentProvider({
   const [panel, setPanel] = useState<PanelSelection | null>(null);
   const panelOpener = useRef<HTMLElement | null>(null);
   const [phone, setPhone] = useState(() => window.matchMedia?.(PHONE_QUERY).matches ?? false);
-  const [trackedChanges, setTrackedChanges] = useState<{ id: string; afterSeq: number }[]>([]);
+  const replyDrafts = useRef(new Map<string, Draft>());
+  const [trackedChanges, setTrackedChanges] = useState<TrackedChange[]>([]);
   const activeChangeId = trackedChanges.at(-1)?.id ?? null;
-  const [changeResults, setChangeResults] = useState<HTMLDivElement | null>(null);
   const changeListeners = useRef(new Set<(message: Changed) => void>());
   const subscribeChanged = useCallback<AgentUi["subscribeChanged"]>((listener) => {
     changeListeners.current.add(listener);
@@ -296,8 +296,8 @@ export function AgentProvider({
   const canAsk = visible && summary.data?.agent.state !== "never";
   const activePick = canAsk ? pickMode : null;
   const activeCompose = canAsk ? composer : null;
-  const pickedItems = activeCompose?.items ?? (activePick ? picked : NO_ITEMS);
-  const panelVisible = visible && !!panel;
+  const pickedItems = activePick ? picked : panel?.starting ? activeCompose?.items ?? NO_ITEMS : NO_ITEMS;
+  const panelVisible = visible && !!panel && !activePick;
 
   useEffect(() => {
     const media = window.matchMedia?.(PHONE_QUERY);
@@ -332,13 +332,12 @@ export function AgentProvider({
       highlightViewChanged();
       setPickMode(null);
       setPicked(NO_ITEMS);
-      setComposer(null);
+      if (adding) setComposer(adding);
       setAdding(null);
       setConnect(null);
-      if (location.current.pathname !== pathname) setDraft("");
       location.current = { key, pathname };
     }
-  }, [highlightViewChanged, key, pathname]);
+  }, [adding, highlightViewChanged, key, pathname]);
 
   useLayoutEffect(() => {
     if (!canAsk) {
@@ -352,7 +351,6 @@ export function AgentProvider({
   const startPick = useCallback((mode: AgentMode) => {
     if (!canAsk) return;
     focusReturn.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setComposer(null);
     setAdding(null);
     setPicked(NO_ITEMS);
     setPickMode((previous) => previous === mode ? null : mode);
@@ -361,8 +359,10 @@ export function AgentProvider({
     setPickMode(null);
     setPicked(NO_ITEMS);
     // Cancelling "add another item" goes back to the request as it was.
-    if (adding) setComposer(adding);
-    else focusReturn.current?.focus();
+    if (adding) {
+      setComposer(adding);
+      setPanel({ starting: true });
+    } else focusReturn.current?.focus();
     setAdding(null);
   }, [adding]);
   const currentView = useCallback((): PageView => ({
@@ -370,43 +370,10 @@ export function AgentProvider({
     title: document.title.replace(/ · Purser$/, "") || page.current?.querySelector("h1")?.textContent || "Purser",
     filters: { ...filtersFromSearch(pathname, search), ...localFilters.current },
   }), [pathname, search]);
-  const begin = useCallback((items: PickedItem[], mode: AgentMode, text?: string) => {
-    setPickMode(null);
-    setPicked(NO_ITEMS);
-    setAdding(null);
-    // Opening another composer starts a new edit, even with the retained text.
-    draftRevision.current += 1;
-    if (text !== undefined) setDraft(text);
-    setComposer({ mode, items: items.slice(0, MAX_ANCHORS), view: currentView() });
-  }, [currentView]);
-  const openPopover = useCallback<OpenPopover>((items, mode = "question", text, returnTo) => {
-    if (!canAsk || items.length === 0) return;
-    focusReturn.current = returnTo ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    begin(items, mode, text);
-  }, [begin, canAsk]);
-  const select = (item: PickedItem, extend: boolean) => {
-    if (!activePick) return;
-    const selection = pickItems(picked, item);
-    if (extend) setPicked(selection);
-    else begin(selection, activePick);
-  };
-  /** Back to pick mode with the request's items picked, its mode and its
-   * words kept: the next pick joins them (#1341 2c). */
-  const addItem = () => {
-    if (!activeCompose) return;
-    setAdding(activeCompose);
-    setComposer(null);
-    setPicked(activeCompose.items);
-    setPickMode(activeCompose.mode);
-  };
-  const askPage = (anchor: HTMLElement) => {
-    const view = currentView();
-    openPopover([{ anchor: { kind: "page", ...view }, label: view.title, element: anchor }], "question", undefined, anchor);
-  };
-  const openPanel = useCallback((threadId?: string, view?: PanelView) => {
+  const openPanel = useCallback((threadId?: string) => {
     setPanel((current) => {
       if (!current) panelOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      return { threadId, view };
+      return { threadId };
     });
   }, []);
   const closePanel = useCallback(() => {
@@ -414,11 +381,50 @@ export function AgentProvider({
     window.requestAnimationFrame(() => panelOpener.current?.focus());
   }, []);
   const closePanelOnPhone = useCallback(() => { if (phone) closePanel(); }, [closePanel, phone]);
+  const begin = useCallback((items: PickedItem[], mode: AgentMode, text?: string, returnTo?: HTMLElement | null) => {
+    setPickMode(null);
+    setPicked(NO_ITEMS);
+    setAdding(null);
+    draftRevision.current += 1;
+    if (text !== undefined) setDraft(text);
+    setComposer({ mode, items: items.slice(0, MAX_ANCHORS), view: currentView() });
+    setPanel((current) => {
+      if (!current) panelOpener.current = returnTo ?? focusReturn.current;
+      return { starting: true };
+    });
+  }, [currentView]);
+  const startConversation = useCallback<StartConversation>((items, mode = "question", text, returnTo) => {
+    if (!canAsk || items.length === 0) return;
+    const trigger = returnTo ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    begin(items, mode, text, trigger);
+  }, [begin, canAsk]);
+  const select = (item: PickedItem, extend: boolean) => {
+    if (!activePick) return;
+    const selection = pickItems(picked, item);
+    if (adding) {
+      setComposer({ ...adding, items: selection });
+      setPanel({ starting: true });
+      setAdding(null);
+      setPickMode(null);
+      setPicked(NO_ITEMS);
+    } else if (extend) setPicked(selection);
+    else begin(selection, activePick);
+  };
+  const addItem = () => {
+    if (!activeCompose) return;
+    setAdding(activeCompose);
+    setPicked(activeCompose.items);
+    setPickMode(activeCompose.mode);
+  };
+  const askPage = (anchor: HTMLElement) => {
+    const view = currentView();
+    startConversation([{ anchor: { kind: "page", ...view }, label: view.title, element: anchor }], "question", undefined, anchor);
+  };
   const trackChange = useCallback((id: string, afterSeq = 0) => {
     setTrackedChanges((current) => current.some((change) => change.id === id) ? current : [...current, { id, afterSeq }]);
   }, []);
-  const dismissChange = useCallback((id: string) => {
-    setTrackedChanges((current) => current.filter((change) => change.id !== id));
+  const untrackChange = useCallback((id: string) => {
+    setTrackedChanges((current) => current.filter((item) => item.id !== id));
   }, []);
   const showConnect = useCallback((anchor: HTMLElement | null) => {
     if (anchor) setConnect(anchor);
@@ -437,7 +443,6 @@ export function AgentProvider({
     if (!activeCompose || inFlight.current) return;
     inFlight.current = true;
     setSending(true);
-    const sentFrom = location.current;
     const sentRevision = draftRevision.current;
     setComposer({ ...activeCompose, error: undefined });
     try {
@@ -448,16 +453,15 @@ export function AgentProvider({
         view: { route: activeCompose.view.route, filters: activeCompose.view.filters },
       };
       const result = await client.send(request);
-      const sameLocation = location.current === sentFrom;
       if (request.mode === "change") trackChange(result.id);
-      if (draftRevision.current === sentRevision && location.current.pathname === sentFrom.pathname) {
+      if (draftRevision.current === sentRevision) {
         setDraft("");
         setComposer((current) => current?.view === activeCompose.view ? null : current);
-        if (sameLocation && request.mode === "question") openPanel(result.id);
+        setPanel((current) => current?.starting ? { threadId: result.id } : current);
       }
       await queryClient.invalidateQueries({ queryKey: ["agent-requests"] });
     } catch (failure) {
-      if (draftRevision.current === sentRevision && location.current === sentFrom) {
+      if (draftRevision.current === sentRevision) {
         const error = failure instanceof Error ? failure.message : "Could not send your agent request.";
         setComposer((current) => current?.view === activeCompose.view ? { ...current, error } : current);
       }
@@ -473,7 +477,7 @@ export function AgentProvider({
     settingsError: settings.error ?? summary.error,
     canAsk,
     startPick,
-    openPopover,
+    startConversation,
     openPanel,
     closePanel,
     closePanelOnPhone,
@@ -485,7 +489,7 @@ export function AgentProvider({
     saveSettings,
     setPageFilters,
   }), [
-    activeChangeId, canAsk, closePanel, closePanelOnPhone, openPanel, openPopover, panel, saveSettings,
+    activeChangeId, canAsk, closePanel, closePanelOnPhone, openPanel, startConversation, panel, saveSettings,
     registerHighlightRow, setPageFilters, settings.data, settings.error, showConnect, startPick, subscribeChanged, summary.data, summary.error,
   ]);
 
@@ -510,12 +514,8 @@ export function AgentProvider({
         {activePick && summary.data && (
           <PickStrip mode={activePick} name={summary.data.agent.name} cancel={cancelPick} adding={!!adding} />
         )}
-        {visible && summary.data && trackedChanges.map(({ id, afterSeq }) => (
-          <ChangeRequestStatus key={id} id={id} afterSeq={afterSeq} name={summary.data!.agent.name} resultTarget={changeResults} untrack={dismissChange} />
-        ))}
-        {!!trackedChanges.length && (
-          <div ref={setChangeResults} className="pointer-events-none fixed inset-x-3 bottom-3 z-35 grid max-h-[50dvh] gap-2 overflow-y-auto sm:inset-x-auto sm:right-6 sm:bottom-6 sm:w-96" />
-        )}
+        {visible && summary.data && <ChangeRequestStatus tracked={trackedChanges} name={summary.data.agent.name}
+          openId={panelVisible ? panel?.threadId : undefined} open={openPanel} untrack={untrackChange} />}
         <div ref={page} data-agent-picking={activePick ? "" : undefined}>{children}</div>
       </div>
       {panelVisible && panel && summary.data && (
@@ -526,37 +526,33 @@ export function AgentProvider({
           open={openPanel}
           trackChange={trackChange}
           phone={phone}
-          composerOpen={!!activeCompose}
+          newConversation={canAsk ? () => {
+            if (composer && draft.trim()) setPanel({ starting: true });
+            else begin([], "question");
+          } : undefined}
+          unseen={summary.data.answeredUnseen}
+          drafts={replyDrafts.current}
+          starting={panel.starting && activeCompose ? {
+            compose: activeCompose,
+            questions: startingQuestions(questions.data, activeCompose),
+            draft: { mode: activeCompose.mode, text: draft },
+            onDraft: (message) => {
+              draftRevision.current += 1;
+              setDraft(message.text);
+              if (message.mode !== activeCompose.mode) setComposer({ ...activeCompose, mode: message.mode });
+            },
+            onRemove: (item) => {
+              draftRevision.current += 1;
+              setComposer({ ...activeCompose, items: activeCompose.items.filter((pickedItem) => pickedItem !== item) });
+            },
+            onAdd: activeCompose.items.length < MAX_ANCHORS ? addItem : undefined,
+            onSend: () => void send(),
+            pending: sending,
+            error: activeCompose.error,
+          } : null}
         />
       )}
       <PickLayer page={page} mode={activePick} items={pickedItems} cancel={cancelPick} select={select} />
-      {activeCompose && summary.data && (
-        <AskPopover
-          compose={activeCompose}
-          agent={summary.data.agent}
-          questions={startingQuestions(questions.data, activeCompose)}
-          draft={draft}
-          setDraft={(text) => {
-            draftRevision.current += 1;
-            setDraft(text);
-          }}
-          onMode={(mode) => {
-            if (mode === activeCompose.mode) return;
-            draftRevision.current += 1;
-            setComposer({ ...activeCompose, mode });
-          }}
-          onRemove={(item) => {
-            draftRevision.current += 1;
-            setComposer({ ...activeCompose, items: activeCompose.items.filter((pickedItem) => pickedItem !== item) });
-          }}
-          onAddItem={activeCompose.items.length < MAX_ANCHORS ? addItem : undefined}
-          onClose={() => setComposer(null)}
-          onSend={() => void send()}
-          pending={sending}
-          error={activeCompose.error}
-          returnFocus={focusReturn.current}
-        />
-      )}
       {connect && settings.data && (
         <ConnectSteps
           anchor={connect}

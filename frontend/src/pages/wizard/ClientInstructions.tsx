@@ -71,6 +71,7 @@ export function claudeDesktopConfig(mcpUrl: string, token: string): string {
   );
 }
 
+const OPENCLAW_DOCS = "https://mlamoure.github.io/purser/how-to/connect-openclaw/";
 const MUSE_DOCS = "https://mlamoure.github.io/purser/how-to/connect-muse/";
 /** Stands in for the tailnet address when Purser's own is not https. */
 const EXAMPLE_TAILNET_MCP_URL = "https://purser.example.ts.net/mcp";
@@ -192,10 +193,13 @@ export function ClientInstructions({ token }: { token: string }) {
 
       {client === "openclaw" && (
         <div className="space-y-3 text-sm">
-          <p><b>OpenClaw</b>: one command on the gateway host:</p>
-          <Snippet text={`openclaw mcp add purser --url ${mcpUrl} --transport streamable-http --header "Authorization: Bearer ${token}"`} />
+          <p>Run this command on the computer that runs the OpenClaw gateway.</p>
+          <a className="underline" href={OPENCLAW_DOCS} target="_blank" rel="noreferrer">
+            Connect OpenClaw
+          </a>
+          <Snippet text={`openclaw mcp add purser --url ${mcpUrl} --transport streamable-http --header 'Authorization=Bearer ${token}' --no-probe`} />
           <p className="text-xs text-muted-foreground">
-            Restart the gateway afterwards so the tools are picked up.
+            The command saves the connection without testing it.
           </p>
         </div>
       )}

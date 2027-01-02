@@ -12,8 +12,10 @@ tool descriptions are the server docstrings verbatim._
 
 Connect any MCP client to `https://<purser-host>/mcp` (streamable HTTP) with
 `Authorization: Bearer <api-token>` — see [Connect an agent](../../how-to/connect-an-agent/).
-Recommended agent scopes: `read + write`. Call `describe` first in every
-fresh session; a running instance also serves this guide at `GET /llms.txt`.
+A `read` token lets an agent see your finances and answer requests from the
+Purser app; a `read + write` token also lets it make changes. Which one you give
+it is your choice. Call `describe` first in every fresh session; a running
+instance also serves this guide at `GET /llms.txt`.
 
 Each tool lists its display title and the behaviour hints `tools/list`
 publishes, which hosts use to decide what to run without asking. A read-only
@@ -90,8 +92,12 @@ percentages are decimal strings. Mixed currencies have no combined total.
 **Inspect agent request changes** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
 Read the reported changes, the token's ledger audit record during its
-claim windows, and any individual undo tool calls. Overlap means another
-request was being held at the same time.
+claim windows, and any individual undo tool calls. Each record row has an
+answer_id and a reference label when one resolves. A released or expired
+attempt's writes go with the next answer, and answer_id is null while a
+write is waiting for an answer. Before and after values can show clearing
+marks and schedule estimate and payment modes. Overlap means the same
+token held another request at the same time.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -106,6 +112,8 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 Answer a request and complete your claim. On a change request pass
 changes as a list of kind, id and note (empty when nothing changed).
+For an audited payee change, report kind "payee" with the ID from
+agent_request_changes. Payees are supported in changes only.
 On a question you can suggest a change. Any reply added during your
 claim goes back in the queue as a follow-up.
 
@@ -123,44 +131,49 @@ claim goes back in the queue as a follow-up.
 
 **Asset mix** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-The asset mix of the investments, computed by Purser: how much sits
-in US stocks, international stocks, bonds, cash, real estate,
-commodities, crypto and other. Purser counts a fund by what it holds:
-each holding by the mix set for it (set_symbol_settings mix), a crypto
-symbol as crypto, account cash as cash. A holding with no mix set is
-unclassified: Purser never guesses one.
+The asset mix of the investments, computed by Purser: how much sits in US
+stocks, international stocks, bonds, cash, real estate, commodities, crypto
+and other. Each holding counts by the mix set for it (set_symbol_settings
+mix), a crypto symbol as crypto, account cash as cash. A holding with no mix
+set is unclassified: never guess one.
 
-Scope: every open brokerage account (default), an account group
-(group), a tax type (tax_treatment) or one account (UUID or path).
-as_of (ISO date): the mix on a past day, from the holdings then,
-counted with today's mixes.
+Scope: every open brokerage account (default), an account group (group), a
+tax type (tax_treatment) or one account (UUID or path). as_of (ISO date) is
+the mix on a past day, counted with today's mixes.
+
+classes: each class's value and share of the total (percent). asset_class
+lists that class's holdings instead. location (tax_treatment or group) adds
+where each class sits. offset pages a list: symbols_next_offset or
+parts_next_offset is where the next page starts.
+
+target is present only when the person set one for exactly this scope
+(set_target_mix); drift_points is share less target. A drift is a distance
+from the person's own target, never advice: never say what to buy or sell.
+truncated says something was left out.
+
+Details:
+
 total is the Holdings total for the same scope and day.
 
 classes: each class's value, share of the total (percent) and how many
 holdings it counts. unclassified: its value and share, and its symbols,
-largest first, up to 12 at a time (symbols_omitted counts the rest):
-after classifying them with set_symbol_settings(mix=...), read again
-for the next. asset_class lists that class's holdings instead (symbol,
-value, share, weight: the percent of the holding counted in the class,
-source: set, crypto or cash; account cash has no symbol), up to 12
-(parts_omitted). offset skips that many of the list, largest first:
-symbols_next_offset (parts_next_offset) is where the next page starts.
-A classified holding leaves the unclassified list, so to page past
-ones you could not classify, pass the number you left. location adds
-where each class sits: a row per class with its value by tax type or by
-account group, and the column totals.
-target: present when the person set a target for exactly this scope
-(set_target_mix; a tax type and a past as_of never have one): its scope, who set it, and
-a row per class with a value or a target, with target (percent),
-share, drift_points (share less target) and drift_value (value less the
-target's share of the total); unclassified has no target, so the
-drift_values and its value add up to 0. A drift is a distance from the
-person's own target, never advice: never say what to buy or sell.
-truncated says something was left out. Money in cents, rounded so that
-every set adds up: the classes to the total, a class's holdings to the
-class, the grid to its rows and columns. series_uri is the mix over
-time (every day of the year to as_of, through read_series), which
-applies today's mixes to past holdings.
+largest first, up to 12 at a time (symbols_omitted counts the rest): after
+classifying them with set_symbol_settings(mix=...), read again for the next.
+asset_class lists that class's holdings instead (symbol, value, share,
+weight: the percent of the holding counted in the class, source: set, crypto
+or cash; account cash has no symbol), up to 12 (parts_omitted). offset skips
+that many of the list, largest first. A classified holding leaves the
+unclassified list, so to page past ones you could not classify, pass the
+number you left. location adds where each class sits: a row per class with
+its value by tax type or by account group, and the column totals. target (a
+tax type and a past as_of never have one): its scope, who set it, and a row
+per class with a value or a target, with target (percent), share,
+drift_points (share less target) and drift_value (value less the target's
+share of the total); unclassified has no target, so the drift_values and its
+value add up to 0. Money in cents, rounded so that every set adds up: the
+classes to the total, a class's holdings to the class, the grid to its rows
+and columns. series_uri is the mix over time (every day of the year to
+as_of, through read_series), which applies today's mixes to past holdings.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -227,59 +240,64 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Budget status** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Budget against actual, computed server-side: never add rows yourself.
-budget is an id or exact name (list_budgets); omitted, the active
-budget. period: 'YYYY-MM' (default this month) or 'YYYY'; or start and
-end (YYYY-MM-DD) for any range, every target prorated by days
-(prorated: true), no pacing. A month before the budget's starts_on has
-no lines. category keeps one subtree; a line above it that covers it is
+Budget against actual, computed server-side: never add rows yourself. budget
+is an id or exact name (list_budgets); omitted, the active budget. period is
+'YYYY-MM' (default this month) or 'YYYY'; or start and end (YYYY-MM-DD) for
+any range. category keeps one subtree.
+
+Amounts are positive: spending for expense lines, money received for income
+lines (kind 'income'). In a month view, lines are the monthly lines and
+totals count them only; yearly_lines (yearly_totals) are judged on the year
+to date, against the whole year's target.
+
+Each row has budget, actual, left and state. left is budget less actual less
+scheduled_remaining, what schedules still expect this period. state is over
+(actual above budget), projected_over (actual plus scheduled_remaining above
+it) or on_track; for income, above_plan (never an overage) or on_track. A
+line with parent is a sub-allocation already inside its parent. unbudgeted
+is spending no line counts. A month before the budget's starts_on has no
+lines.
+
+Rows come over first, then projected_over, then the largest; truncated is
+true when some were left out (counts has them all): status_uri, through
+read_series, is the complete table.
+
+Details:
+
+With start and end every target is prorated by days (prorated: true), with
+no pacing. With category, a line above the subtree that covers it is
 covering_line (its activity inside the subtree against the whole line's
 budget: not a target for the subtree; never unbudgeted).
 
-Amounts are positive: spending for expense lines (kind omitted), money
-received for income lines (kind 'income'); refunds reduce their
-category, transfers never count. Month view: monthly lines (lines) are
-judged on the month, and totals count them only; yearly lines
-(yearly_lines, totalled in yearly_totals) on the year to date: the
-whole year's target against the actual from January 1. Year view: every
-line over the year. A line counts actuals only on days it has a target:
-when that is less than the view, covered_from/covered_to name the span
-("since November"; budget.starts_on instead when the budget started
-inside the view and the line covers all of it since) and the rest is
-unbudgeted. A line with parent is a
-sub-allocation (same period), already inside its parent; a line whose
-period differs from its nearest budgeted ancestor's is carved out
-(carved_from) and counts beside it. Totals count top-most lines only,
-as sums of the rounded rows.
+Refunds reduce their category, transfers never count. Year view: every line
+over the year. A line counts actuals only on days it has a target: when that
+is less than the view, covered_from/covered_to name the span ("since
+November"; budget.starts_on instead when the budget started inside the view
+and the line covers all of it since) and the rest is unbudgeted. A line with
+parent has its parent's period; a line whose period differs from its nearest
+budgeted ancestor's is carved out (carved_from) and counts beside it. Totals
+count top-most lines only, as sums of the rounded rows.
 
-Each row: category, name (what to call the line, present when the
-category's last part does not say it: two lines called Insurance carry
-their parents' names), budget, actual, left (budget less actual less
-scheduled_remaining, what schedules still expect this period; absent
-means none), state. Expense: over (actual above budget), projected_over
-(actual plus scheduled_remaining above it) or on_track. Income:
-above_plan (more received than planned; never an overage) or on_track,
-as it stays while nothing has arrived until the period ends. Over and
-projected_over rows add, as far as the response allows: vs_expected
-(actual less an even pace's share of the budget by today; positive is
-ahead of pace: spent more, or for income received more; it never
-changes state), per_day (left per remaining day, month view),
-ytd_variance (year-to-date budget less actual), ytd_covered_from,
-carved_out and everything_else (a parent's budget and actual less its
-sub-allocations'; informational, no state). totals.expense adds
-scheduled_remaining, per_day and actual_with_unbudgeted when they apply;
-unbudgeted is expense activity no line counts (total, largest
-categories, category_count). warnings (up to 3 over_allocated parents,
-warning_count all) appear only when there are any.
+Each row: category, name (what to call the line, present when the category's
+last part does not say it: two lines called Insurance carry their parents'
+names), budget, actual, left, state; an absent scheduled_remaining means
+none. Income stays on_track while nothing has arrived until the period ends.
+Over and projected_over rows add, as far as the response allows: vs_expected
+(actual less an even pace's share of the budget by today; positive is ahead
+of pace: spent more, or for income received more; it never changes state),
+per_day (left per remaining day, month view), ytd_variance (year-to-date
+budget less actual), ytd_covered_from, carved_out and everything_else (a
+parent's budget and actual less its sub-allocations'; informational, no
+state). totals.expense adds scheduled_remaining, per_day and
+actual_with_unbudgeted when they apply; unbudgeted is expense activity no
+line counts (total, largest categories, category_count). warnings (up to 3
+over_allocated parents, warning_count all) appear only when there are any.
 
-Rows: over first, then projected_over, then the largest, as many as
-fit (about twenty lines); truncated is true when rows were left out
-(counts has them all).
-status_uri is the complete table, every field of every row; history_uri
-the last 12 months, whose monthly targets prorate yearly lines by days
-(so they differ from totals and from list_budgets' monthly_equivalent):
-resources/read or read_series(uri). Renders as the budget widget in MCP
-Apps hosts.
+About twenty rows fit. status_uri has every field of every row; history_uri
+the last 12 months, whose monthly targets prorate yearly lines by days (so
+they differ from totals and from list_budgets' monthly_equivalent):
+resources/read or read_series(uri). Renders as the budget widget in MCP Apps
+hosts.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -318,28 +336,34 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Categorize many transactions** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Give many transactions their category in one call (write scope; 1 to
-500 a call): rows=[{transaction_id, category}, ...], or transaction_ids
-with one category for all of them. Use it to clear a backlog you and
-the person have decided on (a list of rows that share nothing but the
-decision); when every row from a payee should get the category, a rule
-is the better tool (propose_rule). Each row is categorized as
-update_transaction would with a category: a pending row in place, a
-posted one by a reversal and a replacement, one audit record each.
-category takes a category path or id; a [account] transfer target is
-refused here (update_transaction, one row at a time). A refused row
-never stops the others: splits, transfers, closed accounts, rows a later
-row replaced, voided rows, Purser's own entries and unknown ids are
-refused with a reason. The answer is counts (changed, unchanged:
-already that category, refused) and refused: each reason with its count
-and its transaction_ids (the first 50 refused ids in all; refused_unlisted
-counts the rest, and hint says how to see their reasons). An unchanged
-row's category is recorded as the person's choice, so no rule applied to
-history or automatic link replaces it; the row is not rewritten. After a
-lost answer, a repeat counts the rows already changed as unchanged. batch_id ties the call's
-audit records together (an administrator can find them by it). Every
-row the call names stays locked until it ends, changed or not; on a
-slow host send smaller batches. dry_run=true checks every row and writes nothing.
+Give many transactions their category in one call (write scope; 1 to 500 a
+call): rows=[{transaction_id, category}, ...], or transaction_ids with one
+category for all of them. Use it to clear a backlog you and the person have
+decided on; when every row from a payee should get the category, a rule is
+the better tool (propose_rule). dry_run=true checks every row and writes
+nothing.
+
+category takes a category path or id; an [account] transfer target is
+refused here (update_transaction, one row at a time). A refused row never
+stops the others, so read refused in the answer: each reason with its count
+and transaction_ids. Splits, transfers, closed accounts, rows a later row
+replaced, voided rows, Purser's own entries and unknown ids are refused.
+
+counts is changed, unchanged (already that category) and refused. Each row
+is categorized as update_transaction would: a pending row in place, a posted
+one by a reversal and a replacement. An unchanged row's category is recorded
+as the person's choice. After a lost answer, repeat the call: rows already
+changed count as unchanged. On a slow host send smaller batches.
+
+Details:
+
+refused lists the first 50 refused ids in all; refused_unlisted counts the
+rest, and hint says how to see their reasons. Recorded as the person's
+choice, an unchanged row's category stays: no rule applied to history or
+automatic link replaces it; the row is not rewritten. Each row has one audit
+record; batch_id ties the call's audit records together (an administrator
+can find them by it). Every row the call names stays locked until it ends,
+changed or not.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -353,8 +377,9 @@ slow host send smaller batches. dry_run=true checks every row and writes nothing
 **Claim an agent request** · read-only: no · destructive: no · idempotent: yes · open world: no
 
 Claim a request for 15 minutes and read its prompt and thread. Pass the
-returned claim_id to progress, answer or release calls. Only one token can
-hold this request. Your token can hold several requests.
+returned claim_id to progress, answer or release calls. working_on is the
+current message's ID. Earlier answers identify their message in in_reply_to.
+One token holds each request, and your token can hold several requests.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -367,7 +392,27 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Confirm a transfer** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Confirm an opposite-amount pair as one transfer (write scope).
+Confirm two bank transactions of opposite amounts on two accounts as one
+transfer, when the person agrees (write scope): outgoing_id is the money-out
+row, incoming_id the money-in row, whatever their dates. Purser links pairs
+that carry a clear sign of a transfer by itself; this is for the rest.
+Either id may be a transfer waiting for its other side: the bank transaction
+then joins it. When the pair is NOT a transfer, reject its card
+(decide_suggestion) instead.
+
+Split loan payment: when the cash leg pays more than the principal leg the
+loan account shows, pass remainder_category = the expense category for the
+rest (e.g. expenses.fees.interest). Both bank legs keep their exact amounts.
+
+When the answer says repeats=true, with a drafted rule as a sentence, ask
+the person whether to link pairs like this automatically from now on.
+create_rule=true makes that rule, active from this pair's date, only on
+their yes; link_earlier=true with confirm_links=N also links the earlier
+pairs it covers (preview_link_rule answers repeats, and N as earlier, before
+you link).
+
+Details:
+
 Posted cross-account pairs within the household's transfer window (5 days
 unless changed in Settings) that carry a transfer signal (a transfer
 keyword, the counterparty account's name, a transfer_link rule, or an
@@ -377,34 +422,27 @@ WITHOUT a signal, and every pair under Recommend, stay candidates and need
 this explicit confirm, as do pairs up to 7 days apart; this confirm takes
 any pair, whatever its dates (a recent pair of POSTED rows also waits in
 list_suggestions as a kind='transfer_pair' card, which decide_suggestion
-accepts the same way or rejects as not a transfer; confirming the pair
-here accepts its card — a pair with a pending row has no card). Either id
-may be a transfer waiting for its other side: the bank transaction then joins it.
-A row already matched to an expected transfer still pairs with that
-transfer's other side, and the match moves onto the confirmed transfer. An
-id of a row corrected since you read it (the categorize pass corrects
-uncategorized posted rows) is followed to its replacement, the same bank
-line.
+accepts the same way or rejects as not a transfer; confirming the pair here
+accepts its card — a pair with a pending row has no card). A row already
+matched to an expected transfer still pairs with that transfer's other side,
+and the match moves onto the confirmed transfer. An id of a row corrected
+since you read it (the categorize pass corrects uncategorized posted rows)
+is followed to its replacement, the same bank line.
 
-Split loan payment: when the cash leg pays more than the principal leg
-the loan account shows (the rest is interest or fees), pass
-remainder_category = the expense category for that part (e.g.
-expenses.fees.interest). Both bank legs keep their exact amounts, the
-difference becomes one posting to that category, and no full-payment
-loan leg is invented. The incoming (principal) amount must be positive
-and smaller than the outgoing (cash) amount; the result then also
-carries remainder and remainder_category. Never automatic; unlinking
-the transfer restores both bank transactions.
+Split loan payment: the rest is interest or fees. The difference becomes one
+posting to that category, and no full-payment loan leg is invented. The
+incoming (principal) amount must be positive and smaller than the outgoing
+(cash) amount; the result then also carries remainder and
+remainder_category. Never automatic; unlinking the transfer restores both
+bank transactions.
 
-A rule to link pairs like this automatically from now on: the answer
-says repeats=true, with the drafted rule as a sentence, when the pattern
-repeats (the payee was on another transfer of the pair in the last 400
-days, or the rule would link another pair now): ask the person whether
-to link it automatically. create_rule=true creates that transfer_link
-rule, active, starting on this pair's date (rule_id in the answer);
-link_earlier=true with confirm_links=N starts it with no date and links
-every pair it covers now, later ones included (preview_link_rule answers
-N as earlier). No second rule when one covers the pair (covered_by).
+A rule to link pairs like this: repeats is true when the pattern repeats
+(the payee was on another transfer of the pair in the last 400 days, or the
+rule would link another pair now). create_rule=true answers the
+transfer_link rule's rule_id; link_earlier=true with confirm_links=N starts
+it with no date and links every pair it covers now, later ones included
+(preview_link_rule answers N as earlier). No second rule when one covers the
+pair (covered_by).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -441,96 +479,138 @@ update_award.
 | `note` | string \| null | no | `null` |
 | `plan` | string \| null | no | `null` |
 
+## correct_payee_display_name
+
+**Correct payee display name** · read-only: no · destructive: no · idempotent: yes · open world: no
+
+Explicitly correct an existing payee's display name on past and future
+transactions and schedules, including aliases. Use find_payees for the id
+and the current name (expected). Set payee to the new spelling, or null to
+restore the original. This preserves ledger records and bank matching.
+Confirm the shared scope with the person before calling.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `payee_id` | string | yes | — |
+| `expected` | string | yes | — |
+| `payee` | string \| null | yes | — |
+| `withhold` | array of string \| null | no | `null` |
+
 ## create_schedule
 
 **Create a schedule** · read-only: no · destructive: no · idempotent: no · open world: no
 
-Create a bill/income schedule (e.g. from a parsed statement email).
-It is created active. When you are acting on your own initiative rather
-than on the user's request (a pattern you noticed), pass propose=true:
-it lands as a suggestion for the user to decide, and is refused when the
-account already has a schedule for that payee or counterparty (the error
-names it). note (200 characters or fewer) is a proposal's evidence for
-the person deciding it, such as the statement line you read; it shows on
-the suggestion's card. A direct create keeps no note.
+Create a bill, income or transfer schedule, active at once. When it is your
+own idea rather than the user's request, pass propose=true (note is its
+evidence): they decide.
 
-payee is who is paid or pays (required for a flat schedule unless memo is
-sent); memo is an optional free-text note. The schedule's label (its
-instances' description) is the memo, else the payee, else a transfer's
-counterparty account. name is the older single field: sent without memo
-it becomes a transfer's memo, a flat schedule's payee when payee is
-omitted, or otherwise its memo — prefer payee and memo.
+payee is who is paid or pays. A bill or income takes a category; a recurring
+TRANSFER (card payment, loan payment, contribution) names the other account
+as counterparty_account instead. rrule is RFC 5545
+(FREQ=MONTHLY;BYMONTHDAY=6,20); dtstart (YYYY-MM-DD) is the last real
+occurrence. ends_on is the end: never write UNTIL. once: true, without
+rrule, is one payment on dtstart.
 
-rrule is RFC 5545 (FREQ=MONTHLY;BYMONTHDAY=6,20 is semi-monthly); dtstart
-(YYYY-MM-DD) anchors it — pass the last real occurrence so anchor-sensitive
-rules count from it. ends_on (YYYY-MM-DD) is the last day an occurrence can
-fall on (a loan's last payment); never write UNTIL by hand. once: true,
-without rrule or ends_on, is a one-time payment on dtstart (required).
-amount is the schedule account's leg (negative = money out); required
-for amount_type=fixed, the fallback for amount_type=estimated
-(estimate_basis last | rolling_avg_3 | rolling_avg_12 from confirmed
-matches, or counterparty_balance = pay the counterparty's full reported
-balance, for card payments).
+amount is the account's leg: negative = money out. amount_from: fixed
+(amount) or estimate; for a CREDIT CARD payment statement_balance (the
+default without amount), current_balance, minimum_due or fixed.
+preview_schedule_payments shows what a choice would plan.
 
-A recurring TRANSFER — card payment, loan payment, 529/IRA contribution —
-names the other real account as counterparty_account instead of a
-category; its instances are two-leg expected transfers. The schedule is
-itself the signal that links its bank transactions (the same two accounts, the
-instance amount or, when estimated, any amount_match allows, both sides
-within the household's transfer window of the instance — also when the
-sides post on different days), and the confirmed transfer matches the
-instance once.
+When the bank writes the payee differently, payee_match=contains with
+payee_match_texts [{text}] names its text: a bank transaction without it
+never matches on its own. lines [{category, amount, memo, tags}] splits each
+payment, such as a paycheck. tags (from list_tags) go on every transaction
+it enters or matches. timing_varies=true: only at the person's request.
 
-A payment to a CREDIT CARD that has a statement closing day
-(update_account statement_close_day) can be sized from the statement
-cycle: payment_amount = statement_balance (what the statement showed,
-less credits since), cycle_to_date (the same, but the next statement is
-what the card owes so far, with no projected spending: for a card paid
-in full; nothing owed plans no payment), minimum_due (a recorded
-statement's minimum, else amount), fixed (amount, never more than the statement) or
-current_balance; later_estimate sizes the payments after the next =
-statement_average (the average of the last later_window statements,
-default 6), same_cycle_last_year, fixed (amount) or none (not planned
-until its statement is next; the default with cycle_to_date). An estimated payment
-to a card with a closing day defaults to statement_balance and
-statement_average.
+Details:
 
-amount_match says how far a bank transaction's amount may differ for the match
-to be certain: exact = the same amount; within = at most within_amount
-(money) or within_percent of the scheduled amount; any = any amount.
-Unset: exact for a fixed amount, any for an estimated one (utilities,
-interest, card payments sized from a statement). The bank's text
-must agree (payee_match), the dates must be within match_days (0-5,
-default 3), and nothing else may meet the same criteria. A certain match is automatic unless
+propose=true is for a pattern you noticed; it is refused when the account
+already has a schedule for that payee or counterparty (the error names it).
+note (200 characters or fewer) is a proposal's evidence for the person
+deciding it, such as the statement line you read; it shows on the
+suggestion's card. A direct create keeps no note.
+
+timing_varies=true is for purchases that move by days. The schedule waits
+for the bank transaction, matches in a cadence-based window, and counts
+future dates from a payment or a date someone set, and those dates are
+estimates. It defaults to false. date_mode is kept for older callers and has
+no effect.
+
+payee is required for a flat schedule unless memo is sent; memo is an
+optional free-text note. The schedule's label (its instances' description)
+is the memo, else the payee, else a transfer's counterparty account. name is
+the older single field: sent without memo it becomes a transfer's memo, a
+flat schedule's payee when payee is omitted, or otherwise its memo — prefer
+payee and memo.
+
+BYMONTHDAY=6,20 is semi-monthly. dtstart anchors the rrule: anchor-sensitive
+rules count from it. ends_on (YYYY-MM-DD) suits a loan's last payment. once:
+true goes without ends_on too, and requires dtstart.
+
+amount_from says how much. A bill, income or transfer: fixed (amount; the
+default) or estimate; a transfer to a LOAN also current_balance (all it
+owes). A payment to a CREDIT CARD: statement_balance (a closed statement;
+while the statement is open, what is charged so far plus the usual daily
+spending; the default without amount), current_balance (the next payment is
+what the card owes today), minimum_due (amount if you know it, else Purser
+estimates 40.00, or 1% of the statement when that is more) or fixed.
+estimate_from is where the estimated payments come from: last (the last
+payment, or the card's last statement), average (of the last estimate_count,
+default 3 payments or 6 statements; the default), last_year (a year
+earlier), typed (amount) or none (a card payment is planned only from what
+the card says). It does not apply to fixed or to a minimum_due with an
+amount. Under any other estimate, amount is what is planned until there are
+past payments. On a card payment either sign of amount is a payment.
+statement_close_day (1-31) is the day the card's statement closes, saved on
+the card itself; without one (card_statement_cycle suggests it) every
+payment by statement takes estimate_from.
+
+A recurring transfer's instances are two-leg expected transfers. The
+schedule is itself the signal that links its bank transactions (the same two
+accounts, the instance amount or, when estimated, any amount_match allows,
+both sides within the household's transfer window of the instance — also
+when the sides post on different days), and the confirmed transfer matches
+the instance once.
+
+amount_match says how far a bank transaction's amount may differ for the
+match to be certain: exact = the same amount; within = at most within_amount
+(money) or within_percent of the scheduled amount; any = any amount. Unset:
+exact for a fixed amount, any for an estimated one (utilities, interest,
+card payments sized from a statement). The bank's text must agree
+(payee_match), the dates must be within match_days (0-5, default 3), and
+nothing else may meet the same criteria. A certain match is automatic unless
 the household's matching option is Recommend; anything else waits as a
-kind='match' suggestion, review_reason price_changed when only the
-amount differs: after accepting it, set the new amount with
+kind='match' suggestion, review_reason price_changed when only the amount
+differs: after accepting it, set the new amount with
 update_schedule(amount=...) if the price changed. A proposal keeps the
-amount_match it is sent (unset: the kind's default). The answer names
-the schedule's amount_match. autopost_policy defaults to auto_post, which
-enters an occurrence on its due date. Use wait_for_match to leave it
-planned until enter_instance or a bank match.
+amount_match it is sent (unset: the kind's default). The answer names the
+schedule's amount_match. autopost_policy defaults to auto_post, which enters
+an occurrence on its due date. Use wait_for_match to leave it planned until
+enter_instance or a bank match.
 
-payee_match names the bank's own text when the payee is not how the bank
-writes it: contains (any of payee_match_texts, 1 to 10 of {text,
-anywhere?}, is in the bank transaction's payee or description as whole words;
-anywhere=true also finds it inside a longer word and needs 4 or more
+payee_match is contains (any of payee_match_texts, 1 to 10 of {text,
+anywhere?}, is in the bank transaction's payee or description as whole
+words; anywhere=true also finds it inside a longer word and needs 4 or more
 letters or digits) or equals (its one text is the whole payee or
-description); case and
-punctuation are ignored. A bank transaction without it never matches on its own.
-Unset: automatic, the payee as whole words in the bank's text.
+description); case and punctuation are ignored. Unset: automatic, the payee
+as whole words in the bank's text.
 
 lines splits each matched bank transaction, as split_transaction's lines
 ({category, amount, memo}; two or more): a paycheck's gross, taxes and
-[401k]. Or lines_from=<transaction id> copies a split on the account.
-A fixed schedule sent lines without amount expects their total.
-Set from_loan_terms=true on the [Loan] and its interest category lines
-to calculate the pair at entry. Their amounts set the combined payment.
-on_difference says where a differing bank amount goes: line (default;
-onto the line difference_target names, else the largest in the row's
-direction), category (an extra line to the category difference_target
-names) or ask (a split card to accept or edit). The occurrence stays one
-row in category, so forecasts and budgets are unchanged.
+[401k]. Or lines_from=<transaction id> copies a split on the account. A
+fixed schedule sent lines without amount expects their total. Set
+from_loan_terms=true on the [Loan] and its interest category lines to
+calculate the pair at entry. Their amounts set the combined payment.
+on_difference says where a differing bank amount goes: uncategorized
+(default; an extra line with no category, so the transaction asks for
+review), line (onto the line difference_target names, else the largest in
+the row's direction; the default when a line is marked takes_difference, a
+target is named or a line pays a loan), category (an extra line to the
+category difference_target names) or ask (a split card to accept or edit).
+The occurrence stays one row in category, so forecasts and budgets are
+unchanged.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -539,19 +619,19 @@ row in category, so forecasts and budgets are unchanged.
 | `payee` | string \| null | no | `null` |
 | `memo` | string \| null | no | `null` |
 | `amount` | string \| null | no | `null` |
-| `amount_type` | string | no | `"fixed"` |
+| `amount_from` | string \| null | no | `null` |
+| `estimate_from` | string \| null | no | `null` |
+| `estimate_count` | integer \| null | no | `null` |
+| `statement_close_day` | integer \| null | no | `null` |
 | `date_mode` | string | no | `"fixed"` |
 | `name` | string \| null | no | `null` |
 | `category` | string \| null | no | `null` |
 | `dtstart` | string \| null | no | `null` |
-| `estimate_basis` | string \| null | no | `null` |
 | `autopost_policy` | string | no | `"auto_post"` |
+| `timing_varies` | boolean | no | `false` |
 | `counterparty_account` | string \| null | no | `null` |
 | `note` | string \| null | no | `null` |
 | `propose` | boolean | no | `false` |
-| `payment_amount` | string \| null | no | `null` |
-| `later_estimate` | string \| null | no | `null` |
-| `later_window` | integer \| null | no | `null` |
 | `amount_match` | string \| null | no | `null` |
 | `within_amount` | string \| null | no | `null` |
 | `within_percent` | string \| null | no | `null` |
@@ -564,6 +644,26 @@ row in category, so forecasts and budgets are unchanged.
 | `ends_on` | string \| null | no | `null` |
 | `payee_match` | string \| null | no | `null` |
 | `payee_match_texts` | array of object \| null | no | `null` |
+| `tags` | array of string \| null | no | `null` |
+
+- `tags`: Names from list_tags, put on every transaction the schedule enters or is matched to, beside the tags it has; a tag somebody takes off one of them stays off. A line of lines takes tags of its own: {category, amount, tags}.
+
+## create_tag
+
+**Create a tag** · read-only: no · destructive: no · idempotent: yes · open world: no
+
+Create a tag (write scope). The only call that makes one: every other
+refuses a name no tag has, naming the nearest. Read list_tags first, and
+create one only when the person wants a tag that is not there. description
+says what belongs under it. color is grey, blue, teal, green, olive,
+amber, rust or pink; left out, the next one. A name another tag has, in
+any case, is refused.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `name` | string | yes | — |
+| `description` | string \| null | no | `null` |
+| `color` | string \| null | no | `null` |
 
 ## create_transaction
 
@@ -571,8 +671,11 @@ row in category, so forecasts and budgets are unchanged.
 
 Create a transaction in the flat form, with the requested status
 (pending = the bank has not posted it yet; posted is immutable after).
+On a loan or property with a bank feed, posted is recorded as pending,
+or expected if dated ahead.
 memo is the person's own note on the row (what the register shows under
-the payee, at most 500 characters). A row's description is bank text, the
+the payee, at most 500 characters). tags are names from list_tags; one
+no tag has is refused with the nearest. A row's description is bank text, the
 text a bank or an import gave it: reads return it, nothing writes it by
 hand. When the row may be one side of a transfer,
 transfer_candidates lists the rows it may pair with, nearest first;
@@ -587,51 +690,66 @@ confirm_transfer links one.
 | `payee` | string \| null | no | `null` |
 | `status` | string | no | `"pending"` |
 | `memo` | string \| null | no | `null` |
+| `tags` | array of string \| null | no | `null` |
 
 ## decide_suggestion
 
 **Decide a suggestion** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Decide a suggestion (write scope). accept applies the draft exactly
-as shown: a schedule suggestion becomes an active, materialized schedule.
-edit_then_accept applies it with `edits` (schedule draft fields: name,
-rrule, dtstart, amount, amount_type, estimate_basis, payee, category,
-counterparty_account; trade_rule: match_field, match_mode, match_text,
-direction). A trade_rule
-suggestion becomes a DRAFT categorize rule marking rows as a securities
-trade (rule.projected_matches is how many live rows it selects); it
-marks nothing until activated, and history only through apply-history
-(dry run first). A match
-suggestion: accept confirms the proposal (match{id, state, variance, and
-bank_text as match answers it} in the result) and reject rejects it for
-good — the matcher never proposes that pair again; it has nothing to
-edit, and a proposal already gone withdraws the suggestion with an error.
-A transfer_pair suggestion:
-accept confirms the two bank transactions as one transfer (or joins the bank transaction to the
-transfer waiting for it), as confirm_transfer does
-(transfer{merged_transaction_id, and its rule or repeats}), and reject
-means "not a transfer": nothing ever links that pair automatically; it has nothing to
-edit, and a pair whose rows moved on withdraws it with an error. A split
-suggestion: accept splits the row with the draft's lines (as
-split_transaction does; split{transaction_id} in the result) and
-edit_then_accept with edits={"lines": [...]} applies changed lines,
-each {target, amount, memo?}: target is the category path or
-[account path] the draft shows (split_transaction says category
-instead); reject (reject_scope=
-counterparty: never for this payee on this account). A sign_change
-suggestion: accept acknowledges it once the person has seen it (nothing
-else changes; only a newly re-sent row opens it again). A split_backing
-suggestion: accept matches its bank transactions to the split entry (they become
-the record on the account; split_backing{transaction_id, backing_ids,
-and its rule or repeats}); reject means they are not its own,
+Decide a list_suggestions card as the person decided (write scope). decision
+is accept (apply the draft exactly as shown), edit_then_accept (apply it
+with edits), reject or snooze (hidden until snooze_until, YYYY-MM-DD,
+default 30 days).
+
+What accept does, by kind: schedule makes an active schedule;
+schedule_update changes the existing one; match confirms the bank
+transaction as that payment; transfer_pair makes the two rows one transfer;
+split applies the draft's lines; split_backing matches the bank transactions
+to the split entry; trade_rule makes a DRAFT rule that marks nothing until
+activated; sign_change only acknowledges that the person has seen it.
+
+edits, for a schedule: name, rrule, dtstart, amount, amount_from,
+estimate_from, estimate_count, payee, category, counterparty_account; for a
+trade_rule: match_field, match_mode, match_text, direction; for a split:
+{"lines": [{target, amount, memo?}]}. The other kinds have nothing to edit.
+
+reject is durable: Purser never proposes that again.
+reject_scope=counterparty, only when the person wants it, means never
+suggest this payee or counterparty on this account again; the default
+rejects exactly this one.
+
+Details:
+
+Accepting a schedule_update withdraws it if the schedule has ended or a
+proposed field changed. A trade_rule's draft is a categorize rule marking
+rows as a securities trade (rule.projected_matches is how many live rows it
+selects); it marks history only through apply-history (dry run first). A
+match suggestion: accept confirms the proposal (match{id, state, variance,
+and bank_text as match answers it} in the result) and reject rejects it for
+good — the matcher never proposes that pair again; it has nothing to edit,
+and a proposal already gone withdraws the suggestion with an error.
+Accepting one takes difference_category and keep_for_schedule as match does.
+A transfer_pair suggestion: accept confirms the two bank transactions as one
+transfer (or joins the bank transaction to the transfer waiting for it), as
+confirm_transfer does (transfer{merged_transaction_id, and its rule or
+repeats}), and reject means "not a transfer": nothing ever links that pair
+automatically; it has nothing to edit, and a pair whose rows moved on
+withdraws it with an error. A split suggestion: accept splits the row with
+the draft's lines (as split_transaction does; split{transaction_id} in the
+result) and edit_then_accept with edits={"lines": [...]} applies changed
+lines, each {target, amount, memo?}: target is the category path or [account
+path] the draft shows (split_transaction says category instead); reject
+(reject_scope= counterparty: never for this payee on this account). A
+sign_change suggestion: accept acknowledges it once the person has seen it
+(nothing else changes; only a newly re-sent row opens it again). A
+split_backing suggestion: accept matches its bank transactions to the split
+entry (they become the record on the account; split_backing{transaction_id,
+backing_ids, and its rule or repeats}); reject means they are not its own,
 remembered (exact only); nothing to edit — merge_split_entries chooses
-others. Accepting a transfer_pair or split_backing card takes
-create_rule, link_earlier and confirm_links as confirm_transfer does.
-reject is durable — reject_scope=counterparty means never suggest this
-payee/counterparty on this account again (for a trade_rule: any trade
-rule for this account; a match or transfer_pair rejects exactly);
-snooze hides it until snooze_until (YYYY-MM-DD, default 30 days).
-Nothing auto-accepts.
+others. Accepting a transfer_pair or split_backing card takes create_rule,
+link_earlier and confirm_links as confirm_transfer does.
+reject_scope=counterparty, for a trade_rule, means any trade rule for this
+account; a match or transfer_pair rejects exactly. Nothing auto-accepts.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -646,6 +764,8 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `create_rule` | boolean | no | `false` |
 | `link_earlier` | boolean | no | `false` |
 | `confirm_links` | integer \| null | no | `null` |
+| `difference_category` | string \| null | no | `null` |
+| `keep_for_schedule` | boolean | no | `false` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## describe
@@ -678,6 +798,19 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | --- | --- | --- | --- |
 | `account` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
+
+## disconnect_bank_feed
+
+**Disconnect this account** · read-only: no · destructive: yes · idempotent: yes · open world: no
+
+Disconnect the feed of one open account (ledger path or UUID), keeping
+its register, balances and other bank links. Show the account and ask the
+person before sending confirm=true. This stops future imports.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `account` | string | yes | — |
+| `confirm` | boolean | no | `false` |
 
 ## dismiss_recommendation
 
@@ -769,76 +902,109 @@ A live match proposal keeps the transaction planned and returns status=expected.
 
 **Bank feed status** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Bank feed health in one look: one line per bank login with its
-provider (simplefin) and status ok, needs_login or error, how
-many accounts it delivers and how many feed a ledger account. A login
-that needs the person carries action: simplefin_bridge (sign in again at
-SimpleFIN Bridge), or another action a provider reports (tell the
-person what it says; you cannot act on it). When SimpleFIN Bridge
-refused Purser's own access, every login of that connection reads
-needs_login with that issue and action simplefin_bridge (renew the
-access at the Bridge). A login whose holdings did
-not arrive shows its issue with
-status error, and not_read for accounts this version does not read.
-Then only the accounts that need
-attention: not_connected (a feed account no ledger account takes, e.g. a
-newly opened one; one the user chose to ignore is not listed), stale Nd
-(the bank balance has not updated for N days), an act.* code (the bank
-failed to deliver it), cash_mismatch D (the provider's cash and the balance
-less holdings differ by D, so no cash adjustment was made), unvested_holdings
-(holdings counted at their vested figures, so the account reads below
-the broker's balance), ambiguous_id.
-Account numbers are never shown. Use it for "did a new account show up?" or "which bank needs
-me?". A not_connected account carries a ref: map_feed_accounts maps it.
-Never ask the person for a bank password; they sign in on the feed's or
-the bank's own page.
+Bank feed health in one look: one line per bank login with its provider
+(simplefin) and status ok, needs_login or error, how many accounts it
+delivers and how many feed a ledger account, then only the accounts that
+need attention. Use it for "did a new account show up?" or "which bank needs
+me?". Pass account (ledger path or UUID) for one link's state, last
+successful update, problem and recovery.
+
+A login that needs the person carries action: simplefin_bridge (sign in
+again at SimpleFIN Bridge), or another action a provider reports. Tell the
+person what it says; you cannot act on it. Never ask the person for a bank
+password; they sign in on the feed's or the bank's own page.
+
+Account problems: not_connected (a feed account no ledger account takes,
+e.g. a newly opened one: its ref goes to map_feed_accounts), stale Nd (the
+bank balance has not updated for N days), an act.* code (the bank failed to
+deliver it), cash_mismatch D (the provider's cash and the balance less
+holdings differ by D), unvested_holdings (holdings counted at their vested
+figures, so the account reads below the broker's balance) and ambiguous_id.
+
+Details:
+
+When SimpleFIN Bridge refused Purser's own access, every login of that
+connection reads needs_login with that issue and action simplefin_bridge
+(renew the access at the Bridge). A login whose holdings did not arrive
+shows its issue with status error, and not_read for accounts this version
+does not read. An account the user chose to ignore is not listed as
+not_connected. On a cash_mismatch no cash adjustment was made. With account,
+state is connected, sync_problem or manual, and the answer adds the provider
+and the inclusive start date. Account numbers are never shown.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `account` | string \| null | no | `null` |
+
+## find_payees
+
+**Find payees** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+Find up to 20 existing payees by display name, original name or an alias.
+Each result gives the surviving payee's id, current display name (`payee`),
+whether it has a display correction, and the number of aliases. Show the
+person the name and scope before calling correct_payee_display_name.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `q` | string | no | `""` |
+| `withhold` | array of string \| null | no | `null` |
 
 ## forecast_balance
 
 **Forecast a balance** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Deterministic balance projection with every move explained. The
-events array IS the chart: each entry carries the running balance_after,
-so the step line and the narration come from the same data. low is the
-projected minimum and end_balance the balance on the last day;
-min_balance is the account floor (null when unset). coverage says what
-the line is made of — schedules_active == 0 means a flat line by
-construction, not a quiet month, and suggestions_open how many candidate
-schedules await a decision (list_suggestions), and matches_pending how
-many instances are left out as already paid: the bank transaction of an
-open match proposal's payment is in the balance (matches_pending_net, their net,
-only when nonzero; list_unmatched names each one's proposed_posted_id
-and match on that pair confirms it). Events flagged projected are rule
-occurrences past the materialized horizon (no instance row yet);
-overdue ones are still due and land today. Schedule events carry certainty
-status and true-only amount_estimated/date_estimated flags (omitted flags
-mean false); the daily resource carries full evidence and original values.
-An event with basis
-'statement' carries a card statement balance someone recorded
-(record_statement_balance) and one with 'override' an amount the user
-set; 'statement_close' is a card payment whose statement has closed
-(what remains of it after credits since), 'cycle_to_date' what is owed so
-far with no projection, and 'cycle_projection' the next
-statement projected to its close (a card with a statement_close_day
-whose payment schedule sets payment_amount). Without basis the amount is
-the schedule's own (fixed or an estimate — later card payments sized
-from the cycle are the average of past statements). An estimated event
-may carry range {low, high}: the min and max of its schedule's newest
-six matched amounts and its own; opening_shortfall (present only when
-true) says today's opening balance is already below the floor, which
-the low on day 0 can hide when a deposit is due today;
-low.range {low, high, low_date} is the projected low with every ranged
-event at its worst and at its best, and the headline names what could
-take the account under its floor. days is 1..365. events lists
-the largest movements that fit the response budget, always including
-the one that makes the low; materiality (a decimal string) lists only
-movements at least that large. omitted {count, net} accounts for every
-movement not listed, so start_balance + the listed amounts +
-omitted.net = end_balance; truncated is true when the budget, not
-materiality, left one out. daily_uri is the full daily series:
-resources/read, or read_series where only tools are forwarded. Renders
-as the forecast widget in MCP Apps hosts. Looking BACKWARD is
-balance_history(account, period).
+Deterministic balance projection for one account with every move explained:
+never project one yourself. days is 1 to 365 (default 30). low is the
+projected minimum, end_balance the balance on the last day, and min_balance
+the account's floor (null when unset).
+
+events lists the largest movements that fit, always including the one that
+makes the low, each with the running balance_after. omitted {count, net} is
+the rest, so events is not every movement: start_balance + the listed
+amounts + omitted.net = end_balance. daily_uri, through read_series, is the
+full daily series. materiality (a decimal string) lists only movements at
+least that large.
+
+Read coverage before you explain the line: schedules_active == 0 means a
+flat line by construction, not a quiet month; suggestions_open is how many
+candidate schedules await a decision ; matches_pending how many instances
+are left out as already paid. opening_shortfall (only when true) says
+today's balance is already below the floor. schedules_ending names schedules
+whose last occurrence is inside the projection. amount_estimated and
+date_estimated mark estimates. Looking BACKWARD is balance_history(account,
+period).
+
+Details:
+
+The events array IS the chart: each entry carries the running balance_after,
+so the step line and the narration come from the same data. coverage says
+what the line is made of. matches_pending leaves instances out because the
+bank transaction of an open match proposal's payment is in the balance
+(matches_pending_net, their net, only when nonzero; list_unmatched names
+each one's proposed_posted_id and match on that pair confirms it). Events
+flagged projected are rule occurrences past the materialized horizon (no
+instance row yet); overdue ones are still due and land today. Schedule
+events carry certainty status and true-only amount_estimated/date_estimated
+flags (omitted flags mean false); the daily resource carries full evidence
+and original values. An event with basis 'statement' carries a card
+statement balance someone recorded (record_statement_balance) and one with
+'override' an amount the user set; 'statement_close' is a card payment whose
+statement has closed (what remains of it after credits since),
+'cycle_to_date' what is owed so far with no projection, and
+'cycle_projection' the next statement projected to its close (a card with a
+statement_close_day whose payment follows its statement). Without basis the
+amount is the schedule's own (fixed or an estimate — later card payments
+sized from the cycle are the average of past statements). opening_shortfall
+shows what the low on day 0 can hide when a deposit is due today.
+schedules_ending (present only when there are any) has last_date: income
+that stops there is why a later balance falls. Schedules that share a name
+are one entry, "Example Corp (3 schedules)", with the latest one's
+schedule_id and last_date. truncated is true when the budget, not
+materiality, left one out. daily_uri also reads with resources/read. Renders
+as the forecast widget in MCP Apps hosts.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -849,16 +1015,35 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `materiality` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
+## get_schedule_history
+
+**Schedule payment history** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+Read the figures for one schedule's matched posted payments: count,
+minimum, median and maximum calendar days between payments and from
+their original planned dates, and the range of signed amounts. When
+timing varies, days from plan are null. Uses existing links only.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `schedule_id` | string | yes | — |
+| `withhold` | array of string \| null | no | `null` |
+
 ## get_schedule_occurrence
 
 **Schedule occurrence** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Read one occurrence's independent amount/date certainty, evidence,
+Read whether one occurrence's amount and date are estimates, its evidence,
 immutable original estimate and actual link with amount/timing variance.
 Address it by transaction_id (search_transactions), or by schedule_id
 (list_schedules) plus occurrence_date for a projected slot with no
 instance yet (slot.projected). The first evidence write retains its original
-projection; untouched projections have original null. confirmed means an upcoming
+projection; untouched projections have original null. An amount is an
+estimate when its schedule's is, until someone sets or confirms this one;
+a date is one when its schedule has varying timing, until someone sets or
+confirms it. status confirmed means an upcoming
 obligation, never posted cash. pending_review means a proposed match,
 not a confirmation. A backfilled original is the first retained snapshot,
 not a reconstructed historical estimate. No bank fetch or writes.
@@ -876,22 +1061,35 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Get a transaction** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Full detail for one transaction: postings and provenance links. A
-split also carries `split`: its account and its lines ({category,
-amount, memo?, backing_ids?} — the shape split_transaction takes, so an
-edit can start from it; backing_ids are the bank transactions matched to an
-account line). A voided row carries `void` ({void_id, original_id,
-note?, amount}: the zero row a void left and the row it took out both
-carry it); void_transaction with restore=true undoes it. A split's
-account line is a split entry: one no bank transaction matches yet says unbacked:
-true (and suggestion_id when a split_backing suggestion offers a row for
-it; no_counterpart: true when it is history its account's bank transactions no
-longer fit, alone or combined: keep_split_entries when the person says so);
-a matched one names its merge_id (backed_automatically, a date, when Purser
-matched it on its own), a
-kept one kept: true. A bank transaction that matches split entries carries
-`merge` ({merge_id, covers: [{transaction_id, date, line, amount}]}):
-unmerge undoes it.
+Full detail for one transaction: postings, its tags (names, only when it has
+any) and provenance links.
+
+A split also carries split: its account and its lines ({category, amount,
+memo?, tags?, backing_ids?}, the shape split_transaction takes, so an edit
+can start from it). An account line is a split entry, waiting for that
+account's own bank transaction. unbacked: true means none matches yet, with
+suggestion_id when a split_backing suggestion offers one; no_counterpart:
+true means no bank transaction fits any longer (keep_split_entries, only
+when the person says so); a matched line names its merge_id, and unmerge
+undoes the match; kept: true is one the person kept. backing_ids are the
+bank transactions matched to a line.
+
+A voided row carries void ({void_id, original_id, note?, amount});
+void_transaction with restore=true undoes it. A bank transaction that
+matches split entries carries merge ({merge_id, covers}). A transfer, or a
+split with account lines, carries transfer_clearing: each side's state, date
+and confirmation source.
+
+Details:
+
+The transaction's own tags cover every line of a split. void: the zero row a
+void left and the row it took out both carry it. no_counterpart is history
+its account's bank transactions no longer fit, alone or combined. A matched
+line also carries backed_automatically (a date, when Purser matched it on
+its own). merge's covers is [{transaction_id, date, line, amount}]. A
+planned payment can carry a change_note with the reason it was moved or
+edited. transfer_clearing is there once a transfer is recorded, with the
+register label and the summary.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -932,46 +1130,53 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Investment performance** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Investment performance, computed by Purser so you never do the
-arithmetic: what the investments earned apart from the money put in.
+Investment performance, computed by Purser so you never do the arithmetic:
+what the investments earned apart from the money put in.
 
-Scope: every investment account (default), an account group (group:
-brokerage, retirement, other), a tax type (tax_treatment), one account
-(UUID or path), a holding (symbol, across the accounts or in the account named), or one
-lot (lot id, since it was acquired). Period: 1m 3m 6m ytd 1y 3y 5y all,
-or start and end (ISO dates; end alone is "as of"). A period starting
-before the scope's history is clamped to its first day (clamped_from).
+Scope: every investment account (default), group (brokerage, retirement,
+other), tax_treatment, account (UUID or path), symbol (one holding) or lot
+(a lot id). period: 1m 3m 6m ytd 1y (default) 3y 5y all, or start and end
+(ISO dates). by=account, holding, tax_treatment or asset_class adds rows.
 
-figures: start_value, end_value, money_added (net of withdrawals:
-transfers, contributions, employer match, shares that arrived with no
-cash at that day's value), joined (accounts that joined or left
-tracking), gain (end - start - money added - joined), income (dividends
-and other income), fees, market_gain; your_return (money-weighted: the
-whole period up to a year, a yearly rate after; a percentage),
-investment_return (time-weighted). steps: where the change came from,
-in cents, summing exactly. benchmarks: up to two symbols (default: the
-first configured) given the same dated deposits, total return; reason
-when there are no figures (no_provider, pending, no_closes,
-no_total_return). benchmark mix:target is "Your target mix": one ETF
-per class the scope's target weights (set_target_mix), at that weight,
-rebalanced daily, today's target applied to the whole period (name,
-legs, note); it compares the whole scope only, so rows, a holding and a
-lot have none against it (scope_only), and no_target or
-no_class_benchmark say why it has no figures. by=account, by=holding, by=tax_treatment or
-by=asset_class adds rows (at most 12: the largest, and one row of kind
-others that sums the rest, with their count and no return; a holding
-table ends with "Cash and other" so it adds up; a holding row's gain
-counts the dividends it paid, as its return does). By asset class,
-each holding counts in each class by its mix
+figures: gain is what was earned (end_value - start_value - money_added -
+joined); money_added is deposits net of withdrawals, never earnings. Two
+returns, in percent: your_return is money-weighted, the whole period up to a
+year and a yearly rate after; investment_return is time-weighted. A period
+starting before the scope's history is clamped to its first day
+(clamped_from).
+
+benchmarks compares up to two symbols (default: the first configured) given
+the same dated deposits, total return; benchmark mix:target is the person's
+own target mix (set_target_mix), for the whole scope only. Every figure
+Purser cannot work out is null with a reason: never fill it in.
+
+Details:
+
+A holding is counted across the accounts or in the account named; a lot
+since it was acquired. end alone is "as of". figures: start_value,
+end_value, money_added (transfers, contributions, employer match, shares
+that arrived with no cash at that day's value), joined (accounts that joined
+or left tracking), gain, income (dividends and other income), fees,
+market_gain; your_return, investment_return. steps: where the change came
+from, in cents, summing exactly. benchmarks: reason when there are no
+figures (no_provider, pending, no_closes, no_total_return). benchmark
+mix:target is "Your target mix": one ETF per class the scope's target
+weights (set_target_mix), at that weight, rebalanced daily, today's target
+applied to the whole period (name, legs, note); it compares the whole scope
+only, so rows, a holding and a lot have none against it (scope_only), and
+no_target or no_class_benchmark say why it has no figures. by adds rows (at
+most 12: the largest, and one row of kind others that sums the rest, with
+their count and no return; a holding table ends with "Cash and other" so it
+adds up; a holding row's gain counts the dividends it paid, as its return
+does). By asset class, each holding counts in each class by its mix
 (set_symbol_settings mix), in Unclassified without one; Cash holds the
-account cash and everything else the holdings do not carry. A holding
-adds holding: gain_on_it (with the dividends paid), paid_out (dividends
-paid, reinvested or not), security_return, and the first benchmark's own total return
-over the same days with the points between them (benchmark_return,
+account cash and everything else the holdings do not carry. A holding adds
+holding: gain_on_it (with the dividends paid), paid_out (dividends paid,
+reinvested or not), security_return, and the first benchmark's own total
+return over the same days with the points between them (benchmark_return,
 security_vs_benchmark_points); a lot adds lot: unrealized_gain and
-total_return. Every figure Purser cannot work out
-is null with a reason. The full daily series is at series_uri, with
-the first configured benchmark beside it, never the target mix.
+total_return. The full daily series is at series_uri, with the first
+configured benchmark beside it, never the target mix.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1018,27 +1223,37 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **List accounts** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Real accounts with current balances (pending+posted). Brokerage accounts
-add their latest holdings market value on top of the postings sum
-(balance_method='postings+holdings', with the snapshot's
-balance_as_of date). A reconciled account carries
-last_reconciled_on: the newest date it was reconciled to, among the
-reconciliations that still stand (information only). A hand-valued
-asset (type property) carries asset_kind (house, car, ...) and, when
-it secures loans, equity (its value plus those loans, ledger sign)
-with secured_loans (their paths). Equity is null for mixed currencies.
-A secured loan carries secured_by
-(the asset's path). An asset whose value is older than its
-revalue_after_days carries value_stale=true and last_valued. Every
-asset carries gain (the sum of its changes in value) and
-money_put_in (its purchase and transfers); together they are its
-value. Credit cards carry credit_limit as a decimal string or null when
-unset. A loan with terms carries loan_annual_rate, loan_required_payment,
-and loan_projected_payoff_on from the balance dated today. A brokerage
-(investment) account carries investment_kind (brokerage, stock_plan,
-traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other),
-investment_group (brokerage, retirement, other) and tax_treatment
-(taxable, tax_deferred, tax_free); update_account sets them.
+Real accounts with current balances (pending+posted) in ledger sign: a
+credit card or loan is negative when owed. path is what other tools take as
+account. Brokerage accounts add their latest holdings market value on top of
+the postings sum (balance_method='postings+holdings', with the snapshot's
+balance_as_of date). For the total use net_worth; for a day in the past,
+account_balance or balance_history.
+
+closed=true marks an account that takes no new transactions.
+last_reconciled_on is the newest date the account was reconciled to. Credit
+cards carry credit_limit (null when unset). Loans with terms carry
+loan_annual_rate, loan_required_payment and loan_projected_payoff_on. A
+hand-valued asset (type property) carries asset_kind, gain and money_put_in,
+equity when it secures loans, and value_stale=true when its value is older
+than its revalue_after_days. A brokerage account carries investment_kind
+(brokerage, stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa,
+529, other), investment_group and tax_treatment (taxable, tax_deferred,
+tax_free), which update_account sets.
+
+Details:
+
+last_reconciled_on looks among the reconciliations that still stand
+(information only). asset_kind is house, car and so on. equity is the
+asset's (value plus those loans, ledger sign), with secured_loans (their
+paths). Equity is null for mixed currencies. A secured loan carries
+secured_by (the asset's path). An asset whose value is older than its
+revalue_after_days carries value_stale=true and last_valued. Every asset
+carries gain (the sum of its changes in value) and money_put_in (its
+purchase and transfers); together they are its value.
+loan_projected_payoff_on counts from the balance dated today.
+investment_group is brokerage, retirement or other. transfer_alert gives the
+days in force, whether they follow the default, and the choices.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1141,45 +1356,55 @@ heavier on tokens; the bare path list is usually enough.
 
 **List holdings** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Brokerage holdings: each open brokerage account's newest snapshot set
-— what its value adds on top of its cash in net worth — with its source
-(feed: the bank's snapshots; manual: positions entered in Purser and
-priced daily), the set's date and total, how many positions it holds and
-how many of those sit on a stale close (stale_price) or have no price at
-all (no_price: market_value null, adding nothing — never a silent 0), or
-a close at which the value is too large to store (value_out_of_range:
-check the share count; recording a close cannot fix it).
-top itemizes the largest positions (symbol, quantity, market_value,
-crypto: true for a coin; a
-manual one adds price and price_as_of, unrealized_gain when its cost
-basis is known, stale: true when its close is old), fitted to the
-response budget; truncated says some were left out. totals.market_value
-is the sum over every open account, listed or not. A feed position the
-feed sends with no value (0 or none: a plan-only fund no provider
-prices) is valued from a close recorded with record_price under its
-ticker: it shows price, price_as_of and price_source; with no recorded
-close it counts in no_price. One whose feed symbol is no ticker at all
-(a description) counts in unpriceable and is marked unpriceable: no
-close can value it, so never record one for it. in_transit on a manual
-line is a trade's cash that has not landed on the account yet (a sale's
-proceeds, or minus a cash-funded buy's cost), already inside its
-market_value until the cash date; a line with quantity 0 is such cash
-after a sale of every share.
+Brokerage holdings. Without account: each open brokerage account with its
+source (feed: the bank's snapshots; manual: positions entered in Purser and
+priced daily), the date, total and largest positions (top; truncated says
+some were left out). For every position of one account, each with its
+cost_basis, pass account (UUID or path), then next_cursor as cursor until it
+is null.
 
-Pass account (UUID or path) for that account's positions, in symbol
-order, each with its cost_basis (null when unknown), one page at a time:
-a page holds what fits the same budget; next_cursor is the cursor to
-call with for the next page (the last symbol listed), null on the last.
-Paging by symbol never repeats a position, but each page reads the
-newest set when called: a position added meanwhile with a symbol before
-the cursor is not listed, and the daily price job can move later pages
-to a newer set. With account named, totals.market_value is that account's own
-value; a closed account shows its last set with closed: true and totals
-0.00 (net worth no longer counts it). An account with equity awards
-adds unvested: per symbol, the units not yet vested, their value at the
-latest close and the next vest — informational, never inside
+market_value is what the holdings add on top of the account's cash in net
+worth. totals.market_value is the sum over every open account, listed or not
+(with account, that account's own): never add positions up yourself.
+
+Counted beside the value: no_price (no close at all, market_value null,
+adding nothing; record_price gives it one), stale_price (valued at an old
+close), value_out_of_range (check the share count) and unpriceable (its feed
+symbol is no ticker: never record a close for it). cost_basis is null when
+unknown. in_transit is a trade's cash that has not landed yet, already
+inside market_value. unvested equity awards are informational, never inside
 market_value, totals or net worth. Lot detail is list_lots; awards are
 list_awards.
+
+Details:
+
+Each account shows its newest snapshot set: the set's date and total, how
+many positions it holds and how many of those sit on a stale close
+(stale_price) or have no price at all (no_price), or a close at which the
+value is too large to store (value_out_of_range: check the share count;
+recording a close cannot fix it). top itemizes the largest positions
+(symbol, quantity, market_value, crypto: true for a coin; a manual one adds
+price and price_as_of, unrealized_gain when its cost basis is known, stale:
+true when its close is old), fitted to the response budget; truncated says
+some were left out. A feed position the feed sends with no value (0 or none:
+a plan-only fund no provider prices) is valued from a close recorded with
+record_price under its ticker: it shows price, price_as_of and price_source;
+with no recorded close it counts in no_price. One whose feed symbol is no
+ticker at all (a description) counts in unpriceable and is marked
+unpriceable. in_transit on a manual line is a trade's cash that has not
+landed on the account yet (a sale's proceeds, or minus a cash-funded buy's
+cost), inside its market_value until the cash date; a line with quantity 0
+is such cash after a sale of every share.
+
+With account, the positions come in symbol order, one page at a time: a page
+holds what fits the same budget, and next_cursor is the last symbol listed.
+Paging by symbol never repeats a position, but each page reads the newest
+set when called: a position added meanwhile with a symbol before the cursor
+is not listed, and the daily price job can move later pages to a newer set.
+A closed account shows its last set with closed: true and totals 0.00 (net
+worth no longer counts it). An account with equity awards adds unvested: per
+symbol, the units not yet vested, their value at the latest close and the
+next vest.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -1257,7 +1482,9 @@ rule fired: once per row a categorize or rename rule shaped (a run over
 history counts once), once per link (confirm or absorb) a transfer_link
 rule made. Previews and the projected link count at activation never
 count, and an unlink does not take a count back. A transfer_link rule
-reads as a sentence; last_applied is when it last acted.
+reads as a sentence; last_applied is when it last acted. A rename rule
+has a name to show, tags to add, or both: the first match with a name
+names the payee, and every match adds its tags.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1278,7 +1505,12 @@ lines also carries lines, on_difference and difference_target; one with
 an end carries ends_on (the last day an occurrence can fall on), and a
 one-time schedule once: true. One that names the bank's text carries
 payee_match (equals | contains) and payee_match_texts ({text, anywhere}).
-autopost_policy says whether occurrences enter the pending ledger on their due dates.
+autopost_policy is the ordinary entry choice. With timing_varies=true
+occurrences wait for a bank transaction and timing_window describes
+the next due date's matching window in days. amount_from, estimate_from
+and estimate_count say how the amount is decided (create_schedule), with
+the card's statement_close_day on a payment to one that has it. tags, on
+a schedule or on a line, are what it puts on each transaction.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1291,48 +1523,64 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Suggestions inbox** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-What Purser thinks you should decide. kind='schedule': detected
-recurring bills and transfers, agent-proposed schedules, payments for a
-newly added card. kind='match': an open match
-proposal — an expected bill paired with a bank transaction (draft = both rows'
-dates and amounts on `account`, and the variance; confidence = the match
-score). kind='transfer_pair': two bank transactions of exactly opposite amounts
-on two accounts, close in date, that nothing links automatically — is it
-one transfer? (draft = both rows, from_account/to_account, amount, the
-dates and both bank texts). kind='split': a recommended split — a new
-bank transaction from a payee with a split a person or agent made for a close
-amount (draft = the row, the template split, and the lines to apply: the
-template's, with the amount difference on its largest category line, and
-an account line's one exact backing row when there is exactly one).
-kind='trade_rule':
-a rule proposed because a row was marked a securities trade — it would
-mark rows like it on that brokerage account the same way (draft =
-account, match_field, match_mode, match_text, direction).
-kind='sign_change': a problem, not an offer — the bank re-sent transactions the
-ledger holds with the opposite sign, so it may have changed how it signs
-amounts on that account (draft = account, count, skipped, imported and
-pairs: date, was, now as the bank sent them); tell the person, never
-change a setting yourself; accept acknowledges it.
-kind='split_backing': a bank transaction (or one day's from one fetch) that
-may match a split entry, a split's waiting account line (draft =
-split_transaction_id, line_target, line_amount, account, rows); accept
-matches them. Omit kind for all. Each row carries a
-one-line headline naming accounts as people know them (the draft keeps
-their paths, which other tools take), the typed draft accept would apply
-unchanged, an
-evidence summary (count, first/last, amount range, a schedule's earlier
-amount range, latest amount and possible price change, cadence, the
-proposing agent's note if it left one, and for a trade_rule card
-projected_matches: how many its rule would mark now), and a confidence
-(null for transfer pairs and agent proposals, which nothing scored).
-Snoozed rows are hidden until their date. `open` counts every open row
-and `open_by_kind` each kind's, so `limit` never hides how many wait;
-`offset` skips the rows of earlier pages to reach the rest.
-sort: confidence (scored first, the default), oldest (the order of the
-Needs attention page and of needs_attention), or difference (match cards with the
-largest difference from the scheduled amount first).
-Decide with decide_suggestion; GET /suggestions/{id} has the
-full evidence.
+What Purser thinks the person should decide, one card per row;
+decide_suggestion decides it. kind keeps one kind (omit it for all):
+schedule (a detected or proposed recurring bill or transfer),
+schedule_update (a change to an existing schedule), match (an expected bill
+paired with a bank transaction), transfer_pair (two opposite bank
+transactions on two accounts: one transfer?), split (a recommended split of
+a new bank transaction), trade_rule (a rule to mark rows as securities
+trades), split_backing (a bank transaction that may match a split entry) and
+sign_change (a problem, not an offer: the bank re-sent transactions with the
+opposite sign; tell the person, never change a setting yourself).
+
+Each row carries a headline, the draft accept would apply unchanged, an
+evidence summary and a confidence (null when nothing scored it). On a match,
+failed names what does not agree with the schedule: bank_text, amount or
+date.
+
+open counts every open row and open_by_kind each kind's, whatever limit
+shows; offset reaches the rest. sort: confidence (default), oldest or
+difference. Snoozed rows are hidden until their date (include_snoozed=true
+shows them).
+
+Details:
+
+kind='schedule': detected recurring bills and transfers, agent-proposed
+schedules, payments for a newly added card. kind='schedule_update': changes
+to an existing schedule, with the schedule's currency and the current and
+proposed values. kind='match': an open match proposal — an expected bill
+paired with a bank transaction (draft = both rows' dates and amounts on
+`account`, the variance, and failed: each criterion of the schedule it does
+not meet, bank_text, amount or date; confidence = the match score).
+kind='transfer_pair': two bank transactions of exactly opposite amounts on
+two accounts, close in date, that nothing links automatically — is it one
+transfer? (draft = both rows, from_account/to_account, amount, the dates and
+both bank texts). kind='split': a recommended split — a new bank transaction
+from a payee with a split a person or agent made for a close amount (draft =
+the row, the template split, and the lines to apply: the template's, with
+the amount difference on its largest category line, and an account line's
+one exact backing row when there is exactly one). kind='trade_rule': a rule
+proposed because a row was marked a securities trade — it would mark rows
+like it on that brokerage account the same way (draft = account,
+match_field, match_mode, match_text, direction). kind='sign_change': a
+problem, not an offer — the bank re-sent transactions the ledger holds with
+the opposite sign, so it may have changed how it signs amounts on that
+account (draft = account, count, skipped, imported and pairs: date, was, now
+as the bank sent them). kind='split_backing': a bank transaction (or one
+day's from one fetch) that may match a split entry, a split's waiting
+account line (draft = split_transaction_id, line_target, line_amount,
+account, rows); accept matches them. The headline is one line, naming
+accounts as people know them (the draft keeps their paths, which other tools
+take). The evidence summary has count, first/last, amount range, a
+schedule's earlier amount range, latest amount and possible price change,
+cadence, the proposing agent's note if it left one, and for a trade_rule
+card projected_matches: how many its rule would mark now. confidence is null
+for transfer pairs and agent proposals. sort: confidence (scored first, the
+default), oldest (the order of the Needs attention page and of
+needs_attention), or difference (match cards with the largest difference
+from the scheduled amount first). GET /suggestions/{id} has the full
+evidence.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1346,28 +1594,47 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `sort` | string | no | `"confidence"` |
 | `withhold` | array of string \| null | no | `null` |
 
+## list_tags
+
+**List tags** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+Every tag: name, description (when it has one), color and how many
+transactions carry it, the most used first, with how many scheduled
+transactions (schedules) and rules add it when any do. A tag is a label for
+something no category can say, such as a trip, a property or what is to
+be reimbursed; a transaction has one category and any number of tags.
+Voided transactions and scheduled ones that have not happened are not
+counted. What a tag adds up to is spending_summary(tag=...), and the tags
+side by side spending_summary(group_by='tag').
+
 ## list_unmatched
 
 **Unmatched transactions** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Unmatched report with aging. direction=expected includes expected and
-due pending rows awaiting a bank transaction. Late rows have late=true. A manual
-transaction recorded after the fact is late once its date is further back
-than the household's entry match window, 5 days unless changed, plus 2
-for the bank transaction to arrive. One no bank feed sends a transaction for is never
-late. Filter using late.
-direction=posted -> unexpected spend to triage. A late row
-needs_attention lists today carries attention: late_bill, or
-unmatched_entry for an entry recorded after the fact, a late transfer
-recorded as pending or a scheduled occurrence entered on its date that
-its bank transaction has not confirmed after the same wait; one left out until
-tomorrow (remind_tomorrow) carries remind_on instead. An expected row the
-matcher has proposed a bank transaction for carries has_proposed_match,
-proposed_posted_id (that bank transaction's id) and proposal_id (the proposal's
-id); both keys are absent otherwise. The proposal waits in
-list_suggestions (kind='match') for decide_suggestion; match with
-expected_id = transaction_id and posted_id = proposed_posted_id also
-confirms it.
+Unmatched report with aging. direction=expected (the default) lists expected
+and due pending rows awaiting a bank transaction; late=true marks the late
+ones, and attention (late_bill or unmatched_entry) the late ones
+needs_attention lists today. direction=posted lists unexpected spend to
+triage.
+
+An expected row the matcher has proposed a bank transaction for carries
+has_proposed_match, proposed_posted_id (that bank transaction's id) and
+proposal_id; both ids are absent otherwise. To confirm it, once the person
+agrees: match with expected_id = transaction_id and posted_id =
+proposed_posted_id, or decide_suggestion on its kind='match' card. For a row
+with no proposal, payment_candidates lists the bank transactions that could
+be it.
+
+Details:
+
+A manual transaction recorded after the fact is late once its date is
+further back than the household's entry match window, 5 days unless changed,
+plus 2 for the bank transaction to arrive. One no bank feed sends a
+transaction for is never late. A tagged row carries tags (names). attention
+is late_bill, or unmatched_entry for an entry recorded after the fact, a
+late transfer recorded as pending or a scheduled occurrence entered on its
+date that its bank transaction has not confirmed after the same wait; one
+left out until tomorrow (remind_tomorrow) carries remind_on instead.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1401,49 +1668,55 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 ## map_feed_accounts
 
-**Map bank feed accounts** · read-only: no · destructive: yes · idempotent: yes · open world: no
+**Map bank feed accounts** · read-only: no · destructive: yes · idempotent: yes · open world: yes
 
-Map the bank accounts the bank feed delivers onto
-ledger accounts (write scope). A delivered account is not in Purser, and nothing from it is
-imported, until it is mapped; feed_status lists the ones waiting as
-not_connected.
-Call it with no arguments first: it answers the plan and writes nothing.
-Each line is one waiting account with Purser's proposal: name, type, path
-and whether to start from the bank's balance. type_basis says what the
-type rests on: provider (the feed stated it), name (the bank's own words),
-holdings (the name says nothing and the feed lists holdings),
-balance (a debt, with or without credit left) or default (nothing says;
-offered as checking). A line with confident=false needs the person's
-answer; its note says so when the bank names a cash product but also
-lists holdings in it (ask whether it is an investment account, which is
-type brokerage). A brokerage line also carries investment_kind, from the
-same words of the bank's name (ira, roth, 401k/403b; otherwise
-brokerage). A line with action=ignore is
+Map the accounts the bank feed delivers onto ledger accounts (write scope).
+Nothing from a delivered account is imported until it is mapped; feed_status
+lists the ones waiting as not_connected.
+
+Call it with no arguments first: it answers the plan, one line per waiting
+account (ref and the proposed name, type and path), and writes nothing. Show
+the person the plan and get their yes before applying it: AN ACCOUNT'S TYPE
+CANNOT BE CHANGED AFTER MAPPING. A line with confident=false needs the
+person's answer.
+
+Then call it with accounts=[{"ref": ...}, ...], one line per account to act
+on. A line with only ref takes the proposal. Override any of name, type
+(checking, savings, credit_card, cash, brokerage, loan, property), path,
+starting_balance or investment_kind. To map onto an account Purser already
+has instead of a new one, give account (its path or id). action="ignore"
+leaves the account out of Purser. The whole batch lands or none of it;
+dry_run=true answers the same without writing.
+
+To stop future imports and keep the register, use disconnect_bank_feed.
+
+Details:
+
+Purser's proposal also says whether to start from the bank's balance.
+type_basis says what the type rests on: provider (the feed stated it), name
+(the bank's own words), holdings (the name says nothing and the feed lists
+holdings), balance (a debt, with or without credit left) or default (nothing
+says; offered as checking). The note of a line with confident=false says so
+when the bank names a cash product but also lists holdings in it (ask
+whether it is an investment account, which is type brokerage). A brokerage
+line also carries investment_kind, from the same words of the bank's name
+(ira, roth, 401k/403b; otherwise brokerage). A line with action=ignore is
 the same account arriving through a second login at the same bank
 (duplicate_of names the first); action=blocked cannot be mapped yet.
-Show the person the plan and get their yes before applying it: AN
-ACCOUNT'S TYPE CANNOT BE CHANGED AFTER MAPPING, and undoing a mapping
-needs the delete-account command on the host.
-Then call it with accounts=[{"ref": ...}, ...], one line per account to
-act on. A line with only ref takes the proposal. Override any of name,
-type (checking, savings, credit_card, cash, brokerage, loan, property),
-path, starting_balance, investment_kind (a new brokerage account: brokerage,
-stock_plan, traditional_ira, roth_ira, 401k, roth_401k, hsa, 529,
-other); give account (a path or id) to map onto an
-existing open account instead of a new one (refused, naming its feed,
-when that account already takes a feed: replacing one, replace_feed=true,
-needs an admin token, so ask the person to do it in Purser). A line
-onto an existing account that already has rows imports only rows dated
-from the day after its last posted row, or its own later feed start
-(feed_start, answered on the line), so a bank account that returns under
-a new id is not counted twice; give feed_start (YYYY-MM-DD) to choose
-another day.
-action="ignore" leaves the account out of Purser. The whole batch is
-checked first and lands whole or not at all; dry_run=true answers the
-same without writing. Mapping imports what was already fetched, and
-starting_balance (the default for a new checking, savings, cash or
-credit-card account) makes the account match the bank at once. The
-bank's account ids and balances are never shown.
+investment_kind is for a new brokerage account (brokerage, stock_plan,
+traditional_ira, roth_ira, 401k, roth_401k, hsa, 529, other). account names
+an existing open account (refused, naming its feed, when that account
+already takes a feed: replacing one, replace_feed=true, needs an admin
+token, so ask the person to do it in Purser). A line onto an existing
+account that already has rows imports only rows dated from the day after its
+last posted row, or its own later feed start (feed_start, answered on the
+line), so a bank account that returns under a new id is not counted twice;
+give feed_start (YYYY-MM-DD) to choose another day, or
+use_available_history=true to clear the cutoff. Before applying, Purser
+verifies each selected bank account against a current provider response.
+Mapping imports what was already fetched, and starting_balance (the default
+for a new checking, savings, cash or credit-card account) makes the account
+match the bank at once. The bank's account ids and balances are never shown.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -1459,8 +1732,9 @@ Mark a transaction's side cleared, or take the mark away
 a manual transaction, a transfer's side or a split's account line whose
 bank transaction has not come, a transaction rebuilt from a statement. The
 register shows a check dated the day it was marked. The mark changes what
-is cleared and nothing else: the row still waits for its bank transaction, is late
-without one, and once the two match the money counts once. On an account
+is cleared: the side leaves the transfer clearing label and is still
+eligible to match its bank transaction. A recorded waiting transfer side
+on an investment account can also be marked. On an account
 with no bank feed (checking, savings, cash, credit card) a transaction is
 not cleared until it is marked. account names
 the side; omitted, it is the side the register row shows across accounts
@@ -1472,31 +1746,46 @@ uncleared is posted. Unmarking is always allowed;
 repeating a call changes nothing. reconcile_account marks the rows its
 statement covered, or the ones it is given.
 
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
 | `transaction_id` | string | yes | — |
 | `cleared` | boolean | no | `true` |
 | `account` | string \| null | no | `null` |
+| `withhold` | array of string \| null | no | `null` |
 
 ## match
 
 **Match an expected transaction** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Match an expected or due pending transaction to its bank transaction
-(write scope). Open proposals also wait in list_suggestions
-(kind='match'), decided with decide_suggestion; calling match with
-expected_id and proposed_posted_id (from list_unmatched) confirms the
-proposal in place too, and can pair a bank transaction a rejected proposal
-named. A bank transaction proposed for a different transaction is refused,
-naming it. An exact amount match applies a manual transaction's split to
-the bank transaction, and a match at a different amount keeps the bank transaction's
-category. Scheduled occurrences use the schedule's split rules. For a flat transaction,
-an existing bank category chosen by a person or agent takes priority.
-bank_text{schedule_id, offer} is answered when the bank's text is not one
-the schedule looks for: ask the person whether to match it next time too,
-then update_schedule(add_payee_match_text=...). The offer is a starting
-point: trim it to the words that name the payee ("ACH DEBIT" alone is in
-every direct debit).
+Match an expected or due pending transaction (expected_id) to its bank
+transaction (posted_id), when the person agrees (write scope).
+payment_candidates lists the bank transactions to choose from; for a match
+Purser proposed, posted_id is the proposed_posted_id of list_unmatched,
+which confirms it in place. An explicit match pairs them however late or
+different the amount, a pair whose proposal was rejected too. A bank
+transaction proposed for a different transaction is refused, naming it.
+
+When the answer carries bank_text{schedule_id, offer}, the bank's text is
+not one the schedule looks for: ask the person whether to match it next time
+too, then update_schedule(add_payee_match_text=...). Trim the offer to the
+words that name the payee ("ACH DEBIT" alone is in every direct debit).
+
+difference_category (id or path) puts this match's difference from the
+schedule's split lines there instead. keep_for_schedule=true also makes it
+the schedule's from now on: only when the person said so.
+
+Details:
+
+Open proposals also wait in list_suggestions (kind='match'), decided with
+decide_suggestion. An exact amount match applies a manual transaction's
+split to the bank transaction, and a match at a different amount keeps the
+bank transaction's category. Scheduled occurrences use the schedule's split
+rules. difference_category goes on the line that has the category, else on
+one added line; refused when there is no such difference. For a flat
+transaction, an existing bank category chosen by a person or agent takes
+priority.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1504,33 +1793,41 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | --- | --- | --- | --- |
 | `expected_id` | string | yes | — |
 | `posted_id` | string | yes | — |
+| `difference_category` | string \| null | no | `null` |
+| `keep_for_schedule` | boolean | no | `false` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## merge_split_entries
 
 **Match split entries** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Match split entries with their bank transactions (write scope).
-A split entry is a split's [Account] line ([assets.retirement_401k]
--100.00): it counts on that account at once, until that account's own
-bank transaction arrives. When ONE of them (or one sync's set, a feed that
-sends one per fund) covers SEVERAL entries — a regular paycheck and a
-bonus check paid the same day, one plan contribution for both — Purser
-never matches them itself: needs_attention (type split_entries) lists the
-combinations the evidence supports (a bank transaction and the entries dated within
-its window that sum exactly to it) and you match one here when the person
-agrees. One bank transaction for one entry is
-usually matched by Purser itself. entries: [{transaction_id, line?}]
-(the split; line, counting from 1, only when the split has more than one
-line on the account); row_ids: the account's bank transactions. Their totals
-must be equal exactly. They become the record in the account's
-register, on the bank's dates, listing what they cover; balances,
-income and spending do not change. Ask the person before matching
-entries they did not name. dry_run=true requires read scope and writes
-nothing. A write-only caller receives a receipt. unmerge undoes it
-exactly. For one entry and one bank transaction,
-create_rule, link_earlier and confirm_links make the transfer_link rule
-that matches entries like it on its own, as confirm_transfer does.
+Match split entries with their bank transactions (write scope). A split
+entry is a split's [Account] line ([assets.retirement_401k] -100.00): it
+counts on that account at once, until that account's own bank transaction
+arrives. Use this when ONE bank transaction covers SEVERAL entries (a
+regular paycheck and a bonus check paid the same day, one plan contribution
+for both): Purser never matches them itself, and needs_attention (type
+split_entries) lists the combinations the evidence supports. One bank
+transaction for one entry is usually matched by Purser.
+
+entries: [{transaction_id, line?}] (the split; line, counting from 1, when
+the split has more than one line on the account). row_ids: the account's
+bank transactions. Their totals must be equal exactly.
+
+Preview with dry_run=true, which writes nothing, then match when the person
+agrees; ask before matching entries they did not name. The bank transactions
+become the record in the account's register; balances, income and spending
+do not change. unmerge undoes it exactly.
+
+Details:
+
+One sync's set of bank transactions (a feed that sends one per fund) counts
+as one. A combination is a bank transaction and the entries dated within its
+window that sum exactly to it. The record is on the bank's dates and lists
+what it covers. dry_run=true requires read scope. A write-only caller
+receives a receipt. For one entry and one bank transaction, create_rule,
+link_earlier and confirm_links make the transfer_link rule that matches
+entries like it on its own, as confirm_transfer does.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1549,118 +1846,122 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Needs attention** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Everything that waits for the person, in one read: the web app's
-Needs attention page as data, with a link and the allowed actions on
-every item. Use it to show someone what to decide (in a messaging app,
-one message per item with its actions as buttons).
+Everything that waits for the person, in one read: the web app's Needs
+attention page as data. Use it to show someone what to decide (in a
+messaging app, one message per item, its actions as buttons).
 
-groups: one per type with something in it, in this order, each with
-level, title and help. Problems (level problem): late_bills (planned
-payments, deposits and transfers past their date with nothing recorded
-yet: a schedule's occurrence, a one-off planned ahead, an uncleared
-imported row), unmatched_entries (a manual transaction recorded after the
-fact, or a schedule's occurrence entered on its date, that no bank transaction
-has matched, only the entry match window plus 2 days past it (7 by
-default), and a transfer recorded as pending from the day after its date:
-for a manual transaction or transfer nothing is owed, its bank transaction is what
-is missing; for a scheduled one ask whether it was paid, paid from
-another account or came in at another amount),
-reconciliation_adjustments, sign_changes (sign_change: the bank re-sent
-rows with the opposite sign, so it may have changed how it signs
-amounts; the item carries pairs, advice and the account's settings_url;
-tell the person, never change a setting yourself; Acknowledge once they
-have seen it), bank_connections (a bank login that needs the person: its
-institution, provider, code and action: simplefin_bridge, sign
-in again at SimpleFIN Bridge; another action, as a provider reports it;
-code con.access, with no institution: SimpleFIN Bridge refused Purser's
-own access, renew it there; no actions: tell the person, never ask for a
-bank password),
-rules_to_closed_accounts (an active rule whose target account is closed,
-so it files nothing: rule, account and message; no actions: the person
-reopens the account or changes the rule). To decide
-(decide):
-payment_variations (suggestion kind match),
-possible_transfers (transfer_pair, then split_backing: a bank transaction that may
-be the other side of a split's account line), split_entries (below),
-uncategorized (bank transactions with no category), then any suggestion kind
-added later (its own type, no actions). Recommendations (recommended,
-optional): recommended_schedules (schedule), category_rules (split, then
-trade_rule; when the person wants none of a type's
-cards, dismiss_recommendation rejects them all for good, given its
-count), uncategorized_other (rows with no
-category that need no review, such as imported history: count 1, one
-item with rows, oldest_date, newest_date and q, the search_transactions
-q that lists them; categorize them with update_transaction or a rule;
-its actions, Snooze 30d and Don't show this again, are
-dismiss_recommendation calls, for when the person says so), stale_prices
-(one item per brokerage account whose holdings are valued at a price
-older than the price_stale_days setting: account, holdings (the first 5
-lines, each symbol, price_as_of and value at that price; holding_count
-when more); url opens the account's holdings; Record price is
-record_price, needing the date and close, and the symbol when the item
-names several; ask the person for the price, never guess one). Done for
-you (done):
-confirmed_automatically (what schedules' rules confirmed and the rows the
-import matched to a split entry in the last 7 days; nothing to decide —
-unmerge undoes a split_backing item's match). split_entries (decide):
-one item per account whose bank transactions support a match of several split
-entries. combinations (the first 3; combination_count when more): each
-is one unconfirmed bank transaction (row) and two or more waiting entries dated
-within the row's window whose amounts sum exactly to it (entries, each
-with days_from_row), with total, difference (0) and same_payee. Show
-the person that evidence; Match (merge_split_entries, dry_run=true
-first) needs entries ([{transaction_id, line}]) and row_ids (the row's
-transaction_id) of the combination they choose. Purser never matches
-one itself. undone counts matches the bank's change of a pending transaction
-took back this week.
+groups has one entry per type with something in it; total counts the problem
+and decide types. Every item has url (opens Purser on it) and actions:
+[{label, tool, arguments, needs?}]. Each action is a complete call: call the
+named tool with arguments as given, adding a value for every name in needs
+(posted_id: from payment_candidates, once the person compared payee, date
+and amount). An item without actions is the person's to fix: tell them.
+Never change a setting yourself, ask for a bank password or guess a price.
 
-total counts the problem and decide types: what the web app shows on
-its Needs attention link. Uncategorized adds only its rows dated within
-its window (days, the attention_uncategorized_days setting): its count
-is every row, counted the recent ones. Every group has count and counted
-(what it adds to total; 0 for recommended and done); levels sums them
-per level, each with its title and help line. The review types carry
-accounts (with their register links).
+kind keeps one type: late_bills, unmatched_entries, late_transfers,
+reconciliation_adjustments, sign_changes, bank_connections,
+rules_to_closed_accounts, payment_variations, possible_transfers,
+split_entries, uncategorized, recommended_schedules, schedule_changes,
+category_rules, uncategorized_other, stale_prices or
+confirmed_automatically. account (id or path) keeps one account. limit is
+items per type (1 to 10); a group's more is the call that lists the rest.
 
-Each group lists its first items (at most limit, 1 to 10, default 3,
-fitted to the response budget; truncated when the budget left one out):
-a type of several suggestion kinds lists its kinds in order (kinds:
-each kind's count), each oldest first, and every suggestion item names
-its kind. more is the existing call that lists the rest: list_suggestions
-with sort=oldest and offset for the first kind with items left (page on
-with offset; then call it for each later kind in kinds with offset 0),
-list_unmatched (keep rows by attention: late_bill or unmatched_entry),
-review_batch with the type's reason and offset (page on with offset, 25
-a call).
+Details:
 
-Every item has url (opens Purser on that item; ids only) and
-actions: [{label, tool, arguments, needs?}]. Each action is a complete
-call of the named tool: call it with arguments as given, adding a value
-for every name in needs (a category path for update_transaction, the bank
-transaction's id as posted_id for match). Labels are fixed words (the Purser UI's
-buttons) and never carry a payee, description or amount, so use them as
-button text. A late bill's first action follows its account: with a bank
-feed "Find payment" ("Find deposit", "Find transfer"; match, needs
-posted_id: payment_candidates lists the bank transactions to choose from, best
-first, and the person compares payee, date and amount before you
+groups come in this order, each with level, title and help. Problems (level
+problem): late_bills (planned payments, deposits and transfers past their
+date with nothing recorded yet: a schedule's occurrence, a one-off planned
+ahead, an uncleared imported row), unmatched_entries (a manual transaction
+recorded after the fact, or a schedule's occurrence entered on its date,
+that no bank transaction has matched, only the entry match window plus 2
+days past it (7 by default). Late transfers (late_transfers) wait past the
+affected account's reminder setting. For a recorded entry or transfer the
+bank transaction is what is missing; for a scheduled one ask whether it was
+paid, paid from another account or came in at another amount),
+reconciliation_adjustments, sign_changes (sign_change: the bank re-sent rows
+with the opposite sign, so it may have changed how it signs amounts; the
+item carries pairs, advice and the account's settings_url; Acknowledge once
+they have seen it), bank_connections (a bank login that needs the person:
+its institution, provider, code and action: simplefin_bridge, sign in again
+at SimpleFIN Bridge; another action, as a provider reports it; code
+con.access, with no institution: SimpleFIN Bridge refused Purser's own
+access, renew it there; no actions: tell the person),
+rules_to_closed_accounts (an active rule whose target account is closed, so
+it files nothing: rule, account and message; no actions: the person reopens
+the account or changes the rule). To decide (decide): payment_variations
+(suggestion kind match), possible_transfers (transfer_pair, then
+split_backing: a bank transaction that may be the other side of a split's
+account line), split_entries (below), uncategorized (bank transactions with
+no category), then any suggestion kind added later (its own type, no
+actions). Recommendations (recommended, optional): recommended_schedules
+(schedule), schedule_changes (schedule_update; proposed edits to an existing
+schedule), category_rules (split, then trade_rule; when the person wants
+none of a type's cards, dismiss_recommendation rejects them all for good,
+given its count), uncategorized_other (rows with no category that need no
+review, such as imported history: count 1, one item with rows, oldest_date,
+newest_date and q, the search_transactions q that lists them; categorize
+them with update_transaction or a rule; its actions, Snooze 30d and Don't
+show this again, are dismiss_recommendation calls, for when the person says
+so), stale_prices (one item per brokerage account whose holdings are valued
+at a price older than the price_stale_days setting: account, holdings (the
+first 5 lines, each symbol, price_as_of and value at that price;
+holding_count when more); url opens the account's holdings; Record price is
+record_price, needing the date and close, and the symbol when the item names
+several). Done for you (done): confirmed_automatically (what schedules'
+rules confirmed and the rows the import matched to a split entry in the last
+7 days; nothing to decide — unmerge undoes a split_backing item's match).
+split_entries (decide): one item per account whose bank transactions support
+a match of several split entries. combinations (the first 3;
+combination_count when more): each is one unconfirmed bank transaction (row)
+and two or more waiting entries dated within the row's window whose amounts
+sum exactly to it (entries, each with days_from_row), with total, difference
+(0) and same_payee. Show the person that evidence; Match
+(merge_split_entries, dry_run=true first) needs entries ([{transaction_id,
+line}]) and row_ids (the row's transaction_id) of the combination they
+choose. Purser never matches one itself. undone counts matches the bank's
+change of a pending transaction took back this week.
+
+total is what the web app shows on its Needs attention link. Uncategorized
+adds only its rows dated within its window (days, the
+attention_uncategorized_days setting): its count is every row, counted the
+recent ones. Every group has count and counted (what it adds to total; 0 for
+recommended and done); levels sums them per level, each with its title and
+help line. A group's short_help is the phrase beside its heading in the app.
+The review types carry accounts (with their register links).
+
+Each group lists its first items (at most limit, default 3, fitted to the
+response budget; truncated when the budget left one out): a type of several
+suggestion kinds lists its kinds in order (kinds: each kind's count), each
+oldest first, and every suggestion item names its kind. more is the existing
+call that lists the rest: list_suggestions with sort=oldest and offset for
+the first kind with items left (page on with offset; then call it for each
+later kind in kinds with offset 0), list_unmatched (keep rows by attention:
+late_bill or unmatched_entry), review_batch with the type's reason and
+offset (page on with offset, 25 a call).
+
+Labels are fixed words (the Purser UI's buttons) and never carry a payee,
+description or amount, so use them as button text. url holds ids only. needs
+names a category path for update_transaction, or the bank transaction's id
+as posted_id for match. A late bill's first action follows its account: with
+a bank feed "Find payment" ("Find deposit", "Find transfer"; match, needs
+posted_id: payment_candidates lists the bank transactions to choose from,
+best first, and the person compares payee, date and amount before you
 match), with none "Mark paid" ("Mark received", "Record transfer";
 settle_expected, needs the amount and date actually paid). Then "Change
-expected date" (reschedule_expected, needs date: this payment only),
-"Skip this payment" (an occurrence of a series) or "Cancel planned
-payment" (a one-time one), and "Remind me tomorrow" (remind_tomorrow:
-off this list until the next day, nothing else changes). An unmatched
-entry has "Find transaction" (or the Mark paid call where no bank feeds
-its account). A row no longer open is refused, saying what
-happened to it. A decision missing from actions (editing a draft first,
-activating a draft rule, undo) is made through url.
+expected date" (reschedule_expected, needs date: this payment only), "Skip
+this payment" (an occurrence of a series) or "Cancel planned payment" (a
+one-time one), and "Remind me tomorrow" (remind_tomorrow: off this list
+until the next day, nothing else changes). An unmatched entry has "Find
+transaction" (or the Mark paid call where no bank feeds its account). A row
+no longer open is refused, saying what happened to it. A decision missing
+from actions (editing a draft first, activating a draft rule, undo) is made
+through url.
 
-account (id or path) narrows every type to one account; kind keeps one
-type (a type key above; an old group key such as match is read as the
-type it became, and review, which became two, is refused). total and
-levels always cover every type (of the account, when given), whatever
-kind keeps; with kind the headline
-leads with that type and its counts, then says the whole picture as
-"Everything together: ...".
+kind also takes an old group key: match, for one, is read as the type it
+became, and review, which became two, is refused. total and levels always
+cover every type (of the account, when given), whatever kind keeps; with
+kind the headline leads with that type and its counts, then says the whole
+picture as "Everything together: ...".
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1702,9 +2003,11 @@ payment is 8,067.37") and/or date ("it lands on the 3rd this month").
 The instance becomes pinned — the rule's estimate refresh and edits never
 touch it again. date is YYYY-MM-DD. amount is the schedule account's leg,
 in the schedule's sign (a card payment from checking: -8067.37); on a
-transfer schedule both legs move. A credit card's statement balance
+transfer schedule both legs move. Set an amount only when it is known: it
+then shows as known, not as an estimate. A credit card's statement balance
 goes to record_statement_balance instead: it addresses the payment by
-card and due date and keeps the statement on the instance.
+card and due date and keeps the statement on the instance. Send a note
+on its own to explain the existing plan without pinning it.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1713,6 +2016,7 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `transaction_id` | string | yes | — |
 | `amount` | string \| null | no | `null` |
 | `date` | string \| null | no | `null` |
+| `note` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## payment_candidates
@@ -1721,18 +2025,27 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 The posted bank transactions that could match an open expected row (a late
 bill, an unmatched entry), best first: on one of its accounts, same
-direction and currency, matched to nothing else, dated at most days from
-it. Omit days
-for the window the matcher checks on its own (automatic_days); when the
-right row is not listed, call again with days = wider_days ("search more
-dates", up to 365). A row of exactly the amount comes first, then the
-rows whose payee, amount and date agree best; days_apart and
-amount_difference are bank minus expected. Compare payee, date and
-amount with the person, then call match(expected_id =
-transaction_id, posted_id = the row's transaction_id): an explicit match
-pairs them however late or different the amount. Nothing here changes
-what matches on its own. At most 10 rows; truncated says more were
-found.
+direction and currency, matched to nothing else. Compare payee, date and
+amount with the person, then call match(expected_id = transaction_id,
+posted_id = the row's transaction_id): an explicit match pairs them however
+late or different the amount. Nothing here changes what matches on its own.
+
+Omit days to start with the automatic window (automatic_days) and widen to
+30 days if no bank transaction has the exact amount or meets the bank text
+rule. days in the answer says how far this search reached; pass wider_days
+as days to search further (up to 365) before you say the payment is not
+there. account optionally limits the search to one account, by path or id.
+
+days_apart and amount_difference are bank minus expected. At most 10 rows;
+truncated says more were found.
+
+Details:
+
+Exact amounts come first, with agreeing payees before others. Then come
+agreeing payees with different amounts, then the rest. A payee's first word
+can affect the order when both payees start with it and it consists of five
+or more letters. Each group is ordered by closest amount and then nearest
+date. A tagged row carries tags (names).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1740,6 +2053,7 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | --- | --- | --- | --- |
 | `transaction_id` | string | yes | — |
 | `days` | integer \| null | no | `null` |
+| `account` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## post_agent_activity
@@ -1825,43 +2139,77 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `effective_from` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
+## preview_schedule_payments
+
+**Preview a schedule's payments** · read-only: yes · destructive: no · idempotent: yes · open world: no
+
+The next payments a schedule plans (count, 1 to 12): each one's date,
+amount, amount_estimated, and amount_source, which says in words with
+its figures where the amount comes from ("Average of the last 6
+statements"). Nothing is saved. With schedule_id it answers for that
+schedule as it stands, or as it would be with the other arguments
+changed, which are update_schedule's. Without one give account and
+rrule, as for create_schedule. A payment with no amount says why. Late
+payments come first.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `schedule_id` | string \| null | no | `null` |
+| `account` | string \| null | no | `null` |
+| `counterparty_account` | string \| null | no | `null` |
+| `rrule` | string \| null | no | `null` |
+| `dtstart` | string \| null | no | `null` |
+| `amount` | string \| null | no | `null` |
+| `amount_from` | string \| null | no | `null` |
+| `estimate_from` | string \| null | no | `null` |
+| `estimate_count` | integer \| null | no | `null` |
+| `statement_close_day` | integer \| null | no | `null` |
+| `count` | integer | no | `3` |
+| `withhold` | array of string \| null | no | `null` |
+
 ## propose_rule
 
 **Propose a rule** · read-only: no · destructive: no · idempotent: no · open world: no
 
-Create a deterministic rule. By default it lands as a DRAFT for the
-user to review and never executes until activated. Pass activate=true
-when the user asked for this rule; leave it false when the rule is your
-own idea (a pattern you noticed), so the user decides. A transfer_link
-rule is always a draft: the user activates it after confirming how many
-historical pairs it would link.
-type is categorize | rename | transfer_link. Each type takes its own
-arguments, and one that belongs to another type is refused:
-- categorize: `category` (or securities_trade=true) and a row predicate.
-- rename: `payee_name` (the friendly name to show) and a row predicate.
-- transfer_link: `pair_accounts` (two account references), optionally
-  window_days. Only amount_exact, effective_from and a payee prefix
-  (match_field='payee', match_mode='prefix', match_text: a leg's payee
-  starts with it) narrow it.
-A row predicate picks the rows a categorize or rename rule acts on:
-match_field (payee | description | payee_or_description), match_mode
-(equals | prefix | contains) and match_text, the three together, and
-optionally `account`, amount_exact, direction (debit | credit) and
-effective_from (YYYY-MM-DD). To categorize a payee's rows, match on the
-payee (match_field='payee'): payee_name is what a rename shows and
-selects nothing. note and priority fit every type.
-For categorize, `category` may be a category path OR one of the user's
-own account paths, which makes the rule declare a transfer.
-window_days, 0 to 14 (default the household's transfer window), is how
-many days apart a transfer_link
-pair's two legs may post and still link. Keep it as narrow as the bank's
-actual delay: a wider window reaches more history.
-securities_trade=true (categorize, in place of category) marks matching
-rows as a securities trade (a buy or sell, never spending or income)
-and needs `account`: a brokerage account whose holdings come from the
-feed. Purser never decides by itself which rows are trades; brokers word
-them differently ("YOU BOUGHT", "Buy", "Reinvestment"), so match on the
-wording this broker uses. Preview first.
+Create a deterministic rule for new transactions. By default it lands as a
+DRAFT that never runs until the user activates it. Pass activate=true when
+the user asked for this rule; leave it false when it is your own idea. A
+transfer_link rule is always a draft.
+
+type is one of these, and an argument of another type is refused:
+- categorize: category (a category path, or an account's path to make a
+  transfer), or securities_trade=true.
+- rename: payee_name (the friendly name to show), tags (names from list_tags
+  to add) or both. To tag from now on without renaming, send tags alone.
+- transfer_link: pair_accounts (two accounts), optionally window_days.
+
+categorize and rename need a row predicate: match_field (payee | description
+| payee_or_description), match_mode (equals | prefix | contains) and
+match_text together, and optionally account, amount_exact, direction (debit
+| credit) and effective_from (YYYY-MM-DD). To pick a payee's rows use
+match_field='payee': payee_name selects nothing. preview_rule shows what a
+predicate picks.
+
+Recorded transactions are not tagged: past_transactions says how many the
+rule would tag, and set_tags tags those, once the person wants it.
+
+Details:
+
+The user activates a transfer_link rule after confirming how many historical
+pairs it would link. Only amount_exact, effective_from and a payee prefix
+(match_field='payee', match_mode='prefix', match_text: a leg's payee starts
+with it) narrow a transfer_link rule. note and priority fit every type.
+window_days, 0 to 14 (default the household's transfer window), is how many
+days apart a transfer_link pair's two legs may post and still link. Keep it
+as narrow as the bank's actual delay: a wider window reaches more history.
+securities_trade=true (categorize, in place of category) marks matching rows
+as a securities trade (a buy or sell, never spending or income) and needs
+`account`: a brokerage account whose holdings come from the feed. Purser
+never decides by itself which rows are trades; brokers word them differently
+("YOU BOUGHT", "Buy", "Reinvestment"), so match on the wording this broker
+uses. Preview first.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -1870,6 +2218,7 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `type` | string | yes | — |
 | `category` | string \| null | no | `null` |
 | `payee_name` | string \| null | no | `null` |
+| `tags` | array of string \| null | no | `null` |
 | `pair_accounts` | array of string \| null | no | `null` |
 | `window_days` | integer \| null | no | `null` |
 | `match_field` | string \| null | no | `null` |
@@ -1884,6 +2233,8 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `activate` | boolean | no | `false` |
 | `securities_trade` | boolean | no | `false` |
 | `withhold` | array of string \| null | no | `null` |
+
+- `tags`: For a rename rule: names from list_tags, put on each new transaction the rule matches, beside the tags it has; a tag somebody took off stays off. Alone they tag without renaming. Recorded transactions are not tagged: past_transactions says how many it would tag ('at least N' when more than 5,000 could match: the newest 5,000 are counted), and set_tags tags those, once the person wants it.
 
 ## read_series
 
@@ -1950,37 +2301,46 @@ computes no tax.
 
 **Ask the AI to categorize** · read-only: no · destructive: yes · idempotent: no · open world: yes
 
-Ask the AI provider the person configured to categorize the
-transactions you choose, with or without a category (write scope; 1 to
-100 ids a call). Use it when the person asks for the model's answer on
-particular rows; when you know the category yourself, set it with
-update_transaction. Each transaction is one request from Purser to that
-provider (its payee, description and amount, plus the category paths and
-their descriptions). A row held for a scheduled transfer is skipped.
-The model can answer transfer. Purser records the answer, leaves the
-category as it was, and handles linking through its own transfer matching.
-The model is asked directly: rules and earlier choices
-for the payee are not consulted. Each transaction sent, dry runs
-included, counts toward the daily limit automatic categorization uses:
-the call is refused when the limit is 0 or already reached, and past
-the limit the rest answer not_asked (limit: left_out, remaining_today,
-resets_at). A category answer applies at or above the confidence floor:
-a pending transaction changes in place, a posted one becomes a reversal
-plus a replacement. current_id is the stable ID of the transaction with
-the updated category. results has one entry per id, in order, with outcome:
-changed (old_category, new_category, confidence), unchanged (the model
-chose the category it has), transfer (the model identified a transfer),
-below_confidence (suggested_category,
-confidence, threshold; nothing written), no_answer (the reply was
-unusable), refused (the transaction cannot take the answer; reason),
-skipped (never sent: a split, a transfer, a securities trade, a balance
-adjustment or starting balance, a closed account, a replaced or unknown
-transaction; reason) or not_asked (never sent: today's limit was
-reached, or the provider failed and provider_error says how; reason).
-counts totals the outcomes and asked is how many the provider answered.
-dry_run=true asks and answers without changing any category; each
-answer is still recorded. Refused when no AI provider is
-configured (Settings -> Categories -> AI categorization).
+Ask the AI provider the person configured to categorize the transactions you
+choose, with or without a category (write scope; 1 to 100 ids a call). Use
+it only when the person asks for the model's answer on particular rows; when
+you know the category yourself, set it with update_transaction or
+categorize_transactions.
+
+It writes: a category answer at or above the confidence floor is applied.
+dry_run=true asks without changing any category. Each transaction is sent to
+that provider (its payee, description and amount) and counts toward the
+daily limit, dry runs included.
+
+results has one entry per id, in order: changed (old_category, new_category,
+confidence), unchanged, transfer (the category is left as it was; Purser's
+own transfer matching handles it), below_confidence (suggested_category;
+nothing written), no_answer, refused, skipped (never sent) or not_asked
+(never sent: today's limit was reached, or the provider failed). counts
+totals them. current_id is the stable ID of the transaction with the updated
+category. Refused when no AI provider is configured (Settings -> Categories
+-> AI categorization).
+
+Details:
+
+Each transaction is one request to the provider, with the category paths and
+their descriptions. A row held for a scheduled transfer is skipped. The
+model can answer transfer. Purser records the answer, leaves the category as
+it was, and handles linking through its own transfer matching. The model is
+asked directly: rules and earlier choices for the payee are not consulted.
+The daily limit is the one automatic categorization uses: the call is
+refused when the limit is 0 or already reached, and past the limit the rest
+answer not_asked (limit: left_out, remaining_today, resets_at). A pending
+transaction changes in place, a posted one becomes a reversal plus a
+replacement. Outcomes: unchanged (the model chose the category it has),
+transfer (the model identified a transfer), below_confidence
+(suggested_category, confidence, threshold; nothing written), no_answer (the
+reply was unusable), refused (the transaction cannot take the answer;
+reason), skipped (never sent: a split, a transfer, a securities trade, a
+balance adjustment or starting balance, a closed account, a replaced or
+unknown transaction; reason) or not_asked (never sent: today's limit was
+reached, or the provider failed and provider_error says how; reason). asked
+is how many the provider answered. A dry run's answers are still recorded.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -1991,55 +2351,61 @@ configured (Settings -> Categories -> AI categorization).
 
 **Reconcile an account** · read-only: no · destructive: no · idempotent: no · open world: no
 
-Reconcile a checking, savings, cash or credit-card account to a
-statement, or set a hand-valued asset's value or a loan's balance on a
-date (write scope).
-statement_balance is the figure AS THE STATEMENT SHOWS IT: positive =
-money in the account, or for a credit card the amount owed. Purser
-converts it to ledger sign (cards are negative when owed), and every
-other amount in the answer is ledger sign. basis is posted (default) or
-pending_inclusive (posted plus pending); as_of is YYYY-MM-DD, today or
-earlier. Purser posts ONE adjustment dated as_of for the difference
-between the figure and the register on that day, to a system category;
-it needs review until it is recategorized or split to what it was, or
-accepted (accept_reconciliation_adjustment). When the register already
-matches nothing is posted and the reconcile is still recorded. Any date,
-any number of times: the same date again posts whatever difference
-remains, so a repeat of the same figure posts nothing (adjustment 0, no
-adjustment_tx_id) but is recorded and announced again. An entry moves
-every later day: reconcile oldest first; balance_today in the answer is
-today's balance in the basis, with it. To undo
-one, void its adjustment (void_transaction); for a property or a loan,
-reverse_value_change. dry_run=true answers the same without writing.
-For a manual brokerage account, component="cash" is REQUIRED and
-statement_balance must be cash only, excluding securities and unvested
-awards. Holdings and prices never change. Other accounts use the default
-component="balance". Results identify which component was reconciled;
-list_accounts gives last_reconciled_on. Every posted row on the account
-dated on or before as_of that no bank transaction backs is marked cleared
-(rows_cleared; a dry run counts them); mark_cleared with cleared=false
-takes one mark away. On a checking, savings, cash or credit-card account
-with no bank feed, the figure is compared with the whole balance whatever
-basis says, and pending rows are marked too.
-included_ids chooses instead which not cleared transactions the figure
-includes: ids of the rows search_transactions lists for the account with
-status ["unmatched", "pending"], dated on or before as_of, without those
-whose clearing_status is cleared. With no bank feed that is every
-transaction nobody has marked cleared, and the rows a file left
-uncleared, which are posted. A loan, a property or an investment account
-has none. The figure is then compared with the account's cleared balance plus those, basis
-changes nothing, and only those are marked cleared; one the bank lists
-as pending counts but is not marked. [] includes none. The answer adds
+Reconcile a checking, savings, cash or credit-card account to a statement,
+or set a hand-valued asset's value or a loan's balance on a date (write
+scope). statement_balance is the figure AS THE STATEMENT SHOWS IT: positive
+= money in the account, or for a credit card or a loan the amount owed.
+Every other amount in the answer is ledger sign (negative when owed). as_of
+is YYYY-MM-DD, today or earlier.
+
+Unless dry_run=true, Purser posts any difference on as_of for review
+and marks posted rows through as_of cleared if no bank transaction backs
+them. Adjustments affect later dates. Reconcile oldest first.
+
+included_ids (transaction ids) chooses instead which not cleared rows the
+figure includes: only those are marked; [] includes none. basis is posted
+(default) or pending_inclusive (posted plus pending). On a loan or property,
+both bases count the whole register.
+
+On a manual brokerage account component="cash" is REQUIRED and the figure is
+cash only, excluding securities and unvested awards. To undo a reconcile,
+void its adjustment (void_transaction); for a property or a loan,
+reverse_value_change.
+
+Details:
+
+The adjustment goes to a system category and needs review until it is
+recategorized or split to what it was, or accepted
+(accept_reconciliation_adjustment). When the register already matches
+nothing is posted and the reconcile is still recorded. Any date, any number
+of times: the same date again posts whatever difference remains, so a repeat
+of the same figure posts nothing (adjustment 0, no adjustment_tx_id) but is
+recorded and announced again. balance_today in the answer is today's balance
+in the basis, with the entry. A cash reconcile never changes holdings or
+prices. Other accounts use the default component="balance". Results identify
+which component was reconciled; list_accounts gives last_reconciled_on.
+rows_cleared is how many rows were marked cleared (a dry run counts them);
+mark_cleared with cleared=false takes one mark away. On a checking, savings,
+cash or credit-card account with no bank feed, the figure is compared with
+the whole balance whatever basis says, and pending rows are marked too.
+included_ids takes ids of the rows search_transactions lists for the account
+with status ["unmatched", "pending"], dated on or before as_of, without
+those whose clearing_status is cleared. With no bank feed that is every
+transaction nobody has marked cleared, and the rows a file left uncleared,
+which are posted. A loan, a property or an investment account has none. The
+figure is then compared with the account's cleared balance plus those, basis
+changes nothing, and only those are marked cleared; one the bank lists as
+pending counts but is not marked. [] includes none. The answer adds
 cleared_balance (before them), included_total and included_count; use
 dry_run=true to try a choice until adjustment is 0. A manual transaction
-marked this way still waits for its bank transaction and matches it.
-A hand-valued asset (type property: a house, a car) reconciles to its
-value: statement_balance is what it is worth on as_of, and the difference
-posts against the system account equity.revaluation as a change in value
-(category in the answer), so net worth moves and spending does not. note
-says where the figure came from (an appraisal, an estimate) and is kept
-on the entry beside the figure. A loan reconciles the same way to the
-balance its lender states (owed positive, as the statement prints it).
+marked this way still waits for its bank transaction and matches it. A
+hand-valued asset (type property: a house, a car) reconciles to its value:
+statement_balance is what it is worth on as_of, and the difference posts
+against the system account equity.revaluation as a change in value (category
+in the answer), so net worth moves and spending does not. note says where
+the figure came from (an appraisal, an estimate) and is kept on the entry
+beside the figure. A loan reconciles the same way to the balance its lender
+states (owed positive, as the statement prints it).
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2058,44 +2424,52 @@ balance its lender states (owed positive, as the statement prints it).
 
 Record a purchase of quantity shares of symbol at price on trade_date
 (YYYY-MM-DD, today or earlier) on a brokerage account whose holdings are
-entered in Purser (write scope); the first buy of a symbol opens its
-position. quantity, price and fees are decimal strings. Cash:
-funded_from='none' (the default: the money came from outside the
-account, e.g. a payroll plan deduction) moves none; funded_from='cash'
-takes the cost (quantity x price + fees, to the cent) from the account's
-cash on trade_date (settle_date: a later settlement date), against
-equity.securities. If the account already shows a row of exactly that
-amount, the call is refused with cash_already_recorded naming it: pass
-transaction_id to link that row when it is this purchase's cash, or
+entered in Purser (write scope). quantity, price and fees are decimal
+strings. dry_run=true answers what the call would do and writes nothing.
+
+Cash: funded_from='none' (the default: the money came from outside the
+account, e.g. a payroll plan deduction) moves none; funded_from='cash' takes
+the cost from the account's cash. If the account already shows a row of
+exactly that amount, the call is refused with cash_already_recorded naming
+it: pass transaction_id to link that row when it is this purchase's cash, or
 force_cash=true when it is a different payment.
 
-On a position that tracks lots (list_lots), a purchase is one lot. When
-the broker's lot list was already captured (upsert_lots), the purchase
-IS one of those lots: pass lot (its lot_id or the broker's lot
-reference) to link it. No second lot opens and the cash moves as usual;
-the lot must be acquired on trade_date (or acquired_on), hold the bought
-shares (fewer if some were sold before the capture), and its basis must
-agree with the price paid (an unknown basis takes it). The capture's
-count already holds the shares: a purchase no later count absorbs is
-refused (link_not_absorbed: record_position the broker's count first).
-Otherwise the buy opens a lot (lot_ref, plan, acquisition, acquired_on
-describe it; basis = the price paid with fees), beside any other lot of
-that day: a purchase a captured lot list already shows is linked (lot);
-unlinked, it is refused (coverage) when a complete capture dated later
-already counts its shares, and otherwise adds them again.
-unallocated=true keeps the shares outside every lot. A later capture
-that lists the purchase gives its lot the broker's reference and plan.
-On a position that tracks no lots, lot_ref, plan, acquisition and
-acquired_on are refused: they would start lot tracking (its earlier
-shares outside every lot, its basis unknown, every later sale naming
-lots); pass start_lot_tracking=true only when that is meant. The lot
-then counts from the buy's date; unallocated_before_capture lists
-sales between the buy and the capture day recorded before the link that
-drew on no lot: reverse and record them again to draw on it.
-dry_run=true answers with what the call would do (shares before and
-after, the lot, the cash, already_recorded) and writes nothing. Undo
-with reverse_position_event (the cash goes with it; a linked lot stays,
-released).
+Lots (list_lots): when the broker's lot list was already captured
+(upsert_lots), the purchase IS one of those lots: pass lot (its lot_id or
+the broker's lot reference) to link it, or its shares can count twice.
+Otherwise the buy opens a lot, which lot_ref, plan, acquisition and
+acquired_on describe; on a position that tracks no lots those four are
+refused. Undo with reverse_position_event.
+
+Details:
+
+The first buy of a symbol opens its position. funded_from='cash' takes the
+cost (quantity x price + fees, to the cent) from the account's cash on
+trade_date (settle_date: a later settlement date), against
+equity.securities.
+
+On a position that tracks lots (list_lots), a purchase is one lot. When lot
+links a captured one, no second lot opens and the cash moves as usual; the
+lot must be acquired on trade_date (or acquired_on), hold the bought shares
+(fewer if some were sold before the capture), and its basis must agree with
+the price paid (an unknown basis takes it). The capture's count already
+holds the shares: a purchase no later count absorbs is refused
+(link_not_absorbed: record_position the broker's count first). Otherwise the
+buy opens a lot (lot_ref, plan, acquisition, acquired_on describe it; basis
+= the price paid with fees), beside any other lot of that day: a purchase a
+captured lot list already shows is linked (lot); unlinked, it is refused
+(coverage) when a complete capture dated later already counts its shares,
+and otherwise adds them again. unallocated=true keeps the shares outside
+every lot. A later capture that lists the purchase gives its lot the
+broker's reference and plan. On a position that tracks no lots, lot_ref,
+plan, acquisition and acquired_on are refused: they would start lot tracking
+(its earlier shares outside every lot, its basis unknown, every later sale
+naming lots); pass start_lot_tracking=true only when that is meant. The lot
+then counts from the buy's date; unallocated_before_capture lists sales
+between the buy and the capture day recorded before the link that drew on no
+lot: reverse and record them again to draw on it. A dry run answers with the
+shares before and after, the lot, the cash and already_recorded. Undoing
+takes the cash with it; a linked lot stays, released.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2126,32 +2500,44 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Record a position** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Record that a brokerage account whose holdings are entered in Purser
-holds quantity shares of symbol on as_of (write scope). "I hold 412.5
-ACME as of 2026-10-14" is one call: it opens the position if the account has none
-open in that symbol, then records a set_quantity event. The account must
-be a brokerage account whose holdings_source is manual (set when the
-account is created, or by an admin later). quantity is a decimal string
-(up to 10 places); as_of is YYYY-MM-DD, today or earlier — a backdated
-call re-values history from that date, and is refused if it would leave
-the position below zero on a later date, or if the position would then hold shares on a day a
-CLOSED position in the symbol on that account held them or sold out
-(positions never overlap; a conflict error: start after that day).
-cost_basis (decimal string) is the TOTAL basis of the quantity, for
-unrealized gain; omitted, a re-count of the count held
-just before keeps the basis, a changed count makes it unknown, and 0
-shares have a basis of 0. source_note says where the figure came from,
-e.g. "broker holdings page, 2026-10-14". The answer carries the
-close in effect today and the market value; warning says when the
-position adds nothing to net worth: no price yet (until record_price or
-the daily provider fetch supplies one), or value_out_of_range, a value
-too large to store at its close, where the share count is the likely
-error (recording a close cannot fix it). kind="crypto" records a coin
-(quantity in coins; enter it rounded to 10 places): it makes the symbol crypto for
-every holding of it, priced from Coinbase as its USD pair (BTC-USD; BAT
-is asked as BAT-USD; a symbol such as BITCOIN needs set_symbol_settings
-with a coinbase ticker). To hold both the ETF BTC and bitcoin, record
-bitcoin as BTC-USD. Omitted, the symbol keeps its type.
+Record that a brokerage account whose holdings are entered in Purser holds
+quantity shares of symbol on as_of (write scope). "I hold 412.5 ACME as of
+2026-10-14" is one call. It sets the count and moves no cash: a purchase is
+record_buy, a sale record_sale. The account's holdings_source must be
+manual.
+
+quantity is a decimal string (up to 10 places); as_of is YYYY-MM-DD, today
+or earlier, and a backdated call re-values history from that date.
+cost_basis (decimal string) is the TOTAL basis of the quantity, not per
+share; omitted, a changed count makes it unknown. source_note says where the
+figure came from, e.g. "broker holdings page, 2026-10-14".
+
+kind="crypto" records a coin (quantity in coins), priced from Coinbase as
+its USD pair; to hold both the ETF BTC and bitcoin, record bitcoin as
+BTC-USD.
+
+Read warning in the answer: it says when the position adds nothing to net
+worth, for want of a price (record_price) or as value_out_of_range, where
+the share count is the likely error. Refused when the position would fall
+below zero on a later date or overlap a closed one in the symbol.
+
+Details:
+
+The call opens the position if the account has none open in that symbol,
+then records a set_quantity event. holdings_source is set when the account
+is created, or by an admin later. A backdated call is also refused if the
+position would then hold shares on a day a CLOSED position in the symbol on
+that account held them or sold out (positions never overlap; a conflict
+error: start after that day). cost_basis is for unrealized gain; omitted, a
+re-count of the count held just before keeps the basis, and 0 shares have a
+basis of 0. The answer carries the close in effect today and the market
+value; warning: no price yet (until record_price or the daily provider fetch
+supplies one), or value_out_of_range, a value too large to store at its
+close (recording a close cannot fix it). kind="crypto" makes the symbol
+crypto for every holding of it (enter the quantity rounded to 10 places; BTC
+is asked as BTC-USD; BAT is asked as BAT-USD; a symbol such as BITCOIN needs
+set_symbol_settings with a coinbase ticker). Omitted, the symbol keeps its
+type.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2169,37 +2555,41 @@ bitcoin as BTC-USD. Omitted, the symbol keeps its type.
 
 **Record position events** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Record up to 500 events of one holding all or nothing (write scope), on
-a brokerage account whose holdings are entered in Purser: load a
-broker's history in one call, including behind a lot capture already
-recorded. Each of events is the body of POST /positions/{id}/events:
-{kind (set_quantity, buy, sell, vest, transfer_out, split), occurred_on
-(YYYY-MM-DD), quantity, price, fees, cost_basis, proceeds_to,
+Record up to 500 events of one holding, all or nothing (write scope), on a
+brokerage account whose holdings are entered in Purser: a broker's history
+in one call. dry_run=true is the default: it writes nothing and answers
+plan_hash. Commit with the same events, dry_run=false and
+expect_hash=plan_hash.
+
+Each event: {kind (set_quantity, buy, sell, vest, transfer_out, split),
+occurred_on (YYYY-MM-DD), quantity, price, fees, cost_basis, proceeds_to,
 funded_from, settle_on, transaction_id, force_cash, lot_method or lots
 [{lot_id or external_ref or unallocated, quantity}], lot {acquisition,
-external_ref, plan, acquired_on, basis_per_share, cost_basis},
-unallocated, link_lot, gross_quantity, withheld_quantity,
-split_numerator, split_denominator, cash_in_lieu, note, source_note};
-decimals as strings. Record a vest of an award with award (its id or
-grant reference) and ordinal, with gross_quantity, withheld_quantity and
-price as the fair market value, as record_vest takes them: the award's
-vest is then marked vested. A vest event without award adds the shares
-and their lot but leaves the award's schedule untouched, so use award
-whenever the vest belongs to one. The holding's open position is used,
-or opened.
+external_ref, plan, acquired_on, basis_per_share, cost_basis}, unallocated,
+link_lot, gross_quantity, withheld_quantity, split_numerator,
+split_denominator, cash_in_lieu, note, source_note}; decimals as strings.
 
-Events go in date order; events of one day keep the order given (a buy
-before the sale it funds). Each moves its cash as the single call would
-(the cash_already_recorded check included); the rules over the whole
-history (never below zero, lots, links) are checked once, after the last
-event. dry_run=true (the default) writes nothing and answers counts,
-plan_hash, and refused (the first refusal and its item index) when one
-would be refused. Commit with dry_run=false and expect_hash=plan_hash:
-refused with preview_stale when the holding changed since, and nothing
-is written when any event is refused. The exact same request again is a
-no-op answering the first commit (retry), even after its events were
-reversed; change note to record them again. detail_offset pages the
-per-event detail, 20 at a time.
+The vest of an award needs award (its id or grant reference), ordinal,
+gross_quantity, withheld_quantity and price (the fair market value): without
+award the award's schedule stays untouched. When the lot list was already
+captured, link_lot names the lot a buy or an award's vest is. Events of one
+day keep the order given (a buy before the sale it funds).
+
+Details:
+
+Events may go behind a lot capture already recorded. Each is the body of
+POST /positions/{id}/events, recorded in date order. A vest with award takes
+its figures as record_vest does, and the award's vest is then marked vested.
+The holding's open position is used, or opened.
+
+Each moves its cash as the single call would (the cash_already_recorded
+check included); the rules over the whole history (never below zero, lots,
+links) are checked once, after the last event. refused carries the first
+refusal and its item index. A commit is refused with preview_stale when the
+holding changed since, and nothing is written when any event is refused. The
+exact same request again is a no-op answering the first commit (retry), even
+after its events were reversed; change note to record them again.
+detail_offset pages the per-event detail, 20 at a time.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2255,38 +2645,46 @@ future rate changes can be recorded in advance.
 **Record a sale** · read-only: no · destructive: yes · idempotent: no · open world: no
 
 Record a sale of quantity shares of symbol at price on trade_date
-(YYYY-MM-DD, today or earlier) on a brokerage account whose holdings
-are entered in Purser (write scope). The net proceeds (quantity x price - fees, rounded to
-the cent) land on the account's cash on trade_date, the day the shares
-leave the holdings (settle_date posts them on a later settlement date
-instead), booked against the system account equity.securities — never
-income. proceeds_to='none' records the sale without cash (shares
-withheld for tax). If the account already shows a pending or posted row
-of exactly that amount around the settlement date (the broker's own
-"SOLD" cash), the call is refused with cash_already_recorded naming that
-row: when it is the sale's cash, call again with transaction_id set to
-that row's id to link it (a linked row must be posted, so link a pending
-one once it posts, and hold exactly the net proceeds, to the cent);
-when it is a different payment of the same amount, call again with
-force_cash=true to post the sale's cash as well (audited). When the
-broker's own transaction for exactly that cash arrives AFTER the sale, the import
-links it in place of Purser's row by itself: nothing to repair. A sale
-that would leave the position below zero on
-any date is refused, naming the date. dry_run=true answers with what the
-call would do — shares before and after, the cash and its settlement
-date, and already_recorded when the double-count check finds the cash —
-and writes nothing. quantity, price and fees are decimal strings.
+(YYYY-MM-DD, today or earlier) on a brokerage account whose holdings are
+entered in Purser (write scope). quantity, price and fees are decimal
+strings. dry_run=true answers what the call would do and writes nothing.
 
-On a position that tracks lots (list_lots) the sale draws on lots: lots
-[{lot, quantity}] where lot is a lot_id from list_lots or the broker's lot
-reference, or 'unallocated' for shares outside every lot; or lot_method
-fifo (oldest first), lifo or hifo (highest basis per share first). Use
-the broker's own lot choice when it shows one. A method never takes
-unallocated shares. With neither, a sale whose shares are all in lots
-that day uses the account's lot_method (fifo unless update_account
-changed it); one with shares outside every lot is refused
-(allocation_required). The answer's lots summarizes the dispositions
-(basis, proceeds and realized gain where known, terms).
+Cash: the net proceeds (quantity x price - fees) land on the account's cash,
+never as income; proceeds_to='none' records the sale without cash (shares
+withheld for tax). If the account already shows a row of exactly that
+amount, the call is refused with cash_already_recorded naming it: pass
+transaction_id to link that row when it is the sale's cash, or
+force_cash=true when it is a different payment.
+
+Lots: on a position that tracks lots (list_lots), name the ones the broker
+sold: lots [{lot, quantity}], where lot is a lot_id, the broker's lot
+reference or 'unallocated' (shares outside every lot); or lot_method fifo,
+lifo or hifo. With neither, the account's lot_method applies when every
+share is in a lot that day, else the sale is refused (allocation_required).
+A sale that would leave the position below zero on any date is refused. Undo
+with reverse_position_event.
+
+Details:
+
+The proceeds, rounded to the cent, land on trade_date, the day the shares
+leave the holdings (settle_date posts them on a later settlement date
+instead), booked against the system account equity.securities.
+cash_already_recorded looks at pending and posted rows around the settlement
+date (the broker's own "SOLD" cash). A linked row must be posted, so link a
+pending one once it posts, and hold exactly the net proceeds, to the cent;
+force_cash=true posts the sale's cash beside the other row (audited). When
+the broker's own transaction for exactly that cash arrives AFTER the sale,
+the import links it in place of Purser's row by itself: nothing to repair. A
+dry run answers with the shares before and after, the cash and its
+settlement date, and already_recorded when the double-count check finds the
+cash.
+
+On a position that tracks lots the sale draws on them: lot_method fifo
+(oldest first), lifo or hifo (highest basis per share first). Use the
+broker's own lot choice when it shows one. A method never takes unallocated
+shares. The account's lot_method is fifo unless update_account changed it.
+The answer's lots summarizes the dispositions (basis, proceeds and realized
+gain where known, terms).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2312,29 +2710,38 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Record a stock split** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Record a stock split of symbol on a brokerage account (write scope):
-one whose holdings are entered in Purser, or one whose holdings come
-from the feed and whose lots were captured (the feed's count already
-split; the split splits the lots, with no cash_in_lieu there). ratio
-is new:old shares — '2:1' for a 2-for-1 forward split, '1:10' for a
-1-for-10 reverse split; effective_date
-(YYYY-MM-DD, today or earlier) is the first day the shares trade split.
-At the start of that day every share held the day before becomes that
-many (six decimal places); each lot keeps its total basis, acquisition
-date and term, so its basis per share is divided by the ratio. Value
-stays continuous: a close from before the split is divided by the ratio.
+Record a stock split of symbol on a brokerage account (write scope). ratio
+is NEW:OLD shares: '2:1' for a 2-for-1 forward split, '1:10' for a 1-for-10
+reverse split. effective_date (YYYY-MM-DD, today or earlier) is the first
+day the shares trade split. Every share held the day before becomes that
+many; each lot keeps its total basis, acquisition date and term.
 
-cash_in_lieu (a decimal string, in cents): the cash the broker paid for
-the fractional share the split left. The fraction leaves in a sale whose
-proceeds are exactly that cash, recorded and later reversed with the
-split; settle_date, transaction_id (link the broker's own cash transaction),
-force_cash and, on a position that tracks lots, lots or lot_method
-(fifo, lifo, hifo) apply to it as in record_sale, including the
-cash_already_recorded refusal. A wrong split is undone with
-reverse_position_event(event_id), which restores the shares, the lots
-and the cash exactly; then record the right one. Refused when the
-position holds nothing the day before, for a second split on one day,
-and for cash_in_lieu when the split leaves a whole number of shares.
+The account's holdings are entered in Purser, or come from the feed with
+their lots captured: the feed's count is already split, so there the split
+changes the lots only and takes no cash_in_lieu.
+
+cash_in_lieu (a decimal string, in cents) is the cash the broker paid for
+the fractional share the split left. When the account already shows that
+cash the call is refused with cash_already_recorded: transaction_id links
+the broker's own cash transaction, force_cash=true is for a different
+payment.
+
+A wrong split is undone with reverse_position_event(event_id), which
+restores the shares, the lots and the cash exactly; then record the right
+one. Refused when the position holds nothing the day before, for a second
+split on one day, and for cash_in_lieu when the split leaves a whole number
+of shares.
+
+Details:
+
+The split takes effect at the start of that day, to six decimal places; a
+lot's basis per share is divided by the ratio. Value stays continuous: a
+close from before the split is divided by the ratio.
+
+With cash_in_lieu the fraction leaves in a sale whose proceeds are exactly
+that cash, recorded and later reversed with the split; settle_date,
+transaction_id, force_cash and, on a position that tracks lots, lots or
+lot_method (fifo, lifo, hifo) apply to it as in record_sale.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2357,27 +2764,31 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Record a statement balance** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Record a credit card's statement balance against the payment it is
-due on (write scope). Use it for a card statement email or notice
-("your Example Card statement balance is $8,347.00, payment due Oct
-19"): account is the card (path or id), statement_balance the figure as
-printed (the amount owed, positive), due_date the payment due date
-(YYYY-MM-DD), statement_date the closing date if the statement gives one.
-One call: the card's live payment instance due nearest due_date (within
-14 days) takes the statement balance on both legs and is pinned, so the
-card's current balance, which card-payment schedules estimate from by
-default, no longer moves it. forecast_balance shows that event with
-basis 'statement'. Recording again replaces the figure; reset_instance
-hands the payment back to the rule's estimate. Credit cards only: for a
-loan payment or any other bill, use override_instance.
+Record a credit card's statement balance against the payment it is due on
+(write scope). Use it for a card statement email or notice ("your Example
+Card statement balance is $8,347.00, payment due Oct 19"): account is the
+card (path or id), statement_balance the figure as printed (the amount owed,
+positive), due_date the payment due date (YYYY-MM-DD). Pass statement_date
+(the closing date) and minimum_due whenever the statement gives them.
 
-minimum_due is the statement's minimum payment, when it prints one: a
-schedule whose payment_amount is minimum_due pays it, and one that pays
-a fixed sum pays at most the statement. Pass statement_date whenever the
-statement gives it: when its day differs from the card's
-statement_close_day, close_day_hint in the result says what to set with
-update_account; nothing is changed for you. On a card with no closing day
-the date feeds card_statement_cycle's suggestion.
+One call: the card's live payment instance due nearest due_date (within 14
+days) takes the statement balance on both legs and is pinned, so no estimate
+moves it any more. Recording again replaces the figure; reset_instance hands
+the payment back to the rule's estimate. Credit cards only: for a loan
+payment or any other bill, use override_instance.
+
+close_day_hint in the result means the statement's day differs from the
+card's statement_close_day and says what to set with update_account: nothing
+is changed for you, so tell the person.
+
+Details:
+
+forecast_balance shows the payment with basis 'statement'.
+
+minimum_due is the statement's minimum payment: a schedule whose amount_from
+is minimum_due pays it, and one that pays a fixed sum pays at most the
+statement. On a card with no closing day statement_date feeds
+card_statement_cycle's suggestion.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2415,24 +2826,30 @@ lot_method fifo/lifo/hifo. Undo with reverse_position_event.
 
 **Record an asset value change** · read-only: no · destructive: no · idempotent: no · open world: no
 
-Record a change in a hand-valued asset's value (a house, a car: an
-account of type property) or in a loan's balance (write scope). amount
-is a signed decimal string in ledger sign: "25000.00" when an asset
-gained value or a loan's balance owed fell, "-4000.00" the other way.
-as_of is YYYY-MM-DD, today or earlier; a backdated change moves every
-balance after it, like any transaction. Purser posts one entry against
-the system account equity.revaluation, so net worth moves and spending
-does not. note says where the figure came from. reference (letters,
-digits, . _ : - only) makes a retry safe: a reference already used on the
-account posts nothing and answers with the first change (created=false).
-To set the value on a date ("worth X"), use reconcile_account with the
-value as statement_balance; it posts the difference the same way. A wrong
-change is undone with reverse_value_change. The answer's balance is the
-asset's value now. On an asset only, kind="capital" records money put in instead of a
-change in market value: the purchase price before the user's records, or
-an improvement paid in cash (never a gain). An improvement paid from a
-tracked account is a transfer to the asset (update_transaction with
-category="[asset path]"), not a value change.
+Record a change in a hand-valued asset's value (a house, a car: an account
+of type property) or in a loan's balance (write scope). amount is the
+CHANGE, not the new value: a signed decimal string in ledger sign,
+"25000.00" when an asset gained value or a loan's balance owed fell,
+"-4000.00" the other way. To set the value on a date ("worth X"), use
+reconcile_account with the value as statement_balance. as_of is YYYY-MM-DD,
+today or earlier; a backdated change moves every balance after it.
+
+kind="capital", on an asset only, records money put in instead of a change
+in market value: the purchase price before the user's records, or an
+improvement paid in cash (never a gain). An improvement paid from a tracked
+account is a transfer to the asset (update_transaction with category="[asset
+path]"), not a value change.
+
+reference (letters, digits, . _ : - only) makes a retry safe: a reference
+already used on the account posts nothing and answers with the first change
+(created=false). A wrong change is undone with reverse_value_change. note
+says where the figure came from.
+
+Details:
+
+Purser posts one entry against the system account equity.revaluation, so net
+worth moves and spending does not. The answer's balance is the asset's value
+now.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2450,27 +2867,33 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Record a vest** · read-only: no · destructive: no · idempotent: yes · open world: no
 
-Record an award vest (write scope): award is the award_id or the
-broker's grant reference; gross_quantity the units that vested,
-withheld_quantity is REQUIRED: units withheld for tax, explicitly "0"
-only when known (net = gross - withheld). Never infer it from sold/withdrawn
-totals; leave the historical vest unrecorded until evidence is available. fmv
-the fair market value per share at vest (withheld = gross records a
-vest that delivered no shares: no event, no lot). By default a vest event adds
-the net shares to the position and opens their lot (basis = fmv;
-lot_ref = the broker's lot reference, if shown). If the broker's lot
-list was already captured, the vest's lot is already there: pass lot
-(its lot_id or reference) to LINK it instead — no shares are added;
-the lot must be acquired on vest_date with the net shares (fewer if
-some were sold before the capture) and fmv as its basis. Unlinked, a
-vest the captured list already shows is refused (coverage) when a
-complete capture dated later already counts its shares, and otherwise
-adds them again. On an account whose holdings come from the feed, the
-feed already holds the vest's shares: capture the lot list first and
-pass lot; without it the vest (net shares above 0) is refused.
+Record an award vest (write scope): award is the award_id or the broker's
+grant reference (list_awards), vest_date YYYY-MM-DD, gross_quantity the
+units that vested. withheld_quantity is REQUIRED: units withheld for tax,
+explicitly "0" only when known (net = gross - withheld). Never infer it from
+sold/withdrawn totals; leave the historical vest unrecorded until evidence
+is available. fmv is the fair market value per share at vest. withheld =
+gross records a vest that delivered no shares. dry_run=true writes nothing.
+
+When the broker's lot list was already captured (upsert_lots), the vest's
+lot is already there: pass lot (its lot_id or reference) to LINK it, or its
+shares count twice. On an account whose holdings come from the feed, capture
+the lot list first and pass lot; without it the vest (net shares above 0) is
+refused. Otherwise a vest event adds the net shares to the position and
+opens their lot (basis = fmv; lot_ref = the broker's lot reference, if
+shown).
+
 Recording the same vest again with the same figures is a no-op
-(already_recorded); with other figures it is refused — reverse the vest
-event (reverse_position_event) first. dry_run=true writes nothing.
+(already_recorded); with other figures it is refused: reverse the vest event
+(reverse_position_event) first.
+
+Details:
+
+A linked vest adds no shares; the lot must be acquired on vest_date with the
+net shares (fewer if some were sold before the capture) and fmv as its
+basis. Unlinked, a vest the captured list already shows is refused
+(coverage) when a complete capture dated later already counts its shares,
+and otherwise adds them again.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2580,12 +3003,17 @@ row moves: a schedule's occurrence keeps its slot and is pinned, so the
 series is unchanged and the rule does not move it back (undo with
 reset_instance). The forecast and the dates the matcher checks follow
 the new date. A row that is no longer open is refused, saying what
-happened to it.
+happened to it. A note of up to 200 characters records why it moved or
+adds context when the date stays the same.
+
+withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
 | `transaction_id` | string | yes | — |
 | `date` | string | yes | — |
+| `note` | string \| null | no | `null` |
+| `withhold` | array of string \| null | no | `null` |
 
 ## reset_instance
 
@@ -2658,8 +3086,8 @@ update_transaction, and propose_rule when the payee will recur) or
 reconciliation_adjustment (the difference a reconcile posted: recategorize
 or split it to what it really was, or accept_reconciliation_adjustment
 when it is right as it is). Each row carries its account, payee,
-description, amount, status and category. A fixed row leaves the list by
-itself.
+description, amount, status, category and tags (names, when it has any).
+A fixed row leaves the list by itself.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2675,60 +3103,67 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Save a budget** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Create or edit a budget: targets on existing categories, measured
-against the ledger (it never moves money or creates categories).
+Create or edit a budget: targets on existing categories, measured against
+the ledger (it never moves money or creates categories).
 
-Create (budget omitted): name is required (an existing name is refused:
-pass budget='<name>' to edit that one; an archived budget's name may be
-reused). starts_on is YYYY-MM-01, default this month, and NEVER CHANGES
-later: monthly lines have no target before it, so budget_status for an
-earlier month reports nothing. To see how earlier months would have
-gone, pass an earlier starts_on now. copy_from (an id, exact name or
-'active') starts it as a copy of that budget's lines, starting when the
-source does unless starts_on is given, so the two compare month for
-month. A NEW BUDGET IS A SCENARIO until activated: pass activate=true
-only when the user asked for it to be the budget they track. Edit
-(budget is an id, exact name or 'active'): name renames, notes replaces
-the notes ('' clears them), activate=true makes it the active budget
-(the previous one stays a scenario; activate=false never deactivates),
-archive=true archives it (never active; archiving the active budget
-leaves none active), archive=false restores it, refused while another
-budget has its name: pass a new name with it. No delete tool.
+Create: leave budget out and give name. starts_on (YYYY-MM-01, default this
+month) NEVER CHANGES later. A NEW BUDGET IS A SCENARIO until activated: pass
+activate=true only when the user asked for it to be the budget they track.
+Edit: budget is an id, exact name or 'active'.
 
 lines is a batch of {category, period, amount, month_amounts,
-effective_from, remove}; only the listed lines change. category is a
-category path or id at any level (a parent's line covers its subtree; a
-child's line of the same period is a sub-allocation of it, one of
-another period is carved out of it and judged on its own). amount is
-the target per period, a positive decimal string: spending for an
-expense category, money received for an income category. period is
-monthly or yearly (default the line's current period, monthly for a new
-one); a yearly line is judged on the calendar year, year to date.
-month_amounts (monthly only) is twelve seasonal amounts, January first,
-null meaning amount; left out, an edit keeps them; null clears them.
+effective_from, remove}; only the listed lines change. category is an
+existing path or id, period monthly or yearly, and amount the target per
+period, a positive decimal string for spending and for income. An edit
+applies FROM THE CURRENT MONTH (a yearly line from January 1 of this year),
+so past months keep their targets; effective_from (the first of a month)
+dates it otherwise. remove=true ends a line; on a yearly line THIS YEAR'S
+target goes too, so to keep it pass effective_from=<next year>-01-01.
 
-When an undated line takes effect: lines given WHEN CREATING take
-effect from starts_on (a yearly line from January 1 of that year); a
-LATER EDIT applies FROM THE CURRENT MONTH (a yearly line from January 1
-of this year), so past months keep their targets; a line that has not
-started yet is edited where it starts. Pass effective_from (the first of
-a month, never before starts_on's month; January 1 for a yearly line,
-never before starts_on's year) to date it otherwise, earlier only to
-restate history on purpose. A change between monthly and yearly takes
-effect on a January 1 only. remove=true ends the line from
-effective_from; undated, a yearly line ends from January 1 of this
-year, so THIS YEAR'S target goes too (removing it at or before its
-first version erases it): to keep this year's target and stop after it,
-pass effective_from=<next year>-01-01. The call is atomic: one invalid
-line refuses all of it and names the line.
+One invalid line refuses the whole call and names the line. Confirm to the
+user from changes in the answer. There is no delete tool: archive=true.
 
-Returns the budget's summary (monthly_equivalent of its current
-top-most lines), state (active, scenario or archived), lines_changed,
-changes (per line: category, period, the amount now set, effective_from
-and action: added, changed, ended or removed; changes_omitted counts
-any left out: confirm them to the user from this), upcoming (lines that
-start later) and warnings (up to 3 over_allocated sub-allocations, saved
-anyway; warning_count has them all).
+Details:
+
+Create (budget omitted): name is required (an existing name is refused: pass
+budget='<name>' to edit that one; an archived budget's name may be reused).
+starts_on cannot change later: monthly lines have no target before it, so
+budget_status for an earlier month reports nothing. To see how earlier
+months would have gone, pass an earlier starts_on now. copy_from (an id,
+exact name or 'active') starts it as a copy of that budget's lines, starting
+when the source does unless starts_on is given, so the two compare month for
+month. When editing, name renames, notes replaces the notes ('' clears
+them), activate=true makes it the active budget (the previous one stays a
+scenario; activate=false never deactivates), archive=true archives it (never
+active; archiving the active budget leaves none active), archive=false
+restores it, refused while another budget has its name: pass a new name with
+it.
+
+category can be at any level (a parent's line covers its subtree; a child's
+line of the same period is a sub-allocation of it, one of another period is
+carved out of it and judged on its own). amount is spending for an expense
+category, money received for an income category. period defaults to the
+line's current period, monthly for a new one; a yearly line is judged on the
+calendar year, year to date. month_amounts (monthly only) is twelve seasonal
+amounts, January first, null meaning amount; left out, an edit keeps them;
+null clears them.
+
+When an undated line takes effect: lines given WHEN CREATING take effect
+from starts_on (a yearly line from January 1 of that year); a line that has
+not started yet is edited where it starts. Pass effective_from (the first of
+a month, never before starts_on's month; January 1 for a yearly line, never
+before starts_on's year) to date it otherwise, earlier only to restate
+history on purpose. A change between monthly and yearly takes effect on a
+January 1 only. remove=true ends the line from effective_from; undated, a
+yearly line ends from January 1 of this year (removing it at or before its
+first version erases it).
+
+Returns the budget's summary (monthly_equivalent of its current top-most
+lines), state (active, scenario or archived), lines_changed, changes (per
+line: category, period, the amount now set, effective_from and action:
+added, changed, ended or removed; changes_omitted counts any left out),
+upcoming (lines that start later) and warnings (up to 3 over_allocated
+sub-allocations, saved anyway; warning_count has them all).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2762,44 +3197,77 @@ Purser — not for ledger data (use describe and the aggregate tools).
 
 **Search transactions** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Filtered, paginated flat transactions (compact). When `account` names a
-real account each row also carries `balance` — the stored running balance
-after that transaction from that account's perspective, the same number
-the register's Balance column shows. It is RECORDED, not computed: never
-derive a balance by summing rows. With that account, `amount` is its
-signed net movement, including zero. Amount and direction searches use
-that net. For totals use spending_summary — do not sum these rows yourself.
+Filtered, paginated transactions, newest first. Never sum these rows: use
+spending_summary. Totals by tag come from spending_summary(tag=...).
 
-Transfers carry `counterparty` (the other account's path). With no
-perspective their `amount` is the outgoing leg's amount and
-`counterparty` is the receiving account. A plain transfer has no
-category; a split loan payment (confirm_transfer with remainder_category)
-carries its interest/fee category as `category` and that posting's amount
-as `remainder`. Other multi-posting rows are not transfers. A split row
-carries `split` — its number of lines (categories and [account] lines)
-— and no `category`, and is never a transfer; get_transaction lists its
-lines, split_transaction edits them.
+q: words all found in payee, description or memo ("phrase"; -word excludes;
+word~ allows one typo; payee: desc: memo: scope one; payee:py_... is that
+payee), plus account:, category:, tag:, amount:>100 or 10..20 (magnitude;
+is:debit|credit), date:2026-10 or 2026-01..2026-03, status:pending,posted,
+[-]is:needs-review.
 
-q: words all found in payee, description or memo ("phrase"; -word
-excludes; word~ allows one typo; payee: desc: memo: scope one;
-payee:py_... is that payee), plus account:, category:, amount:>100 or
-10..20 (magnitude; is:debit|credit), date:2026-10 or 2026-01..2026-03,
-status:pending,posted, [-]is:needs-review. One word with no hits may add
-did_you_mean.
+Together: tag:maine amount:>100, tag:"work expense", -tag:maine (without
+it). As arguments: account, category, payee, start, end (YYYY-MM-DD) and tag
+(from list_tags; on the transaction or a line; with category, those it
+covers there). status: pending, posted (the default pair), expected, void,
+hand_entered, unmatched or upcoming. limit and offset page.
 
-status: pending, posted (the default pair), expected, void, and three
-views: hand_entered (open entries a person or an agent made, waiting for
-the bank's transaction), unmatched (the Not cleared view through today, including
-entries waiting for the bank and bank-pending rows when the account's
-online balance leaves them out), and upcoming (plans and transactions
-dated after today). With an account the filter uses that account's side.
-clearing_status and clearing_date describe the displayed side when a
-mark applies; clearing_marked=true when the check is a person's, an
-agent's or a reconcile's mark rather than the bank's (mark_cleared).
+amount is negative for money out. With account, amount is that account's net
+movement and balance its RECORDED balance after the row: never derive one by
+summing rows. A transfer carries counterparty, a split row split (how many
+lines; get_transaction has them), and neither a category. Tagged rows carry
+tags, or line_tags for those only a split's lines have.
+
+Details:
+
+`balance` is the stored running balance from that account's perspective, the
+same number the register's Balance column shows. With an account, a net
+movement may be zero, and amount and direction searches use that net.
+
+`counterparty` is the other account's path. With no perspective their
+`amount` is the outgoing leg's amount and `counterparty` is the receiving
+account. A split loan payment (confirm_transfer with remainder_category)
+carries its interest/fee category as `category` and that posting's amount as
+`remainder`. Other multi-posting rows are not transfers. `split` counts
+category and [account] lines; a split row is never a transfer, and
+split_transaction edits its lines.
+
+A word in q with no hits may add did_you_mean.
+
+Three values of status are views: hand_entered (open entries a person or an
+agent made, waiting for the bank's transaction), unmatched (the Not cleared
+view through today, including entries waiting for the bank and bank-pending
+rows when the account's online balance leaves them out), and upcoming (plans
+and transactions dated after today). With an account the filter uses that
+account's side. clearing_status and clearing_date describe the displayed
+side when a mark applies; clearing_marked=true when the check is a person's,
+an agent's or a reconcile's mark rather than the bank's (mark_cleared).
+Recorded transfers and splits with account lines also carry
+transfer_clearing, with each account's confirmation, the register label and
+its count, and the confirmation summary. amount_estimated=true marks a
+scheduled payment, planned or entered and waiting for the bank, whose amount
+is an estimate; amount_source says where it comes from.
 
 include_voided=true also lists the zero rows voids left (void_transaction;
-each carries `voided: true`); they are hidden by default because they
-move nothing.
+each carries `voided: true`); they are hidden by default because they move
+nothing.
+
+register_view=activity reads All activity for one real account.
+forecast_days is 0 (Off) to 365, default 30 for an open account. Future
+recorded rows stay visible at any range. For newest first,
+register_section=ahead reads above Today and history reads below. Omit the
+section for one paged list, including for oldest first. In date order
+today_index places Today before that item on an unsectioned page, or is null
+when the seam is elsewhere. An unsectioned page with only past rows and no
+Today line skips forecasting. sort and direction take the REST orders.
+Date-order ahead rows give a signed projected_balance from the forecast, on
+the account's postings basis. The Today line uses today_balance. Rows
+waiting to clear stay in history. A varying occurrence stays planned through
+the last day of its window. While the forecast settles, projections are null
+and forecast_state is updating. forecast_only_count counts scheduled
+transactions the forecast includes that have no stored row.
+register_view=annotated keeps the usual selection and labels its rows. For
+either new view, next_offset gives the next compact page.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2808,6 +3276,7 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `account` | string \| null | no | `null` |
 | `category` | string \| null | no | `null` |
 | `payee` | string \| null | no | `null` |
+| `tag` | string \| null | no | `null` |
 | `q` | string \| null | no | `null` |
 | `start` | string \| null | no | `null` |
 | `end` | string \| null | no | `null` |
@@ -2815,42 +3284,53 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `limit` | integer | no | `20` |
 | `offset` | integer | no | `0` |
 | `include_voided` | boolean | no | `false` |
+| `register_view` | string \| null | no | `null` |
+| `forecast_days` | integer \| null | no | `null` |
+| `register_section` | string \| null | no | `null` |
+| `sort` | string | no | `"date"` |
+| `direction` | string | no | `"desc"` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## sell_estimate
 
 **Sell estimate** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-What selling quantity shares of symbol on account today would draw,
-computed by Purser at the latest close (read scope). It records
-nothing: to compare methods, call it again with another method, never
-add rows up yourself. Purser estimates no tax; the broker's 1099-B is
-the filing record.
+What selling quantity shares of symbol on account today would draw, computed
+by Purser at the latest close (read scope). It records nothing and estimates
+no tax; the broker's 1099-B is the filing record. To compare methods, call
+it again with another method; never add rows up yourself.
 
 method: fifo (oldest lots first), lifo or hifo (highest basis per share
-first); with neither method nor lots, the account's lot_method. A method
-draws on lots only: when the holding has shares outside every lot
-(not_in_lot, lots_only true) the estimate says so, and a sale recorded
-in Purser names which shares it sells. When the lots hold fewer shares
-than asked, the estimate covers them (beyond_lots is the rest). lots
-[{lot, quantity}] names the pieces instead, adding up to quantity: lot
-is a lot_id from list_lots, the broker's lot reference, or 'unallocated'
-for shares outside every lot (they carry proceeds but no basis, gain or
-term). On an account whose holdings come from the feed
-(holdings_source "feed"), the broker's own lot method decides which
-shares the real sale uses. from_tomorrow counts shares in lots captured
-today, which a sale can draw on from tomorrow.
+first). Or name the pieces: lots [{lot, quantity}], adding up to quantity,
+where lot is a lot_id from list_lots, the broker's lot reference or
+'unallocated' (shares outside every lot). With neither, the account's
+lot_method.
 
-The answer: proceeds (the whole estimate's, no fees) at price; terms
-short and long (held a year or less; long only after the one-year
-anniversary), each the lot pieces whose gain is known (null with no close
-yet: an unknown gain is never 0); no_basis_lots;
-and the lots drawn, in draw order, with each lot's long_from. Lots are
-listed whole up to the answer's bound: lots_omitted counts the rest and
-lots_next_offset is the offset for the next page. Refusals name their
-code: no_lots, over_count (the lots hold more than the account),
-more_than_held, allocation, coverage, overdrawn, before_lot,
-hifo_unknown_basis.
+The answer: proceeds (no fees) at price, and terms short and long (held a
+year or less; long only after the one-year anniversary), each the gain that
+is known: an unknown gain is null, never 0, and no_basis_lots counts lots
+with no basis. not_in_lot and beyond_lots are shares the estimate could not
+draw from a lot: tell the person. On an account whose holdings come from the
+feed (holdings_source "feed"), the broker's own lot method decides which
+shares the real sale uses. lots_next_offset is the offset for the next page
+of lots.
+
+Details:
+
+A method draws on lots only: when the holding has shares outside every lot
+(not_in_lot, lots_only true) the estimate says so, and a sale recorded in
+Purser names which shares it sells. When the lots hold fewer shares than
+asked, the estimate covers them (beyond_lots is the rest). Shares named
+'unallocated' carry proceeds but no basis, gain or term. from_tomorrow
+counts shares in lots captured today, which a sale can draw on from
+tomorrow.
+
+proceeds is the whole estimate's; each term covers the lot pieces whose gain
+is known (null with no close yet). The lots drawn come in draw order, with
+each lot's long_from. Lots are listed whole up to the answer's bound:
+lots_omitted counts the rest. Refusals name their code: no_lots, over_count
+(the lots hold more than the account), more_than_held, allocation, coverage,
+overdrawn, before_lot, hifo_unknown_basis.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -2915,28 +3395,34 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Set a starting balance** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Start a bank-fed checking, savings, cash or credit-card account from
-the balance its bank reported in the latest sync (write scope). Use it
-to set or verify an account's starting balance. The feed usually only
-brings about three months of its transactions.
-You pass only the account. Purser takes the bank's figure, date, sign and
-basis, and posts ONE entry for the difference against the system account
-equity.opening_balances (neither income nor spending), dated the day
-before the account's earliest transaction.
-Verify setup from this operation's status. The dated account_balance
-comparison can differ from setup when there are bank pendings or future
-postings. The entry gives way by the amount of older history imported.
-Mapping a new account in the Purser UI does this by default.
-Safe to repeat: status is set (this call), unchanged (it already had
-one), removed or none. Amounts are ledger sign (a card is negative when
-owed). It is refused, with the reason, when the bank's balance cannot be
-used (no balance, stale, another currency, not this account type).
-remove=true takes the starting balance out again.
-reset=true sets an existing one again in place, counting the ledger as
-it is now: what a void_transaction refusal ("cannot tell what the
-starting balance counted") asks for on a bank or card account (on a
-brokerage account it asks for remove=true instead). dry_run=true answers
-the same without writing.
+Start a bank-fed checking, savings, cash or credit-card account from the
+balance its bank reported in the latest sync (write scope). Use it to set or
+verify an account's starting balance: the feed usually only brings about
+three months of its transactions.
+
+You pass only the account, never a figure. Purser takes the bank's figure,
+date, sign and basis, and posts ONE entry for the difference against the
+system account equity.opening_balances (neither income nor spending), dated
+the day before the account's earliest transaction. Safe to repeat: status is
+set (this call), unchanged (it already had one), removed or none. Verify
+setup from that status, not from account_balance, which can differ when
+there are bank pendings or future postings.
+
+remove=true takes the starting balance out again. reset=true sets an
+existing one again in place, counting the ledger as it is now: what a
+void_transaction refusal ("cannot tell what the starting balance counted")
+asks for on a bank or card account. dry_run=true answers the same without
+writing. It is refused, with the reason, when the bank's balance cannot be
+used.
+
+Details:
+
+The starting entry gives way by the amount of older history imported.
+Mapping a new account in the Purser UI does this by default. Amounts are
+ledger sign (a card is negative when owed). A bank's balance cannot be used
+when there is none, or it is stale, in another currency or not for this
+account type. On a brokerage account a void_transaction refusal asks for
+remove=true instead.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2949,32 +3435,42 @@ the same without writing.
 
 **Set a symbol's pricing and asset mix** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Set how a symbol is priced and what it holds (write scope); an
-argument left out keeps what is stored. kind: security (the default) or
-crypto. A crypto symbol is priced only from Coinbase, as a USD pair, and
-never sent to the stock providers; a security never to Coinbase. An
-existing symbol can be made crypto: its holdings and history stay as
-they are. coinbase: the symbol's Coinbase pair when the symbol is not one
-(BITCOIN -> BTC-USD); without it a bare coin is asked as {SYMBOL}-USD
-(BAT -> BAT-USD) and a pair such as BTC-USD as itself; USD pairs only; ""
-clears it. To hold both the ETF BTC and bitcoin, record bitcoin as
-BTC-USD. skip_providers: true when no provider is asked and the closes
-are entered by hand (record_price), as for a coin Coinbase does not list.
-Changing the pair asks for the symbol's dates again; changing the type
-also removes the closes the old type's providers stored for the symbol
-(never closes entered by hand) and asks the new provider for its dates.
+Set how a symbol is priced and what it holds (write scope); an argument left
+out keeps what is stored.
 
-mix: what the security holds, as each asset class's percent in a
-string ({"us_stocks": "54.5", "bonds": "45.5"}): us_stocks,
-international_stocks, bonds, cash, real_estate, commodities, crypto,
-other (a class left out is 0; up to 4 decimal places). The shares must
-add up to exactly 100. If a fact sheet's figures do not (rounding, or a
-negative cash line), put the difference in the largest class and set
-cash to 0. {} clears the mix: the holding is Unclassified again. A mix
-applies wherever the security is held; no download replaces it. Purser
-never guesses one: take it from the fund's fact sheet or prospectus. A
-fund the bank names by a description instead of a ticker takes a mix
-and nothing else: pass the description as symbol.
+mix: what the security holds, as each asset class's percent in a string
+({"us_stocks": "54.5", "bonds": "45.5"}): us_stocks, international_stocks,
+bonds, cash, real_estate, commodities, crypto, other. A class left out is 0,
+and the shares must add up to exactly 100. Never guess one: take it from the
+fund's fact sheet or prospectus. {} clears it. A fund the bank names by a
+description instead of a ticker takes a mix and nothing else: pass the
+description as symbol.
+
+kind: security (the default) or crypto. A crypto symbol is priced only from
+Coinbase, as a USD pair; a security never. coinbase: the symbol's Coinbase
+pair when the symbol is not one (BITCOIN -> BTC-USD); "" clears it. To hold
+both the ETF BTC and bitcoin, record bitcoin as BTC-USD. skip_providers:
+true when no provider is asked and the closes are entered by hand
+(record_price).
+
+Changing the type removes the closes the old type's providers stored for the
+symbol (never closes entered by hand) and asks the new provider for its
+dates.
+
+Details:
+
+A crypto symbol is never sent to the stock providers, nor a security to
+Coinbase. An existing symbol can be made crypto: its holdings and history
+stay as they are. Without coinbase a bare coin is asked as {SYMBOL}-USD (BAT
+-> BAT-USD) and a pair such as BTC-USD as itself; USD pairs only.
+skip_providers suits a coin Coinbase does not list. Changing the pair asks
+for the symbol's dates again.
+
+A mix takes up to 4 decimal places. If a fact sheet's figures do not add up
+to 100 (rounding, or a negative cash line), put the difference in the
+largest class and set cash to 0. A holding whose mix is cleared is
+Unclassified again. A mix applies wherever the security is held; no download
+replaces it.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -2983,6 +3479,31 @@ and nothing else: pass the description as symbol.
 | `coinbase` | string \| null | no | `null` |
 | `skip_providers` | boolean \| null | no | `null` |
 | `mix` | object \| null | no | `null` |
+
+## set_tags
+
+**Put tags on transactions** · read-only: no · destructive: yes · idempotent: yes · open world: no
+
+Put tags on transactions, or take them off (write scope; 1 to 500 ids
+a call, whole or not at all). add and remove are names from list_tags, in
+any case; the transactions keep their other tags. A name no tag has is
+refused with the nearest ones: use the one the person meant, or ask, and
+create_tag only for a tag they want new. add goes on the transaction
+itself and so covers every line of a split; to tag one line, use
+split_transaction. remove also takes the tag off a split's lines. Any
+status, posted included: tags are annotations, so no correction is
+written, and they stay with the transaction through corrections and the
+bank's posted copy of a pending one. changed counts the transactions
+whose tags changed, each with its own history entry; a repeat changes
+nothing. not_live lists ids skipped because the transaction was voided
+while pending. For what is still to come, tag the schedule
+(update_schedule) or write a rule (propose_rule).
+
+| Parameter | Type | Required | Default |
+| --- | --- | --- | --- |
+| `transaction_ids` | array of string | yes | — |
+| `add` | array of string \| null | no | `null` |
+| `remove` | array of string \| null | no | `null` |
 
 ## set_target_mix
 
@@ -3050,26 +3571,48 @@ is voided and its slot stays filled, so it does not come back — use it for
 
 **Spending summary** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-Server-side spending aggregation — no row paging, no client-side
-arithmetic. Classic mode groups by category | payee | month over an
-optional date range; share_pct is a row's whole percent of grand_total.
-Baseline mode (period='YYYY-MM' + baseline =
-avg_3mo | avg_12mo | same_month_last_year) answers 'where did my money
-go vs my usual?': per-row amount/baseline/delta with top_payee_mover
-attribution; when period is the current month the baseline is
-pace-adjusted to like days elapsed. Drill a category with
-(category=..., group_by='payee', period, baseline) — same signature,
-payee rows. grand_total/baseline_total sum ALL matching spending even
-when rows truncate. Totals are positive-for-spend (category-leg
-convention); search_transactions amounts are negative-for-spend.
-Account filters apply to both modes and all dates. An account must match
-each supplied inclusion and no exclusion. Omit the filters for all
-accounts. A paycheck's category lines belong to the account the paycheck
-is split on. Pass the same filters when drilling into a category.
-Balance adjustments (expenses.reconciliation_adjustments: a reconcile's
-difference, an import's balance-only lines) are never spending: they
-are in no row or total, and classic mode names them on their own
-(balance_adjustments). Renders as the spending widget in MCP Apps hosts.
+Server-side spending totals: use it for every total, never add up rows
+yourself. Totals are positive for spending; search_transactions amounts are
+negative.
+
+Classic mode: group_by is category (default), payee, month or tag, over
+start and end or a period: YYYY-MM, YYYY, this-month, last-month,
+this-quarter, this-year or last-12-months (neither: all dates).
+baseline=last_year, with any of those dates, adds the same dates a year
+earlier.
+
+tag (a name or id from list_tags) limits every figure to what that tag
+covers and adds income and left_over (income less spending): what a tagged
+trip cost is one call with tag. group_by='tag' compares tags; a transaction
+with two tags counts under each, so the total is grand_total, never the tags
+added up.
+
+Baseline mode (period='YYYY-MM' with baseline=avg_3mo, avg_12mo or
+same_month_last_year) answers 'where did my money go vs my usual?'. Drill a
+category with category=..., group_by='payee' and the same dates and filters.
+grand_total counts every row, even ones left out. include_accounts,
+exclude_accounts, include_account_types and exclude_account_types narrow
+both modes. Balance adjustments and transfers are never spending.
+
+Details:
+
+share_pct is a row's whole percent of grand_total. baseline=last_year adds
+previous for the totals, previous and change for each row. tag also adds
+transactions, how many it covers. A tag on a transaction covers all of it; a
+tag on a split line covers that line's amount. group_by='tag' gives each
+tag's total (key is its name) and no_tag, the rest. overlap says how many
+transactions carry more than one tag and what that adds, so the tags plus
+no_tag less overlap.total make grand_total. Baseline mode gives per-row
+amount/baseline/delta with top_payee_mover attribution; when period is the
+current month the baseline is pace-adjusted to like days elapsed;
+baseline_total, like grand_total, sums all matching spending. tag applies to
+both modes too. An account must match each supplied inclusion and no
+exclusion. Omit the filters for all accounts. A paycheck's category lines
+belong to the account the paycheck is split on. Balance adjustments
+(expenses.reconciliation_adjustments: a reconcile's difference, an import's
+balance-only lines) are never spending: they are in no row or total, and
+classic mode names them on their own (balance_adjustments). Renders as the
+spending widget in MCP Apps hosts.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -3081,46 +3624,63 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `category` | string \| null | no | `null` |
 | `period` | string \| null | no | `null` |
 | `baseline` | string \| null | no | `null` |
+| `tag` | string \| null | no | `null` |
 | `include_accounts` | array of string \| null | no | `null` |
 | `exclude_accounts` | array of string \| null | no | `null` |
 | `include_account_types` | array of string \| null | no | `null` |
 | `exclude_account_types` | array of string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
+- `include_accounts`: Owning account IDs from list_accounts. [] matches none.
+- `exclude_accounts`: Owning account IDs to exclude.
+- `include_account_types`: Real account types to include. [] matches none.
+- `exclude_account_types`: Real account types to exclude, e.g. ['brokerage'].
+
 ## split_transaction
 
 **Split a transaction** · read-only: no · destructive: yes · idempotent: no · open world: no
 
 Split a transaction across categories and accounts, Quicken style, or
-replace the lines of a split (write scope). Each line is
-{category, amount, memo?, backing_ids?}: category is a category path
-(expenses.taxes.federal) or an account in brackets ([assets.retirement_401k])
-for money that went to another account; amount is the line's share of
-the row's amount in the row's sign (negative = money out) and the lines
-must add up to the row's amount exactly — two to 50 lines, none zero,
-never the row's own account; a memo is at most 500 characters. A
-paycheck deposit of 2500.00: gross income.salary 4000.00, taxes
--900.00, [401k] -600.00 (the 401k account then shows +600.00 at once: a
-split entry). An account line's backing_ids name that account's own
-bank transactions (summing exactly to the line's leg, i.e. its amount negated;
-at most 50 across the lines): the line and those are matched, so the
-money counts once and they are the record on the bank's dates.
-Unnamed, the entry waits for its bank transaction, which Purser matches on its own
-when certain (one exact fit) or offers as a split_backing suggestion;
-several entries for one bank transaction is merge_split_entries. The result lists,
-for each waiting account line, exact-amount candidates. The row keeps
-the bank's amount and transaction ID. A posted row becomes a reversal
-and replacement. A pending split changes in place. Account lines can
-clear on their own account before or after the main row. A split on a
-pending row carries only when Purser links the posted row to it. A
-matched manual transaction's lines carry. Set takes_difference=true
-on one category line to assign any difference to it. The default uses
-the largest category line in the transaction's direction. Account lines
-keep their amounts and clearing state. Edits keep compatible matched lines.
-Changing a matched leg
-requires a reviewed historical edit through REST, or unmerge first.
-dry_run=true validates and writes nothing. A split is never a transfer;
-unsplit_transaction removes it.
+replace the lines of a split (write scope). lines is the WHOLE split, so
+send every line: two to 50, none zero, adding up to the row's amount
+exactly. Each is {category, amount, memo?, tags?, backing_ids?}. amount is
+in the row's sign (negative = money out). category is a category path
+(expenses.taxes.federal), or an account in brackets
+([assets.retirement_401k]) for money that went to another account, never the
+row's own. get_transaction gives a split's present lines in this shape.
+dry_run=true validates and writes nothing.
+
+A paycheck deposit of 2500.00: gross income.salary 4000.00, taxes -900.00,
+[401k] -600.00 (the 401k account then shows +600.00 at once: a split entry,
+waiting for that account's own bank transaction, which Purser matches by
+itself when certain). backing_ids names that bank transaction when you know
+it.
+
+tags are names from list_tags for that line alone; left out, a line keeps
+those of the line it replaces ([] removes them). set_tags tags the whole
+transaction. Changing a line a bank transaction is matched to needs unmerge
+first. unsplit_transaction removes a split.
+
+Details:
+
+A memo is at most 500 characters. An account line's backing_ids name that
+account's own bank transactions (summing exactly to the line's leg, i.e. its
+amount negated; at most 50 across the lines): the line and those are
+matched, so the money counts once and they are the record on the bank's
+dates. Unnamed, the entry waits for its bank transaction, which Purser
+matches on one exact fit or offers as a split_backing suggestion; several
+entries for one bank transaction is merge_split_entries. The result lists,
+for each waiting account line, exact-amount candidates. The row keeps the
+bank's amount and transaction ID. A posted row becomes a reversal and
+replacement. A pending split changes in place. Account lines can clear on
+their own account before or after the main row. A split on a pending row
+carries only when Purser links the posted row to it. A matched manual
+transaction's lines carry. Set takes_difference=true on one category line to
+assign any difference to it. The default uses the largest category line in
+the transaction's direction. Account lines keep their amounts and clearing
+state. Edits keep compatible matched lines. Changing a matched leg requires
+a reviewed historical edit through REST, or unmerge first. A split is never
+a transfer.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -3135,34 +3695,40 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Suggest a budget** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-The facts from history for proposing a budget, one row per category:
-Purser computes, you interpret. lookback_months is 3 to 36 (default 12)
-complete calendar months (the current month is excluded, and the window
-starts with the first month that begins on or after the ledger's first
-activity: months is how many were read, and note says so plainly when
-none is complete yet); category keeps one subtree.
+The facts from history for proposing a budget, one row per category: Purser
+computes, you interpret, and save_budget saves a proposal. lookback_months
+is 3 to 36 (default 12) complete calendar months; category keeps one
+subtree. months is how many were read.
 
-A row covers its category's whole subtree (rollup: true means its
-children are rows too, so never add a parent to its children). Amounts
-are positive: spending for expense rows, money received for income rows
-(kind 'income'). months_active counts months with activity; median is
-over every month of the window, a month without activity counting as
-zero; scheduled_monthly is what active schedules in the subtree cost a
-month (as list_recurring counts them; absent means none). suggested
-{period, amount, basis} is Purser's rule: a category active in more
-than half of the months is monthly at its median month (one large
-purchase does not skew it), any other yearly at the last twelve
-complete months' total (annualized from fewer months of history: basis
-annualized_from_N_months); never below the scheduled monthly figure,
-and never 0 for a category with activity. You may propose other amounts
-from the facts.
+Amounts are positive: spending for expense rows, money received for income
+rows (kind 'income'). A row covers its category's whole subtree: rollup:
+true means its children are rows too, so never add a parent to its children.
+suggested {period, amount, basis} is Purser's rule for the row; you may
+propose other amounts from the facts. median counts a month without activity
+as zero. scheduled_monthly is what active schedules in the subtree cost a
+month (absent means none).
 
-rows lists spending before income, each largest first, as many as fit;
-a rollup whose figures equal one child's is not listed (the child
-stands for it). omitted is how many categories were left out for space
-(count has them all): tell the user. table_uri is the complete table
-with total, mean, low, high and trailing figures (resources/read or
-read_series). Save a proposal with save_budget.
+omitted is how many categories were left out for space (count has them all):
+tell the user. table_uri, through read_series, is the complete table.
+
+Details:
+
+The current month is excluded, and the window starts with the first month
+that begins on or after the ledger's first activity; note says so plainly
+when none is complete yet.
+
+months_active counts months with activity; median is over every month of the
+window; scheduled_monthly counts schedules as list_recurring does. Purser's
+rule for suggested: a category active in more than half of the months is
+monthly at its median month (one large purchase does not skew it), any other
+yearly at the last twelve complete months' total (annualized from fewer
+months of history: basis annualized_from_N_months); never below the
+scheduled monthly figure, and never 0 for a category with activity.
+
+rows lists spending before income, each largest first, as many as fit; a
+rollup whose figures equal one child's is not listed (the child stands for
+it). table_uri is the complete table with total, mean, low, high and
+trailing figures (resources/read or read_series).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -3176,42 +3742,51 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Tax summary** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-The tax picture of the taxable investment accounts, computed by
-Purser (read scope): what was sold in a calendar year and what is not
-sold yet, by term (short: held a year or less; long only after the
-one-year anniversary). Purser reports gains and terms, not tax owed, and
-detects no wash sale; the broker's 1099-B is the filing record.
+The tax picture of the taxable investment accounts, computed by Purser (read
+scope): never add rows up yourself. Purser reports gains and terms, not tax
+owed, and detects no wash sale; the broker's 1099-B is the filing record.
 
-Scope: every taxable investment account (default), an account group
-(group) or one account (UUID or path). Accounts that are not taxable
-are named in left_out. year: the calendar year of the sales and the
-dividends (default this year); years lists the choices.
+year is the calendar year of the sales and the dividends (default this
+year). Scope: every taxable investment account (default), an account group
+(group) or one account (UUID or path). Accounts that are not taxable are
+named in left_out.
 
-Without section: the tiles. sold: the year's gain by term
-(unknown_term_gain: sales at the running average cost, with no term),
-sales, without_gain (lots sold with no proceeds or cost, never counted
-as 0) and without_term. not_sold and losses: today's lots' gain by
-term, all of them and those worth less than cost. income: dividends and
-interest, and uncategorized_rows (money that came in with no category,
-not added). excluded: what the lots' figures leave out (holdings with
-shares not in a lot or with lots beyond the account's count, holdings
-with no lots, lots with no cost or no price). turning_long: lots turning
-long-term within 90 days, soonest first. The tiles list as many of
-turning_long and left_out as fit and count the rest (*_omitted): page
-every lot with section="turning_long", and read the accounts left out
-past the first few with list_accounts. feed_accounts: each taxable
-account whose holdings come from its bank feed, with lots_as_of, the day
-its lots were last imported from the broker (null: never): its sales
-count only once the broker's closed lots are imported.
+Without section: the totals by term (short: held a year or less; long only
+after the one-year anniversary): sold, not_sold, losses, income and
+turning_long (lots turning long-term within 90 days). For the lots
+themselves pass section: sales (one row per lot sold in the year), unsold
+(by holding), losses (the lots worth less than cost) or turning_long;
+*_next_offset is the offset of the next page.
 
-section="sales": the year's sales, one row per lot sold (by sale date),
-with totals by term. section="unsold": by holding (by value), each with
-its lots' basis, value and gain by term, and lots_without_gain.
-section="losses": the lots worth less than cost, by lot, largest loss
-first. section="turning_long": every lot turning long-term within 90
-days, soonest first. Each list gives whole rows up to the answer's bound: *_omitted
-counts the rest and *_next_offset is the offset to pass for the next
-page. Every figure is Purser's; never add rows up yourself.
+Before you call a figure complete, read what it leaves out: without_gain and
+excluded (lots with no cost or price, shares not in a lot; never counted as
+0), and feed_accounts: an account fed by its bank counts sales only once the
+broker's closed lots are imported (lots_as_of null: never).
+
+Details:
+
+years lists the years to choose from. Without section, the tiles. sold: the
+year's gain by term (unknown_term_gain: sales at the running average cost,
+with no term), sales, without_gain (lots sold with no proceeds or cost,
+never counted as 0) and without_term. not_sold and losses: today's lots'
+gain by term, all of them and those worth less than cost. income: dividends
+and interest, and uncategorized_rows (money that came in with no category,
+not added). excluded: what the lots' figures leave out (holdings with shares
+not in a lot or with lots beyond the account's count, holdings with no lots,
+lots with no cost or no price). The tiles list as many of turning_long and
+left_out as fit and count the rest (*_omitted): page every lot with
+section="turning_long", and read the accounts left out past the first few
+with list_accounts. feed_accounts: each taxable account whose holdings come
+from its bank feed, with lots_as_of, the day its lots were last imported
+from the broker (null: never).
+
+section="sales": the year's sales, one row per lot sold (by sale date), with
+totals by term. section="unsold": by holding (by value), each with its lots'
+basis, value and gain by term, and lots_without_gain. section="losses": the
+lots worth less than cost, by lot, largest loss first.
+section="turning_long": every lot turning long-term within 90 days, soonest
+first. Each list gives whole rows up to the answer's bound: *_omitted counts
+the rest.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -3280,71 +3855,78 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Update an account** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Rename, re-describe or hide a real account, or set its floor (write
-scope); only the fields sent change. type changes a checking, savings or
-cash account to another of those three (they behave alike: only its icon
-changes); a credit card, loan, property or brokerage account keeps its
+Change a real account (write scope); only the fields sent change, and ""
+clears description, min_balance, credit_limit and secured_by.
+
+name is the display name only: the path never changes, so nothing that
+refers to the account breaks. hidden=true hides it in the app's account list
+only. min_balance is the floor of a checking, savings or cash account, a
+decimal string in ledger sign: "warn me if checking goes under $500" is
+min_balance="500.00". credit_limit is a positive decimal string, credit
+cards only. statement_close_day (1 to 31, 0 clears) is the day a card's
+statement closes: only when the user confirms it or a statement says so.
+investment_kind says what a brokerage account is: brokerage, stock_plan,
+traditional_ira, roth_ira, 401k, roth_401k, hsa, 529 or other. type changes
+only among checking, savings and cash. transfer_alert_days is 3, 7, 14, 30,
+0 (never) or "default".
+
+feed_invert, feed_start and feed_cost_basis change what the bank feed brings
+from now on and need an admin token: without one, ask the person to set them
+under Account settings -> Bank feed. Categories are renamed in the app, not
+here, and so is moving an account to another path.
+
+Details:
+
+Checking, savings and cash behave alike: changing type among them changes
+only the icon; a credit card, loan, property or brokerage account keeps its
 type. Set it when the person says an account is really savings, say.
-investment_kind, on a brokerage (investment) account, says what it is: brokerage, stock_plan,
-traditional_ira, roth_ira, 401k (a 403(b) too), roth_401k, hsa, 529 or
-other. It fills investment_group (brokerage, retirement, other: the
-heading the account sits under) and tax_treatment (taxable,
-tax_deferred, tax_free) with the kind's own unless you send them too;
-send either alone to change just that (an account outside the US, an HSA
-kept as retirement money). Set the kind when the person tells you what
-an account is; they show in list_accounts. lot_method, on a brokerage
-account, is the lots a record_sale that names none draws on when every
-share is in a lot that day: fifo (first in, the default), lifo (last in)
-or hifo (highest cost per share); set it when the person says which lots
-their broker sells first. asset_kind sets what a hand-valued
-asset (type property) is: house, land, car, boat, rv, jewelry, art,
-equipment or other (a label and an icon only). secured_by, on a loan,
-names the hand-valued asset that secures it (its path or id; "" clears
-it), so the asset reports its equity. revalue_after_days, on an asset,
-is how many days its value may go without an update before Purser calls
-it stale (asset.stale, whats_new.stale_assets); 0 turns that off.
-balance_true_up, on a brokerage account whose holdings come from the
-feed, switches the balance true-up (on by default): after each sync
-Purser posts a labelled "Balance adjustment" against Securities trade so
-the account's cash plus holdings equal the balance the broker reported
-in the same fetch (it covers a buy the broker never sent). false
-stops future adjustments; past ones stay.
-feed_cost_basis, on a brokerage account, says what its feed's cost basis
-is when it is neither shares x purchase price nor the purchase price
-itself: total (the default), per_share (Purser multiplies it by the
-shares) or ignore (stored as unknown, so no gain is shown). Set it when the person
-says the bank's basis is per share or wrong, e.g. a gain near 100% on
-every line. It needs an admin token (ask the person to set it under
-Account options -> Bank feed settings otherwise) and applies from the
-next sync.
-name is the display name only: the account's path, which tools, rules
-and outside integrations use to find it, never changes, so a rename breaks
-nothing that refers to the account. The name is also
-what transfer auto-link looks for in bank text (a row that mentions the
-counterparty account's name is a transfer signal), so a rename changes
-which bank descriptions link to the account. description="" clears it.
-hidden=true hides the account in the app's account list only: it still
-syncs, counts in net worth, and is listed by list_accounts with
-hidden=true. favorite=true lists it first in its group in the app, for
-everyone who signs in. min_balance is the account's floor, a decimal string in
-ledger sign: use it when the user says "warn me if checking goes under
-$500" (min_balance="500.00"). Each night Purser projects the next 30 days
-and emits a forecast.shortfall event when the projection drops below the
-floor. min_balance="" clears the floor. Checking, savings and cash
-accounts only. credit_limit is a positive decimal string in the card's
-currency, such as "10000.00". Credit cards only. The nightly forecast
-emits forecast.shortfall when the projected amount owed goes over it.
-credit_limit="" clears it. Categories are renamed in
-the app, not here, and moving an account to another path is done in the
-app too.
-statement_close_day, on a credit card, is the day of the month its
-statement closes (1..31; a day past a month's end means its last day; 0
-clears it). With it, payments to the card whose schedule sets
-payment_amount are sized from the statement cycle and resized at once:
-what remains of the last statement, then a projection, then the average
-of past statements. card_statement_cycle suggests the day from the
-card's history; set it only when the user confirms or a statement says
-so.
+investment_kind 401k is a 403(b) too. The kind fills investment_group
+(brokerage, retirement, other: the heading the account sits under) and
+tax_treatment (taxable, tax_deferred, tax_free) with the kind's own unless
+you send them too; send either alone to change just that (an account outside
+the US, an HSA kept as retirement money). Set the kind when the person tells
+you what an account is; they show in list_accounts. lot_method, on a
+brokerage account, is the lots a record_sale that names none draws on when
+every share is in a lot that day: fifo (first in, the default), lifo (last
+in) or hifo (highest cost per share); set it when the person says which lots
+their broker sells first. asset_kind sets what a hand-valued asset (type
+property) is: house, land, car, boat, rv, jewelry, art, equipment or other
+(a label and an icon only). secured_by, on a loan, names the hand-valued
+asset that secures it (its path or id), so the asset reports its equity.
+revalue_after_days, on an asset, is how many days its value may go without
+an update before Purser calls it stale (asset.stale,
+whats_new.stale_assets); 0 turns that off. transfer_alert_days counts ledger
+days; sending the current default value or "default" follows the account's
+connection. The answer gives the effective value, whether it follows the
+default, and the choices. balance_true_up, on a brokerage account whose
+holdings come from the feed, switches the balance true-up (on by default):
+after each sync Purser posts a labelled "Balance adjustment" against
+Securities trade so the account's cash plus holdings equal the balance the
+broker reported in the same fetch (it covers a buy the broker never sent).
+false stops future adjustments; past ones stay. feed_cost_basis, on a
+brokerage account, says what its feed's cost basis is when it is neither
+shares x purchase price nor the purchase price itself: total (the default),
+per_share (Purser multiplies it by the shares) or ignore (stored as unknown,
+so no gain is shown). Set it when the person says the bank's basis is per
+share or wrong, e.g. a gain near 100% on every line. It applies from the
+next sync. feed_invert reverses future bank amounts when true. feed_start
+sets the inclusive start date for future imports (YYYY-MM-DD, or empty for
+available history). Confirm the date change with the person. Their existing
+register entries stay. Tools, rules and outside integrations find the
+account by its path, not its name. The name is also what transfer auto-link
+looks for in bank text (a row that mentions the counterparty account's name
+is a transfer signal), so a rename changes which bank descriptions link to
+the account. A hidden account still syncs, counts in net worth, and is
+listed by list_accounts with hidden=true. favorite=true lists it first in
+its group in the app, for everyone who signs in. With a min_balance, each
+night Purser projects the next 30 days and emits a forecast.shortfall event
+when the projection drops below the floor. With a credit_limit (in the
+card's currency), the nightly forecast emits forecast.shortfall when the
+projected amount owed goes over it. A statement_close_day past a month's end
+means its last day. With it, payments to the card whose schedule pays the
+statement balance or the minimum due are sized from its statements, and
+resized at once. card_statement_cycle suggests the day from the card's
+history.
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 
@@ -3368,6 +3950,9 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 | `feed_cost_basis` | string \| null | no | `null` |
 | `lot_method` | string \| null | no | `null` |
 | `type` | string \| null | no | `null` |
+| `transfer_alert_days` | integer \| string \| null | no | `null` |
+| `feed_invert` | boolean \| null | no | `null` |
+| `feed_start` | string \| null | no | `null` |
 | `withhold` | array of string \| null | no | `null` |
 
 ## update_award
@@ -3414,11 +3999,14 @@ projected slot beyond the materialized window: the rule's amount and
 date stay, the evidence moves onto the instance when it materializes).
 Each supplied dimension needs state (estimated/confirmed), source, as_of
 and a note; value is optional (omit to keep the current value; a
-schedule-slot address accepts only its current value). A fixed amount is a
-model, not proof: mark it estimated without changing it. History is an
-estimate, never confirmation evidence. Confirm only what the supplied
-statement, paystub, invoice or user instruction establishes; omit the
-other dimension. clear returns a dimension to the rule's certainty. This
+schedule-slot address accepts only its current value). Confirm only what
+the supplied statement, paystub, invoice or user instruction establishes;
+omit the other dimension. History is an estimate, never confirmation
+evidence. state estimated records a note and decides nothing: a fixed
+amount and an amount someone set stay known. Set one payment's amount only
+when it is known (a bill, a statement, the user's word); for a guess,
+change how the schedule estimates it instead (update_schedule). clear
+removes the evidence; the schedule then says what is an estimate. This
 never posts cash or confirms later occurrences. Link a real posted
 payment with match instead; ambiguous candidates require review. Original
 estimates and superseded confirmations remain available in Purser.
@@ -3439,38 +4027,59 @@ withhold: fields to leave out of this answer — any of payee (payees become sta
 
 **Update a schedule** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Edit a schedule's rule (write scope); only the fields sent change
-("" clears payee or memo; a flat schedule keeps at least one).
-Live instances the user has not overridden follow the new rule (slots the
-rule no longer produces are dropped, amounts re-estimated, missing slots
-added); overridden ("pinned") instances keep their amounts and dates.
-A new payee or memo relabels every live instance, pinned ones too, whose
-description or payee still equals the old one (`relabeled` counts them);
-labels set by hand stay. category and counterparty_account are mutually
-exclusive: sending one switches the schedule's shape between flat and
-transfer. payment_amount, later_estimate and later_window size a card
-payment from the statement cycle (see create_schedule);
-payment_amount=off turns that off. amount_match (exact | within | any, see
-create_schedule) replaces the tolerance with the one sent beside it. A new
-payee, amount_match, match_days or bank text decides the schedule's
-waiting match proposals again at once: one that now meets all three
-criteria is matched (`auto_confirmed` counts them), one they no longer
-support is withdrawn. An edit that switches the amount
-kind (amount_type, or payment_amount on or off) and sends no
-amount_match takes the new kind's default. A new fixed amount emits
-recurring.price_changed. payee_match and payee_match_texts are
-create_schedule's (automatic clears the texts, a list replaces
-them). add_payee_match_text, sent without those two, adds one
-whole-word text (such as the bank_text.offer a match answers with) and
-keeps the payee, or the old text, as the first text: the rule becomes
-contains. lines, lines_from, on_difference and
-difference_target are create_schedule's: lines replaces the split
-lines (lines=[] clears them), difference_target="" clears the target;
-one call gives a paycheck its lines (lines_from=<its split row>).
-ends_on (YYYY-MM-DD) sets or moves the schedule's end, dropping expected
-occurrences after it; ends_on="" removes it. rrule replaces the whole
-rule; ends_on keeps the rest of it. once: true makes it one payment on
-dtstart (required with it).
+Edit a schedule (write scope); only the fields sent change. Its planned
+payments follow; ones the user has overridden ("pinned") keep their amounts
+and dates. When the edit is your own idea, pass propose=true (and a note):
+the person decides.
+
+Fields are create_schedule's. amount is the account's leg (negative = money
+out). rrule replaces the whole rule; ends_on (YYYY-MM-DD) sets the end, ""
+removes it. category and counterparty_account are mutually exclusive:
+sending one switches the schedule between a flat payment and a transfer.
+
+When the bank writes the payee differently, add_payee_match_text adds one
+whole-word text (such as the bank_text.offer a match answers with) and keeps
+what matches now; payee_match_texts replaces the list. amount_match is
+exact, within (with within_amount or within_percent) or any: change it only
+when the user asks.
+
+lines replaces ALL the split lines ([] clears them). tags is the schedule's
+WHOLE list from now on (names from list_tags; [] clears it), put on every
+transaction it enters or matches: never tag its payments one by one. For one
+payment only, use override_instance or skip_instance; to stop the schedule,
+end_schedule.
+
+Details:
+
+"" clears payee or memo; a flat schedule keeps at least one. When live
+instances follow the new rule, slots it no longer produces are dropped,
+amounts re-estimated and missing slots added. Moving ends_on drops expected
+occurrences after it and keeps the rest of the rule. Accepting a proposed
+edit applies the displayed changes to this schedule. A new payee or memo
+relabels every live instance, pinned ones too, whose description or payee
+still equals the old one (`relabeled` counts them); labels set by hand stay.
+amount_from, estimate_from, estimate_count and amount decide how much (see
+create_schedule): one not sent keeps its value, amount="" clears the amount
+(a minimum due Purser is to estimate), and statement_close_day sets the
+card's own closing day (update_account clears it; not with propose).
+amount_match replaces the tolerance with the one sent beside it. A new
+payee, amount_match, match_days or bank text decides the schedule's waiting
+match proposals again at once: one that now meets all three criteria is
+matched (`auto_confirmed` counts them), one they no longer support is
+withdrawn. An edit that switches between a fixed amount and any other
+amount_from and sends no amount_match takes the new kind's default. A new
+fixed amount emits recurring.price_changed. payee_match and
+payee_match_texts are create_schedule's (automatic clears the texts, a list
+replaces them). add_payee_match_text goes without those two and keeps the
+payee, or the old text, as the first text: the rule becomes contains. lines,
+lines_from, on_difference and difference_target are create_schedule's (a
+schedule that has lines keeps its on_difference); difference_target=""
+clears the target; one call gives a paycheck its lines (lines_from=<its
+split row>). once: true makes it one payment on dtstart (required with it).
+
+Set timing_varies at the person's request. True waits for the bank
+transaction and uses the cadence's window. False returns to the saved entry
+policy and match_days. Omit it to keep the choice.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -3479,17 +4088,17 @@ dtstart (required with it).
 | `rrule` | string \| null | no | `null` |
 | `dtstart` | string \| null | no | `null` |
 | `amount` | string \| null | no | `null` |
-| `amount_type` | string \| null | no | `null` |
+| `amount_from` | string \| null | no | `null` |
+| `estimate_from` | string \| null | no | `null` |
+| `estimate_count` | integer \| null | no | `null` |
+| `statement_close_day` | integer \| null | no | `null` |
 | `date_mode` | string \| null | no | `null` |
-| `estimate_basis` | string \| null | no | `null` |
 | `payee` | string \| null | no | `null` |
 | `memo` | string \| null | no | `null` |
 | `category` | string \| null | no | `null` |
 | `autopost_policy` | string \| null | no | `null` |
+| `timing_varies` | boolean \| null | no | `null` |
 | `counterparty_account` | string \| null | no | `null` |
-| `payment_amount` | string \| null | no | `null` |
-| `later_estimate` | string \| null | no | `null` |
-| `later_window` | integer \| null | no | `null` |
 | `amount_match` | string \| null | no | `null` |
 | `within_amount` | string \| null | no | `null` |
 | `within_percent` | string \| null | no | `null` |
@@ -3503,44 +4112,59 @@ dtstart (required with it).
 | `payee_match` | string \| null | no | `null` |
 | `payee_match_texts` | array of object \| null | no | `null` |
 | `add_payee_match_text` | string \| null | no | `null` |
+| `tags` | array of string \| null | no | `null` |
+| `propose` | boolean | no | `false` |
+| `note` | string \| null | no | `null` |
+
+- `tags`: The schedule's whole list from now on, names from list_tags; [] clears it. Its upcoming payments follow, transactions already entered do not. In lines, a line sent without tags keeps those of the line it replaces.
 
 ## update_transaction
 
 **Update a transaction** · read-only: no · destructive: yes · idempotent: no · open world: no
 
-Edit a transaction. pending/expected edit in place; posted becomes an
-atomic reversal+replacement pair. Sending only the category the row
-already has confirms it as the person's choice and rewrites nothing.
-memo is the person's own note ("" clears it): a memo alone is an
-annotation and writes no correction (set_memo does the same). The
-description is bank text (the bank's or the import's words for the row)
-and is not edited.
+Edit a transaction; only the fields sent change. pending/expected edit in
+place; posted becomes an atomic reversal+replacement pair. Sending only the
+category the row already has confirms it as the person's choice and rewrites
+nothing. memo is the person's own note ("" clears it); the bank's
+description is not edited.
 
 Transfers ride the category field: category='[account path]' converts the
-row into a transfer to that account (absorbing or confirming it with the
-bank transaction on the other side when one exists). To turn a transfer
-back into a categorized row, send a plain category plus account='the side
-that keeps the row'. Conversions must be the only change in the call.
-An amount on an expected/pending transfer is the leg of account (a
-schedule instance defaults to its schedule's account), keeps that leg's
-sign and moves both legs; a posted or bank-linked transfer is refused,
-and the error says how to correct it. On a schedule instance an amount,
-date or category edit pins it (the rule stops re-estimating it; undo
-with reset_instance); a payee edit is a label and does
-not.
+row into a transfer to that account (joining the bank transaction on the
+other side when one exists). To turn a transfer back into a categorized row,
+send a plain category plus account='the side that keeps the row'. A
+conversion must be the only change in the call.
 
-securities_trade=true (in place of category) marks a row on a brokerage
-account whose holdings come from the feed as a securities trade — a buy
-or sell ("YOU BOUGHT", "Buy", "Reinvestment"…), never spending or
-income; the shares are already in the feed's holdings. Purser never
-guesses which rows are trades. The result's suggestion_id is the rule
-the mark proposes in the inbox (rows like this one, on this account).
-To change a marked row back, send the category it should have. Refused
-on other accounts, transfers, splits, expected rows, and the cash of a
-trade recorded with record_sale (reverse that trade instead).
+On a schedule's payment an amount or category edit pins it: the rule stops
+re-estimating it (reset_instance undoes that). An amount on an
+expected/pending transfer moves both legs and keeps the sign of account's
+leg; a posted or bank-linked one is refused.
 
-As with create_transaction, transfer_candidates lists the rows the
-edited row may pair with as a transfer.
+securities_trade=true (in place of category) marks a row on a bank-fed
+brokerage account as a buy or sell, never spending or income. Many rows at
+once: categorize_transactions. Lines of a split: split_transaction. A row
+that should not count: void_transaction.
+
+Details:
+
+A memo alone is an annotation and writes no correction (set_memo does the
+same). The description is the bank's or the import's words for the row.
+
+account on a transfer's amount defaults, for a schedule instance, to its
+schedule's account; the error on a posted or bank-linked transfer says how
+to correct it. A payee edit on a schedule instance is a label and does not
+pin it.
+
+A securities trade is a row such as "YOU BOUGHT", "Buy" or "Reinvestment" on
+an account whose holdings come from the feed; the shares are already in the
+feed's holdings. Purser never guesses which rows are trades. The result's
+suggestion_id is the rule the mark proposes in the inbox (rows like this
+one, on this account). To change a marked row back, send the category it
+should have. Refused on other accounts, transfers, splits, expected rows,
+and the cash of a trade recorded with record_sale (reverse that trade
+instead).
+
+As with create_transaction, transfer_candidates lists the rows the edited
+row may pair with as a transfer.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -3588,60 +4212,66 @@ that the broker no longer lists is counted as due: record it.
 
 **Capture tax lots** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Bulk, idempotent input of a broker's tax lots as of a day (write
-scope) on a brokerage account, whether its holdings are entered in
-Purser or come from the feed. positions: [{symbol, lots:
-[{acquired_on, quantity (shares REMAINING on as_of), external_ref (the
-broker's lot reference, when shown: the lot's identity), plan,
-ordinal (when lots of one date and plan have no reference: 1, 2, ...
-in a stable order), basis_per_share and/or cost_basis (of the remaining
-shares; omit when unknown — never 0), acquisition (buy, rsu_vest,
-plan_purchase, espp_purchase, transfer_in, drip, gift, unknown)}]}].
-Decimal strings; dates YYYY-MM-DD. completeness: complete (each listed
-symbol's list is the broker's whole list) or partial (only these rows;
-nothing is inferred from what is missing). captured_at: when you read
-the page (ISO instant with zone; send the same value on the commit);
-source_note: where (no personal data).
+Record a broker's tax lots as of a day on a brokerage account (write scope;
+safe to repeat). dry_run=true is the default: it returns the plan and
+plan_hash and writes nothing. Commit with the same arguments, dry_run=false
+and expect_hash=plan_hash.
 
-dry_run=true (the default) returns the plan and plan_hash, writing
-nothing; commit with dry_run=false and expect_hash=plan_hash (refused
-with preview_stale if anything changed). Re-sending the exact same
-request is a no-op (retry); the same holdings read again later only
-record freshness. closed (per symbol, optional): the broker's closed
-lots from its realized gains report, [{acquired_on, sold_on, quantity,
-proceeds (omit when the shares left with no sale), cost_basis or
-basis_per_share, external_ref/plan/ordinal naming the lot, occurrence
-(1, 2... for identical sales), term, wash_sale_adjustment}]. Each is
-recorded as a sale of the lot Purser held then, or as a closed lot of its
-own; never stale, never a share count or cash (the feed has those);
-send partial when only closed rows are listed. A sale already recorded
-is skipped; one recorded with other figures is closed_differs (void it
-with void_closed_lot, capture again); closed_exceeds_lot and
-basis_differs are conflicts, and so is ambiguous_identity (give the lot's
-ordinal or external_ref). Closed rows are taken on accounts whose
-holdings come from the feed; an account whose holdings are entered in
-Purser takes sales as record_sale events. When the open lot list you
-have is older than one already captured, send the closed rows on their
-own (an older open list is a stale conflict). New lots are adopted; a complete capture recounts
-the position up to the broker's total. On an account whose holdings
-come from the feed, the feed stays the share count: the capture never
-recounts, its lots must fit in the feed's count on as_of (else
-insufficient_unallocated: capture as of a day the feed's set includes
-them), and shares the feed holds beyond the lots are not in a lot. A
-row that matches no lot meets a purchase recorded earlier halfway: the
-one lot a buy opened on its
-acquired_on with no reference and no plan, holding exactly its
-quantity, takes the row's reference and plan instead of a second lot
-being adopted. A buy recorded after the capture links the captured lot
-(record_buy with lot). Never applied, always
-conflicts: a lot with fewer remaining shares (record the sale or
-transfer out naming that lot first), more shares, a lot missing from a
-complete list, a differing basis (basis_policy='replace' takes the
-broker's when nothing drew on the lot), an ambiguous identity, a
-partial capture whose new lots exceed the unallocated shares or would
-sit beside a lot a buy opened that day (possible_duplicate), or a
-capture older than one applied. skip_conflicts=true applies the
-symbols without any.
+positions: [{symbol, lots: [{acquired_on, quantity (shares REMAINING on
+as_of), external_ref (the broker's lot reference, when shown),
+basis_per_share and/or cost_basis (omit when unknown, never 0), acquisition
+(buy, rsu_vest, plan_purchase, espp_purchase, transfer_in, drip, gift,
+unknown), plan, ordinal}], closed?}]. Decimal strings; dates YYYY-MM-DD.
+completeness: complete only when each symbol's list is the broker's whole
+list, else partial (one page of several). captured_at: when you read the
+page (ISO instant with zone), the same value on the commit.
+
+A conflict is never applied. A lot with fewer shares than before needs its
+sale or transfer out recorded first, naming that lot (record_sale,
+record_transfer_out): never invent one; ask the person when the page does
+not show it. Nor void the lot or pass skip_conflicts=true to get past it:
+that applies only the symbols without conflicts.
+
+Details:
+
+The account's holdings may be entered in Purser or come from the feed.
+external_ref is the lot's identity; ordinal (1, 2, ... in a stable order)
+tells lots of one date and plan apart when they have no reference. A lot's
+basis is that of its remaining shares. A partial capture infers nothing from
+what is missing. source_note says where you read it (no personal data).
+
+A commit is refused with preview_stale if anything changed since the plan.
+Re-sending the exact same request is a no-op (retry); the same holdings read
+again later only record freshness. closed (per symbol, optional): the
+broker's closed lots from its realized gains report, [{acquired_on, sold_on,
+quantity, proceeds (omit when the shares left with no sale), cost_basis or
+basis_per_share, external_ref/plan/ordinal naming the lot, occurrence (1,
+2... for identical sales), term, wash_sale_adjustment}]. Each is recorded as
+a sale of the lot Purser held then, or as a closed lot of its own; never
+stale, never a share count or cash (the feed has those); send partial when
+only closed rows are listed. A sale already recorded is skipped; one
+recorded with other figures is closed_differs (void it with void_closed_lot,
+capture again); closed_exceeds_lot and basis_differs are conflicts, and so
+is ambiguous_identity (give the lot's ordinal or external_ref). Closed rows
+are taken on accounts whose holdings come from the feed; an account whose
+holdings are entered in Purser takes sales as record_sale events. When the
+open lot list you have is older than one already captured, send the closed
+rows on their own (an older open list is a stale conflict). New lots are
+adopted; a complete capture recounts the position up to the broker's total.
+On an account whose holdings come from the feed, the feed stays the share
+count: the capture never recounts, its lots must fit in the feed's count on
+as_of (else insufficient_unallocated: capture as of a day the feed's set
+includes them), and shares the feed holds beyond the lots are not in a lot.
+A row that matches no lot meets a purchase recorded earlier halfway: the one
+lot a buy opened on its acquired_on with no reference and no plan, holding
+exactly its quantity, takes the row's reference and plan instead of a second
+lot being adopted. A buy recorded after the capture links the captured lot
+(record_buy with lot). Always conflicts: a lot with fewer remaining shares,
+more shares, a lot missing from a complete list, a differing basis
+(basis_policy='replace' takes the broker's when nothing drew on the lot), an
+ambiguous identity, a partial capture whose new lots exceed the unallocated
+shares or would sit beside a lot a buy opened that day (possible_duplicate),
+or a capture older than one applied.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -3693,28 +4323,36 @@ lot.
 
 **Void or restore a transaction** · read-only: no · destructive: yes · idempotent: yes · open world: no
 
-Void a row that should not count, or restore one (write scope).
+Void a row that should not count, or restore one (write scope). For a bank
+transaction the bank delivered twice (void one copy), or one it lists only
+for information and is already counted in another row (e.g. interest
+itemized beside a loan payment that includes it).
 
-For a bank transaction the bank delivered twice (void one copy), or one it lists
-only for information and is already counted in another row (e.g. interest
-itemized beside a loan payment that includes it). A posted row is
-corrected to zero: it stays in the ledger as history and a sync never
-brings it back. note is optional and shown on the voided row and in its
-history. An expected entry, or a pending manual transaction still waiting
-for its bank transaction, is skipped and takes no note (prefer skip_instance for
-a schedule).
+Void only a row that should not exist at all. A row in the wrong category is
+recategorized (update_transaction); never void a row to hide a balance gap:
+reconcile_account records that. To skip a scheduled payment, prefer
+skip_instance.
 
-Void only a row that should not exist at all. A row in the wrong category
-is recategorized (update_transaction); never void a row to hide a balance
-gap — reconcile_account records that. Refused, with what to do instead,
-on transfers with bank transactions behind them (unlink_transfer first), splits,
-trade cash, Purser's own entries, corrected rows and rows a match holds;
-a posted transfer that was entered by hand or by a schedule, with no bank
-transaction behind it, can be voided. A reconciliation's adjustment is voided like any
-row: that is how a reconciliation is undone (reconciling the date again
-then posts the difference that remains). restore=true undoes a void
-(pass the void's zero row or the row it took out). dry_run=true checks
-and answers without writing.
+A posted row is corrected to zero: it stays in the ledger as history and a
+sync never brings it back. restore=true undoes a void (pass the void's zero
+row or the row it took out). dry_run=true checks and answers without
+writing. note is optional and shown on the voided row.
+
+Refused, with what to do instead, on transfers with bank transactions behind
+them, splits, trade cash, Purser's own entries, corrected rows and rows a
+match holds. A reconciliation's adjustment is voided like any row: that is
+how a reconciliation is undone.
+
+Details:
+
+note also shows in the row's history. An expected entry, or a pending manual
+transaction still waiting for its bank transaction, is skipped and takes no
+note.
+
+A transfer with bank transactions behind it is unlinked first, in the app. A
+posted transfer that was entered by hand or by a schedule, with no bank
+transaction behind it, can be voided. After an adjustment is voided,
+reconciling the date again posts the difference that remains.
 
 | Parameter | Type | Required | Default |
 | --- | --- | --- | --- |
@@ -3727,51 +4365,62 @@ and answers without writing.
 
 **What's new** · read-only: yes · destructive: no · idempotent: yes · open world: no
 
-The morning brief: everything material since your last call in one
-compact payload — new transactions (count/total, notable items above the
-materiality threshold, default $50), confirmed bill matches (variance
-breaches always itemized), subscription price changes, projected
-shortfalls, bank-reported balance drift against the ledger (each line
-names its basis: posted_only when that bank's balance leaves pending
-charges out, else pending_inclusive; pinned: true when an admin pinned
-that basis instead of it being learned), pending transactions the bank dropped
-without a usable bank posting (transfers needing review name the destination
-in review_transfer_to at any amount; retained_transfer_id identifies a transfer still
-in the register alongside any new bank transactions; other rows above the threshold are
-itemized), symbols entered in Purser whose price turned
-stale or that have none (stale_prices; record_price fixes one), feed
-positions the feed sends with no value that no recorded close prices
-(unpriced_holdings; record_price under the ticker values one, except
-one marked unpriceable: its feed symbol is no ticker, so no close can
-value it), brokerage accounts switched back to the feed whose
-holdings entered in Purser still count because no fetch has arrived since
-(open_manual_periods: check the connection or the account mapping),
-accounts whose bank re-sent transactions with the opposite sign
-(sign_changes: it may have changed how it signs amounts; tell the
-person, never change a setting yourself; the sign_change item in
-needs_attention says what to do), balance adjustments that equal what
-rows imported with the wrong sign produce (suspect_true_ups: the rows
-named may be backwards), charges voided while pending that the bank
-has posted (voided_pendings_posted: the posted row counts; void it if it
-should not),
+The morning brief: everything material since your last call in one compact
+payload. Pass the returned cursor as since_cursor on your next call to get
+only new material; a first call without one looks back 7 days. Transactions
+above materiality (default $50) are itemized. Every line carries its entity
+id, so you can drill in without a search. Narrate this in your own voice;
+the digest widget is the visual receipt.
+
+It covers new transactions, confirmed bill matches, subscription price
+changes, projected shortfalls, balance drift against the bank, pending
+transactions the bank dropped, stale and missing prices, budget lines over
+or projected to go over, matches Purser made or took back on its own, the
+week's expected bills, sync failures and the bank feed problems open now
+(repeated on every call until fixed).
+
+What the person must settle, tell them and change nothing yourself: a bank
+login to sign in to again (feed), or an account whose bank re-sent
+transactions with the opposite sign (sign_changes; its sign_change item in
+needs_attention says what to do). voided_pendings_posted names charges
+voided while pending that the bank has posted: the posted row counts.
+
+Details:
+
+What each part carries: new transactions (count/total, notable items above
+the materiality threshold), confirmed bill matches (variance breaches always
+itemized), subscription price changes, projected shortfalls, bank-reported
+balance drift against the ledger (each line names its basis: posted_only
+when that bank's balance leaves pending charges out, else pending_inclusive;
+pinned: true when an admin pinned that basis instead of it being learned),
+pending transactions the bank dropped without a usable bank posting
+(transfers needing review name the destination in review_transfer_to at any
+amount; retained_transfer_id identifies a transfer still in the register
+alongside any new bank transactions; other rows above the threshold are
+itemized), symbols entered in Purser whose price turned stale or that have
+none (stale_prices; record_price fixes one), feed positions the feed sends
+with no value that no recorded close prices (unpriced_holdings; record_price
+under the ticker values one, except one marked unpriceable: its feed symbol
+is no ticker, so no close can value it), brokerage accounts switched back to
+the feed whose holdings entered in Purser still count because no fetch has
+arrived since (open_manual_periods: check the connection or the account
+mapping), accounts whose bank re-sent transactions with the opposite sign
+(sign_changes), balance adjustments that equal what rows imported with the
+wrong sign produce (suspect_true_ups: the rows named may be backwards),
+charges voided while pending that the bank has posted
+(voided_pendings_posted: the posted row counts; void it if it should not),
 the active budget's spending lines that went over or are projected to
 (budget: a count and the largest overages, each with its period), bank
-transactions the import matched on its own to a split entry
-(splits_backed: a count and the largest, each with the split's
-transaction_id; get_transaction names its merge_id, unmerge undoes a wrong
-one), automatic matches taken back because the bank transaction turned out to be
-one side of a transfer (splits_unattached: it is back and a
-split_backing suggestion asks), the week's expected bills, sync
-failures, and bank feed problems open now (feed: logins that need the
-user to log in again at the bank, a connection whose SimpleFIN Bridge
-refused Purser's access (code con.access: renew it at the Bridge),
-accounts the bank fails to deliver,
-accounts whose bank balance has
-stopped updating; repeated on every call until fixed).
-Pass the returned cursor on your next call to get only new material; a
-first call without a cursor looks back 7 days. Every line carries its
-entity id so you can drill without a search. Narrate this in your own
-voice; the digest widget is the visual receipt.
+transactions the import matched on its own to a split entry (splits_backed:
+a count and the largest, each with the split's transaction_id;
+get_transaction names its merge_id, unmerge undoes a wrong one), automatic
+matches taken back because the bank transaction turned out to be one side of
+a transfer (splits_unattached: it is back and a split_backing suggestion
+asks), the week's expected bills, sync failures, and bank feed problems open
+now (feed: logins that need the user to log in again at the bank, a
+connection whose SimpleFIN Bridge refused Purser's access (code con.access:
+renew it at the Bridge), accounts the bank fails to deliver, accounts whose
+bank balance has stopped updating).
 
 withhold: fields to leave out of this answer — any of payee (payees become stable references such as py_8k2mq4x7ra), description, amount (single amounts; totals stay exact). Pass it when the question or action does not need them; nothing is withheld otherwise. The response names what it withheld in `withheld`.
 

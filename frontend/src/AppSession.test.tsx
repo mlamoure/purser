@@ -36,6 +36,7 @@ const admin = {
   token_name: "session:password:admin@example.test",
   scopes: ["read", "write", "admin"],
   redacted_reads: false,
+  purser_version: "2027.1.0",
 };
 
 describe("App session (#220)", () => {
@@ -43,6 +44,7 @@ describe("App session (#220)", () => {
     mockApi({
       "GET /auth/setup/status": ok({ setup_needed: false }),
       "GET /auth/me": ok(admin),
+      "GET /updates": ok({ available: null }),
       "GET /users": ok([]),
       "GET /accounts": ok([]),
       "GET /auth/methods": ok({ password: true, oidc: false }),

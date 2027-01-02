@@ -399,8 +399,8 @@ def reconcile(
     (decisions 113 and 190). ``note`` (where the figure came from) goes on the
     entry beside the figure.
 
-    On an account no bank feeds the figure is compared with the whole
-    balance, and ``basis`` is only recorded.
+    On an account kept by hand or a loan or property the figure
+    is compared with the whole balance, and ``basis`` is only recorded.
 
     ``included_ids`` (an empty list too) names the account's not cleared
     transactions that the figure includes: it is then compared with the
@@ -446,9 +446,8 @@ def reconcile(
         observed_today = _cleared_in(now, open_today.values()) + included.total
         to_clear = [item.row.stable_id for item in included.to_mark]
     else:
-        # A statement of an account no bank feeds knows no pending entries: the
-        # figure is compared with the whole balance.
-        whole = clearing.kept_by_hand(account)
+        # A payment counts even if the lender never sends a matching transaction.
+        whole = clearing.kept_by_hand(account) or account.type in VALUE_CHANGE_TYPES
         compared = BASIS_PENDING_INCLUSIVE if whole else basis
         observed, observed_today = on_date[compared], now[compared]
         if compared == BASIS_POSTED:

@@ -28,7 +28,9 @@ from typing import Any
 import httpx
 from sqlalchemy import (
     LargeBinary,
+    Text,
     and_,
+    cast,
     func,
     or_,
     select,
@@ -43,10 +45,11 @@ from sqlalchemy.orm import Session, defer
 
 from purser import audit, crypto, event_catalog, event_registry, events, webhook_data
 from purser.core import search_query
+from purser.db import id_in, text_in
 from purser.ledger import LedgerError, NotFoundError
 from purser.ledger.errors import check_path
 from purser.logging import get_logger
-from purser.models import AuditLog, Event, WebhookDelivery, WebhookSubscription
+from purser.models import AuditLog, Event, Transaction, WebhookDelivery, WebhookSubscription
 
 log = get_logger(__name__)
 
@@ -1703,34 +1706,98 @@ def replay_events(
 
 
 def emit_late_bills(session: Session) -> int:
-    """Daily job: any open expected transaction that is late gets ONE
-    bill.late event (deduped per transaction). Late is ``hand_entries.is_late``:
-    past its date, except that a hand entry entered after the fact waits the
-    matcher's date window plus 2 days for its bank row first (#824)."""
-    from purser import matching
+    """Emit one bill.late event per late recorded transaction or expectation."""
+    from purser import clock, expected, matching, transaction_identity, transfer_alerts
 
-    emitted = 0
-    for row in matching.list_unmatched(session, direction="expected"):
-        if not row["late"]:
-            continue
-        existing = session.execute(
-            select(Event.id).where(
-                Event.type == "bill.late", Event.entity_id == row["transaction_id"]
-            )
-        ).first()
-        if existing is not None:
-            continue
-        events.emit(
-            session,
-            type_="bill.late",
-            entity_type="transaction",
-            entity_id=row["transaction_id"],
-            payload={
+    rows = [row for row in matching.list_unmatched(session, direction="expected") if row["late"]]
+    recorded = transaction_identity.references(
+        session,
+        {
+            row["transaction_id"]
+            for row in rows
+            if row["pending"] and row["flow"] == expected.TRANSFER
+        },
+    )
+    reminders = transfer_alerts.late_items(session)
+    transfer_ids = {item.transaction_id for item in reminders}
+    # Keep the exact row for the event's account and amount projection.
+    late = {
+        recorded.get(row["transaction_id"], row["transaction_id"]): (
+            row["transaction_id"],
+            {
                 "date": row["date"].isoformat(),
                 "aging_days": row["aging_days"],
                 "payee": row["payee"],
                 "amount": str(row["amount"]) if row["amount"] is not None else None,
             },
+        )
+        for row in rows
+        if row["transaction_id"] not in recorded or recorded[row["transaction_id"]] in transfer_ids
+    }
+    today = clock.ledger_today()
+    for item in reminders:
+        late.setdefault(
+            item.transaction_id,
+            (
+                item.transaction_id,
+                {
+                    "date": item.date.isoformat(),
+                    "aging_days": (today - item.date).days,
+                    "payee": item.payee,
+                    "amount": str(item.amount if item.direction == "in" else -item.amount),
+                },
+            ),
+        )
+
+    if not late:
+        return 0
+    bill_events = Event.type == "bill.late"
+    seen = set(
+        session.scalars(
+            select(Event.entity_id).where(bill_events, id_in(Event.entity_id, late.keys()))
+        )
+    )
+    legacy = transfer_ids - seen
+    if legacy:
+        # Older events used an exact revision. The snapshot can still name
+        # its stable ID after maintenance has removed that revision.
+        captured = Event.transaction_refs["ids"][cast(Event.entity_id, Text)].astext
+        seen.update(
+            session.scalars(
+                select(Transaction.stable_id)
+                .join(Event, Event.entity_id == Transaction.id)
+                .where(bill_events, id_in(Transaction.stable_id, legacy))
+            )
+        )
+        seen.update(
+            uuid.UUID(value)
+            for value in session.scalars(
+                select(captured).where(
+                    bill_events, text_in(captured, {str(key) for key in legacy - seen})
+                )
+            )
+        )
+
+    emitted = 0
+    for key, (revision_id, payload) in late.items():
+        if key in seen:
+            continue
+        if key in transfer_ids:
+            emitted += events.emit_once(
+                session,
+                type_="bill.late",
+                dedup_key=str(key),
+                entity_type="transaction",
+                entity_id=revision_id,
+                payload=payload,
+            )
+            continue
+        events.emit(
+            session,
+            type_="bill.late",
+            entity_type="transaction",
+            entity_id=revision_id,
+            payload=payload,
         )
         emitted += 1
     session.flush()

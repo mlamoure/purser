@@ -15,7 +15,7 @@ describe("Settings, General: the Needs attention window", () => {
   it("shows the effective number of days and says that only the count changes", async () => {
     renderWithProviders(<AttentionWindowCard initial={configOut({ attention_uncategorized_days: 45 })} />);
     expect(await screen.findByLabelText(LABEL)).toHaveValue(45);
-    expect(screen.getByText(/Older ones stay listed under Uncategorized transactions; only the count changes/)).toBeInTheDocument();
+    expect(screen.getByText(/Find older ones in Transactions/)).toBeInTheDocument();
   });
 
   it("saves the days and refreshes Needs attention's counts", async () => {

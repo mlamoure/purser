@@ -410,6 +410,20 @@ def _attach_history(
         entry[SKIPPED_ROWS] = skipped
 
 
+def _has_account_list(bundle: dict[str, Any]) -> bool:
+    call = _call(bundle, HOLDINGS_GET)
+    body = _body(call)
+    rows = body.get("accounts")
+    return (
+        _ok(call, body)
+        and isinstance(rows, list)
+        and all(
+            isinstance(row, dict) and isinstance(row.get("account_id"), str) and row["account_id"]
+            for row in rows
+        )
+    )
+
+
 def known_accounts(bundle: dict[str, Any]) -> list[dict[str, Any]] | None:
     """The account facts to keep for an Item from a bundle whose holdings
     answer listed its accounts (every account, investment or not; the
@@ -1016,6 +1030,12 @@ def _sync(session: "Session", *, connection: Connection, client: httpx.Client | 
         payload=payload,
         stats=stats,
         window_start=None,
+        complete_account_list=_has_account_list(bundle),
+        accounts_outside_scope=frozenset(
+            row["account_id"]
+            for row in known_accounts(bundle) or []
+            if row.get("account_id") and row.get("type") != "investment"
+        ),
         audit={
             "provider": NAME,
             "calls": [call["endpoint"] for call in bundle["calls"]],
@@ -1041,6 +1061,29 @@ class Plaid:
         if connection.credential_enc is None:
             raise ValueError("the Plaid link has no access token (it was removed)")
         return crypto.decrypt(connection.credential_enc)
+
+    def verify_payload(
+        self, connection: Connection, *, client: httpx.Client | None
+    ) -> tuple[dict[str, Any], bool]:
+        from purser import clock
+        from purser.feed import plaid_link
+
+        keys = plaid_link.keys()
+        if keys is None:
+            raise plaid.PlaidError(
+                HOLDINGS_GET, status=None, error_type="PURSER", error_code="NO_PLAID_KEYS"
+            )
+        credential = self.credential(connection)
+        answer = plaid.request(keys, HOLDINGS_GET, {"access_token": credential}, client=client)
+        _raise_unless_item_answer(answer)
+        bundle = {
+            "provider": NAME,
+            "schema": SCHEMA,
+            "environment": keys.environment,
+            "fetched_at": clock.ledger_now().isoformat(),
+            "calls": [bundle_call(answer, secrets=(credential, keys.client_id, keys.secret))],
+        }
+        return bundle, _has_account_list(bundle)
 
     def account_set(self, payload: dict[str, Any]) -> dict[str, Any]:
         return account_set(payload)

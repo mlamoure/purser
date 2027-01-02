@@ -8,7 +8,8 @@
  * /merges for the split entries to merge, #1042). The only knowledge kept here is which
  * component draws which kind of item, as before. */
 
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import {
   keepPreviousData,
@@ -21,21 +22,26 @@ import {
 } from "@tanstack/react-query";
 import type { components } from "../api/schema";
 import { api, errorDetail } from "../lib/api";
-import { formatMoney } from "../lib/money";
-import { formatDate } from "../lib/dates";
+import { formatMoney, moneySign } from "../lib/money";
+import { accountNamesQuery, namesFrom } from "../lib/names";
+import { formatDate, formatDueDate } from "../lib/dates";
 import { ATTENTION_KEY, attentionPath, type AttentionType } from "../lib/attention";
 import { cn } from "../lib/utils";
 import { EstimatedAmount } from "./EstimatedAmount";
 import { Hint } from "./Tooltip";
+import { AttentionMore, AttentionRow, AttentionRows, insertRetainedRows, type RetainedAttentionRow } from "./AttentionRow";
+import { MenuItem } from "./Menu";
+import BankTextOffer from "./BankTextOffer";
 import {
   confirmableInBulk,
   matchDifference,
+  attentionMatchWords,
   type MatchOutcome,
+  type MatchOffers,
   type MatchDraft,
   SuggestionCard,
   type SuggestionOut,
 } from "./SuggestionCard";
-import type { BankTextAnswer } from "./BankTextOffer";
 import CompetingMatches, { type MatchChoices } from "./CompetingMatches";
 import { Badge, Button, buttonVariants, Card, ErrorText, Input } from "./ui";
 import { attentionCardId, holdingsTabPath, linkedCardClass, useScrollToCard } from "./attentionLink";
@@ -67,6 +73,7 @@ const CARD_KINDS: readonly string[] = [
   "transfer_pair",
   "split",
   "schedule",
+  "schedule_update",
   "trade_rule",
   "sign_change",
   "split_backing",
@@ -79,6 +86,7 @@ const CARD_KINDS: readonly string[] = [
 export function bodyOf(type: AttentionType):
   | "late_bills"
   | "unmatched_entries"
+  | "late_transfers"
   | "auto_confirmed"
   | "uncategorized"
   | "reconciliation_adjustments"
@@ -95,6 +103,7 @@ export function bodyOf(type: AttentionType):
     case "confirmed_automatically":
       return "auto_confirmed";
     case "unmatched_entries":
+    case "late_transfers":
     case "uncategorized":
     case "reconciliation_adjustments":
     case "bank_connections":
@@ -135,11 +144,11 @@ export const useLateBills = () => useExpectedRows("late_bill");
 export const useUnmatchedEntries = () => useExpectedRows("unmatched_entry");
 
 /** Rows that need review, per account. */
-export function useReviewSummary() {
+export function useReviewSummary(account = "") {
   return useQuery({
-    queryKey: ["needs-review", "summary"],
+    queryKey: ["needs-review", "summary", ...(account ? [account] : [])],
     queryFn: async () => {
-      const { data, error } = await api.GET("/transactions/review-summary");
+      const { data, error } = await api.GET("/transactions/review-summary", { params: { query: account ? { account } : {} } });
       if (error) throw new Error(errorDetail(error));
       return data!;
     },
@@ -268,8 +277,8 @@ function LateBillFacts({
   /** An unmatched entry happened on its date; a bill was expected then. */
   entry?: boolean;
 }) {
-  const amount = b.amount_estimated ? <EstimatedAmount value={b.amount} /> : formatMoney(b.amount);
-  const when = `${entry ? "dated" : "expected"} ${formatDate(b.date)}`;
+  const amount = b.amount_estimated ? <EstimatedAmount value={b.amount} source={b.amount_source} /> : formatMoney(b.amount);
+  const when = `${entry ? "dated" : "expected"} ${formatDueDate(b.date, b.date_estimated)}`;
   if (unbroken)
     return (
       <>
@@ -285,14 +294,9 @@ function LateBillFacts({
   );
 }
 
-/** A late bill's estimate and paused-schedule labels. */
+/** A late bill's paused-schedule label. */
 function LateBillBadges({ bill: b }: { bill: Bill }) {
-  return (
-    <>
-      {(b.amount_estimated || b.date_estimated) && <Badge variant="amber">Estimate</Badge>}
-      {b.schedule_status === "paused" && <Badge>Scheduled transaction paused</Badge>}
-    </>
-  );
+  return b.schedule_status === "paused" ? <Badge>Scheduled transaction paused</Badge> : null;
 }
 
 const nameLink = "font-medium text-foreground underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm";
@@ -317,42 +321,50 @@ export function LateBillsList({
 }) {
   useScrollToCard(focus, bills.some((b) => b.transaction_id === focus));
   const actions = useBillActions(entries);
-  return (
-    <div className="space-y-2">
-      <BillNotices actions={actions} />
-      {bills.length === 0 ? (
-        empty
-      ) : (
-        <ul className="space-y-2">
-          {bills.map((b) => (
-            <li
-              key={b.transaction_id}
-              id={attentionCardId(b.transaction_id)}
-              className={`space-y-2 rounded-lg border border-border bg-card p-3 text-sm ${b.transaction_id === focus ? linkedCardClass : ""}`}
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="min-w-0 break-words">
-                  <p>
-                    <Link className={nameLink} to={billPath(b)}>
-                      {billName(b, entries)}
-                    </Link>
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {b.account_name} · <LateBillFacts bill={b} entry={entries} />
-                  </p>
-                  <LateBillBadges bill={b} />
-                </div>
-                <BillButtons bill={b} actions={actions} />
-              </div>
-              {actions.active?.id === b.transaction_id && (
-                <BillPanel key={actions.active.panel} bill={b} panel={actions.active.panel} actions={actions} />
-              )}
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
+  const accounts = useQuery(accountNamesQuery);
+  const selection = useContext(AttentionRows);
+  useEffect(() => {
+    if (actions.active) selection?.setOpen(actions.active.id);
+  }, [actions.active]);
+  const resolved = actions.notices.filter((n) => !bills.some((b) => b.transaction_id === n.id));
+  // Both types list past dates oldest first, with the transaction ID breaking ties.
+  const shown = resolved.length ? [...bills, ...resolved.map((n) => n.bill)].sort(
+    (a, b) => a.date.localeCompare(b.date) || a.transaction_id.localeCompare(b.transaction_id),
+  ) : bills;
+  return shown.length ? shown.map((bill) => {
+    const id = bill.transaction_id;
+    const name = billName(bill, entries);
+    const currency = accounts.data?.find((account) => account.id === bill.account_id)?.currency;
+    const notice = actions.notices.find((n) => n.id === id);
+    const hasOffer = Boolean(notice?.bankText?.offer);
+    const resolution = notice?.bankTextResolution;
+    return (
+      <AttentionRow key={id} id={id}
+        name={<>{name} <LateBillBadges bill={bill} /></>}
+        why={`${bill.account_name ?? ""} · ${entries ? `dated ${daysAgo(bill.aging_days)}` : plural(bill.aging_days, "day late", "days late")}`}
+        date={bill.date} dateEstimated={bill.date_estimated} negative={moneySign(bill.amount) < 0}
+        amount={bill.amount_estimated ? <EstimatedAmount value={bill.amount} source={bill.amount_source} currency={currency} /> : formatMoney(bill.amount, { currency })}
+        result={notice && <div role="status" tabIndex={-1}
+          ref={actions.notices.at(-1)?.id === id && (!selection?.open || selection.open === id) ? actions.noticesRef : undefined}>
+          {notice.text}
+        </div>}
+        questionWaiting={hasOffer && resolution === undefined}
+        actions={notice ? <Button size="sm" variant="ghost" onClick={() => actions.dismiss(id)}>Dismiss</Button>
+          : <BillButtons bill={bill} actions={actions} primary />}
+        details={notice ? (hasOffer && resolution !== null ? (
+          <BankTextOffer answer={notice.bankText} label={name} resolution={resolution}
+            onResolved={(answer) => {
+              actions.resolveBankText(id, answer);
+              if (answer === null && selection?.open === id) selection.setOpen(null);
+            }} />
+        ) : undefined) : <>
+          {actions.active?.id === id
+            ? <BillPanel key={actions.active.panel} bill={bill} panel={actions.active.panel} actions={actions} />
+            : <Link className={nameLink} to={billPath(bill)}>Open in register</Link>}
+        </>}
+      />
+    );
+  }) : empty;
 }
 
 /** What was done automatically this week: each scheduled payment
@@ -360,8 +372,13 @@ export function LateBillsList({
  * difference and Send to review, and each bank row attached to the split
  * line it was the other side of (#627, decision 180), with Undo. */
 export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: string | null }) {
+  const accounts = useQuery(accountNamesQuery);
+  const [retained, setRetained] = useState<Map<string, RetainedAttentionRow<DoneRow>>>(() => new Map());
+  const [returned, setReturned] = useState(new Set<string>());
+  const [undone, setUndone] = useState(new Set<string>());
   const idOf = (r: DoneRow) => (r.kind === "rule" ? r.row.match_id : r.row.suggestion_id);
-  useScrollToCard(focus, rows.some((r) => idOf(r) === focus));
+  const shown = insertRetainedRows(rows, retained.values(), idOf);
+  useScrollToCard(focus, shown.some((row) => idOf(row) === focus));
   const qc = useQueryClient();
   const [error, setError] = useState<string | null>(null);
   const refresh = () => {
@@ -378,86 +395,62 @@ export function AutoConfirmedList({ rows, focus }: { rows: DoneRow[]; focus: str
       qc.invalidateQueries({ queryKey: [key] });
   };
   const review = useMutation({
-    mutationFn: async (matchId: string) => {
+    mutationFn: async ({ row }: RetainedAttentionRow<DoneRow>) => {
       const { error: err } = await api.POST("/matching/{match_id}/review", {
-        params: { path: { match_id: matchId } },
+        params: { path: { match_id: idOf(row) } },
       });
       if (err) throw new Error(errorDetail(err));
     },
-    onSuccess: refresh,
+    onSuccess: (_, item) => {
+      const id = idOf(item.row);
+      setRetained((old) => new Map(old).set(id, item));
+      setReturned((old) => new Set(old).add(id));
+      refresh();
+    },
     onError: (e: Error) => setError(e.message),
   });
   const undo = useMutation({
-    mutationFn: async (suggestionId: string) => {
+    mutationFn: async ({ row }: RetainedAttentionRow<DoneRow>) => {
       const { error: err } = await api.POST("/suggestions/{suggestion_id}/undo", {
-        params: { path: { suggestion_id: suggestionId } },
+        params: { path: { suggestion_id: idOf(row) } },
       });
       if (err) throw new Error(errorDetail(err));
     },
-    onSuccess: refresh,
+    onSuccess: (_, item) => {
+      const id = idOf(item.row);
+      setRetained((old) => new Map(old).set(id, item));
+      setUndone((old) => new Set(old).add(id));
+      refresh();
+    },
     onError: (e: Error) => setError(e.message),
   });
   return (
     <>
-      <ul className="divide-y divide-border">
-        {rows.map((item) => {
-          const id = idOf(item);
-          const cls = `flex flex-wrap items-center justify-between gap-2 py-2 text-sm ${id === focus ? linkedCardClass : ""}`;
-          if (item.kind === "split_backing") {
-            const r = item.row;
-            return (
-              <li key={id} id={attentionCardId(id)} className={cls}>
-                <div className="min-w-0 break-words">
-                  <p className="font-medium">{r.label}</p>
-                  <p className="text-xs text-muted-foreground">
-                    {r.account_name} · <span className="font-medium tabular-nums text-foreground">{formatMoney(r.posted_amount)}</span> on{" "}
-                    {formatDate(r.posted_date)} · matched to the split of{" "}
-                    {formatDate(r.split_date)}
-                  </p>
-                </div>
-                <Hint text="The bank transaction comes back as it was and is never matched to this split entry again automatically">
-                  <Button size="sm" variant="ghost" disabled={undo.isPending} onClick={() => undo.mutate(id)}>
-                    Undo
-                  </Button>
-                </Hint>
-              </li>
-            );
-          }
-          const r = item.row;
-          return (
-            <li key={id} id={attentionCardId(id)} className={cls}>
-              <div className="min-w-0 break-words">
-                <p className="font-medium">{r.label}</p>
-                <p className="text-xs text-muted-foreground">
-                  {r.account_name} · <span className="font-medium tabular-nums text-foreground">{formatMoney(r.posted_amount)}</span> on {formatDate(r.posted_date)}{" "}
-                  ·{" "}
-                  {
-                    matchDifference({
-                      expected_id: "",
-                      posted_id: r.match_id,
-                      account: "",
-                      label: r.label,
-                      expected_date: r.expected_date,
-                      expected_amount: r.expected_amount,
-                      posted_date: r.posted_date,
-                      posted_amount: r.posted_amount,
-                      variance: r.variance,
-                    }).text
-                  }
-                </p>
-              </div>
-              <Button
-                size="sm"
-                variant="ghost"
-                disabled={review.isPending}
-                onClick={() => review.mutate(r.match_id)}
-              >
-                Send to review
-              </Button>
-            </li>
-          );
-        })}
-      </ul>
+      {shown.map((item, position) => {
+        const id = idOf(item);
+        const row = item.row;
+        const currency = accounts.data?.find((account) => account.id === row.account_id)?.currency;
+        const done = item.kind === "rule" ? returned.has(id) : undone.has(id);
+        const why = item.kind === "rule" ? attentionMatchWords(item.row.attention_difference, currency,
+          matchDifference({
+            expected_id: "", posted_id: id, account: "", label: row.label,
+            expected_date: item.row.expected_date, expected_amount: item.row.expected_amount,
+            posted_date: row.posted_date, posted_amount: row.posted_amount, variance: item.row.variance,
+          }, currency).text) : `matched to the split of ${formatDate(item.row.split_date)}`;
+        return (
+          <AttentionRow key={id} id={id} name={row.label} why={`${row.account_name} · ${why}`}
+            date={row.posted_date} negative={moneySign(row.posted_amount) < 0} amount={formatMoney(row.posted_amount, { currency })}
+            result={done ? <span role="status">{item.kind === "rule" ? "Sent to review" : "Match undone"}</span> : undefined}
+            actions={done ? undefined : item.kind === "rule"
+              ? <Button size="sm" variant="outline" disabled={review.isPending} onClick={() => review.mutate({ row: item, position })}>Send to review</Button>
+              : <Hint text="The bank transaction comes back as it was and is never matched to this split entry again automatically">
+                  <Button size="sm" variant="outline" disabled={undo.isPending} onClick={() => undo.mutate({ row: item, position })}>Undo</Button>
+                </Hint>}
+            details={item.kind === "rule" && item.row.posted_description
+              ? <p>{item.row.posted_description}</p> : undefined}
+          />
+        );
+      })}
       {error && <ErrorText>{error}</ErrorText>}
     </>
   );
@@ -500,25 +493,11 @@ export function ReviewAccountLinks({
   rows: { account: ReviewAccount; count: number }[];
   type: ReviewKey;
 }) {
-  return (
-    <ul className="divide-y divide-border">
-      {rows.map(({ account: a, count }) => (
-        <li key={a.account_id} className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 py-2 text-sm">
-          <span className="min-w-0 break-words">
-            {a.name}
-            <span className="text-muted-foreground"> · {reviewCount(type, count)}</span>
-          </span>
-          <Link
-            className="text-primary underline"
-            aria-label={`Open in register: ${a.name}`}
-            to={registerPath(a.account_id)}
-          >
-            Open in register
-          </Link>
-        </li>
-      ))}
-    </ul>
-  );
+  return rows.map(({ account: a, count }) => (
+    <AttentionRow key={a.account_id} id={a.account_id} name={a.name} why={reviewCount(type, count)}
+      actions={<Link className={buttonLink} aria-label={`Open in register: ${a.name}`} to={registerPath(a.account_id)}>Open in register</Link>}
+    />
+  ));
 }
 
 /** Where Other uncategorized transactions' link goes: the Transactions page
@@ -538,9 +517,11 @@ export function uncategorizedOtherPath(q: string, account: string): string {
 export function UncategorizedOther({
   other,
   account,
+  scoped,
 }: {
   other: ReviewSummary["uncategorized_other"];
   account: string;
+  scoped: boolean;
 }) {
   // What the last button did: the page keeps a section it has shown, and its
   // body reads review-summary, whose count stays, so the answer is said here.
@@ -556,58 +537,25 @@ export function UncategorizedOther({
     onSuccess: (out) => setDone(out.hidden ? out : null),
   });
   return (
-    <div className="space-y-2">
-      <p className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-sm">
-        {!account && (
-          <span>
-            <span className="font-medium">{other.count}</span>{" "}
-            {other.count === 1 ? "transaction" : "transactions"}, {formatDate(other.oldest_date)} to{" "}
-            {formatDate(other.newest_date)}
-          </span>
-        )}
-        <Link className="text-primary underline" to={uncategorizedOtherPath(other.q, account)}>
-          Show them
-        </Link>
-      </p>
-      {done ? (
-        <p role="status" className="flex flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-          <span>
-            {done.until ? `Snoozed until ${formatDate(done.until)}.` : "Hidden. It won't show here again."}
-          </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={dismiss.isPending}
-            onClick={() => dismiss.mutate("restore")}
-          >
-            Undo
-          </Button>
-        </p>
-      ) : (
-        <div className="flex flex-wrap gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={dismiss.isPending}
-            onClick={() => dismiss.mutate("snooze")}
-          >
-            Snooze 30d
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={dismiss.isPending}
-            onClick={() => dismiss.mutate("never")}
-          >
-            Don't show this again
-          </Button>
-        </div>
-      )}
+    <>
+      <AttentionRow id="uncategorized_other"
+        name={scoped ? plural(other.count, "transaction", "transactions") : "Uncategorized transactions"}
+        why={scoped && other.oldest_date && other.newest_date ? `${formatDate(other.oldest_date)}–${formatDate(other.newest_date)}` : undefined}
+        result={done && <span role="status">{done.until ? `Snoozed until ${formatDate(done.until)}.` : "Hidden. It won't show here again."}</span>}
+        actions={done ? (
+          <Button type="button" variant="outline" size="sm" disabled={dismiss.isPending}
+            onClick={() => dismiss.mutate("restore")}>Undo</Button>
+        ) : <>
+          <Link className={buttonLink} to={uncategorizedOtherPath(other.q, account)}>Show them</Link>
+          <Button type="button" variant="outline" size="sm" disabled={dismiss.isPending}
+            onClick={() => dismiss.mutate("snooze")}>Snooze 30d</Button>
+          <AttentionMore name="Other uncategorized transactions">
+            <MenuItem disabled={dismiss.isPending} onSelect={() => dismiss.mutate("never")}>Don't show this again</MenuItem>
+          </AttentionMore>
+        </>}
+      />
       {dismiss.error && <ErrorText>{dismiss.error.message}</ErrorText>}
-    </div>
+    </>
   );
 }
 
@@ -719,6 +667,7 @@ function KindCards({
   sort,
   focus,
   limit,
+  rowType,
 }: {
   kind: Kind;
   total: number;
@@ -727,11 +676,17 @@ function KindCards({
   focus: string | null;
   /** A preview: only this many cards, no paging. */
   limit?: number;
+  rowType?: string;
 }) {
   const qc = useQueryClient();
+  const selection = useContext(AttentionRows);
+  const [heading, setHeading] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    if (rowType) setHeading(document.getElementById(`attention-actions-${rowType}`));
+  }, [rowType]);
   const size = limit ?? 10;
   const pages = useInfiniteQuery({
-    queryKey: ["suggestions", kind, account, sort, size],
+    queryKey: ["suggestions", kind, account, sort, size, rowType ?? null],
     initialPageParam: 0,
     placeholderData: keepPreviousData,
     queryFn: async ({ pageParam }) => {
@@ -742,6 +697,7 @@ function KindCards({
             limit: size,
             offset: pageParam,
             sort,
+            ...(rowType ? { attention: true } : {}),
             ...(account ? { account } : {}),
           },
         },
@@ -758,20 +714,25 @@ function KindCards({
   // A match card someone just decided leaves the server's list at once; it
   // stays here, decided, so its Undo is still in reach (#705).
   const [kept, setKept] = useState<
-    Map<string, { card: SuggestionOut; outcome?: MatchOutcome; bankText?: BankTextAnswer }>
+    Map<string, { card: SuggestionOut; position: number; outcome?: MatchOutcome; offers?: MatchOffers }>
   >(
     () => new Map(),
   );
-  const keep = (card: SuggestionOut, outcome?: MatchOutcome, bankText?: BankTextAnswer) =>
-    setKept((m) => new Map(m).set(card.id, { card, outcome, bankText }));
+  const keep = (card: SuggestionOut, outcome?: MatchOutcome, offers?: MatchOffers) =>
+    setKept((m) => new Map(m).set(card.id, {
+      card, outcome, offers, position: m.get(card.id)?.position ?? displayedIds.indexOf(rowType ? lineId(card.id) : card.id),
+    }));
   const fetched = pages.data?.pages.flat() ?? [];
   const fetchedIds = new Set(fetched.map((c) => c.id));
   const cards = [...[...kept.values()].filter((k) => !fetchedIds.has(k.card.id)).map((k) => k.card), ...fetched];
-  const [keptPairs, setKeptPairs] = useState<Map<string, MatchChoices>>(() => new Map());
+  const [keptPairs, setKeptPairs] = useState<Map<string, { choices: MatchChoices; position: number }>>(
+    () => new Map(),
+  );
   const ambiguous = fetched.filter((card) => card.kind === "match" && card.draft.reason === "ambiguous");
   const competitors = useQueries({
     queries: ambiguous.map((card) => ({
       queryKey: ["suggestions", "competitor", card.id],
+      enabled: !rowType || (card.attention_competitor === undefined && selection?.open === card.id),
       queryFn: async () => {
         const { data, error } = await api.GET("/matching/competing-proposal/{suggestion_id}", {
           params: { path: { suggestion_id: card.id } },
@@ -782,9 +743,9 @@ function KindCards({
     })),
   });
   const groupKey = (choices: MatchChoices) => choices.map((choice) => choice.suggestionId).sort().join("/");
-  const grouped = new Map(keptPairs);
+  const grouped = new Map([...keptPairs].map(([key, { choices }]) => [key, choices]));
   ambiguous.forEach((card, i) => {
-    const other = competitors[i].data;
+    const other = card.attention_competitor ?? competitors[i].data;
     if (!other) return;
     const choices: MatchChoices = [
       { suggestionId: card.id, matchId: other.source_match_id, draft: card.draft as unknown as MatchDraft },
@@ -799,11 +760,29 @@ function KindCards({
   for (const [key, choices] of grouped) {
     for (const choice of choices) byMember.set(choice.suggestionId, key);
   }
-  const pendingPairs = new Set(ambiguous.filter((_, i) => competitors[i].isPending).map((card) => card.id));
+  const pendingPairs = new Set(ambiguous.filter((_, i) => competitors[i].isLoading).map((card) => card.id));
   const renderedPairs = new Set<string>();
   const cardById = new Map(cards.map((card) => [card.id, card]));
-  const displayedIds = new Set([...cardById.keys(), ...[...keptPairs.values()].map(([first]) => first.suggestionId)]);
-  const bulk = fetched.filter((c) => !kept.has(c.id) && confirmableInBulk(c));
+  // A competing pair occupies one visible position even when both members
+  // appeared in the response. Its first member identifies the rendered line.
+  const lineId = (id: string) => grouped.get(byMember.get(id) ?? "")?.[0].suggestionId ?? id;
+  const displayedIds = rowType
+    ? insertRetainedRows([...new Set([...fetchedIds].map(lineId))], [
+        ...[...kept.values()].map(({ card, position }) => ({ row: card.id, position })),
+        ...[...keptPairs.values()].map(({ choices, position }) => ({ row: choices[0].suggestionId, position })),
+      ], (id) => id)
+    : [...new Set([...cardById.keys(), ...[...keptPairs.values()].map(({ choices }) => choices[0].suggestionId)])];
+  // A card with a category chosen and not yet confirmed is the person's to
+  // confirm: together the cards are confirmed as the schedules say.
+  const [chosen, setChosen] = useState<ReadonlySet<string>>(() => new Set());
+  const markChosen = (id: string, on: boolean) =>
+    setChosen((ids) => {
+      const next = new Set(ids);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  const bulk = fetched.filter((c) => !kept.has(c.id) && !chosen.has(c.id) && confirmableInBulk(c));
   const focusShown = !!focus && (byMember.has(focus) || (fetchedIds.has(focus) && !pendingPairs.has(focus)));
   useEffect(() => {
     if (focus && !focusShown && pages.hasNextPage && !pages.isFetchingNextPage)
@@ -820,7 +799,7 @@ function KindCards({
           body: { decision: "accept", reject_scope: "exact" },
         });
         if (error) failed.push(errorDetail(error));
-        else keep(card, "accepted", data?.match?.bank_text);
+        else keep(card, "accepted", { bankText: data?.match?.bank_text });
       }
       return failed;
     },
@@ -830,10 +809,23 @@ function KindCards({
         qc.invalidateQueries({ queryKey: [key] });
     },
   });
+  const confirmButton = kind === "match" && bulk.length > 1 ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={confirmAll.isPending}
+            onClick={() => confirmAll.mutate(bulk)}
+          >
+            Confirm {bulk.length} with small differences
+          </Button>
+          {bulkError && <ErrorText>{bulkError}</ErrorText>}
+        </div>
+  ) : null;
   return (
     <div className="space-y-3">
       {pages.isPending && <p role="status">Loading suggestions…</p>}
-      {pages.isSuccess && !pages.isPlaceholderData && !cards.length && !grouped.size && (
+      {pages.isSuccess && !pages.isPlaceholderData && total > 0 && !cards.length && !grouped.size && (
         <p role="status" className="text-sm text-muted-foreground">
           No open suggestions of this kind now.
         </p>
@@ -846,20 +838,8 @@ function KindCards({
           </Button>
         </>
       )}
-      {kind === "match" && bulk.length > 1 && (
-        <div className="flex flex-wrap items-center gap-2">
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={confirmAll.isPending}
-            onClick={() => confirmAll.mutate(bulk)}
-          >
-            Confirm {bulk.length} with small differences
-          </Button>
-          {bulkError && <ErrorText>{bulkError}</ErrorText>}
-        </div>
-      )}
-      {[...displayedIds].map((id) => {
+      {rowType && heading ? createPortal(confirmButton, heading) : confirmButton}
+      {displayedIds.map((id) => {
         const key = byMember.get(id);
         if (key) {
           if (renderedPairs.has(key)) return null;
@@ -871,16 +851,20 @@ function KindCards({
             const card = cards.find((candidate) => candidate.id === choice.suggestionId)
               ?? { ...template, id: choice.suggestionId, draft: choice.draft };
             return <SuggestionCard key={card.id} suggestion={card} outcome={kept.get(card.id)?.outcome}
-              bankText={kept.get(card.id)?.bankText}
-              onDecided={(outcome) => keep(card, outcome)} />;
+              matchOffers={kept.get(card.id)?.offers}
+              onDecided={(outcome, offers) => keep(card, outcome, offers)}
+              onChosen={(on) => markChosen(card.id, on)} />;
           });
           return (
             <div key={key} className={focused ? linkedCardClass : undefined}>
-              {choices.map((choice) => <div key={choice.suggestionId} id={attentionCardId(choice.suggestionId)} />)}
+              {!rowType && choices.map((choice) => <div key={choice.suggestionId} id={attentionCardId(choice.suggestionId)} />)}
               <CompetingMatches
                 choices={choices}
+                rowId={rowType ? focused && focus ? focus : choices[0].suggestionId : undefined}
                 individualCards={individualCards}
-                onConfirmed={() => setKeptPairs((m) => new Map(m).set(key, choices))}
+                onConfirmed={() => setKeptPairs((m) => new Map(m).set(key, {
+                  choices, position: displayedIds.indexOf(id),
+                }))}
                 onUndone={() => setKeptPairs((m) => {
                   const next = new Map(m);
                   next.delete(key);
@@ -895,7 +879,7 @@ function KindCards({
         const lookup = competitors[ambiguous.findIndex((card) => card.id === s.id)];
         if (pendingPairs.has(s.id)) return <p key={s.id} role="status">Checking for competing matches…</p>;
         return (
-          <div key={s.id} id={attentionCardId(s.id)} className={s.id === focus ? linkedCardClass : undefined}>
+          <div key={s.id} id={rowType ? undefined : attentionCardId(s.id)} className={s.id === focus ? linkedCardClass : undefined}>
             {lookup?.isError && (
               <div className="mb-2 flex flex-wrap items-center gap-2">
                 <ErrorText>Could not look up competing matches. {lookup.error.message}</ErrorText>
@@ -905,8 +889,9 @@ function KindCards({
             <SuggestionCard
               suggestion={s}
               outcome={kept.get(s.id)?.outcome}
-              bankText={kept.get(s.id)?.bankText}
-              onDecided={kind === "match" ? (outcome) => keep(s, outcome) : undefined}
+              matchOffers={kept.get(s.id)?.offers}
+              onDecided={rowType || kind === "match" ? (outcome, offers) => keep(s, outcome, offers) : undefined}
+              onChosen={(on) => markChosen(s.id, on)}
             />
           </div>
         );
@@ -937,12 +922,14 @@ export function SuggestionCards({
   sort,
   focus,
   limit,
+  rows = false,
 }: {
   type: AttentionType;
   account: string;
   sort: Sort;
   focus: string | null;
   limit?: number;
+  rows?: boolean;
 }) {
   const drawn = type.kinds.filter((k) => CARD_KINDS.includes(k.kind));
   const several = drawn.length > 1;
@@ -985,11 +972,12 @@ export function SuggestionCards({
       </p>
     );
   return (
-    <div className="space-y-3">
+    <div className={rows ? undefined : "space-y-3"}>
       {kinds.map((k) => (
         <KindCards
           key={k.kind}
           kind={k.kind as Kind}
+          rowType={rows ? type.key : undefined}
           total={k.count}
           account={account}
           sort={sort}
@@ -1110,7 +1098,7 @@ export function LateBillCards({
               account={b.account_name}
               fact={<LateBillFacts bill={b} unbroken entry={entries} />}
               badges={
-                b.amount_estimated || b.date_estimated || b.schedule_status === "paused" ? (
+                b.schedule_status === "paused" ? (
                   <LateBillBadges bill={b} />
                 ) : undefined
               }
@@ -1181,15 +1169,28 @@ export function SeeAllLink({ type, text }: { type: AttentionType; text: string }
 /** The bank logins that need the person (#688), from the feed inventory:
  * each login whose `action` is set, SimpleFIN and Plaid alike, and a
  * connection whose service refused Purser's own access (#1098). */
-export function useBankLogins() {
+export const attentionInventoryQuery = {
+  queryKey: ["inventory", "attention"],
+  queryFn: async () => {
+    const { data, error } = await api.GET("/connections/inventory", {
+      params: { query: { attention: true } },
+    });
+    if (error) throw new Error(errorDetail(error));
+    return data ?? [];
+  },
+};
+
+export function useBankLogins(attention = false) {
   return useQuery({
-    ...inventoryQuery,
+    ...(attention ? attentionInventoryQuery : inventoryQuery),
     select: (data: components["schemas"]["InventoryConnectionOut"][]) =>
       data.flatMap((c, i) => [
         ...(c.access_refused
           ? [
               {
                 key: `${c.connection_id ?? i}-access`,
+                connection: c.connection_id,
+                account: null,
                 institution: "SimpleFIN Bridge",
                 message: c.access_refused,
                 action: "simplefin_bridge" as const,
@@ -1201,8 +1202,10 @@ export function useBankLogins() {
           return action
             ? [
                 {
-                  key: `${c.connection_id ?? i}-${login.conn_id ?? j}`,
-                  institution: login.institution ?? "Unknown bank",
+                  key: login.attention_id ?? `${c.connection_id ?? i}-${login.conn_id ?? j}`,
+                  connection: c.connection_id,
+                  account: login.account_id ?? null,
+                  institution: login.institution ?? (login.issue?.code === "con.access" ? "SimpleFIN Bridge" : "Unknown bank"),
                   message: login.issue?.message ?? null,
                   action,
                 },
@@ -1217,6 +1220,12 @@ type BankLogin = NonNullable<ReturnType<typeof useBankLogins>["data"]>[number];
 
 /** What the person does about a login, as a link or in words. */
 function BankLoginAction({ login, compact = false }: { login: BankLogin; compact?: boolean }) {
+  if (login.account && login.action === "relink")
+    return <Link className={compact ? buttonLink : "text-primary underline"}
+      to={`/accounts/${encodeURIComponent(login.account)}?feed_settings=1`}>Resolve sync problem</Link>;
+  if (login.action === "retry")
+    return <Link className={compact ? buttonLink : "text-primary underline"}
+      to="/settings/connections">Open Connections</Link>;
   if (login.action === "repair")
     return (
       <Link
@@ -1232,18 +1241,14 @@ function BankLoginAction({ login, compact = false }: { login: BankLogin; compact
 }
 
 /** The Needs attention page's list of bank logins that need the person. */
-export function BankConnectionsList({ logins }: { logins: BankLogin[] }) {
-  return (
-    <ul className="space-y-2 text-sm">
-      {logins.map((l) => (
-        <li key={l.key} className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-          <span className="font-medium">{l.institution}</span>
-          {l.message && <span className="text-muted-foreground">{l.message}</span>}
-          <BankLoginAction login={l} />
-        </li>
-      ))}
-    </ul>
-  );
+export function BankConnectionsList({ logins, focus }: { logins: BankLogin[]; focus: string | null }) {
+  useScrollToCard(focus, logins.some((login) => login.key === focus));
+  return logins.map((login) => (
+    <AttentionRow key={login.key} id={login.key} name={login.institution} why={login.message}
+      actions={<BankLoginAction login={login} compact />}
+      details={login.message ? <p>{login.message}</p> : undefined}
+    />
+  ));
 }
 
 /** Active rules whose target account is closed (#1105, decision 201): they
@@ -1256,12 +1261,24 @@ export function useClosedTargetRules() {
 }
 
 /** The warning for one such rule, in the server's words (attention.py). */
+export function closedRuleTarget(rule: Rule): string {
+  return rule.action.replace(/^-> \[?/, "").replace(/\]$/, "");
+}
+
 export function closedTargetMessage(rule: Rule): string {
-  const target = rule.action.replace(/^-> \[?/, "").replace(/\]$/, "");
+  const target = closedRuleTarget(rule);
   return `Rule ${rule.predicate} sends rows to ${target}, which is closed: reopen the account or change the rule.`;
 }
 
-export function ClosedTargetRulesList({ rules }: { rules: Rule[] }) {
+export function ClosedTargetRulesList({ rules, focus, rows = false }: { rules: Rule[]; focus?: string | null; rows?: boolean }) {
+  const accounts = useQuery({ ...accountNamesQuery, enabled: rows });
+  useScrollToCard(focus ?? null, rules.some((r) => r.id === focus));
+  if (rows) return rules.map((rule) => (
+    <AttentionRow key={rule.id} id={rule.id} name={rule.predicate}
+      why={`Files to ${namesFrom([accounts.data])(closedRuleTarget(rule))}, which is closed`}
+      actions={<Link className={buttonLink} to="/settings/rules">Rules</Link>}
+    />
+  ));
   return (
     <ul className="space-y-2 text-sm">
       {rules.map((r) => (
@@ -1318,66 +1335,54 @@ export function useStalePrices(account: string) {
  * a small form for a newer close (POST /prices, as MCP record_price);
  * Open holdings goes to the account. */
 export function StalePricesList({ accounts, focus }: { accounts: StaleAccount[]; focus: string | null }) {
-  useScrollToCard(focus, accounts.some((a) => a.account.account_id === focus));
-  return (
-    <ul className="space-y-3">
-      {accounts.map(({ account, lines }) => (
-        <li
-          key={account.account_id}
-          id={attentionCardId(account.account_id)}
-          className={`space-y-2 rounded-lg border border-border bg-card p-3 text-sm ${account.account_id === focus ? linkedCardClass : ""}`}
-        >
-          <p className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-            <span className="font-medium">{account.name}</span>
-            <Link
-              className="text-primary underline"
-              to={holdingsTabPath(account.account_id)}
-              aria-label={`Open holdings: ${account.name}`}
-            >
-              Open holdings
-            </Link>
-          </p>
-          <ul className="space-y-2">
-            {lines.map((line) => (
-              <StalePriceLine key={line.symbol} line={line} currency={account.currency} />
-            ))}
-          </ul>
-        </li>
-      ))}
-    </ul>
-  );
+  type HoldingRow = { line: PortfolioLine; account: PortfolioAccount };
+  const [recorded, setRecorded] = useState<Map<string, RetainedAttentionRow<HoldingRow>>>(() => new Map());
+  const live = accounts.flatMap(({ account, lines }) => lines.map((line) => ({ line, account })));
+  const keyOf = ({ account, line }: HoldingRow) => `${account.account_id}/${line.symbol}`;
+  const shown = insertRetainedRows(live, recorded.values(), keyOf);
+  useScrollToCard(focus, shown.some(({ account }) => account.account_id === focus));
+  const namedAccounts = new Set<string>();
+  return shown.map((row, position) => {
+    const key = keyOf(row);
+    const accountId = row.account.account_id;
+    const id = namedAccounts.has(accountId) ? key : accountId;
+    namedAccounts.add(accountId);
+    return (
+      <StalePriceLine key={key} id={id} {...row}
+        recorded={recorded.has(key)}
+        onRecorded={() => setRecorded((old) => new Map(old).set(key, { row, position }))} />
+    );
+  });
 }
 
-function StalePriceLine({ line, currency }: { line: PortfolioLine; currency: string }) {
-  const [open, setOpen] = useState(false);
+function StalePriceLine({ line, account, id, recorded, onRecorded }: {
+  line: PortfolioLine; account: PortfolioAccount; id: string; recorded: boolean; onRecorded: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const selection = useContext(AttentionRows);
   return (
-    <li className="space-y-2">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="min-w-0 break-words">
-          <span className="font-medium">{line.symbol}</span>{" "}
-          <span className="text-muted-foreground">
-            · {formatMoney(line.market_value, { currency })} at the price of {formatDate(line.price_as_of)}
-          </span>
-        </p>
-        <Button
-          size="sm"
-          variant="outline"
-          aria-expanded={open}
-          aria-label={`Record price: ${line.symbol}`}
-          onClick={() => setOpen((was) => !was)}
-        >
-          Record price
-        </Button>
-      </div>
-      {open && <RecordPriceForm symbol={line.symbol} onDone={() => setOpen(false)} />}
-    </li>
+    <AttentionRow id={id} name={account.name}
+      why={`${line.symbol} · valued at the price of ${formatDate(line.price_as_of)}`}
+      amount={formatMoney(line.market_value, { currency: account.currency })}
+      result={recorded && <span role="status">Price recorded</span>}
+      actions={<>
+        {!recorded && <Button size="sm" variant="outline" aria-label={`Record price: ${line.symbol}`}
+          onClick={() => { setEditing(true); selection?.setOpen(id); }}>Record price</Button>}
+        <Link className={buttonLink} to={holdingsTabPath(account.account_id)}
+          aria-label={`Open holdings: ${account.name}`}>Open holdings</Link>
+      </>}
+      details={editing
+        ? <RecordPriceForm symbol={line.symbol} onDone={() => setEditing(false)}
+            onSaved={() => { setEditing(false); onRecorded(); }} />
+        : <p>{line.symbol}</p>}
+    />
   );
 }
 
 /** A newer close of `symbol`, by hand: its price per share and its date
  * (the ledger day unless changed; never later). Every holding of the
  * symbol is valued from it. */
-function RecordPriceForm({ symbol, onDone }: { symbol: string; onDone: () => void }) {
+function RecordPriceForm({ symbol, onDone, onSaved }: { symbol: string; onDone: () => void; onSaved: () => void }) {
   const today = useLedgerToday();
   const [date, setDate] = useState(today);
   const [close, setClose] = useState("");
@@ -1390,7 +1395,7 @@ function RecordPriceForm({ symbol, onDone }: { symbol: string; onDone: () => voi
     onSuccess: () => {
       for (const key of ["holdings-portfolio", "holdings-summary", "positions", "accounts", "account"])
         void qc.invalidateQueries({ queryKey: [key] });
-      onDone();
+      onSaved();
     },
   });
   return (

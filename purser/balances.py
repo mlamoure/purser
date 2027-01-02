@@ -83,6 +83,7 @@ class RegisterPosition:
     date: date_type
     created_at: datetime
     id: uuid.UUID
+    in_history: bool | None = None
 
 
 def after_position(transaction_model: Any, position: RegisterPosition) -> ColumnElement[bool]:
@@ -212,6 +213,19 @@ def defer_recompute(session: Session) -> Iterator[None]:
         session.info.pop("balances_dirty", None)
         session.flush()
         recompute_running(session)
+
+
+@contextmanager
+def savepoint(session: Session) -> Iterator[None]:
+    """A savepoint for one item of a pass: an error undoes that item alone.
+    Its release recomputes nothing; the transaction's commit does, once."""
+    previous = session.info.get(_RECOMPUTE_DEFERRED, False)
+    session.info[_RECOMPUTE_DEFERRED] = True
+    try:
+        with session.begin_nested():
+            yield
+    finally:
+        session.info[_RECOMPUTE_DEFERRED] = previous
 
 
 @contextmanager

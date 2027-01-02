@@ -35,6 +35,7 @@ import base64
 import binascii
 import contextlib
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -45,7 +46,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Text, and_, cast, or_, select, text
 from sqlalchemy.orm import Session, selectinload
 
-from purser import appsettings, audit, crypto, lineage, privacy, transaction_identity
+from purser import appsettings, audit, crypto, lineage, privacy, tags, transaction_identity
 from purser import rules as rules_service
 from purser.admin import grants
 from purser.admin.service import may_manage_token
@@ -64,6 +65,7 @@ from purser.models import (
     PositionEvent,
     Posting,
     RawFetch,
+    Schedule,
     Transaction,
     TransactionVoid,
     User,
@@ -1063,6 +1065,8 @@ class _Lookups:
     quote: Callable[[str], str]
     # The rules the page's changes name: {id: (type, short name)} (#1484).
     rules: dict[uuid.UUID, tuple[str, str]] = field(default_factory=dict)
+    # The schedules its tag changes name: {id: label} (#1728).
+    schedules: dict[uuid.UUID, str] = field(default_factory=dict)
 
     def name(self, account_id: uuid.UUID) -> str:
         account = self.accounts.get(account_id)
@@ -1173,6 +1177,9 @@ def _render(ctx: _Context, chain: _Chain, page: list[_Entry]) -> list[HistoryCha
         calls=_channels(session, (e.request_id for e in page)),
         quote=ctx.quoted,
         rules=rules_service.rule_names(session, rule_ids) if rule_ids else {},
+        schedules=_schedule_labels(
+            session, [payloads[e.id] for e in page if full[e.id].action == tags.ACTION]
+        ),
     )
     out = []
     for e in page:
@@ -1228,11 +1235,21 @@ def _describe(
         return kind, label, detail, source
     if action == "transaction.memo":
         return _memo_change(ctx, before, after)
+    if action == "transaction.tags":
+        label, detail = _tags_change(before, after)
+        how = _tagged_how(ctx, look, after)
+        return "edited", label, ", ".join(x for x in (detail, how) if x) or None, None
     if action in ("transaction.correct", "transaction.update", "transfer.convert"):
         old, new = _sides(look, row, before, after)
         if old is None or new is None:
             return "edited", "Edited", None, None
-        return _edit(ctx, look, old, new, converting=action == "transfer.convert")
+        kind, label, detail, category_source = _edit(
+            ctx, look, old, new, converting=action == "transfer.convert"
+        )
+        if note := after.get("change_note"):
+            shown = ctx.narrative(str(note), "Payment note withheld")
+            detail = f"{detail}. {shown}" if detail else shown
+        return kind, label, detail, category_source
     if action == "transaction.rename":
         # "Payee renamed from <bank text> to Whole Foods, by the rule “…”"
         # (#1484); rows renamed before the bank text was recorded say "to".
@@ -1348,6 +1365,73 @@ def _memo_change(
     shown = new if new is not None else old
     detail = ctx.narrative(str(shown), "memo withheld") if shown else None
     return "edited", label, detail, None
+
+
+def _tags_change(before: dict[str, Any], after: dict[str, Any]) -> tuple[str, str | None]:
+    """(label, detail) of a change of a row's tags (decision 510): the names
+    put on and taken off, a split line's said to be one's, and those that went
+    from one line to another. Tags a match or a transfer link brought, and ones
+    its undo took off again, say so, and so does a tag that was merged or
+    deleted."""
+    if merged := after.get("merged"):
+        return "Tag merged", f"{merged[0]} into {merged[1]}"
+    if deleted := after.get("deleted"):
+        return "Tag deleted", str(deleted)
+
+    def held(side: dict[str, Any]) -> Counter[tuple[bool, str]]:
+        found = Counter((False, str(t["name"])) for t in side.get("tags", []))
+        found.update((True, str(t["name"])) for x in side.get("lines", []) for t in x["tags"])
+        return found
+
+    def said(changed: Counter[tuple[bool, str]]) -> str:
+        return ", ".join(
+            f"{name} on a split line" if on_line else name for on_line, name in sorted(changed)
+        )
+
+    was, now = held(before), held(after)
+    added, removed = now - was, was - now
+    if after.get("carried_from"):
+        return "Tags carried over", said(added)
+    if after.get("given_back"):
+        return "Carried tags given back", said(removed)
+    moved = [str(name) for name in after.get("moved", [])]
+    to = f"{', '.join(moved)} to {'another split line' if len(moved) == 1 else 'other split lines'}"
+    does = {"added": said(added), "moved": to if moved else "", "removed": said(removed)}
+    does = {what: names for what, names in does.items() if names}
+    if len(does) == 1:
+        ((what, names),) = does.items()
+        many = len(added) + len(removed) + len(moved) > 1
+        return f"Tag{'s' if many else ''} {what}", names
+    detail = "; ".join(f"{what} {names}" for what, names in does.items())
+    return "Tags changed", detail[:1].upper() + detail[1:]
+
+
+def _schedule_labels(session: Session, payloads: Iterable[dict[str, Any]]) -> dict[uuid.UUID, str]:
+    """The schedules these entries name, each as Bills & income lists it."""
+    from purser import schedules
+
+    ids = {uuid.UUID(s) for p in payloads if (s := (p.get("after") or {}).get("schedule_id"))}
+    found = session.scalars(select(Schedule).where(Schedule.id.in_(ids))) if ids else ()
+    return {schedule.id: schedules.listed_name(session, schedule) for schedule in found}
+
+
+def _tagged_how(ctx: _Context, look: _Lookups, after: dict[str, Any]) -> str | None:
+    """What put these tags on the row (or took them off), when nobody chose
+    it here: a rule, a schedule, the planned payment it was matched to, the
+    file they came in."""
+    if after.get("source") == "import":
+        return "from the imported file"
+    if after.get("source") == "rule":
+        return _how(ctx, look, after, "rule", rule_type=rules_service.TYPE_RENAME)
+    if "schedule_id" not in after:
+        return None
+    word = "from" if after.get("carried_from") else "by"
+    name = look.schedules.get(uuid.UUID(after["schedule_id"]))
+    if name is None:
+        return f"{word} its schedule"
+    return ctx.text(
+        privacy.PAYEE, f"{word} the schedule “{ctx.quoted(name)}”", f"{word} its schedule"
+    )
 
 
 # The labels of a categorization that say how the category was chosen.

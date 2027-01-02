@@ -664,7 +664,7 @@ def replay_plan(
         raise RepairRefused(f"connection {connection_ref} not found")
     stmt = (
         select(RawFetch.id)
-        .where(RawFetch.connection_id == connection.id)
+        .where(RawFetch.connection_id == connection.id, RawFetch.bank_link_check.is_(False))
         .order_by(RawFetch.fetched_at.asc(), RawFetch.id.asc())
     )
     if since is not None:

@@ -11,6 +11,7 @@ import uuid
 from datetime import timedelta
 from decimal import Decimal
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from hypothesis import HealthCheck, given, settings
@@ -19,11 +20,12 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError, ProgrammingError
 from sqlalchemy.orm import Session
 
-from purser import assets, ledger, matching, networth, transfers
+from purser import assets, crypto, ledger, matching, networth, transfers
 from purser.core import ledger as core
 from purser.feed import service as feed_service
 from purser.models import Account, ApiToken, AuditLog, Connection, User
 from tests.conftest import now, today
+from tests.test_feed import ACCESS_URL, make_transport, payload_of
 
 # --------------------------------------------------------------------------
 # API-level fixture (mirrors tests/test_ledger_api.py)
@@ -487,6 +489,12 @@ class TestClosePreconditions:
 # --------------------------------------------------------------------------
 
 
+def _bank_lists(external_id: str) -> httpx.Client:
+    """A bank that delivers ``external_id``: a mapping is saved only after the
+    bank's current account list names it (#1887)."""
+    return httpx.Client(transport=make_transport(payload_of([], account_id=external_id)))
+
+
 class TestCloseUnmapsFeed:
     def test_close_unmaps_and_audits(self, db_session: Session) -> None:
         suffix = uuid.uuid4().hex[:10]
@@ -528,7 +536,7 @@ class TestCloseUnmapsFeed:
     def test_map_onto_closed_refused(self, db_session: Session) -> None:
         suffix = uuid.uuid4().hex[:10]
         token = _commit_token(db_session, suffix)
-        conn = Connection()
+        conn = Connection(credential_enc=crypto.encrypt(ACCESS_URL))
         db_session.add(conn)
         db_session.flush()
         account = ledger.create_account(
@@ -549,12 +557,13 @@ class TestCloseUnmapsFeed:
                 external_id="ext-9",
                 account_id=account.id,
                 actor_token_id=token.id,
+                client=_bank_lists("ext-9"),
             )
 
     def test_reopen_then_remap_works(self, db_session: Session) -> None:
         suffix = uuid.uuid4().hex[:10]
         token = _commit_token(db_session, suffix)
-        conn = Connection()
+        conn = Connection(credential_enc=crypto.encrypt(ACCESS_URL))
         db_session.add(conn)
         db_session.flush()
         account = ledger.create_account(
@@ -575,6 +584,7 @@ class TestCloseUnmapsFeed:
             external_id="ext-remap",
             account_id=account.id,
             actor_token_id=token.id,
+            client=_bank_lists("ext-remap"),
         )
         assert mapped.external_id == "ext-remap"
 

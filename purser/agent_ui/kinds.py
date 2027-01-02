@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from purser import clock, ledger, occurrences, privacy, transaction_identity
+from purser import clock, ledger, occurrences, privacy, schedules, transaction_identity
 from purser.agent_ui.errors import RequestError
 from purser.agent_ui.schemas import (
     AccountAnchor,
@@ -219,7 +219,7 @@ def _schedule(session: Session, anchor: ScheduleAnchor) -> Facts:
     if anchor.occurrence_date is not None:
         occurrences.describe_slot(session, schedule_id=schedule.id, slot=anchor.occurrence_date)
     return {
-        "name": schedule.name,
+        "name": schedules.display_label(schedule),
         "date": str(anchor.occurrence_date) if anchor.occurrence_date else None,
     }
 
@@ -1303,6 +1303,7 @@ KINDS = {
             "get_transaction_history",
             "search_transactions",
             "update_transaction",
+            "set_tags",
             "split_transaction",
             "void_transaction",
         ),
@@ -1545,6 +1546,22 @@ def snapshot(session: Session, anchor: Anchor, index: int) -> dict[str, Any]:
     return {**payload, "label": label(anchor.kind, facts), "_facts": facts}
 
 
+def schedule_label(name: str, withheld: set[str]) -> str:
+    # The stored label can come from either a memo or a payee.
+    if hidden := withheld & {privacy.DESCRIPTION, privacy.PAYEE}:
+        privacy.note(left_out=hidden)
+        return "Schedule"
+    return name
+
+
+def scrub_label_amounts(label: str, known: privacy.KnownAmounts | None = None) -> str:
+    value = known.sub(label)[0] if known is not None else label
+    scrubbed = privacy.scrub_amounts(value)
+    if scrubbed != label:
+        privacy.note(left_out={privacy.AMOUNT})
+    return scrubbed
+
+
 def ref_label(
     session: Session,
     ref: Ref,
@@ -1558,15 +1575,22 @@ def ref_label(
             return None
         public = Ref(kind=ref.kind, id=transaction_identity.outward_id(tx))
         withheld = withheld or set()
+        name = "Transaction"
         if tx.payee:
             if privacy.PAYEE not in withheld:
-                return public, tx.payee.name
-            privacy.note(left_out={privacy.PAYEE})
+                name = tx.payee.label
+            else:
+                privacy.note(left_out={privacy.PAYEE})
         elif tx.description:
             if privacy.DESCRIPTION not in withheld:
-                return public, tx.description
-            privacy.note(left_out={privacy.DESCRIPTION})
-        return public, "Transaction"
+                name = tx.description
+            else:
+                privacy.note(left_out={privacy.DESCRIPTION})
+        if privacy.AMOUNT in withheld:
+            name = scrub_label_amounts(
+                name, privacy.KnownAmounts(posting.amount for posting in tx.postings)
+            )
+        return public, name
     if ref.kind in ("account", "category"):
         account = session.get(Account, ref.id)
         if account is None or account.is_virtual != (ref.kind == "category"):
@@ -1593,4 +1617,31 @@ def ref_label(
             return ref, "Budget"
         return ref, budget.name
     schedule = session.get(Schedule, ref.id)
-    return (ref, schedule.name) if schedule is not None else None
+    if schedule is None:
+        return None
+    return ref, schedule_label(schedules.display_label(schedule), withheld or set())
+
+
+def ref_account_name(session: Session, ref: Ref) -> str | None:
+    """The register perspective for a same-named reference in an answer."""
+    if ref.kind == "transaction":
+        from purser.api.transactions import TransactionOut
+
+        try:
+            tx = ledger.get_transaction(session, transaction_identity.resolve(session, ref.id))
+        except LedgerError:
+            return None
+        path = TransactionOut.from_model(tx).account_path
+        return next((p.account.name for p in tx.postings if p.account.path == path), None)
+    owner: Schedule | Position | HoldingsSnapshot | None
+    if ref.kind == "schedule":
+        owner = session.get(Schedule, ref.id)
+    elif ref.kind == "holding":
+        owner = session.get(Position, ref.id) or session.get(HoldingsSnapshot, ref.id)
+    elif ref.kind == "lot":
+        lot = session.get(Lot, ref.id)
+        owner = session.get(Position, lot.position_id) if lot is not None else None
+    else:
+        return None
+    account = session.get(Account, owner.account_id) if owner is not None else None
+    return account.name if account is not None else None

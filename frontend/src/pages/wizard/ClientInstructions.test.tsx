@@ -23,6 +23,19 @@ describe("ClientInstructions", () => {
     ).toBeInTheDocument();
   });
 
+  it("gives OpenClaw a KEY=VALUE header, skips the probe and links to the guide", async () => {
+    const { user } = renderWithProviders(<ClientInstructions token={TOKEN} />);
+    await user.click(await screen.findByRole("button", { name: "OpenClaw" }));
+
+    expect(screen.getByText(/^openclaw mcp add /).textContent).toBe(
+      `openclaw mcp add purser --url ${MCP_URL} --transport streamable-http --header 'Authorization=Bearer ${TOKEN}' --no-probe`,
+    );
+    expect(screen.getByRole("link", { name: "Connect OpenClaw" })).toHaveAttribute(
+      "href", "https://mlamoure.github.io/purser/how-to/connect-openclaw/",
+    );
+    expect(screen.queryByText(/restart the gateway/i)).not.toBeInTheDocument();
+  });
+
   it("lets the keyboard reach a command that scrolls sideways", async () => {
     renderWithProviders(<ClientInstructions token={TOKEN} />);
 

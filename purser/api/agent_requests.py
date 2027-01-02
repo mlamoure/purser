@@ -25,6 +25,7 @@ from purser.agent_ui.schemas import (
     ReleaseIn,
     ReplyIn,
     RequestOut,
+    RequestPreview,
     RequestStatus,
     SeenIn,
     StartingQuestions,
@@ -34,7 +35,19 @@ from purser.agent_ui.schemas import (
 from purser.api.disclosure import disclose
 from purser.config import get_settings
 from purser.db import DbSession, consistent_read
-from purser.live.topics import AGENT_REQUESTS, CLOCK, SETTINGS, TOKENS, WRITES, live, not_live
+from purser.live.topics import (
+    AGENT_REQUESTS,
+    BUDGETS,
+    CLOCK,
+    HOLDINGS,
+    LEDGER,
+    SCHEDULES,
+    SETTINGS,
+    TOKENS,
+    WRITES,
+    live,
+    not_live,
+)
 from purser.models import ApiToken
 
 router = APIRouter(prefix="/agent-requests", tags=["agent requests"])
@@ -98,7 +111,7 @@ def list_requests(
         bool | None,
         Query(description="For the sign-in thread list, whether the cursor was queued or claimed."),
     ] = None,
-) -> list[CompactItem]:
+) -> list[RequestPreview]:
     # A /live re-run the server starts is not the agent calling (#1331).
     if request.scope.get("purser.live") != "push":
         _hear(session, token)
@@ -109,7 +122,7 @@ def list_requests(
         before=before,
         agent=token.kind == "api",
         withheld=_withheld(request),
-        panel=token.kind == "session",
+        reader=token,
         for_pins=for_pins,
         before_id=before_id,
         before_open=before_open,
@@ -140,10 +153,10 @@ def clear(token: SessionToken, session: DbSession) -> ClearOut:
 
 
 @router.get("/{id}", dependencies=[_WITHHOLD])
-@live(AGENT_REQUESTS)
-def get(id: UUID, request: Request, _token: ReadToken, session: DbSession) -> RequestOut:
+@live(AGENT_REQUESTS, BUDGETS, HOLDINGS, LEDGER, SCHEDULES, TOKENS)
+def get(id: UUID, request: Request, token: ReadToken, session: DbSession) -> RequestOut:
     consistent_read(session)
-    return requests.get_request(session, id, withheld=_withheld(request))
+    return requests.get_request(session, id, withheld=_withheld(request), reader=token)
 
 
 @router.post("/{id}/claim", dependencies=[_WITHHOLD])

@@ -3,26 +3,35 @@ title: Give your agent Purser's skills
 description: Purser's step-by-step how-tos for agents, served by your instance over MCP or installed as a skill folder, and what each one covers.
 ---
 
-Purser's tools say what each call does. Its **skills** say how to do a whole
-job with them: a weekly review, a budget, a bill email, a brokerage statement.
+Purser's **built-in skills** guide your agent through tasks that take
+several steps. When the bank only says “Amazon”, for example, your agent
+can check your orders and propose categories for the items you bought.
+
 A skill is a short instruction document in the
 [Agent Skills](https://agentskills.io/specification) format. Your agent's
 model reads it and follows it with Purser's tools; Purser serves the text and
 runs no AI for it. Your agent loads a skill only when a task needs it, so the
 how-tos cost nothing in a conversation that does not use them.
 
-## The skills
+See [how agents work with Purser](../../explanation/agents-and-purser/) for what your client can do with these skills.
 
-| Skill | What it covers |
+## Choose a skill
+
+Pick a task for sample prompts, an example conversation and what your agent
+can change. For a first purchase review, try the
+[Amazon walkthrough](../amazon-orders/).
+
+| Skill | What you can ask your agent to do |
 | --- | --- |
-| `purser-ui` | Receive questions and change requests from the Purser UI, claim them, report progress, answer, and read the change record for individual undo paths |
-| `weekly-review` | What changed since the last check-in (`whats_new`), then what needs your attention (`needs_attention`): problems such as late bills first, then what is yours to decide, decided one at a time, with recommendations offered as optional |
-| `watch-for-events` | "Tell me when X happens": picking the event and its filters, a payment from one payer although events carry no payee, how the event reaches the agent (an automation, a scheduled poll, an admin webhook), allowing a callback address, ending a one-time watch. See [Have your agent watch for events](../watch-for-events/) |
-| `budgets` | Set a budget up from your own history (`suggest_budget`, `save_budget`), check in on the month or the year (`budget_status`), what-if scenarios, over-budget alerts. See [Set and track a budget](../budgets/) |
-| `bills-and-card-statements` | Bill emails, bills that vary on purpose (confirm within a tolerance), card statement emails, low-balance warnings |
-| `brokerage-holdings` | Reading holdings, pricing a fund the feed sends with no value, marking buy and sell rows, and holdings entered in Purser: positions, purchases, sales, stock splits, tax lots, equity awards |
-| `hand-valued-assets` | A house or a car: value changes, setting a value from an appraisal, money put in, linked loans, a sale or write-off |
-| `splits-and-paychecks` | Splitting a paycheck or a mixed purchase, matching an account line to that account's bank transaction, matching one bank transaction with several paychecks' lines, "split like last time" |
+| [Orders and receipts](../../skills/orders-and-receipts/) | Categorize Amazon purchases, split mixed charges and trace refunds. |
+| [Budgets](../../skills/budgets/) | Create a budget from past spending and adjust your targets. |
+| [Weekly review](../../skills/weekly-review/) | Check what changed and decide what needs attention. |
+| [Bills and card statements](../../skills/bills-and-card-statements/) | Update a payment from a statement and check the next due date. |
+| [Splits and paychecks](../../skills/splits-and-paychecks/) | Divide a payment among categories or enter deductions from a pay stub. |
+| [Brokerage holdings](../../skills/brokerage-holdings/) | Check investments, record trades and review tax lots. |
+| [Hand-valued assets](../../skills/hand-valued-assets/) | Update a valuation and see how a loan affects equity. |
+| [Watching for events](../../skills/watch-for-events/) | Ask for a notification when a payment arrives or a balance runs low. |
+| [Working from inside Purser](../../skills/purser-ui/) | Send your agent a question about the page you are viewing. |
 
 What every session needs whatever the task (write or propose, privacy per
 call, amounts as decimal strings, never adding rows up yourself, the bank
@@ -58,9 +67,10 @@ topic how-tos sit beside it as one file each (`budgets.md`,
 
 Copy the folder from the release you run (the tag `vYYYY.M.PATCH` that your
 `docker-compose.yml` names) into your agent's skills directory, for example
-`~/.claude/skills/purser/` for Claude Code. The folder changes with Purser, so
-copy it again when you upgrade; the copy your Purser serves never goes out of
-date.
+`~/.claude/skills/purser/` for Claude Code. OpenClaw has a command for it: see
+[Connect OpenClaw](../connect-openclaw/#install-the-purser-skill). The folder
+changes with Purser, so copy it again when you upgrade; the copy your Purser
+serves never goes out of date.
 
 ## Which to use
 

@@ -18,7 +18,7 @@ export const afterReset = { go: () => window.location.assign("/") };
  * learns it. `signedInAs` is the account this browser is signed in to, if
  * any: using a code replaces that sign-in. */
 export default function ResetPassword({ signedInAs }: { signedInAs?: string }) {
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(signedInAs ?? "");
   const [code, setCode] = useState("");
   const [password, setPassword] = useState("");
   const [again, setAgain] = useState("");

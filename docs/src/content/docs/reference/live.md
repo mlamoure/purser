@@ -85,6 +85,20 @@ the agent's presence, and anything else that moves with time alone, is
 checked again every 30 seconds, and everything is checked again when the
 household's day changes.
 
+The agent panel can subscribe to its conversation list, each open conversation
+and its record of changes. The live updates include the current claim's message
+ID, each answer's message and the signed-in reader's change counts and overlap
+by answer. See [Read conversations through the API](../../how-to/agent-ui/#read-conversations-through-the-api).
+
+## When the connection goes quiet
+
+After 30 seconds without a message, the web app checks the connection.
+If nothing comes back within 10 seconds, the app reconnects. It also retries
+if a new connection takes more than 10 seconds to become ready.
+
+A page waits up to 15 seconds for a live read before trying HTTP.
+The HTTP read has its own 15-second limit.
+
 ## Without WebSockets
 
 When a proxy refuses the upgrade, read over REST as usual. The Purser UI then

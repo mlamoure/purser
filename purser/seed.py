@@ -9,7 +9,7 @@ from decimal import Decimal
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from purser import audit, budgets, clock, matching, schedules
+from purser import amount_choice, audit, budgets, clock, matching, schedules
 from purser import ledger as ledger_service
 from purser.core import ledger as core
 from purser.models import Account, Budget, Transaction
@@ -235,17 +235,18 @@ def seed_demo(session: Session, *, force: bool = False) -> dict[str, int]:
         token=None,
     )
     # One recurring transfer (#232): the card is paid in full from checking on
-    # the 5th — instances are two-leg expected transfers sized from the
-    # card's reported balance.
+    # the 5th — instances are two-leg expected transfers. The card has no
+    # closing day, so the next one is what it owes; the rest are a month of
+    # DEMO_SPEND on the card until there are past payments to average.
     schedules.create_schedule(
         session,
         name=f"{DEMO_CARD} payment",
         account_ref="assets.checking",
         counterparty_account_ref="liabilities.card",
         rrule="FREQ=MONTHLY;BYMONTHDAY=5",
-        amount_type="estimated",
-        estimate_basis="counterparty_balance",
-        amount=None,
+        choice=amount_choice.Request(
+            amount_from=amount_choice.CURRENT_BALANCE, amount=Decimal("151.35"), amount_set=True
+        ),
         token=None,
     )
     matching.run_matching(session)

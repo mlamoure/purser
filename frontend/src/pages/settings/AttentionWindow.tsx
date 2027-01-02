@@ -84,7 +84,7 @@ function DaysCard({
 
 /** How far back uncategorized transactions count toward the Needs attention
  * number (#750, decision 154): the menu's count, the Dashboard card's header
- * and the agent's total. Every row stays listed whatever it says (#1066). */
+ * and the agent's total. The page links to older rows in Transactions. */
 export default function AttentionWindowCard({ initial }: { initial: ConfigOut }) {
   return (
     <DaysCard
@@ -92,7 +92,7 @@ export default function AttentionWindowCard({ initial }: { initial: ConfigOut })
       field="attention_uncategorized_days"
       heading="Needs attention"
       label="Count uncategorized transactions from the last"
-      help="How many days back a transaction with no category counts toward the number of things that need your attention, shown in the sidebar and on the Overview. Older ones stay listed under Uncategorized transactions; only the count changes."
+      help="How many days back a transaction with no category counts toward the number of things that need your attention, shown in the sidebar and on the Overview. Needs attention lists recent transactions. Find older ones in Transactions."
       min={1}
       max={3650}
     />

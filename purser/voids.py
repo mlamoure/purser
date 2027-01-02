@@ -483,6 +483,13 @@ def void(
 
     accounts = {p.account_id for p in _real_legs(tx)}
     locks.lock_accounts(session, accounts)
+    if tx.schedule_id is not None:
+        from purser.models import Schedule
+
+        schedule = session.get(Schedule, tx.schedule_id)
+        if schedule is not None and schedule.timing_varies:
+            due_entries.lock_schedule(session, schedule.id)
+
     matching.lock_bank_line(session, tx.id)
     ledger.lock_rows(session, [tx])  # held already: read afresh
     tx = ledger.get_transaction(session, tx.id)
@@ -587,6 +594,10 @@ def void(
         record.starting_given_posted = counted.posted
         record.starting_given_pending = counted.pending
         session.flush()
+    if posted and tx.schedule_id is not None:
+        from purser import schedules
+
+        schedules.reflow_timing(session, voided)
     _emit_voided(session, record, tx)
     _reseat(session, accounts)
     return VoidOutcome(
@@ -786,6 +797,14 @@ def restore(
     original = ledger.get_transaction(session, record.original_id)
     accounts = {p.account_id for p in _real_legs(original)}
     locks.lock_accounts(session, accounts)
+    if original.schedule_id is not None:
+        from purser import due_entries
+        from purser.models import Schedule
+
+        schedule = session.get(Schedule, original.schedule_id)
+        if schedule is not None and schedule.timing_varies:
+            due_entries.lock_schedule(session, schedule.id)
+
     # The record and the original are read again under the locks (accounts,
     # then the record, then the bank line, ``matching.lock_bank_line``): a
     # restore that committed while this one waited is refused in words
@@ -884,6 +903,10 @@ def restore(
     )
     if record.prior_status == core.Status.POSTED.value:
         _take_back(session, record, restored_row)
+    if restored_row.schedule_id is not None:
+        from purser import schedules
+
+        schedules.reflow_timing(session, restored_row, payment=True)
     _reseat(session, accounts)
     return RestoreOutcome(
         record.original_id, restored_row.id, record.id, record.prior_status, False

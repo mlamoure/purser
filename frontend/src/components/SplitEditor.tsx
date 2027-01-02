@@ -10,10 +10,13 @@
  * matched automatically when its row arrived (#627, decision 180, with
  * Detach), or kept (its row never comes).
  *
+ * Each line takes tags of its own (#1728); a change of tags alone is saved
+ * without a review, as a memo is.
+ *
  * Money stays a decimal string throughout: sums are exact integer
  * arithmetic on ten-thousandths (NUMERIC(20,4)), never a float. */
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { components } from "../api/schema";
 import { invalidateBalanceChart } from "../lib/accountChart";
@@ -24,6 +27,8 @@ import { usePathNames } from "../lib/names";
 import CategorySelect from "./CategorySelect";
 import { Link } from "react-router-dom";
 import { EditFailure, EditReview, previewEdit, type EditReceipt } from "./register/EditPosted";
+import { sameTags, tagIds, type TagBrief } from "../lib/tags";
+import { TagsField, tagsFinished } from "./TagsField";
 import { Hint } from "./Tooltip";
 import { Button, ErrorText, Input } from "./ui";
 
@@ -37,6 +42,8 @@ export type EditorLine = {
   memo: string;
   backing: string[];
   takesDifference?: boolean;
+  /** The line's own tags (#1728). */
+  tags?: readonly TagBrief[];
 };
 
 type Line = EditorLine & { key: number };
@@ -318,6 +325,7 @@ export default function SplitEditor({
   onDone?: () => void;
 }) {
   const qc = useQueryClient();
+  const section = useRef<HTMLElement>(null);
   const headingId = useId();
   const confirmId = useId();
   const [error, setError] = useState<string | null>(null);
@@ -361,6 +369,7 @@ export default function SplitEditor({
             memo: l.memo ?? "",
             backing: l.backing_ids ?? [],
             takesDifference: l.takes_difference,
+            tags: l.tags ?? [],
           }),
         ),
       );
@@ -414,7 +423,34 @@ export default function SplitEditor({
       ...(l.memo.trim() ? { memo: l.memo.trim() } : {}),
       backing_ids: isAccountLine(l.category) ? l.backing : [],
       ...(l.takesDifference ? { takes_difference: true } : {}),
+      // A suggested split takes no tags: its lines are copied without them.
+      ...(onSave ? {} : { tags: tagIds(l.tags ?? []) }),
     }));
+
+  // An existing shared merge may cover other paychecks. Omit its bank
+  // IDs when the user left them selected so the server can preserve it
+  // or explain why the edited amount requires releasing it.
+  const editedBody = () =>
+    body().map((entry, i) => {
+      const saved = loaded?.lines[i];
+      if (saved?.merge_id && entry.category === saved.target &&
+          [...(saved.backing_ids ?? [])].sort().join() === [...(entry.backing_ids ?? [])].sort().join()) {
+        const { backing_ids: _unchanged, ...line } = entry;
+        return line;
+      }
+      return entry;
+    });
+
+  /** Only tags differ from the saved split: they are annotations (decision
+   * 510), so a posted split saves them at once, with nothing to review. */
+  const onlyTags =
+    !!loaded && editedAmount === null && loaded.lines.length === lines.length &&
+    lines.every((l, i) => {
+      const saved = savedAs(l, i);
+      return !!saved && l.memo.trim() === (saved.memo ?? "") && !!l.takesDifference === !!saved.takes_difference;
+    }) &&
+    lines.some((l, i) => !sameTags(l.tags ?? [], loaded.lines[i].tags ?? []));
+  const reviewed = reviewHistoricalEdit && !onlyTags;
 
   const finish = () => {
     setError(null);
@@ -429,20 +465,8 @@ export default function SplitEditor({
   };
   const review = useMutation({
     mutationFn: async () => {
-      // An existing shared merge may cover other paychecks. Omit its bank
-      // IDs when the user left them selected so the server can preserve it
-      // or explain why the edited amount requires releasing it.
-      const editedLines = body().map((entry, i) => {
-        const saved = loaded?.lines[i];
-        if (saved?.merge_id && entry.category === saved.target &&
-            [...(saved.backing_ids ?? [])].sort().join() === [...(entry.backing_ids ?? [])].sort().join()) {
-          const { backing_ids: _unchanged, ...line } = entry;
-          return line;
-        }
-        return entry;
-      });
       const edit = {
-        account: ownAccount, lines: editedLines,
+        account: ownAccount, lines: editedBody(),
         ...(editedAmount !== null && { amount: editedAmount }),
       };
       return { body: edit, preview: await previewEdit(txId, edit) };
@@ -453,7 +477,7 @@ export default function SplitEditor({
       if (onSave) return onSave(body());
       const { error: err } = await api.PUT("/transactions/{tx_id}/split", {
         params: { path: { tx_id: txId } },
-        body: { lines: body(), dry_run: false },
+        body: { lines: onlyTags ? editedBody() : body(), dry_run: false },
       });
       if (err) throw new Error(errorDetail(err));
     },
@@ -477,6 +501,7 @@ export default function SplitEditor({
 
   return (
     <section
+      ref={section}
       aria-labelledby={headingId}
       className="min-w-0 rounded-lg border border-border bg-card p-3 text-sm max-sm:max-w-[calc(100vw_-_4rem)]"
     >
@@ -526,6 +551,17 @@ export default function SplitEditor({
                 value={l.memo}
                 onChange={(e) => update(l.key, { memo: e.target.value })}
               />
+              {!onSave && (
+                <TagsField
+                  label={`Line ${i + 1} tags`}
+                  showLabel={false}
+                  placeholder="Tags"
+                  className="min-w-36 flex-1 sm:max-w-72"
+                  boxClassName="min-h-8 text-xs"
+                  value={l.tags ?? []}
+                  onChange={(tags) => update(l.key, { tags })}
+                />
+              )}
               <Button
                 size="sm"
                 variant="ghost"
@@ -589,9 +625,13 @@ export default function SplitEditor({
           size="sm"
           disabled={!canSave || save.isPending || review.isPending}
           disabledReason={canSave ? null : "The lines must add up to the row's amount (two or more)"}
-          onClick={() => reviewHistoricalEdit ? review.mutate() : save.mutate()}
+          onClick={() => {
+            if (!tagsFinished(section.current)) return;
+            if (reviewed) review.mutate();
+            else save.mutate();
+          }}
         >
-          {reviewHistoricalEdit ? "Review split edit" : "Save split"}
+          {reviewed ? "Review split edit" : "Save split"}
         </Button>
         <Button size="sm" variant="ghost" onClick={onClose}>
           Cancel

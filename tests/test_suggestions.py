@@ -652,7 +652,7 @@ class TestDetectionV2:
     ) -> None:
         # Four monthly payments, each linked into a merged transfer, varying
         # 3x — a transfer schedule with the card as counterparty, sized from
-        # the card's balance.
+        # the card: what it owes now, as it has no closing day.
         for months_ago, amount in ((3, "2100.00"), (2, "6400.00"), (1, "3300.00"), (0, "5050.00")):
             on = _month_day(months_ago, 5)
             out_id = _one_sided(
@@ -683,7 +683,8 @@ class TestDetectionV2:
         assert row["draft"]["category"] is None
         assert row["draft"]["rrule"] == "FREQ=MONTHLY;BYMONTHDAY=5"
         assert row["draft"]["amount_type"] == "estimated"
-        assert row["draft"]["estimate_basis"] == "counterparty_balance"
+        assert row["draft"]["amount_from"] == "current_balance"
+        assert (row["draft"]["estimate_from"], row["draft"]["estimate_count"]) == ("average", 6)
         assert row["evidence"]["amount"]["low"] == "-6400.0000"
         assert row["source"] == "detected"
         # Only the payer's side is proposed — never a mirror on the card.
@@ -884,7 +885,7 @@ class TestScheduleCardFigures:
     ) -> None:
         # A yearly membership: 120.00 a year ago, 126.00 now. The median,
         # 123.00, was never charged.
-        for months_ago, amount in ((12, "-120.00"), (0, "-126.00")):
+        transaction_ids = [
             _one_sided(
                 migrated_engine,
                 account_path="assets.checking",
@@ -892,6 +893,8 @@ class TestScheduleCardFigures:
                 on=_month_day(months_ago, 15),
                 payee="Example Gym",
             )
+            for months_ago, amount in ((12, "-120.00"), (0, "-126.00"))
+        ]
         _detect(client)
         card = _schedule_card(client, "Example Gym")
         assert card["draft"]["amount_type"] == "fixed"
@@ -901,6 +904,21 @@ class TestScheduleCardFigures:
         # The evidence keeps the range and the median.
         assert summary["amount_range"] == {"low": "-126.00", "high": "-120.00"}
         assert Decimal(card["evidence"]["amount"]["typical"]) == Decimal("-123.00")
+        rows = client.get("/suggestions", params={"kind": "schedule", "attention": True}).json()
+        (attention_card,) = [row for row in rows if row["id"] == card["id"]]
+        assert attention_card["attention_cadence"] == "Yearly"
+        assert attention_card["attention_next_date"] > today().isoformat()
+        charges = attention_card["attention_charges"]
+        assert [charge["transaction_id"] for charge in charges] == transaction_ids
+        assert [charge["account"] for charge in charges] == ["Checking", "Checking"]
+        assert [Decimal(charge["amount"]) for charge in charges] == [
+            Decimal("-120"),
+            Decimal("-126"),
+        ]
+        assert [charge["date"] for charge in charges] == [
+            _month_day(12, 15).isoformat(),
+            _month_day(0, 15).isoformat(),
+        ]
 
     def test_an_estimated_draft_shows_what_its_basis_gives_on_day_one(
         self, seeded: None, client: TestClient, migrated_engine: Engine

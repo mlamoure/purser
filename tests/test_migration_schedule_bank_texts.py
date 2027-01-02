@@ -101,7 +101,8 @@ def test_each_text_becomes_a_list_and_comes_back(
 
         command.downgrade(cfg, "0149")
         assert _texts(engine, "payee_match_text_enc") == RULES
-        assert _draft(engine) == draft
+        # 0168 wrote its amount as a choice, which has no way back.
+        assert _draft(engine).items() >= draft.items()
         with engine.connect() as conn:
             assert conn.execute(others).scalars().all() == before
     finally:

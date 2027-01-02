@@ -47,7 +47,9 @@ import { QueryState } from "../QueryState";
 import { SyncNowButton, SyncResult, connectionScope, connectionsQuery, isLive, useSyncNow } from "../SyncNow";
 import { Hint } from "../Tooltip";
 import { Badge, Button, Card, ErrorText, Input } from "../ui";
+import { BankFeedSettings } from "./BankFeedSettings";
 import { RECONCILE_TYPES, ReconcileDialog } from "./ReconcileDialog";
+import { TransferSettings } from "./TransferSettings";
 
 type AccountOut = components["schemas"]["AccountOut"];
 
@@ -56,7 +58,7 @@ const selectClass = "h-9 rounded-md border border-border bg-card px-2 text-sm";
 // A decimal string with at most 4 places (NUMERIC(20,4)); the server checks too.
 const THRESHOLD_PATTERN = /^-?\d{1,16}(\.\d{1,4})?$/;
 
-type Editor = "rename" | "type" | "loan-terms" | "threshold" | "close-day" | "investment" | "holdings" | "feed" | "close" | null;
+type Editor = "general" | "rename" | "type" | "loan-terms" | "threshold" | "close-day" | "investment" | "holdings" | "feed" | "transfers" | "close" | null;
 
 /** The types an account can be changed among (mirrors the server's
  * CHANGEABLE_TYPES, decision 415): they behave alike. */
@@ -132,18 +134,13 @@ export function AccountHeader({
   // settings and marks them.
   const [params] = useSearchParams();
   const feedSettingsAsked = params.get("feed_settings") === "1";
-  const feedSettingsShown = !!account?.connection_id && isAdmin && !account?.closed_at;
+  const transferSettingsAsked = params.get("transfer_settings") === "1";
+  const transferSettingsShown = !!account?.transfer_alert && !account.closed_at;
+  const feedSettingsShown = !!account && !account.closed_at;
   useEffect(() => {
     if (feedSettingsAsked && feedSettingsShown) setLocalEditor("feed");
-  }, [feedSettingsAsked, feedSettingsShown]);
-  // Scroll once the panel has rendered (the setting exists only then), once.
-  const scrolledToFeed = useRef(false);
-  useEffect(() => {
-    if (editor === "feed" && feedSettingsAsked && !scrolledToFeed.current) {
-      scrolledToFeed.current = true;
-      document.getElementById("feed-settings")?.scrollIntoView?.({ block: "center" });
-    }
-  }, [editor, feedSettingsAsked]);
+    else if (transferSettingsAsked && transferSettingsShown) setLocalEditor("transfers");
+  }, [account?.id, feedSettingsAsked, feedSettingsShown, transferSettingsAsked, transferSettingsShown]);
 
   // Focus: a panel takes it when it opens (its first control), and "Account
   // options" gets it back when the panel closes. The menu traps focus while
@@ -353,6 +350,8 @@ export function AccountHeader({
                 </MenuItem>
               ) : (
                 <>
+                  <MenuItem onSelect={() => choose("general")}>Account settings…</MenuItem>
+                  <MenuSeparator />
                   <MenuItem onSelect={() => choose("rename")}>Rename…</MenuItem>
                   {typeChangeable && <MenuItem onSelect={() => choose("type")}>Account type…</MenuItem>}
                   {loanTerms && <MenuItem onSelect={() => choose("loan-terms")}>Loan terms…</MenuItem>}
@@ -371,6 +370,7 @@ export function AccountHeader({
                   )}
                   {brokerage && <MenuItem onSelect={() => choose("investment")}>Kind and tax type…</MenuItem>}
                   {holdingsOptions && <MenuItem onSelect={() => choose("holdings")}>Holdings…</MenuItem>}
+                  {transferSettingsShown && <MenuItem onSelect={() => choose("transfers")}>Transfer settings…</MenuItem>}
                   {feedSettingsShown && <MenuItem onSelect={() => choose("feed")}>Bank feed settings…</MenuItem>}
                   {RECONCILE_TYPES.has(account.type) && (
                     <MenuItem
@@ -410,6 +410,42 @@ export function AccountHeader({
               <Button type="button" size="sm" variant="outline" onClick={loanTerms.retry}>Retry</Button>
             </>
           ) : <p role="status" className="text-sm text-muted-foreground">Loading loan terms…</p>}
+        </Panel>
+      )}
+      {(editor === "general" || editor === "transfers" || editor === "feed") && !closed && (
+        <Panel title="Account settings" onClose={() => setEditor(null)} focusFirst={feedSettingsAsked || transferSettingsAsked}>
+          <nav aria-label="Account settings sections" className="flex flex-wrap gap-2 border-b border-border pb-2">
+            <Button type="button" size="sm" variant={editor === "general" ? "outline" : "ghost"}
+              data-settings-section aria-pressed={editor === "general"} onClick={() => setEditor("general")}>General</Button>
+            {transferSettingsShown && (
+              <Button type="button" size="sm" variant={editor === "transfers" ? "outline" : "ghost"}
+                data-settings-section aria-pressed={editor === "transfers"} onClick={() => setEditor("transfers")}>Transfers</Button>
+            )}
+            <Button type="button" size="sm" variant={editor === "feed" ? "outline" : "ghost"}
+              data-settings-section aria-pressed={editor === "feed"} onClick={() => setEditor("feed")}>Bank feed</Button>
+          </nav>
+          {editor === "general" && (
+            <section aria-label="General" className="flex flex-wrap gap-2">
+              <Button size="sm" variant="outline" onClick={() => setEditor("rename")}>Rename…</Button>
+              {typeChangeable && <Button size="sm" variant="outline" onClick={() => setEditor("type")}>Account type…</Button>}
+              {loanTerms && <Button size="sm" variant="outline" onClick={() => setEditor("loan-terms")}>Loan terms…</Button>}
+              {FLOOR_TYPES.has(account.type) && (
+                <Button size="sm" variant="outline" onClick={() => setEditor("threshold")}>Minimum balance…</Button>
+              )}
+              {account.type === "credit_card" && (
+                <>
+                  <Button size="sm" variant="outline" onClick={() => setEditor("threshold")}>Credit limit…</Button>
+                  <Button size="sm" variant="outline" onClick={() => setEditor("close-day")}>Statement closing day…</Button>
+                </>
+              )}
+              {brokerage && <Button size="sm" variant="outline" onClick={() => setEditor("investment")}>Kind and tax type…</Button>}
+              {holdingsOptions && <Button size="sm" variant="outline" onClick={() => setEditor("holdings")}>Holdings…</Button>}
+            </section>
+          )}
+          {editor === "transfers" && account.transfer_alert && (
+            <TransferSettings accountId={account.id} setting={account.transfer_alert} onClose={() => setEditor(null)} />
+          )}
+          {editor === "feed" && <BankFeedSettings key={account.id} account={account} />}
         </Panel>
       )}
       {editor === "threshold" && !closed && (
@@ -541,72 +577,6 @@ export function AccountHeader({
           )}
         </Panel>
       )}
-      {editor === "feed" && feedSettingsShown && (
-        <Panel title="Bank feed settings" onClose={() => setEditor(null)} focusFirst>
-          {/* The bank sends this account's amounts with the opposite sign
-              (§7.1, decision 43): feed configuration, admin only. It applies
-              to rows imported from now on; rows already in the register keep
-              their sign. */}
-          <div className="space-y-1">
-            <label
-              id="feed-settings"
-              className={cn(
-                "flex items-center gap-2 text-sm text-muted-foreground",
-                feedSettingsAsked && "rounded-md px-1 ring-2 ring-primary ring-offset-2",
-              )}
-            >
-              <input
-                type="checkbox"
-                aria-describedby={`${helpId}-invert`}
-                checked={account.feed_invert}
-                disabled={patch.isPending}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  const message = next
-                    ? "Flip the sign of every transaction the bank sends for this account from now on? Transactions already here keep their sign."
-                    : "Stop flipping the sign of this account's transactions from now on? Transactions already here keep their sign.";
-                  if (window.confirm(message)) patch.mutate({ feed_invert: next });
-                }}
-              />
-              The bank sends amounts with the opposite sign
-            </label>
-            <p id={`${helpId}-invert`} className="max-w-prose pl-5 text-xs text-muted-foreground">
-              Turn on when the bank sends this account's money in as negative and money out as positive. Purser flips the
-              sign of every transaction it imports from now on; transactions already in the register keep theirs, so
-              correct any that landed backwards.
-            </p>
-          </div>
-          {/* How the feed sends a holding's cost basis (decision 339): feed
-              configuration, admin only, for the snapshots synced from now on. */}
-          {brokerage && (
-            <div className="space-y-1">
-              <label className="flex items-center gap-2 text-sm text-muted-foreground">
-                Cost basis from the feed is
-                <select
-                  aria-label="Cost basis from the feed"
-                  aria-describedby={`${helpId}-basis`}
-                  className={selectClass}
-                  value={account.feed_cost_basis}
-                  disabled={patch.isPending}
-                  onChange={(e) =>
-                    patch.mutate({ feed_cost_basis: e.target.value as AccountOut["feed_cost_basis"] })
-                  }
-                >
-                  <option value="total">the holding's total</option>
-                  <option value="per_share">per share</option>
-                  <option value="ignore">not to be used</option>
-                </select>
-              </label>
-              <p id={`${helpId}-basis`} className="max-w-prose pl-5 text-xs text-muted-foreground">
-                A cost basis that matches shares times the purchase price is the holding's total, and one equal to the
-                purchase price is per share. Otherwise this says what the bank's cost basis is: the holding's total, its
-                cost per share (Purser multiplies it by the shares), or a figure not to use (the basis stays unknown and
-                no gain is shown, even when the bank sends only a purchase price). It applies from the next sync; the rederive-feed-basis admin command re-reads earlier syncs.
-              </p>
-            </div>
-          )}
-        </Panel>
-      )}
       {editor === "close" && !closed && (
         <CloseAccountPanel account={account} onDone={done} onCancel={() => setEditor(null)} onError={setError} />
       )}
@@ -633,6 +603,8 @@ export function AccountHeader({
 
 /** The first control in a panel's body (past its title and Done). */
 function firstControl(within: HTMLElement | null): HTMLElement | null {
+  const selected = within?.querySelector<HTMLElement>("[data-settings-section][aria-pressed=true]");
+  if (selected) return selected;
   return (
     within?.querySelector("[data-panel-body]")?.querySelector<HTMLElement>("input, select, textarea, button, a[href]") ??
     null

@@ -12,7 +12,7 @@ the Purser UI (under **Settings**: **General**, **Security**, **Connections**,
 setting) and, for an admin, **AI categorization**, whose **Test
 connection** (`POST /config/ai/test`) checks a provider setup before you save it.
 **Settings -> Rules** has a tab for each kind of rule: **Categorize**,
-**Rename** and **Transfers**.
+**Rename & tag** and **Transfers**.
 
 ## Required
 
@@ -176,7 +176,7 @@ write-only and encrypted at rest.
 | `PURSER_AI_MIN_CONFIDENCE` | `0.7` | The AI categorizer's confidence floor, 0 to 1: a category guess below it is not applied, so the row stays uncategorized (and a bank transaction then [needs review](../../how-to/review-new-transactions/)). A `transfer` answer is recorded and leaves the row unchanged. Runtime-editable in **Settings -> Categories -> AI categorization** (**Minimum confidence**, as a percentage) or `PUT /config` (`ai_min_confidence`). |
 | `PURSER_AI_DAILY_LIMIT` | `200` | The most transactions Purser's automatic categorization (after a bank sync, and `POST /categorize/run`) and [asks by an API token](../../how-to/local-model/#ask-about-transactions-you-choose) (`POST /categorize/ask` with a token, the MCP tool `recategorize_with_ai`; dry runs included) together send to the AI provider in one day of the household time zone. Automatic categorization goes newest first; the rest stay uncategorized and are sent on a later day. An ask by a token past the limit is refused or cut short. `0` sends none, so no API token can send anything. Rules and your earlier choices for a payee are not limited, and neither are transactions a person signed in to the web app sends to the AI. 0 to 10000. Runtime-editable in **Settings -> Categories -> AI categorization** (**Daily limit**) or `PUT /config` (`ai_daily_limit`). |
 | `PURSER_REVIEW_UNCATEGORIZED` | `true` | Flag bank-sync transactions with no category as [needing review](../../how-to/review-new-transactions/). Reconciliation adjustments are flagged whatever this says. Runtime-editable on the **Categories** tab of **Settings -> Categories** or `PUT /config` (`review_uncategorized`). |
-| `PURSER_ATTENTION_UNCATEGORIZED_DAYS` | `90` | Needs attention counts an uncategorized transaction toward its total (the number on the **Needs attention** link, the Overview card's header and `needs_attention`'s `total`) only when its transaction date is today or one of this many days before it, in the household time zone (`90` counts today and the 90 days before). Every one stays listed, and **Uncategorized transactions** always shows the full count too; nothing is hidden. Counted by transaction date, never by arrival, so a first sync that brings months of history does not flood the count. 1 to 3650. Runtime-editable under **Settings -> General** or `PUT /config` (`attention_uncategorized_days`). |
+| `PURSER_ATTENTION_UNCATEGORIZED_DAYS` | `90` | Needs attention counts an uncategorized transaction toward its total (the number on the **Needs attention** link, the Overview card's header and `needs_attention`'s `total`) only when its transaction date is today or one of this many days before it, in the household time zone (`90` counts today and the 90 days before). **Uncategorized transactions** lists recent bank transactions and gives the older count with a link to their Transactions search. Counted by transaction date, never by arrival, so a first sync that brings months of history does not flood the count. 1 to 3650. Runtime-editable under **Settings -> General** or `PUT /config` (`attention_uncategorized_days`). |
 | `PURSER_SCHEDULE_MATERIALIZE_DAYS` | `60` | How many days ahead scheduled transactions are created, from 30 to 365. Also **Settings → General → Scheduled transactions** (`schedule_materialize_days`), which overrides it and applies at once. The forecast looks a year ahead whatever this says. |
 | `PURSER_OIDC_ISSUER` | unset | OpenID Provider issuer URL (e.g. an Authentik instance). SSO enables when issuer, client id, and secret are all set; signing in with a password works either way, and people who sign in only through SSO need all three to be right. |
 | `PURSER_OIDC_CLIENT_ID` | unset | OIDC client id. |
@@ -198,6 +198,16 @@ Purser is the party that sends them, so they live only in Purser's encrypted
 settings (**Settings -> Market data**, or `PUT /config` with `price_api_key`
 and `price_fallback_api_key`). They are write-only: responses report only
 `price_api_key_set` and `price_fallback_api_key_set`.
+
+**Check GitHub for new versions** (`update_checks_enabled`) is on by default.
+Purser's server asks GitHub's public API about once a day for the latest stable
+Purser release. GitHub sees the outbound IP address and a fixed `Purser` user
+agent. The request carries no account data, server address or installed
+version. Everyone signed in sees the installed version. When a newer release
+is available, administrators see a link to its release notes. To stop the
+check, turn off the switch in **Settings → General → Server updates** or send
+`{"update_checks_enabled": false}` to `PUT /config`. A copy started with
+`PURSER_INERT=true` skips the check and hides the release link.
 
 The SimpleFIN **sync schedule** (daily / every 12h / every 6h / hourly) is
 runtime-only — set it in **Settings -> Connections**.

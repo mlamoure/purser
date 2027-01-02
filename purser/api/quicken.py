@@ -58,6 +58,7 @@ from purser.api.import_models import (
     AccountOptions,
     CategoryOverride,
     CreateTarget,
+    FileWarning,
     ImportPreviewAccount,
     ImportPreviewResponse,
     ImportResult,
@@ -265,15 +266,6 @@ class QuickenFileSummary(BaseModel):
     amount_mismatches: int
     unknown_account_types: int
     duplicate_account_names: int
-
-
-class FileWarning(BaseModel):
-    """Something the reader met that a person should know before trusting the
-    import. The import goes ahead; the message says where to look."""
-
-    code: str
-    count: int
-    message: str
 
 
 class OverlapMonth(BaseModel):
@@ -627,6 +619,7 @@ def preview_file(
     quicken_investments.merge_override_report(result, result["investments"])
     quicken_investments.merge_balance_only(result, result["investments"])
     quicken_investments.merge_new_transactions(result, result["investments"])
+    quicken_investments.merge_warnings(result, result["investments"])
     result["suggested_request"] = suggested_request(session, body, result, admin=admin)
     return result
 
@@ -665,6 +658,7 @@ def _commit(
     quicken_investments.merge_override_report(result, result["investments"])
     quicken_investments.merge_balance_only(result, result["investments"])
     quicken_investments.merge_new_transactions(result, result["investments"])
+    quicken_investments.merge_warnings(result, result["investments"])
     session.commit()
     return result
 

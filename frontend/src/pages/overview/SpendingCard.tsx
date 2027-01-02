@@ -4,6 +4,7 @@ import { api, errorDetail } from "../../lib/api";
 import { absMoney, formatMoney, moneySign } from "../../lib/money";
 import { Card, ErrorText } from "../../components/ui";
 import { StatTile } from "../../components/StatTile";
+import { Hint } from "../../components/Tooltip";
 import { monthName, monthStart } from "./format";
 import { useSettledToday } from "../../lib/clock";
 
@@ -113,20 +114,39 @@ export function SpendingCard() {
           {bars.map((bar) => {
             const share = bar.share ?? 0;
             const width = moneySign(bar.total) > 0 ? Math.min(100, Math.max(share, 1)) : 0;
-            return (
-              <li key={bar.key} className="flex flex-col gap-1.5">
+            const rest = bar.key === "__rest";
+            const amount = formatMoney(bar.total);
+            const row = (
+              <>
                 <div className="flex justify-between gap-2 text-sm">
-                  <span className={bar.key === "__rest" ? "text-muted-foreground" : "font-medium"}>
+                  <span className={rest ? "text-muted-foreground" : "font-medium group-hover:underline group-focus-visible:underline"}>
                     {bar.name}
                   </span>
-                  <span className="font-semibold">{formatMoney(bar.total)}</span>
+                  <span className="font-semibold">{amount}</span>
                 </div>
                 <div className="h-2 overflow-hidden rounded-full bg-muted" aria-hidden="true">
                   <div
-                    className={bar.key === "__rest" ? "h-full rounded-full bg-muted-foreground/40" : "h-full rounded-full bg-primary"}
+                    className={rest ? "h-full rounded-full bg-muted-foreground/40" : "h-full rounded-full bg-primary"}
                     style={{ width: `${width}%` }}
                   />
                 </div>
+              </>
+            );
+            return (
+              <li key={bar.key}>
+                {rest ? (
+                  <div className="flex flex-col gap-1.5">{row}</div>
+                ) : (
+                  <Hint text="Open Spending" announced>
+                    <Link
+                      to={{ pathname: "/spending", search: new URLSearchParams({ chart: bar.key }).toString() }}
+                      aria-label={`${bar.name}, ${amount}. Open Spending`}
+                      className="group flex flex-col gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      {row}
+                    </Link>
+                  </Hint>
+                )}
               </li>
             );
           })}

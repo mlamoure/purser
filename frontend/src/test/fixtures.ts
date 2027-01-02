@@ -6,7 +6,9 @@ import type { CallInit } from "./api";
 
 type Schemas = components["schemas"];
 
-export const accountOut = (over: Partial<Schemas["AccountOut"]> = {}): Schemas["AccountOut"] => ({
+type TestAccount = Schemas["AccountOut"] & Pick<Schemas["AccountDetailOut"], "default_forecast_days">;
+
+export const accountOut = (over: Partial<TestAccount> = {}): TestAccount => ({
   id: "a-1",
   name: "Checking",
   path: "assets.checking",
@@ -26,6 +28,7 @@ export const accountOut = (over: Partial<Schemas["AccountOut"]> = {}): Schemas["
   min_balance: null,
   credit_limit: null,
   closed_at: null,
+  default_forecast_days: 30,
   hidden_at: null,
   favorite_at: null,
   created_at: "2026-01-05T12:00:00Z",
@@ -90,6 +93,8 @@ export const previewResponse = (
   categories_created: [],
   categories_unresolved: [],
   category_details: [],
+  tags: [],
+  warnings: [],
   suggested_request: null,
   new_transactions: 0,
 });
@@ -119,6 +124,8 @@ export const importResult = (over: Partial<Schemas["ImportResult"]> = {}): Schem
   transfers_left_one_leg: 0,
   uncategorized: 0,
   categories_created: [],
+  tags: [],
+  warnings: [],
   per_account: {},
   category_overrides: [],
   category_overrides_unmatched: [],
@@ -385,6 +392,7 @@ export const configOut = (
   values: {
     sync_schedule: { preset: "daily", hour: 6, minute: 30 },
     auto_match: "when_certain",
+    update_checks_enabled: true,
     transfer_window_days: 5,
     entry_match_days: 5,
     ai_provider: "none",
@@ -587,6 +595,7 @@ export function balanceChartOut({
     footnote: forecast
       ? { scheduled_count: 2, flat: false, banded: false, suggestions_open: 0, matches_pending: 0, could_dip: null }
       : null,
+    schedules_ending: [],
     ...over,
   };
 }
@@ -834,8 +843,9 @@ const ATTENTION_TYPES: [string, string, Schemas["AttentionTypeOut"]["level"], st
   ["payment_variations", "Confirm matches", "decide", "Compare bank transactions with their planned payments before confirming.", ["match"], ["match"]],
   ["possible_transfers", "Possible transfers", "decide", "Bank transactions that may be one movement between your accounts, or the other side of a split's account line.", ["transfer_pair", "split_backing"], ["transfer_pair", "split_backing"]],
   ["split_entries", "Split entries to match", "decide", "A bank transaction that equals several split lines counted before it came. Review and match it with the lines it covers.", [], []],
-  ["uncategorized", "Uncategorized transactions", "decide", "Bank transactions with no category. Only recent ones count toward the total; every one stays listed.", [], []],
+  ["uncategorized", "Uncategorized transactions", "decide", "Bank transactions with no category. Find older ones in Transactions.", [], []],
   ["recommended_schedules", "Recommended scheduled transactions", "recommended", "Repeating payments Purser found, to add to your forecast.", ["schedule"], ["schedule"]],
+  ["schedule_changes", "Proposed schedule changes", "recommended", "Changes your agent suggests for existing scheduled transactions.", ["schedule_update"], ["schedule_update"]],
   ["category_rules", "Category rules", "recommended", "Ways to file incoming transactions like ones you filed before. A new rule stays a draft until you activate it.", ["split", "trade_rule"], ["split", "transfer_link", "trade_rule"]],
   ["uncategorized_other", "Other uncategorized transactions", "recommended", "Transactions with no category that need no review, such as imported history. Categorize them for complete reports.", [], []],
   ["stale_prices", "Stale prices", "recommended", "Holdings still valued at an old price, so the account's value and net worth may be off. Record a newer price.", [], []],
@@ -1436,3 +1446,40 @@ export const taxUnsoldOut = (over: Partial<Schemas["TaxUnsoldOut"]> = {}): Schem
   excluded: { not_in_lot: [], over_count: [], without_lots: 0, no_cost_lots: 0, no_price_lots: 0 },
   ...over,
 });
+
+/** A signed-in browser session, with scopes overridden by permission tests. */
+export const sessionOut = (over: Partial<Schemas["SessionOut"]> = {}): Schemas["SessionOut"] => ({
+  user: {
+    id: "u-1",
+    email: "admin@example.test",
+    display_name: null,
+    role: "admin",
+    has_password: true,
+    has_oidc: false,
+    created_at: "2026-01-05T12:00:00Z",
+  },
+  token_name: "session:password:admin@example.test",
+  scopes: ["read", "write", "admin"],
+  inert: false,
+  purser_version: "2027.1.0",
+  redacted_reads: false,
+  role_access: true,
+  ...over,
+});
+
+type TagOut = components["schemas"]["TagOut"];
+
+/** A tag of the list, its id from its name. */
+export const tagOut = (name: string, over: Partial<TagOut> = {}): TagOut => ({
+  id: `id-${name.toLowerCase().replace(/\s+/g, "-")}`,
+  name,
+  color: "teal",
+  description: null,
+  count: 0,
+  schedules: 0,
+  rules: 0,
+  ...over,
+});
+
+/** The tag as a transaction or a split line carries it. */
+export const brief = ({ id, name, color }: TagOut): components["schemas"]["TagBrief"] => ({ id, name, color });

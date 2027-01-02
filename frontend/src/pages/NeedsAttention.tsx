@@ -1,460 +1,302 @@
-import { useAgentPageFilters } from "../agent-ui/AgentProvider";
-/* The Needs attention page (#750, decision 154): every type, filtered by
- * chips, with the account filter and the suggestion order. The Dashboard
- * card is its preview. `?type=<key>&card=<id>` (the links MCP
- * needs_attention hands out) selects the type and scrolls to the card; a key
- * from a link issued before #750 resolves through the summary's
- * `legacy_keys`. Titles, help lines, levels and counts are the summary's. */
-
 import { useEffect, useState } from "react";
+import { Check } from "lucide-react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, errorDetail } from "../lib/api";
-import {
-  clearLine,
-  isQuiet,
-  levelOf,
-  resolveType,
-  useAttentionSummary,
-  type AttentionSummary,
-  type AttentionType,
-} from "../lib/attention";
+import { useAgentPageFilters } from "../agent-ui/AgentProvider";
+import { levelOf, resolveType, useAttentionSummary, type AttentionType, type LevelKey } from "../lib/attention";
+import { accountNamesQuery } from "../lib/names";
+import { inventoryQuery } from "./settings/FeedStatus";
+import { useFormatTimestamp } from "../lib/clock";
 import { cn } from "../lib/utils";
-import { Button, Card, ErrorText } from "../components/ui";
+import { Badge, Button, ErrorText } from "../components/ui";
 import { PageHeader } from "../components/PageHeader";
+import { Explainer } from "../components/Tooltip";
 import {
-  AutoConfirmedList,
-  BankConnectionsList,
-  BodyState,
-  bodyOf,
-  DismissAll,
-  LateBillsList,
-  ProblemMarker,
-  ReviewAccountLinks,
-  reviewAccounts,
-  StalePricesList,
-  SuggestionCards,
-  TypeHeading,
-  UncategorizedCounts,
-  UncategorizedOther,
-  useAutoConfirmed,
-  useBankLogins,
-  useClosedTargetRules,
-  ClosedTargetRulesList,
-  useLateBills,
-  useReviewSummary,
-  useStalePrices,
-  useUnmatchedEntries,
+  attentionInventoryQuery, AutoConfirmedList, BankConnectionsList, BodyState, bodyOf, ClosedTargetRulesList, closedRuleTarget,
+  DismissAll, LateBillsList, ProblemMarker, ReviewAccountLinks, reviewAccounts,
+  StalePricesList, SuggestionCards, UncategorizedOther, useAutoConfirmed, useBankLogins,
+  useClosedTargetRules, useLateBills, useReviewSummary, useStalePrices, useUnmatchedEntries,
   type Sort,
 } from "../components/AttentionTypes";
+import { AttentionColumnHeadings, AttentionRows } from "../components/AttentionRow";
+import { UncategorizedAttention, type ReviewRow } from "../components/UncategorizedAttention";
 import { listedForAttention, SplitEntriesList, useSplitEntries } from "../components/register/Merge";
+import { LateTransfers } from "../components/LateTransfers";
 
 const selectClass = "h-9 min-w-0 max-w-full rounded-md border border-border bg-card px-2 text-sm";
+const tabs = [
+  { key: "needs", title: "Needs attention", why: "Why it is here", date: "Date" },
+  { key: "recommendations", title: "Recommendations", why: "Suggestion", date: "Next date" },
+  { key: "done", title: "Done for you", why: "How it matched", date: "Date" },
+] as const;
+type Tab = typeof tabs[number]["key"];
+const noFiledRows = new Map<string, ReviewRow>();
+const tabOf = (level: LevelKey): Tab =>
+  level === "recommended" ? "recommendations" : level === "done" ? "done" : "needs";
 
 export default function NeedsAttentionPage() {
   const [params, setParams] = useSearchParams();
   const [account, setAccount] = useState("");
-  useAgentPageFilters(account ? { account } : {});
   const [sort, setSort] = useState<Sort>("oldest");
+  const [visited, setVisited] = useState<Set<string>>(() => new Set());
+  const [open, setOpen] = useState<string | null>(params.get("card"));
+  const [filedByAccount, setFiledByAccount] = useState<Map<string, ReadonlyMap<string, ReviewRow>>>(() => new Map());
+  const filed = filedByAccount.get(account) ?? noFiledRows;
+  const fileRow = (key: string, row: ReviewRow) => setFiledByAccount((old) =>
+    new Map(old).set(account, new Map(old.get(account)).set(key, row)));
+  useAgentPageFilters(account ? { account } : {});
   const summary = useAttentionSummary(account);
+  const accounts = useQuery(accountNamesQuery);
   const typeParam = params.get("type");
-  const card = params.get("card");
   const selected = resolveType(summary.data, typeParam);
-
-  // A link with an old group key shows the type's own key once it resolves;
-  // a key no type claims (an old `review` link) shows All.
+  const requested = params.get("tab");
+  const tab = selected ? tabOf(selected.level) : requested === "done" || requested === "recommendations" ? requested : "needs";
+  const card = params.get("card");
+  const select = (key: Tab) => {
+    setOpen(null);
+    setParams(key === "needs" ? {} : { tab: key });
+    document.getElementById(`attention-tab-${key}`)?.focus();
+  };
   useEffect(() => {
-    if (!summary.data || summary.isPlaceholderData || !typeParam) return;
-    if (selected && typeParam !== selected.key)
-      setParams(
-        (p) => {
-          p.set("type", selected.key);
-          return p;
-        },
-        { replace: true },
-      );
-    else if (!selected) setParams({}, { replace: true });
-  }, [summary.data, summary.isPlaceholderData, selected, typeParam, setParams]);
+    if (selected) {
+      setOpen(card);
+      // The heading can arrive after the types read. The line handles its
+      // own scroll once its rows have arrived.
+      if (!card) document.getElementById(`attention-type-${selected.key}`)?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [selected?.key, card]);
 
-  const select = (key: string | null) => setParams(key ? { type: key } : {});
+  useEffect(() => {
+    if (!summary.data || summary.isPlaceholderData || !typeParam || selected?.key === typeParam) return;
+    setParams((current) => {
+      if (selected) current.set("type", selected.key);
+      else {
+        current.delete("type");
+        current.delete("card");
+      }
+      return current;
+    }, { replace: true });
+  }, [summary.data, summary.isPlaceholderData, typeParam, selected?.key, setParams]);
 
-  const accounts = useQuery({
-    queryKey: ["accounts", "attention"],
-    queryFn: async () => {
-      const { data, error } = await api.GET("/accounts", {
-        params: { query: { include_hidden: true, include_closed: true } },
-      });
-      if (error) throw new Error(errorDetail(error));
-      return data ?? [];
-    },
-  });
-  // Both read the unmatched report: mounted together, they share one fetch.
-  const late = useLateBills();
-  const entries = useUnmatchedEntries();
-  const review = useReviewSummary();
   const types = summary.data?.types ?? [];
-  // A type stays on the page once shown for this account, so a card decided
-  // here keeps its Undo when the counts refresh to zero.
-  const [kept, setKept] = useState<{ account: string; keys: string[] }>({ account: "", keys: [] });
-  const keptKeys = kept.account === account ? kept.keys : [];
+  const waiting = summary.data?.counted;
+  const counts = {
+    needs: waiting ?? 0,
+    recommendations: summary.data ? levelOf(summary.data, "recommended")?.count ?? 0 : 0,
+    done: summary.data ? levelOf(summary.data, "done")?.count ?? 0 : 0,
+  };
+  const keyOf = (type: AttentionType) => `${account}/${type.key}`;
   useEffect(() => {
-    if (!summary.data || summary.isPlaceholderData) return;
-    const live = summary.data.types.filter((t) => t.count > 0).map((t) => t.key);
-    const base = kept.account === account ? kept.keys : [];
-    if (kept.account !== account || live.some((k) => !base.includes(k)))
-      setKept({ account, keys: [...new Set([...base, ...live])] });
-  }, [summary.data, summary.isPlaceholderData, account, kept]);
-  const shown = selected ? [selected] : types.filter((t) => t.count > 0 || keptKeys.includes(t.key));
-  const autoShown = shown.some((t) => bodyOf(t) === "auto_confirmed");
-  const auto = useAutoConfirmed(account, autoShown);
-  const sorts = shown.some((t) => bodyOf(t) === "suggestions");
-  const clear = summary.data && !selected ? clearLine(summary.data) : null;
+    if (summary.isPlaceholderData) return;
+    const next = types.filter((t) => tabOf(t.level) === tab && (t.count > 0 || t.key === selected?.key));
+    if (next.some((t) => !visited.has(keyOf(t))))
+      setVisited((old) => new Set([...old, ...next.map(keyOf)]));
+  }, [summary.data, summary.isPlaceholderData, tab, account, visited, selected?.key]);
+  const visible = types.filter((t) =>
+    visited.has(keyOf(t)) || (tabOf(t.level) === tab && (t.count > 0 || t.key === selected?.key)),
+  );
+  const suggestionOrder = visible.some((t) => tabOf(t.level) === tab && bodyOf(t) === "suggestions");
+  const bankInventory = useQuery({ ...inventoryQuery, enabled: false });
+  const selectedAccount = accounts.data?.find((a) => a.id === account);
+  const attentionInventory = useQuery({ ...attentionInventoryQuery, enabled: false });
+  const latest = (attentionInventory.data ?? bankInventory.data)?.flatMap((c) =>
+    c.last_sync_at && (!account || c.connection_id === selectedAccount?.connection_id) ? [c.last_sync_at] : [],
+  ).sort().at(-1);
 
   return (
-    <div className="space-y-4">
-      <PageHeader
-        title="Needs attention"
-        subtitle="Problems to check, decisions to make, and optional recommendations, by type."
-        actions={
-          <Link to="/schedules" className="font-medium text-primary hover:underline">
-            Bills &amp; income
-          </Link>
-        }
-      />
-
-      {summary.data && (
-        <TypeChips summary={summary.data} selected={selected?.key ?? null} onSelect={select} />
-      )}
-
-      <div className="flex flex-wrap gap-3">
-        <label className="flex min-w-0 flex-col gap-1 text-xs">
-          Account
-          <select className={selectClass} value={account} onChange={(e) => setAccount(e.target.value)}>
-            <option value="">All accounts</option>
-            {accounts.data?.map((a) => (
-              <option key={a.id} value={a.id}>
-                {a.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        {sorts && (
-          <label className="flex flex-col gap-1 text-xs">
-            Suggestion order
-            <select className={selectClass} value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-              <option value="oldest">Oldest first</option>
-              <option value="confidence">Strongest first</option>
-              <option value="difference">Largest difference first</option>
-            </select>
-          </label>
-        )}
-      </div>
-      {accounts.error && <ErrorText>{`Could not load the accounts: ${accounts.error.message}`}</ErrorText>}
-
-      {summary.isPending && (
-        <p role="status" className="text-sm">
-          Checking attention items…
-        </p>
-      )}
-      {summary.error && (
-        <div role="alert" className="rounded-lg border border-destructive p-3 text-sm">
-          <p>{`Needs attention could not be checked: ${summary.error.message}`}</p>
-          <Button className="mt-2" variant="outline" onClick={() => void summary.refetch()}>
-            Retry attention checks
-          </Button>
-        </div>
-      )}
-      {clear && (
-        <p role="status" className="text-sm">
-          {clear}
-        </p>
-      )}
-
-      {summary.data &&
-        shown.map((type, i) => {
-          const first = i === 0 || shown[i - 1].level !== type.level;
-          const level = levelOf(summary.data, type.level);
-          return (
-            <div key={type.key} className="space-y-2">
-              {!selected && first && isQuiet(type.level) && level && (
-                <p className="pt-2 text-sm font-medium text-muted-foreground">{level.title}</p>
-              )}
-              <Card
-                role="region"
-                aria-label={type.title}
-                className={cn(type.level === "problem" && "border-warning/40", isQuiet(type.level) && "bg-muted/30")}
+    <AttentionRows.Provider value={{ open, setOpen }}>
+      <div className="space-y-4">
+        <PageHeader
+          title="Needs attention"
+          subtitle={waiting === undefined ? undefined : waiting ? `${waiting} waiting for you` : "Nothing waiting"}
+          actions={<Link to="/schedules" className="font-medium text-primary hover:underline">Bills &amp; income</Link>}
+        />
+        <div className="flex flex-wrap items-end justify-between gap-2 border-b border-border">
+          <div role="tablist" aria-label="Needs attention views" className="flex flex-wrap gap-x-1 sm:gap-x-3"
+            onKeyDown={(e) => {
+              const i = tabs.findIndex((item) => item.key === tab);
+              const index = e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 :
+                e.key === "ArrowRight" ? (i + 1) % tabs.length :
+                e.key === "ArrowLeft" ? (i + tabs.length - 1) % tabs.length : null;
+              if (index === null) return;
+              e.preventDefault();
+              const next = tabs[index].key;
+              select(next);
+            }}>
+            {tabs.map(({ key, title }) => (
+              <button
+                key={key} type="button" id={`attention-tab-${key}`} role="tab"
+                aria-label={counts[key] > 0 ? `${title} ${counts[key]}` : title}
+                aria-selected={tab === key} aria-controls={`attention-panel-${key}`}
+                tabIndex={tab === key ? 0 : -1}
+                className={cn("flex gap-1.5 border-b-2 px-2 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                  tab === key ? "border-primary font-semibold text-primary" : "border-transparent text-muted-foreground")}
+                onClick={() => select(key)}
               >
-                <TypeHeading
-                  type={type}
-                  as="h2"
-                  quiet={isQuiet(type.level)}
-                  levelTitle={levelOf(summary.data, "problem")?.title}
-                >
-                  <DismissAll type={type} account={account} />
-                </TypeHeading>
-                <div className="mt-3">
-                  <TypeBody
-                    type={type}
-                    summary={summary.data}
-                    account={account}
-                    sort={sort}
-                    focus={selected?.key === type.key ? card : null}
-                    late={late}
-                    entries={entries}
-                    review={review}
-                    auto={auto}
-                  />
+                {title}{counts[key] > 0 && <Badge variant={key === "needs" ? "amber" : "default"}>{counts[key]}</Badge>}
+              </button>
+            ))}
+          </div>
+          <div className="flex flex-wrap gap-2 pb-1">
+            <select aria-label="Account" className={selectClass} value={account}
+              onChange={(e) => { setOpen(null); setAccount(e.target.value); }}>
+              <option value="">All accounts</option>
+              {accounts.data?.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+            </select>
+            {suggestionOrder && (
+              <select aria-label="Suggestion order" className={selectClass} value={sort}
+                onChange={(e) => setSort(e.target.value as Sort)}>
+                <option value="oldest">Oldest first</option>
+                <option value="confidence">Strongest first</option>
+                <option value="difference">Largest difference first</option>
+              </select>
+            )}
+          </div>
+        </div>
+        {accounts.error && <ErrorText>{`Could not load the accounts: ${accounts.error.message}`}</ErrorText>}
+        {summary.isPending && <p role="status" className="text-sm">Checking attention items…</p>}
+        {summary.error && (
+          <div role="alert" className="rounded-lg border border-destructive p-3 text-sm">
+            <p>{`Needs attention could not be checked: ${summary.error.message}`}</p>
+            <Button className="mt-2" variant="outline" onClick={() => void summary.refetch()}>Retry attention checks</Button>
+          </div>
+        )}
+        {tabs.map(({ key, why, date }) => {
+          const sections = visible.filter((type) => tabOf(type.level) === key);
+          const onlyOlder = key === "needs" && waiting === 0 && filed.size === 0 && sections.length === 1 &&
+            sections[0].key === "uncategorized" && sections[0].counted === 0;
+          return (
+            <div key={key} id={`attention-panel-${key}`} role="tabpanel"
+              aria-labelledby={`attention-tab-${key}`} tabIndex={0} hidden={tab !== key} className="space-y-3">
+              {key === "needs" && waiting === 0 && (
+                <div className="mx-auto max-w-lg space-y-2 px-4 py-8 text-center">
+                  <div className="mx-auto flex size-10 items-center justify-center rounded-full bg-success-soft text-success">
+                    <Check size={20} aria-hidden="true" />
+                  </div>
+                  <p className="text-lg font-semibold" role="status">Nothing needs your attention</p>
+                  {latest && <BankSync latest={latest} />}
+                  {counts.recommendations > 0 && (
+                    <button type="button" className="block w-full rounded-md border border-border bg-card px-3 py-2 text-sm hover:bg-muted"
+                      onClick={() => select("recommendations")}>
+                      {counts.recommendations} {counts.recommendations === 1 ? "recommendation" : "recommendations"}
+                    </button>
+                  )}
+                  {counts.done > 0 && (
+                    <button type="button" className="block w-full rounded-md border border-border bg-card px-3 py-2 text-sm hover:bg-muted"
+                      onClick={() => select("done")}>
+                      {counts.done} confirmed for you in the last 7 days
+                    </button>
+                  )}
                 </div>
-              </Card>
+              )}
+              {sections.length > 0 && !onlyOlder && <AttentionColumnHeadings why={why} date={date} />}
+              {sections.map((type) => (
+                <section key={keyOf(type)} id={`attention-type-${type.key}`} aria-label={type.title}
+                  className={cn("min-w-0", !onlyOlder && "rounded-lg border border-border bg-card",
+                    type.level === "problem" && "border-warning/40")}>
+                  {!onlyOlder && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2">
+                    {type.level === "problem" && <ProblemMarker label="Problem" />}
+                    <h2 className="text-sm font-semibold">{type.title}</h2>
+                    <span className="text-sm tabular-nums text-muted-foreground">
+                      {type.key === "uncategorized" ? type.counted : type.count}
+                    </span>
+                    {type.short_help && <span className="text-sm text-muted-foreground">{type.short_help}</span>}
+                    <div className="ml-auto flex items-center gap-2" id={`attention-actions-${type.key}`}>
+                      <DismissAll type={type} account={account} />
+                      <Explainer name={type.title} body={type.help} clickToOpen>
+                        <Button type="button" variant="ghost" size="sm" className="size-6 rounded-full border border-border p-0 text-muted-foreground" aria-label={`About ${type.title}`}>?</Button>
+                      </Explainer>
+                    </div>
+                  </div>}
+                  {type.key === "uncategorized" ? (
+                    <UncategorizedAttention type={type} account={account} days={summary.data?.uncategorized_days ?? 0}
+                      focus={selected?.key === type.key ? card : null} filed={filed} onFile={fileRow} />
+                  ) : (
+                    <TypeBody type={type} account={account}
+                      connection={selectedAccount?.connection_id} accountPath={selectedAccount?.path} sort={sort}
+                      focus={selected?.key === type.key ? card : null} />
+                  )}
+                </section>
+              ))}
             </div>
           );
         })}
-    </div>
+      </div>
+    </AttentionRows.Provider>
   );
 }
 
-function TypeBody({
-  type,
-  summary,
-  account,
-  sort,
-  focus,
-  late,
-  entries,
-  review,
-  auto,
-}: {
-  type: AttentionType;
-  summary: AttentionSummary;
-  account: string;
-  sort: Sort;
-  focus: string | null;
-  late: ReturnType<typeof useLateBills>;
-  entries: ReturnType<typeof useUnmatchedEntries>;
-  review: ReturnType<typeof useReviewSummary>;
-  auto: ReturnType<typeof useAutoConfirmed>;
+function BankSync({ latest }: { latest: string }) {
+  const timestamp = useFormatTimestamp();
+  return <p className="text-sm text-muted-foreground">Banks last synced {timestamp(latest)}</p>;
+}
+
+function TypeBody({ type, account, connection, accountPath, sort, focus }: {
+  type: AttentionType; account: string; connection?: string | null;
+  accountPath?: string; sort: Sort; focus: string | null;
 }) {
-  const body = bodyOf(type);
-  const nothing = (
-    <p role="status" className="text-sm text-muted-foreground">
-      Nothing here now.
-    </p>
-  );
-  switch (body) {
-    case "late_bills":
-      return (
-        <BodyState query={late} what="late bills">
-          {(all) => (
-            <LateBillsList
-              bills={all.filter((b) => !account || b.account_id === account)}
-              focus={focus}
-              empty={nothing}
-            />
-          )}
-        </BodyState>
-      );
-    case "unmatched_entries":
-      // Entries recorded after the fact that no bank transaction has
-      // matched (#1188), each with Find transaction and Edit entry.
-      return (
-        <BodyState query={entries} what="unmatched entries">
-          {(all) => (
-            <LateBillsList
-              bills={all.filter((b) => !account || b.account_id === account)}
-              focus={focus}
-              entries
-              empty={nothing}
-            />
-          )}
-        </BodyState>
-      );
-    case "auto_confirmed":
-      return (
-        <BodyState query={auto} what="what was confirmed automatically">
-          {(rows) => (rows.length ? <AutoConfirmedList rows={rows} focus={focus} /> : nothing)}
-        </BodyState>
-      );
-    case "uncategorized":
-    case "reconciliation_adjustments":
-      return (
-        <div className="space-y-2">
-          {body === "uncategorized" && <UncategorizedCounts type={type} days={summary.uncategorized_days} />}
-          <BodyState query={review} what="the accounts">
-            {(data) => {
-              const rows = reviewAccounts(data, body, account);
-              return rows.length ? <ReviewAccountLinks rows={rows} type={body} /> : nothing;
-            }}
-          </BodyState>
-        </div>
-      );
-    case "bank_connections":
-      // A bank login is not one account's: the account filter does not apply.
-      return <BankConnectionsBody nothing={nothing} />;
-    case "rules_to_closed_accounts":
-      return <ClosedTargetRulesBody nothing={nothing} />;
-    case "split_entries":
-      return <SplitEntriesBody account={account} focus={focus} nothing={nothing} />;
-    case "uncategorized_other":
-      return (
-        <BodyState query={review} what="the transactions">
-          {(data) =>
-            data.uncategorized_other.count > 0 || account ? (
-              <UncategorizedOther other={data.uncategorized_other} account={account} />
-            ) : (
-              nothing
-            )
-          }
-        </BodyState>
-      );
-    case "stale_prices":
-      return <StalePricesBody account={account} focus={focus} nothing={nothing} />;
-    case "suggestions":
-      return <SuggestionCards type={type} account={account} sort={sort} focus={focus} />;
-    default:
-      return null;
+  switch (bodyOf(type)) {
+    case "late_bills": return <Bills account={account} focus={focus} />;
+    case "unmatched_entries": return <Bills account={account} focus={focus} entries />;
+    case "late_transfers": return <LateTransfers key={account} account={account} />;
+    case "auto_confirmed": return <Confirmed account={account} focus={focus} />;
+    case "reconciliation_adjustments": return <Adjustments account={account} />;
+    case "bank_connections": return <BankConnections account={account} connection={connection} focus={focus} />;
+    case "rules_to_closed_accounts": return <ClosedTargetRules accountPath={accountPath} focus={focus} />;
+    case "split_entries": return <SplitEntries account={account} focus={focus} />;
+    case "uncategorized_other": return <OtherUncategorized account={account} />;
+    case "stale_prices": return <StalePrices account={account} focus={focus} />;
+    case "suggestions": return <SuggestionCards type={type} account={account} sort={sort} focus={focus} rows />;
+    default: return null;
   }
 }
 
-/** Holdings valued at a stale price (#1457), one account at a time. */
-function StalePricesBody({
-  account,
-  focus,
-  nothing,
-}: {
-  account: string;
-  focus: string | null;
-  nothing: React.ReactNode;
-}) {
-  const read = useStalePrices(account);
+function Bills({ account, focus, entries }: { account: string; focus: string | null; entries?: boolean }) {
+  const late = useLateBills();
+  const unmatched = useUnmatchedEntries();
   return (
-    <BodyState query={read} what="the holdings">
-      {(rows) => (rows.length ? <StalePricesList accounts={rows} focus={focus} /> : nothing)}
+    <BodyState query={entries ? unmatched : late} what={entries ? "unmatched entries" : "late bills"}>
+      {(all) => <LateBillsList bills={all.filter((b) => !account || b.account_id === account)} focus={focus} entries={entries} />}
     </BodyState>
   );
 }
-
-function ClosedTargetRulesBody({ nothing }: { nothing: React.ReactNode }) {
-  const rules = useClosedTargetRules();
-  return (
-    <BodyState query={rules} what="the rules">
-      {(rows) => (rows.length ? <ClosedTargetRulesList rules={rows} /> : nothing)}
-    </BodyState>
-  );
+function Confirmed({ account, focus }: { account: string; focus: string | null }) {
+  const auto = useAutoConfirmed(account);
+  return <BodyState query={auto} what="what was confirmed automatically">{(rows) => <AutoConfirmedList rows={rows} focus={focus} />}</BodyState>;
 }
-
-function BankConnectionsBody({ nothing }: { nothing: React.ReactNode }) {
-  const logins = useBankLogins();
-  return (
-    <BodyState query={logins} what="the bank connections">
-      {(rows) => (rows.length ? <BankConnectionsList logins={rows} /> : nothing)}
-    </BodyState>
-  );
+function Adjustments({ account }: { account: string }) {
+  const review = useReviewSummary(account);
+  return <BodyState query={review} what="the accounts">
+    {(data) => <ReviewAccountLinks rows={reviewAccounts(data, "reconciliation_adjustments", account)} type="reconciliation_adjustments" />}
+  </BodyState>;
 }
-
-/** Split entries to merge (#1042): one item per destination account with
- * bank rows that could settle its entries. */
-function SplitEntriesBody({
-  account,
-  focus,
-  nothing,
-}: {
-  account: string;
-  focus: string | null;
-  nothing: React.ReactNode;
-}) {
+function BankConnections({ account, connection, focus }: { account: string; connection?: string | null; focus: string | null }) {
+  const read = useBankLogins(true);
+  return <BodyState query={read} what="the bank connections">
+    {(rows) => <BankConnectionsList logins={account ? rows.filter((row) => row.account ? row.account === account : row.connection === connection) : rows} focus={focus} />}
+  </BodyState>;
+}
+function ClosedTargetRules({ accountPath, focus }: { accountPath?: string; focus: string | null }) {
+  const read = useClosedTargetRules();
+  return <BodyState query={read} what="the rules">
+    {(rows) => <ClosedTargetRulesList rules={rows.filter((r) => !accountPath || closedRuleTarget(r) === accountPath)} focus={focus} rows />}
+  </BodyState>;
+}
+function SplitEntries({ account, focus }: { account: string; focus: string | null }) {
   const read = useSplitEntries(account);
-  return (
-    <BodyState query={read} what="the split entries">
-      {(groups) => {
-        const listed = listedForAttention(groups);
-        return listed.length ? <SplitEntriesList groups={listed} focus={focus} /> : nothing;
-      }}
-    </BodyState>
-  );
+  return <BodyState query={read} what="the split entries">
+    {(rows) => <SplitEntriesList groups={listedForAttention(rows)} focus={focus} />}
+  </BodyState>;
 }
-
-/** One chip per type with something in it (and the selected one), in rows
- * by level (#770): All with the problems and decisions first, then the
- * quieter recommendations and what was done, each row led by its level's
- * title so a title never ends up on another line than its chips (above
- * them on a phone). A problem or decision shows what it adds to the counted
- * total, as the Dashboard's tabs do (uncategorized: the recent ones); a
- * quieter chip shows its own count; no chip shows a zero. Real toggle
- * buttons: aria-pressed says which is selected, and the count is part of
- * each name. */
-function TypeChips({
-  summary,
-  selected,
-  onSelect,
-}: {
-  summary: AttentionSummary;
-  selected: string | null;
-  onSelect: (key: string | null) => void;
-}) {
-  const visible = summary.types.filter((t) => t.count > 0 || t.key === selected);
-  const problems = levelOf(summary, "problem")?.title;
-  const chip = (key: string | null, label: React.ReactNode, count: number | null, quiet = false) => (
-    <button
-      key={key ?? "all"}
-      type="button"
-      aria-pressed={selected === key}
-      onClick={() => onSelect(key)}
-      className={cn(
-        "inline-flex min-h-8 max-w-full items-center gap-2 rounded-full border px-3 py-1 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-        selected === key
-          ? "border-foreground bg-foreground text-background"
-          : quiet
-            ? "border-dashed border-border text-muted-foreground hover:bg-muted"
-            : "border-border bg-card hover:bg-muted",
-      )}
-    >
-      {label}
-      {count !== null && (
-        <>
-          {" "}
-          <span className="text-xs">{count}</span>
-        </>
-      )}
-    </button>
-  );
-  const typeChip = (t: AttentionType) => {
-    const quiet = isQuiet(t.level);
-    // No number at zero (a selected type that has emptied), at every level.
-    const n = quiet ? t.count : t.counted;
-    const count = n > 0 ? n : null;
-    return chip(
-      t.key,
-      <span className="inline-flex min-w-0 items-center gap-2">
-        {t.level === "problem" && <ProblemMarker label={problems} />}
-        <span className="min-w-0 break-words">{t.title}</span>
-      </span>,
-      count,
-      quiet,
-    );
-  };
-  const quietRows = (["recommended", "done"] as const)
-    .map((key) => ({ level: levelOf(summary, key), types: visible.filter((t) => t.level === key) }))
-    .filter((row) => row.level && row.types.length > 0);
-  return (
-    <div role="group" aria-label="Filter by type" className="space-y-2">
-      <div className="flex flex-wrap items-center gap-2">
-        {chip(null, "All", summary.counted)}
-        {visible.filter((t) => !isQuiet(t.level)).map(typeChip)}
-      </div>
-      {quietRows.map(({ level, types }) => (
-        <div key={level!.key} className="flex flex-col gap-2 pt-1 sm:flex-row sm:items-center sm:gap-3 sm:pt-0">
-          <span id={`attention-chips-${level!.key}`} className="text-sm text-muted-foreground sm:w-36 sm:shrink-0">
-            {level!.title}
-          </span>
-          <div
-            role="group"
-            aria-labelledby={`attention-chips-${level!.key}`}
-            className="flex min-w-0 flex-wrap items-center gap-2"
-          >
-            {types.map(typeChip)}
-          </div>
-        </div>
-      ))}
-    </div>
-  );
+function OtherUncategorized({ account }: { account: string }) {
+  const review = useReviewSummary(account);
+  return <BodyState query={review} what="the transactions">
+    {(data) => <UncategorizedOther other={data.uncategorized_other} account={account} scoped={!account || data.account_id === account} />}
+  </BodyState>;
+}
+function StalePrices({ account, focus }: { account: string; focus: string | null }) {
+  const read = useStalePrices(account);
+  return <BodyState query={read} what="the holdings">
+    {(rows) => <StalePricesList accounts={rows} focus={focus} />}
+  </BodyState>;
 }

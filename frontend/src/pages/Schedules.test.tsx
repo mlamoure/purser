@@ -3,11 +3,13 @@ import { describe, expect, it } from "vitest";
 import type { components } from "../api/schema";
 import { overrideBody } from "../lib/utils";
 import { apiMock, fail, mockApi, ok } from "../test/api";
+import { billForm } from "../test/amountForm";
 import { shownText, spokenText } from "../test/a11y";
+import { brief, tagOut } from "../test/fixtures";
 import { renderWithProviders } from "../test/render";
 import { rowAction, rowMenuButton, rowMenuItems } from "../test/rowMenu";
 import { closeTip, focusTip, hoverTip } from "../test/tooltip";
-import Schedules, { cadenceLabel, InstancesPanel, negateAmount } from "./Schedules";
+import Schedules, { cadenceLabel, InstancesPanel } from "./Schedules";
 
 type ScheduleDetail = components["schemas"]["ScheduleDetail"];
 type InstanceOut = components["schemas"]["InstanceOut"];
@@ -39,9 +41,16 @@ const schedule = (instances: InstanceOut[]): ScheduleDetail => ({
   amount_type: "estimated",
   amount: null,
   estimate_basis: "counterparty_balance",
+  amount_from: "current_balance",
+  estimate_from: null,
+  estimate_count: null,
+  statement_close_day: null,
   currency: "USD",
   next_due: "2026-11-05",
+  next_due_estimated: false,
+  next_amount_estimated: false,
   autopost_policy: "wait_for_match",
+  timing_varies: false,
   amount_match: "exact",
   match_days: 3,
   payee_match: "automatic",
@@ -75,6 +84,25 @@ it("shows the proposed-match notice on the occurrence that stays planned after E
   expect(await within(occurrence).findByRole("status")).toHaveTextContent("Waiting for review of the proposed match.");
   const other = screen.getAllByText("Dec 5, 2026")[0].closest("tr")!;
   expect(within(other).queryByRole("status")).not.toBeInTheDocument();
+});
+
+it("shows an agent's note beside the changed date and clears it on reset", async () => {
+  let changed = true;
+  mockApi({
+    "GET /schedules/{schedule_id}": () => ok(schedule([
+      changed ? instance({ date: "2026-11-07", pinned: true, change_note: "Order confirmed Nov 7" }) : instance(),
+    ])),
+    "POST /transactions/{tx_id}/reset-instance": () => {
+      changed = false;
+      return ok({});
+    },
+  });
+  const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Example Supply" />);
+  const note = await screen.findByText("Order confirmed Nov 7");
+  const row = note.closest("tr")!;
+  expect(within(row).getByText("Nov 7, 2026")).toBeInTheDocument();
+  await rowAction(user, row, "Reset");
+  await waitFor(() => expect(screen.queryByText("Order confirmed Nov 7")).not.toBeInTheDocument());
 });
 
 describe("InstancesPanel override (#350)", () => {
@@ -183,7 +211,6 @@ describe("InstancesPanel card statement (#351)", () => {
     const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" cardPayment />);
     const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
     const stated = screen.getAllByText("Dec 5, 2026")[0].closest("tr")!;
-    expect(within(row).getByText("current balance")).toBeInTheDocument();
     expect(within(stated).getByText("statement · closed Nov 22, 2026")).toBeInTheDocument();
     expect(within(stated).queryByText("pinned")).not.toBeInTheDocument();
 
@@ -204,6 +231,41 @@ describe("InstancesPanel card statement (#351)", () => {
     const { user } = renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
     const row = (await screen.findAllByText("Nov 5, 2026"))[0].closest("tr")!;
     expect(await rowMenuItems(user, row)).toEqual(["Enter", "Override…", "Update evidence…", "Skip"]);
+  });
+});
+
+describe("Occurrence marks (#1901)", () => {
+  const certainty = (amount: boolean, date: boolean): InstanceOut["certainty"] => ({
+    status: amount || date ? "estimated" : "confirmed", amount_estimated: amount, date_estimated: date,
+    amount: { state: amount ? "estimated" : "confirmed", value: "-340.00", source: "last", as_of: "2026-11-01" },
+    date: { state: date ? "estimated" : "confirmed", value: "2026-11-05", source: "recurrence_rule", as_of: "2026-11-01" },
+  });
+
+  it("puts ≈ on an estimated amount and around on an estimated date, with no pill", async () => {
+    mockApi({
+      "GET /schedules/{schedule_id}": ok(schedule([
+        instance({ certainty: certainty(true, true) }),
+        instance({ transaction_id: "tx-2", date: "2026-12-05", occurrence_date: "2026-12-05", certainty: certainty(false, false) }),
+      ])),
+    });
+    renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" />);
+    const estimated = (await screen.findByText("around Nov 5, 2026")).closest("tr")!;
+    expect(shownText(estimated)).toContain("≈ −$340.00");
+    expect(spokenText(estimated)).toContain("estimated −$340.00");
+    const known = within(estimated.parentElement!).getAllByRole("row").at(-1)!;
+    expect(shownText(known)).toContain("Dec 5, 2026");
+    expect(known.textContent).not.toMatch(/≈|around/);
+    expect(screen.queryByText(/^Estimate$|Confirmed upcoming|amount estimated/)).toBeNull();
+  });
+
+  it("says around on a next due date the server calls an estimate", async () => {
+    mockApi(pageRoutes([listed({ timing_varies: true, next_due_estimated: true })]));
+    renderWithProviders(<Schedules />);
+    const checking = await screen.findByRole("region", { name: "Checking" });
+    const cells = within(within(checking).getByRole("table")).getAllByRole("cell").map((c) => c.textContent);
+    expect(cells).toContainEqual(expect.stringMatching(/^around Nov 5, 2026/));
+    expect(within(checking).getByText(/next around Nov 5, 2026/)).toBeInTheDocument();
+    expect(within(checking).getByText(/next due around Nov 5, 2026/)).toBeInTheDocument();
   });
 });
 
@@ -270,16 +332,24 @@ describe("Schedules page — suggestions awaiting a decision (#386)", () => {
  * (#534), never the memo in the overview (#1186)
  * ----------------------------------------------------------------------- */
 
-const acct = (id: string, name: string, path: string, type = "checking") => ({
+const acct = (id: string, name: string, path: string, type = "checking", favorite_at: string | null = null) => ({
   id,
   name,
   path,
   type,
+  currency: "USD",
+  favorite_at,
   is_virtual: false,
   closed_at: null,
 });
 
-const listed = (over: Partial<ScheduleDetail>): ScheduleDetail => ({ ...schedule([]), ...over });
+// The next payment has the schedule's own amount unless a test says otherwise.
+const listed = (over: Partial<ScheduleDetail>): ScheduleDetail => ({
+  ...schedule([]),
+  next_amount: over.amount,
+  next_amount_estimated: over.amount != null && over.amount_type === "estimated",
+  ...over,
+});
 
 const NO_PREVIEW: components["schemas"]["MatchPreview"] = {
   rows: [], scanned: 0, matched: 0, expected_amount: null, expected_basis: null,
@@ -287,6 +357,8 @@ const NO_PREVIEW: components["schemas"]["MatchPreview"] = {
 };
 const pageRoutes = (schedules: ScheduleDetail[]) => ({
   "POST /schedules/match-preview": ok(NO_PREVIEW),
+  "GET /schedules/amount-form": ok(billForm({ values: { amount: "-40.0000" } })),
+  "POST /schedules/next-payments": ok({ payments: [] }),
   "GET /accounts": ok([
     acct("a-1", "Checking", "assets.checking"),
     acct("a-2", "Example Card", "liabilities.card", "credit_card"),
@@ -296,8 +368,8 @@ const pageRoutes = (schedules: ScheduleDetail[]) => ({
   "GET /categories": ok([{ path: "expenses.fitness", name: "Fitness" }]),
 });
 
-describe("Scheduled transactions page (#535)", () => {
-  it("lists a transfer under both accounts, in each account's sign", async () => {
+describe("Scheduled transactions page (#535, #1899)", () => {
+  it("lists a transfer once, under the account it is paid from (#1899)", async () => {
     mockApi(
       pageRoutes([
         listed({ amount_type: "fixed", amount: "-250.0000", estimate_basis: null, memo: "Autopay" }),
@@ -310,6 +382,18 @@ describe("Scheduled transactions page (#535)", () => {
           category_path: "expenses.fitness",
           amount_type: "fixed",
           amount: "-60.0000",
+          estimate_basis: null,
+        }),
+        listed({
+          id: "s-3",
+          account_id: "a-2",
+          name: "Stream One",
+          payee: "Stream One",
+          memo: null,
+          counterparty_account_id: null,
+          category_path: "expenses.fitness",
+          amount_type: "fixed",
+          amount: "-12.0000",
           estimate_basis: null,
         }),
       ]),
@@ -326,9 +410,11 @@ describe("Scheduled transactions page (#535)", () => {
     expect(within(checking).getByText("Fitness")).toBeInTheDocument();
     expect(within(checking).queryByText("expenses.fitness")).not.toBeInTheDocument();
     expect(within(checking).getByText("-$250.00")).toBeInTheDocument();
-    expect(within(card).getByText("Transfer from Checking")).toBeInTheDocument();
-    expect(within(card).getByText("$250.00")).toBeInTheDocument();
-    expect(within(card).queryByText("Acme Gym")).not.toBeInTheDocument();
+    // The card keeps its own schedule; the payment arriving is not repeated under it.
+    expect(within(card).getByText("Stream One")).toBeInTheDocument();
+    expect(within(card).getAllByRole("row")).toHaveLength(2);
+    expect(screen.queryByText(/Transfer from/)).not.toBeInTheDocument();
+    expect(screen.getAllByText("Transfer to Example Card")).toHaveLength(2); // the table and the phone list
     // The memo is the form's: no Memo column, and its text nowhere (#1186).
     expect(within(checking).getAllByRole("columnheader").map((th) => th.textContent)).toEqual([
       "Payee or account",
@@ -340,6 +426,34 @@ describe("Scheduled transactions page (#535)", () => {
       "Actions",
     ]);
     expect(screen.queryByText(/Autopay/)).not.toBeInTheDocument();
+  });
+
+  it("shows a schedule's tags under its category, and each upcoming payment's own (#1728)", async () => {
+    const [lake, work] = [brief(tagOut("Lake house")), brief(tagOut("Work"))];
+    const bill = listed({
+      payee: "Acme Gym", counterparty_account_id: null, category_path: "expenses.fitness",
+      amount_type: "fixed", amount: "-60.0000", estimate_basis: null, tags: [lake],
+    });
+    mockApi({
+      ...pageRoutes([bill]),
+      "GET /tags": ok([tagOut("Lake house"), tagOut("Work")]),
+      "GET /schedules/{schedule_id}": ok({
+        ...schedule([
+          instance({ tags: [lake] }),
+          instance({ transaction_id: "tx-2", date: "2026-12-05", occurrence_date: "2026-12-05", tags: [lake, work] }),
+        ]),
+      }),
+    });
+    const { user } = renderWithProviders(<Schedules />);
+    const region = within(await screen.findByRole("region", { name: "Checking" }));
+    // In the table and in the phone list.
+    const links = region.getAllByRole("link", { name: "Lake house" });
+    expect(links.map((l) => l.getAttribute("href"))).toEqual(Array(2).fill("/transactions?tag=id-lake-house"));
+    const table = region.getByRole("table");
+    expect(within(table).getByRole("cell", { name: /Fitness/ })).toHaveTextContent("FitnessLake house");
+    await rowAction(user, table, "Show occurrences");
+    const next = (await within(table).findAllByText("Dec 5, 2026"))[0].closest("tr")!;
+    expect(within(next).getAllByRole("link").map((l) => l.textContent)).toEqual(["Lake house", "Work"]);
   });
 
   it("names a schedule with no payee by its category, else its account, never its memo (#1186)", async () => {
@@ -415,13 +529,58 @@ describe("Scheduled transactions page (#535)", () => {
     expect(screen.queryByText("Edit Family plan")).not.toBeInTheDocument();
   });
 
-  it("names a transfer's form as the row it was opened from (#1609)", async () => {
+  it("lists a transfer that brings money in under the account the money leaves (#1899)", async () => {
+    mockApi(
+      pageRoutes([
+        // Set up on the card as money in: the form calls it "Transfer from Checking".
+        listed({
+          account_id: "a-2",
+          counterparty_account_id: "a-1",
+          amount_type: "fixed",
+          amount: "250.0000",
+          estimate_basis: null,
+          memo: null,
+        }),
+        // With no amount to show it stays under its own account, and says why.
+        listed({
+          id: "s-2",
+          account_id: "a-2",
+          counterparty_account_id: "a-1",
+          amount_type: "estimated",
+          amount: null,
+          next_amount: null,
+          next_amount_source: "Example reason",
+          estimate_basis: null,
+          memo: null,
+        }),
+      ]),
+    );
+    const { user } = renderWithProviders(<Schedules />, { route: "/schedules?edit=s-1" });
+
+    // The form opened from a link is named as the row.
+    expect(await screen.findByText("Edit Transfer to Example Card")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    expect(within(checking).getAllByRole("row")).toHaveLength(2);
+    expect(within(checking).getByRole("button", { name: "Transfer to Example Card" })).toBeInTheDocument();
+    expect(within(checking).getByText("-$250.00")).toBeInTheDocument();
+    const card = within(screen.getByRole("region", { name: "Example Card" })).getByRole("table");
+    expect(within(card).getAllByRole("row")).toHaveLength(2);
+    expect(within(card).getByRole("button", { name: "Transfer to Checking" })).toBeInTheDocument();
+    expect(await focusTip(within(card).getByText("—"))).toHaveTextContent("Example reason");
+    await closeTip();
+    expect(screen.queryByText(/Transfer from/)).not.toBeInTheDocument();
+  });
+
+  it("names a transfer's form as its row, from a link or from the row (#1609)", async () => {
     mockApi(pageRoutes([listed({ name: "Example memo", payee: null, memo: "Example memo" })]));
     const { user } = renderWithProviders(<Schedules />, { route: "/schedules?edit=s-1" });
     expect(await screen.findByText("Edit Transfer to Example Card")).toBeInTheDocument();
-    const card = within(await screen.findByRole("region", { name: "Example Card" })).getByRole("table");
-    await user.click(within(card).getByRole("button", { name: "Transfer from Checking" }));
-    expect(await screen.findByText("Edit Transfer from Checking")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.queryByText("Edit Transfer to Example Card")).not.toBeInTheDocument();
+    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    await user.click(within(checking).getByRole("button", { name: "Transfer to Example Card" }));
+    expect(await screen.findByText("Edit Transfer to Example Card")).toBeInTheDocument();
   });
 
   it("opens the editor from a row's name, and the occurrences from their own button (#1186)", async () => {
@@ -537,29 +696,79 @@ describe("Scheduled transactions page (#535)", () => {
   it("renders a stacked list for phones beside the table", async () => {
     mockApi(pageRoutes([listed({ amount_type: "fixed", amount: "-250.0000", estimate_basis: null, memo: "Autopay" })]));
     renderWithProviders(<Schedules />);
-    const card = await screen.findByRole("region", { name: "Example Card" });
-    const item = within(card).getByRole("listitem");
-    expect(within(item).getByText("Transfer from Checking")).toBeInTheDocument();
-    expect(within(item).getByText("$250.00")).toBeInTheDocument();
+    const checking = await screen.findByRole("region", { name: "Checking" });
+    const item = within(checking).getByRole("listitem");
+    expect(within(item).getByText("Transfer to Example Card")).toBeInTheDocument();
+    expect(within(item).getByText("-$250.00")).toBeInTheDocument();
     // Its second line is the cadence and the next date, without the memo (#1186).
     expect(within(item).getByText(/^monthly on the 5/)).toBeInTheDocument();
     expect(within(item).queryByText(/Autopay/)).not.toBeInTheDocument();
+  });
+
+  it("lists the accounts in the sidebar's order, not by name (#1897)", async () => {
+    const bill = (id: string, account_id: string, payee: string, next_due: string) =>
+      listed({
+        id,
+        account_id,
+        name: payee,
+        payee,
+        memo: null,
+        counterparty_account_id: null,
+        category_path: "expenses.fitness",
+        amount_type: "fixed",
+        amount: "-10.0000",
+        estimate_basis: null,
+        next_due,
+      });
+    mockApi({
+      ...pageRoutes([
+        bill("s-1", "c-1", "Stream One", "2026-09-10"),
+        bill("s-2", "c-2", "Stream Two", "2026-09-11"),
+        bill("s-3", "l-1", "Extra Principal", "2026-09-12"),
+        bill("s-4", "b-1", "Water", "2026-09-20"),
+        bill("s-5", "b-1", "Power", "2026-09-05"),
+        bill("s-6", "b-2", "Rent", "2026-09-01"),
+      ]),
+      // As the server returns them: by name. A card and a loan sort before the bank accounts.
+      "GET /accounts": ok([
+        acct("c-1", "Alpha Card", "liabilities.alpha", "credit_card"),
+        acct("l-1", "Auto Loan", "liabilities.auto", "loan"),
+        acct("b-2", "Savings", "assets.savings", "savings"),
+        acct("c-2", "Zest Card", "liabilities.zest", "credit_card", "2026-01-01T00:00:00Z"),
+        acct("b-1", "Zeta Checking", "assets.zeta", "checking"),
+      ]),
+    });
+    renderWithProviders(<Schedules />);
+
+    await screen.findByRole("region", { name: "Zeta Checking" });
+    // Banking, then credit cards with the favorite first, then loans.
+    expect(screen.getAllByRole("heading", { level: 2 }).map((h) => h.textContent)).toEqual([
+      "Savings",
+      "Zeta Checking",
+      "Zest Card",
+      "Alpha Card",
+      "Auto Loan",
+    ]);
+    // Inside an account the rows stay by next due.
+    const checking = within(screen.getByRole("region", { name: "Zeta Checking" })).getByRole("table");
+    const names = within(checking)
+      .getAllByRole("row")
+      .slice(1)
+      .map((r) => within(r).getAllByRole("cell")[0].textContent);
+    expect(names).toEqual(["Power", "Water"]);
   });
 
   it("draws no chart and links each account group to its forecast (#1144)", async () => {
     mockApi(pageRoutes([listed({ amount_type: "fixed", amount: "-250.0000", estimate_basis: null })]));
     renderWithProviders(<Schedules />);
 
-    const card = await screen.findByRole("region", { name: "Example Card" });
-    const checking = screen.getByRole("region", { name: "Checking" });
+    const checking = await screen.findByRole("region", { name: "Checking" });
     expect(within(checking).getByRole("link", { name: "View forecast for Checking" })).toHaveAttribute(
       "href",
       "/accounts/a-1?forecast=30",
     );
-    expect(within(card).getByRole("link", { name: "View forecast for Example Card" })).toHaveAttribute(
-      "href",
-      "/accounts/a-2?forecast=30",
-    );
+    // An account whose only schedule is a payment arriving has no section (#1899).
+    expect(screen.queryByRole("region", { name: "Example Card" })).not.toBeInTheDocument();
     // The forecast moved to the account page: no chart, no account picker, no forecast read.
     expect(screen.queryByRole("img")).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: "Forecast account" })).not.toBeInTheDocument();
@@ -572,12 +781,14 @@ describe("Scheduled transactions page (#535)", () => {
     const { user } = renderWithProviders(<Schedules />);
 
     await user.click(await screen.findByRole("button", { name: "New scheduled transaction" }));
-    const create = screen.getByRole("button", { name: "Create" });
+    const create = await screen.findByRole("button", { name: "Create" });
     expect(create).toBeDisabled();
     expect(screen.getByText("Enter a payee (or a memo) to save.")).toBeInTheDocument();
     await user.type(screen.getByLabelText("Payee"), "Acme Gym");
     await user.type(screen.getByLabelText("Memo"), "Family plan");
-    await user.type(screen.getByLabelText("Amount (negative = money out)"), "-60.00");
+    const amount = await screen.findByLabelText("Fixed amount");
+    await user.clear(amount);
+    await user.type(amount, "-60.00");
     await user.click(create);
 
     const post = apiMock.POST.mock.calls.find(([path]) => path === "/schedules");
@@ -676,76 +887,48 @@ describe("How a schedule matches (#705, #1047, #1622)", () => {
     mockApi({ ...pageRoutes([]), "POST /schedules": ok({}, 201) });
     const { user } = renderWithProviders(<Schedules />);
     await user.click(await screen.findByRole("button", { name: "New scheduled transaction" }));
+    await screen.findByLabelText("Fixed amount");
     const option = matching().getByLabelText("Amount");
     expect(option).toHaveValue("exact");
-    await user.selectOptions(within(screen.getByRole("region", { name: "What it is" })).getByLabelText("Amount"), "estimated");
+    await user.selectOptions(
+      within(screen.getByRole("region", { name: "What it is" })).getByRole("combobox", { name: "Amount" }),
+      "Estimate",
+    );
     expect(option).toHaveValue("any");
   });
 });
 
 describe("Card payments sized from the statement cycle (#674)", () => {
-  it("sets the card payment and later-payment options on an edit", async () => {
-    mockApi({
-      ...pageRoutes([listed({ amount_type: "estimated", amount: null })]),
-      "PATCH /schedules/{schedule_id}": ok(listed({})),
-    });
-    const { user } = renderWithProviders(<Schedules />);
-
-    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await rowAction(user, checking, "Edit…");
-    await user.selectOptions(screen.getByLabelText("Card payment"), "statement_balance");
-    expect(screen.getByLabelText("Later payments")).toHaveValue("statement_average");
-    expect(
-      screen.getByText("Set the card's statement closing day for this to take effect."),
-    ).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    const patch = apiMock.PATCH.mock.calls.find(([path]) => path === "/schedules/{schedule_id}");
-    expect((patch?.[1] as { body: Record<string, unknown> }).body).toMatchObject({
-      payment_amount: "statement_balance",
-      later_estimate: "statement_average",
-      later_window: 6,
-    });
-  });
-
-  it("plans nothing after a payment of what is owed so far, unless asked (#1675)", async () => {
-    mockApi({
-      ...pageRoutes([listed({ amount_type: "estimated", amount: null })]),
-      "PATCH /schedules/{schedule_id}": ok(listed({})),
-    });
-    const { user } = renderWithProviders(<Schedules />);
-    const checking = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
-    await rowAction(user, checking, "Edit…");
-    const payment = screen.getByLabelText("Card payment");
-    await user.selectOptions(payment, "Spending so far");
-    const later = () => screen.getByLabelText("Later payments");
-    expect(later()).toHaveValue("none");
-    expect(screen.queryByLabelText("Statements to average")).not.toBeInTheDocument();
-    // Any other payment needs an estimate again.
-    await user.selectOptions(payment, "Statement balance");
-    expect(later()).toHaveValue("statement_average");
-    expect(screen.getByLabelText("Statements to average")).toBeInTheDocument();
-    await user.selectOptions(payment, "Spending so far");
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    const patch = apiMock.PATCH.mock.calls.find(([path]) => path === "/schedules/{schedule_id}");
-    const body = (patch?.[1] as { body: Record<string, unknown> }).body;
-    expect(body).toMatchObject({ payment_amount: "cycle_to_date", later_estimate: "none" });
-    expect(body).not.toHaveProperty("later_window");
-  });
-
-  it("badges a closed statement and a projected one", async () => {
+  it("badges a closed statement; an estimate says where it comes from on its amount", async () => {
     mockApi({
       "GET /schedules/{schedule_id}": ok(
         schedule([
           instance({ basis: "statement_close" }),
-          instance({ transaction_id: "tx-2", date: "2026-12-05", basis: "cycle_projection" }),
+          instance({
+            transaction_id: "tx-2",
+            date: "2026-12-05",
+            basis: "cycle_projection",
+            amount: "-95.0000",
+            certainty: {
+              status: "estimated",
+              date_estimated: false,
+              amount_estimated: true,
+              amount_source: "25.00 charged so far, plus 80.00 a day until Nov 20",
+              amount: { state: "estimated", value: "-95", source: "history", as_of: "2026-11-01" },
+              date: { state: "confirmed", value: "2026-12-05", source: "rule", as_of: "2026-11-01" },
+            },
+          }),
         ]),
       ),
     });
     renderWithProviders(<InstancesPanel scheduleId="s-1" scheduleName="Transfer to Card" cardPayment />);
     expect(await screen.findByText("closed statement")).toBeInTheDocument();
-    expect(screen.getByText("projected statement")).toBeInTheDocument();
+    expect(screen.queryByText(/projected/)).not.toBeInTheDocument();
+    const cell = screen.getByRole("cell", { name: "estimated \u2212$95.00" });
+    expect(await focusTip(cell.querySelector<HTMLElement>('[tabindex="0"]')!)).toHaveTextContent(
+      "25.00 charged so far, plus 80.00 a day until Nov 20",
+    );
+    await closeTip();
   });
 });
 
@@ -758,7 +941,10 @@ describe("Estimated amounts (#556)", () => {
     counterparty_account_id: null,
     category_path: "expenses.fitness",
     amount_type: "estimated",
-    amount: "-95.0000",
+    amount: "-80.0000",
+    next_amount: "-95.0000",
+    next_amount_estimated: true,
+    next_amount_source: "Average of the last 3 payments",
     estimate_basis: "rolling_avg_3",
   });
 
@@ -772,18 +958,43 @@ describe("Estimated amounts (#556)", () => {
     expect(cell).toHaveClass("text-muted-foreground");
     // Where the estimate comes from is a Hint on the amount (#1114), which Tab reaches.
     const cellAmount = cell.querySelector<HTMLElement>('[tabindex="0"]')!;
-    expect(await focusTip(cellAmount)).toHaveTextContent("Estimated from the 3-payment average");
-    expect(cellAmount).toHaveAccessibleDescription("Estimated from the 3-payment average");
+    expect(await focusTip(cellAmount)).toHaveTextContent("Average of the last 3 payments");
+    expect(cellAmount).toHaveAccessibleDescription("Average of the last 3 payments");
     await closeTip();
 
     // The phone list: the same text, colour and Hint.
     const item = within(checking).getByRole("listitem");
     const amount = item.querySelector<HTMLElement>('[tabindex="0"]')!;
-    expect(await hoverTip(amount)).toHaveTextContent("Estimated from the 3-payment average");
+    expect(await hoverTip(amount)).toHaveTextContent("Average of the last 3 payments");
     expect(shownText(amount)).toBe("\u2248 \u2212$95.00");
     expect(spokenText(amount)).toBe("estimated \u2212$95.00");
-    expect(amount).toHaveClass("text-muted-foreground");
+    expect(amount.parentElement).toHaveClass("text-muted-foreground");
     expect(checking.textContent).not.toContain("~");
+  });
+
+  it("shows the next payment's amount, known or not, and the schedule's own once paused (#1901)", async () => {
+    mockApi(
+      pageRoutes([
+        // A card payment whose statement has closed: known, whatever the schedule's type.
+        listed({ amount_type: "estimated", amount: null, next_amount: "-280.0000", next_amount_estimated: false }),
+        // Paid from the card's own schedule: the sign follows the account it is listed under.
+        listed({
+          id: "s-4",
+          account_id: "a-2",
+          counterparty_account_id: "a-1",
+          amount: "10.0000",
+          next_amount: "120.0000",
+          next_amount_estimated: true,
+          next_amount_source: "Average of the last 6 statements",
+        }),
+        { ...power, id: "s-5", status: "paused", next_due: null, next_amount: null, next_amount_estimated: false },
+      ]),
+    );
+    renderWithProviders(<Schedules />);
+    const table = within(await screen.findByRole("region", { name: "Checking" })).getByRole("table");
+    expect(within(table).getByRole("cell", { name: "-$280.00" })).not.toHaveClass("text-muted-foreground");
+    expect(within(table).getByRole("cell", { name: "estimated \u2212$120.00" })).toBeInTheDocument();
+    expect(within(table).getByRole("cell", { name: "estimated \u2212$80.00" })).toBeInTheDocument();
   });
 
 });
@@ -802,16 +1013,6 @@ describe("Scheduled transactions page — load failures (#540)", () => {
       "Could not load scheduled transactions: database unavailable",
     );
     expect(screen.queryByText(/scheduled transactions yet/)).not.toBeInTheDocument();
-  });
-});
-
-describe("negateAmount", () => {
-  it("flips the sign of a decimal string without floats", () => {
-    expect(negateAmount("-250.0000")).toBe("250.0000");
-    expect(negateAmount("12.34")).toBe("-12.34");
-    expect(negateAmount("0.00")).toBe("0.00");
-    expect(negateAmount("-0.00")).toBe("0.00");
-    expect(negateAmount(null)).toBeNull();
   });
 });
 

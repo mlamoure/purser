@@ -27,6 +27,12 @@ export function formatDate(day: string | null | undefined): string {
   return `${month} ${Number(m[3])}, ${m[1]}`;
 }
 
+/** A payment's date, "around Jan 20, 2027" while the server says it is an
+ * estimate (the schedule's timing varies, decision 504). */
+export function formatDueDate(day: string | null | undefined, estimated: boolean | null | undefined): string {
+  return day && estimated ? `around ${formatDate(day)}` : formatDate(day);
+}
+
 const timestampFormats = new Map<string, Intl.DateTimeFormat>();
 
 function timestampFormat(timeZone: string | undefined): Intl.DateTimeFormat {
